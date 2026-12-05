@@ -197,10 +197,13 @@ func TestProjectImportChecksCapacityAndEnrollsBeforePublication(t *testing.T) {
 	dest := filepath.Join(root, "gemini-harness")
 	args := record{"action": "upsert", "repo_url": projectTestURL}
 	calls := 0
-	m.SetProjectMetadataEnroller(func(slug string) error {
+	m.SetProjectMetadataEnroller(func(_ context.Context, slug, stagedCheckout string) error {
 		calls++
 		if slug != "gemini-harness" {
 			t.Errorf("unexpected slug %q", slug)
+		}
+		if _, err := os.Stat(filepath.Join(root, stagedCheckout, ".git", "HEAD")); err != nil {
+			t.Errorf("staged checkout unavailable during enrollment: %v", err)
 		}
 		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("checkout already visible during enrollment: %v", err)

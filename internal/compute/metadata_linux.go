@@ -2,8 +2,10 @@ package compute
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -82,14 +84,32 @@ func (e *Engine) loadStartupMetadata() error {
 }
 
 // EnrollProjectMetadata reserves the Git metadata path of a validated top-level
-// checkout. The caller must exclude full-workspace sandboxes until publication.
-func (e *Engine) EnrollProjectMetadata(slug string) error {
+// checkout and checks a staged checkout against the full workspace scan limits.
+// The caller must exclude full-workspace sandboxes until publication.
+func (e *Engine) EnrollProjectMetadata(ctx context.Context, slug, stagedCheckout string) error {
 	if e.scoped || !filepath.IsLocal(slug) || filepath.Base(slug) != slug || slug == "." || protected(strings.ToLower(slug)) || strings.ContainsRune(slug, 0) {
 		return errors.New("project metadata requires a top-level checkout in the full workspace")
 	}
 	path := filepath.Join(slug, ".git")
 	e.metadataMu.Lock()
 	defer e.metadataMu.Unlock()
+	if stagedCheckout != "" {
+		// Match the protected staging layout used by workflow project imports.
+		id, ok := strings.CutPrefix(stagedCheckout, ".harness/state/workflow-go-v1/clone-")
+		id, hasCheckout := strings.CutSuffix(id, "/checkout")
+		if !ok || !hasCheckout || len(id) != 32 || id != strings.ToLower(id) {
+			return errors.New("project metadata requires a trusted staged checkout path")
+		}
+		if _, err := hex.DecodeString(id); err != nil {
+			return errors.New("project metadata requires a trusted staged checkout path")
+		}
+		if _, err := e.scanMetadataMasks(ctx, stagedCheckout, slug); err != nil {
+			return fmt.Errorf("cannot publish project within the sandbox inspection limits: %w", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if e.startupMetadata[path] {
 		return nil
 	}
@@ -137,6 +157,12 @@ func (e *Engine) writeMetadataInventory(paths []string, original os.FileInfo) er
 func (e *Engine) metadataMasks(ctx context.Context) ([]metadataMask, error) {
 	e.metadataMu.RLock()
 	defer e.metadataMu.RUnlock()
+	return e.scanMetadataMasks(ctx, "", "")
+}
+
+// scanMetadataMasks runs with metadataMu held. A staged checkout contributes
+// the same entries, depth and visible links as a published top-level project.
+func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug string) ([]metadataMask, error) {
 	root, err := e.openDir(".", false)
 	if err != nil {
 		return nil, err
@@ -145,6 +171,11 @@ func (e *Engine) metadataMasks(ctx context.Context) ([]metadataMask, error) {
 	var masks []metadataMask
 	visibleLinks := make(map[inode]hardLinks)
 	visited := 0
+	var pendingMask string
+	if stagedCheckout != "" {
+		visited = 1 // The new top-level directory is absent from the workspace root.
+		pendingMask = filepath.Join(slug, ".git")
+	}
 	var walk func(*os.File, string, int) error
 	walk = func(dir *os.File, path string, depth int) error {
 		if depth > 128 {
@@ -169,7 +200,7 @@ func (e *Engine) metadataMasks(ctx context.Context) ([]metadataMask, error) {
 				name := child.Name()
 				rel := filepath.Join(path, name)
 				mode := child.Type()
-				isMask := e.metadataEntry(dir, path, name, mode)
+				isMask := rel == pendingMask || e.metadataEntry(dir, path, name, mode)
 				if !mode.IsDir() && !mode.IsRegular() {
 					if isMask {
 						return errors.New("unsupported protected metadata file type")
@@ -215,6 +246,16 @@ func (e *Engine) metadataMasks(ctx context.Context) ([]metadataMask, error) {
 	}
 	if err := walk(root, ".", 0); err != nil {
 		return nil, err
+	}
+	if stagedCheckout != "" {
+		checkout, err := e.openDir(stagedCheckout, false)
+		if err != nil {
+			return nil, err
+		}
+		defer checkout.Close()
+		if err := walk(checkout, slug, 1); err != nil {
+			return nil, err
+		}
 	}
 	for _, links := range visibleLinks {
 		if links.total != links.visible {

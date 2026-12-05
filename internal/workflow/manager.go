@@ -113,7 +113,7 @@ type Manager struct {
 
 	guiEvidenceValidator    func(ctx context.Context, taskID string, evidenceIDs []string) error
 	worktreeRootValidator   func(repoRoot string) error
-	projectMetadataEnroller func(slug string) error
+	projectMetadataEnroller func(ctx context.Context, slug, stagedCheckout string) error
 }
 
 // New opens a single-writer local state store under the workspace. Legacy SQL
@@ -178,8 +178,9 @@ func (m *Manager) SetWorktreeRootValidator(validate func(repoRoot string) error)
 
 // SetProjectMetadataEnroller installs the app callback that reserves the Git
 // metadata path of a validated project before publication or registration.
-// It runs under the manager lock and must not call back into the manager.
-func (m *Manager) SetProjectMetadataEnroller(enroll func(slug string) error) {
+// The workspace-relative staged checkout is empty for an existing checkout.
+// The callback runs under the manager lock and must not call back into it.
+func (m *Manager) SetProjectMetadataEnroller(enroll func(ctx context.Context, slug, stagedCheckout string) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.projectMetadataEnroller = enroll

@@ -199,6 +199,68 @@ func projectCloneFixture(t *testing.T, script string) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+func TestRuntimeProjectImportRejectsCheckoutOverSandboxDepth(t *testing.T) {
+	source := t.TempDir()
+	initRuntimeRepo(t, source)
+	gitRuntimeFixture(t, source, "remote", "add", "origin", "https://github.com/LazyGreed/gemini-harness.git")
+	// The last directory fits when scanned at depth zero, but the published slug adds a level.
+	if err := os.MkdirAll(filepath.Join(source, strings.Repeat("d/", 128)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectCloneFixture(t, fmt.Sprintf(`for arg do
+    if [ "$arg" = clone ]; then
+        exec cp -R %q checkout
+    fi
+    if [ "$arg" = -C ]; then
+        break
+    fi
+done
+exec %q "$@"`, source, git))
+	app := runtimeFixture(t, defaultConfig())
+	ctx := context.Background()
+	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace nesting exceeds sandbox inspection limit") {
+		t.Fatalf("import over depth limit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(app.cfg.WorkspaceRoot, "gemini-harness")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected import changed destination: %v", err)
+	}
+	body, err := os.ReadFile(filepath.Join(app.cfg.WorkspaceRoot, ".harness", "compute-metadata.json"))
+	if err != nil || bytes.Contains(body, []byte("gemini-harness/.git")) {
+		t.Fatalf("rejected import changed masks: %q, %v", body, err)
+	}
+	if err := app.compute.EnrollProjectMetadata(ctx, "gemini-harness", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace nesting exceeds sandbox inspection limit") {
+		t.Fatalf("import over depth limit with existing metadata mask: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(app.cfg.WorkspaceRoot, "gemini-harness")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected retry changed destination: %v", err)
+	}
+	result, err := app.workflow.Call(ctx, "project_manage", nil)
+	listing, ok := result.(map[string]any)
+	if err != nil || !ok || listing["count"] != float64(0) {
+		t.Fatalf("rejected imports changed project records: %v, %v", result, err)
+	}
+	t.Run("shell remains usable", func(t *testing.T) {
+		if out, err := exec.Command("bwrap", "--unshare-user", "--uid", "0", "--gid", "0", "--ro-bind", "/", "/", "--", "true").CombinedOutput(); err != nil {
+			t.Skipf("Bubblewrap namespace unavailable: %v %s", err, out)
+		}
+		call, err := app.dispatch.prepare("shell_exec", map[string]any{"command": "true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := app.dispatch.execute(ctx, call, false)
+		if !callSucceeded(value, err) {
+			t.Fatalf("shell after rejected import: %v, %v", value, err)
+		}
+	})
+}
+
 func TestRuntimeProjectImportRejectsLiveCompute(t *testing.T) {
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		t.Skip("Bubblewrap is unavailable")

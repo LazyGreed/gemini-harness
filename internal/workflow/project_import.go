@@ -154,7 +154,11 @@ func (m *Manager) finishProjectImport(ctx context.Context, id, slug, url, stage 
 		}
 	}
 	if m.projectMetadataEnroller != nil {
-		if err := m.projectMetadataEnroller(slug); err != nil {
+		var stagedCheckout string
+		if stage != "" {
+			stagedCheckout = filepath.Join(stage, "checkout")
+		}
+		if err := m.projectMetadataEnroller(ctx, slug, stagedCheckout); err != nil {
 			return nil, fmt.Errorf("reserve project Git metadata: %w", err)
 		}
 	}
