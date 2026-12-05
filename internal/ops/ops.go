@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 )
 
@@ -66,7 +65,8 @@ func (o *options) flags(name string) *flag.FlagSet {
 	return flags
 }
 
-// Run executes an ops command and returns its exit status.
+// Run executes an ops command and returns its exit status. For start --tunnel,
+// stderr may receive concurrent writes from the application and the tunnel status writer.
 func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr io.Writer) (int, error) {
 	if signals == nil {
 		owned := make(chan os.Signal, 2)
@@ -144,11 +144,6 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	if err != nil {
 		return 1, err
 	}
-	if tunnel {
-		var consoleMu sync.Mutex
-		ws.out = lockOutput(ws.out, &consoleMu)
-		ws.err = lockOutput(ws.err, &consoleMu)
-	}
 	app := service{
 		name: "harness serve",
 		cmd:  ws.command(binary, "serve"),
@@ -157,7 +152,9 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	if !tunnel {
 		return supervise(signals, app)
 	}
-	cf, err := ws.tunnel()
+	notices, finish := startTunnelNotices(stderr)
+	defer finish()
+	cf, err := ws.tunnel(notices)
 	if err != nil {
 		return 1, err
 	}
@@ -181,7 +178,7 @@ func checkDependencies() error {
 	return nil
 }
 
-func (ws workspace) tunnel() (service, error) {
+func (ws workspace) tunnel(notices chan<- string) (service, error) {
 	cfg := filepath.Join(ws.private, "cloudflared-config.yml")
 	if err := checkFile(cfg, false, true); err != nil {
 		return service{}, fmt.Errorf("cannot use the existing tunnel config: %w (restore the named tunnel config or use --local-only)", err)
@@ -190,11 +187,10 @@ func (ws workspace) tunnel() (service, error) {
 	if err != nil {
 		return service{}, fmt.Errorf("make cloudflared available on PATH or use --local-only: %w", err)
 	}
-	// Cloudflared writes its JSON logfile to stdout and its console logs to stderr.
-	status := &tunnelLog{out: ws.err}
-	cmd := exec.Command(binary, "tunnel", "--config", cfg, "--no-autoupdate", "--loglevel", "info", "--logfile", "/dev/stdout", "run")
+	status := &tunnelLog{notices: notices}
+	cmd := exec.Command(binary, "tunnel", "--config", cfg, "--no-autoupdate", "run")
 	cmd.Dir = ws.root
-	cmd.Stdout = status
+	cmd.Stderr = status
 	cmd.WaitDelay = shutdownGrace
 	env := cmd.Environ()
 	cmd.Env = make([]string, 0, len(env))
@@ -207,25 +203,6 @@ func (ws workspace) tunnel() (service, error) {
 		name:        "cloudflared",
 		cmd:         cmd,
 		hint:        "check the existing cloudflared config and its credentials-file path and permissions",
-		beforeStart: func() { status.print("Cloudflare tunnel connecting") },
+		beforeStart: func() { status.notice("Cloudflare tunnel connecting") },
 	}, nil
-}
-
-// The harness and tunnel can write to the caller's console concurrently.
-func lockOutput(out io.Writer, mu *sync.Mutex) io.Writer {
-	if _, isFile := out.(*os.File); out == nil || isFile {
-		return out
-	}
-	return lockedOutput{out, mu}
-}
-
-type lockedOutput struct {
-	out io.Writer
-	mu  *sync.Mutex
-}
-
-func (w lockedOutput) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.out.Write(p)
 }
