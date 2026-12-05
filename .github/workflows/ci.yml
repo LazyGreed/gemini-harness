@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.go'
+      - cmd/gemini-harness/cua_catalog.json
+      - go.mod
+      - go.sum
+      - .github/workflows/ci.yml
+  pull_request:
+    paths:
+      - '**/*.go'
+      - cmd/gemini-harness/cua_catalog.json
+      - go.mod
+      - go.sum
+      - .github/workflows/ci.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare Bubblewrap
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build CLI commands
+        run: go build ./cmd/...
+
+      - name: Run sandbox and gateway tests
+        run: |
+          go test -count=1 ./internal/compute -run '^(TestDetachedCommand|TestManagedWorktreesStayMaskedAfterLaunch|TestSocketPolicy|TestBubblewrapIsolationAndReadOnly|TestCodeAndScopedEnvironment)$'
+          go test -count=1 ./internal/gateway -run '^(TestOAuthDiscoveryAndPersistentLinking|TestMCPHTTPChecksBeforeToolEffects)$'

@@ -1,0 +1,488 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/internal/desktop"
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
+)
+
+type application struct {
+	cfg            config
+	compute        *compute.Engine
+	desktop        *desktop.Manager
+	jobs           *jobs.Manager
+	workflow       *workflow.Manager
+	dispatch       *dispatcher
+	gateway        *gateway.Server
+	started        time.Time
+	jobsStopFailed atomic.Bool
+}
+
+func computeConfig(cfg config, root string) compute.Config {
+	return compute.Config{
+		Root: root, AllowGPU: cfg.AllowGPU, DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec,
+		MaxOutputChars: cfg.MaxOutputChars, TasksMax: cfg.TasksMax, MemoryMax: cfg.MemoryMax, CPUQuota: cfg.CPUQuota,
+		RequireAggregateLimits: cfg.RequireAggregateLimits,
+	}
+}
+
+func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
+	if err = ensureStateDir(cfg); err != nil {
+		return nil, err
+	}
+	app := &application{cfg: cfg, started: time.Now()}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, app.close())
+		}
+	}()
+	primaryCompute := computeConfig(cfg, cfg.WorkspaceRoot)
+	primaryCompute.RepositoryRoots = cfg.RepositoryRoots
+	app.compute, err = compute.New(primaryCompute)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.TrustCloudflare && !isLoopback(cfg.Host) {
+		return nil, errors.New("trust_cloudflare requires a loopback MCP listener")
+	}
+	if !noDesktop {
+		app.desktop, err = newDesktop(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	app.jobs, err = jobs.NewWithOptions(cfg.WorkspaceRoot, app.jobCommand, jobs.Options{
+		AllowGPU: cfg.AllowGPU, ReleaseCommandFiles: compute.ReleaseCommandFiles,
+	})
+	if err != nil {
+		return nil, err
+	}
+	app.workflow, err = workflow.New(cfg.WorkspaceRoot, app.runWorkflow)
+	if err != nil {
+		return nil, err
+	}
+	app.workflow.SetWorktreeRootValidator(app.compute.CheckWorktreeRoot)
+	if app.desktop != nil {
+		app.workflow.SetGUIEvidenceValidator(app.desktop.ValidateTaskEvidence)
+	}
+	ops := harnessCatalog(cfg.DefaultTimeoutSec)
+	for _, op := range ops {
+		if op.Name == "job_start" {
+			op.Arguments["allow_gpu"] = defaulted("allow_gpu", cfg.AllowGPU).argument
+		}
+	}
+	cua, err := desktopCatalog(desktop.Names())
+	if err != nil {
+		return nil, err
+	}
+	ops = append(ops, cua...)
+	ops = append(ops, codeSignature())
+	if cfg.ToolMode == "antigravity" {
+		ops = append(ops, readFileSignature())
+	}
+	catalog := make(map[string]operation, len(ops))
+	for _, op := range ops {
+		if _, exists := catalog[op.Name]; exists {
+			return nil, fmt.Errorf("duplicate operation %s", op.Name)
+		}
+		catalog[op.Name] = op
+	}
+	published := toolSignatures(cfg.ToolMode, catalog)
+	app.dispatch = newDispatcher(ops, published, map[string]callBackend{
+		"compute": app.compute.Call, "code": app.compute.Call, "read_file": app.readFile,
+		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
+	}, newAuditLog(cfg), app.stop)
+	app.gateway, err = gateway.New(gateway.Config{
+		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
+		Call: app.dispatch.call, Resources: workspaceResources, ReadResource: app.readResource, Health: app.health,
+		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return app, nil
+}
+
+func gatewayTools(ops []operation) []gateway.Tool {
+	tools := make([]gateway.Tool, 0, len(ops))
+	for _, op := range ops {
+		tool := gateway.Tool{Name: op.Name, Description: op.Description, ReadOnly: op.ReadOnly, Properties: map[string]string{}}
+		for name, a := range op.Arguments {
+			tool.Properties[name] = a.Type
+			if a.Required {
+				tool.Required = append(tool.Required, name)
+			}
+		}
+		tools = append(tools, tool)
+	}
+	return tools
+}
+
+func (app *application) close() error {
+	if app.dispatch != nil && app.dispatch.latch.Err() != nil {
+		<-app.dispatch.stopped
+	}
+	var errs []error
+	if app.gateway != nil {
+		errs = append(errs, app.gateway.Close())
+	}
+	if app.workflow != nil {
+		errs = append(errs, app.workflow.Close())
+	}
+	if app.jobs != nil {
+		errs = append(errs, app.jobs.Close())
+	}
+	if app.desktop != nil {
+		errs = append(errs, app.desktop.Close())
+	}
+	if app.compute != nil {
+		errs = append(errs, app.compute.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func (app *application) stop() {
+	app.compute.Stop()
+	var stopping sync.WaitGroup
+	stopping.Go(func() {
+		started := time.Now()
+		if err := app.jobs.Stop(); err != nil {
+			app.jobsStopFailed.Store(true)
+			app.dispatch.record("job_stop_error", "", false, started)
+		}
+	})
+	if app.desktop != nil {
+		stopping.Go(func() {
+			started := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			value, err := app.desktop.Call(ctx, "desktop_manage", map[string]any{"action": "stop"})
+			if !callSucceeded(value, err) {
+				app.dispatch.record("stop_error", "", false, started)
+			}
+		})
+	}
+	app.workflow.Stop()
+	stopping.Wait()
+}
+
+func (app *application) callJobs(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name == "job_start" {
+		if timeout, present := args["timeout_sec"].(int); present && (timeout < 0 || timeout > app.cfg.MaxTimeoutSec) {
+			return nil, fmt.Errorf("job timeout_sec must be between 0 and %d", app.cfg.MaxTimeoutSec)
+		}
+	}
+	return app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
+}
+
+func (app *application) jobCommand(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
+	command, _ := args["command"].(string)
+	cwd, _ := args["cwd"].(string)
+	profile, _ := args["env_profile"].(string)
+	if profile == "" {
+		profile, _ = args["credential_profile"].(string)
+	}
+	gpu, _ := args["allow_gpu"].(bool)
+	network, _ := args["allow_network"].(bool)
+	return app.compute.Command(ctx, compute.Request{
+		Command: command, CWD: cwd, EnvProfile: profile, AllowGPU: gpu, AllowNetwork: network, Detached: true,
+	})
+}
+
+func (app *application) runWorkflow(ctx context.Context, worktree, command string, readOnly bool) (any, error) {
+	path, err := filepath.EvalSymlinks(worktree)
+	if err != nil || path != filepath.Clean(worktree) {
+		return nil, errors.New("workflow checkout no longer resolves to its validated path")
+	}
+	rel, err := filepath.Rel(app.cfg.WorkspaceRoot, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, errors.New("workflow checkout is outside the workspace")
+	}
+	for _, component := range strings.Split(rel, string(filepath.Separator)) {
+		if component == ".harness" || component == ".git" {
+			return nil, errors.New("workflow checkout overlaps protected state")
+		}
+	}
+	cfg := computeConfig(app.cfg, path)
+	cfg.AllowGPU = false
+	engine, err := compute.NewScoped(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer engine.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	args := map[string]any{
+		"command": command, "cwd": ".", "read_only": readOnly, "allow_gpu": false, "allow_network": false,
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		args["timeout_sec"] = workflowTimeoutSeconds(time.Until(deadline), cfg.MaxTimeoutSec)
+	}
+	value, err := engine.Call(ctx, "shell_exec", args)
+	if err == nil && !callSucceeded(value, nil) {
+		var exit any
+		if result, ok := value.(map[string]any); ok {
+			exit = result["exit_code"]
+		}
+		err = fmt.Errorf("sandboxed workflow command failed (exit code %v)", exit)
+	}
+	return value, err
+}
+
+func workflowTimeoutSeconds(remaining time.Duration, maximum int) int {
+	if remaining <= 0 {
+		return 1
+	}
+	// Round up so the integer timeout does not shorten the context deadline.
+	return min(1+int((remaining-1)/time.Second), maximum)
+}
+
+func (app *application) callWorkflow(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name == "task_manage" && args["action"] == "session" {
+		id, _ := args["session_id"].(string)
+		if id == "" {
+			return nil, errors.New("session_id is required for a session lookup")
+		}
+		value, err := app.workflow.Call(ctx, name, map[string]any{"action": "poll", "session_id": id, "task_id": args["task_id"], "limit": 1})
+		if result, ok := value.(map[string]any); ok && err == nil {
+			return map[string]any{"ok": true, "session": result["session"], "independent_verification": false}, nil
+		}
+		return value, err
+	}
+	if input, present := args["check_commands_json"].(string); present {
+		var commands []string
+		if err := json.Unmarshal([]byte(input), &commands); err != nil || commands == nil {
+			return nil, errors.New("check_commands_json must be an array of command strings")
+		}
+		delete(args, "check_commands_json")
+		args["check_commands"] = commands
+	}
+	value, err := app.workflow.Call(ctx, name, args)
+	if name != "workspace_bootstrap" || err != nil {
+		return value, err
+	}
+	result, ok := value.(map[string]any)
+	if !ok {
+		return value, nil
+	}
+	result["public_url"] = app.cfg.PublicURL
+	result["gpu"], _ = app.callJobs(ctx, "gpu_status", nil)
+	result["desktop"], _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
+	if state, ok := result["state"].(map[string]any); ok {
+		jobList, jobErr := app.callJobs(ctx, "job_inspect", map[string]any{"tail_lines": 0})
+		if jobErr == nil {
+			running := make([]map[string]any, 0)
+			for _, job := range firstRows(jobList, "jobs", 30) {
+				if job["status"] == "running" && len(running) < 20 {
+					running = append(running, map[string]any{"id": job["id"], "name": job["name"], "task_id": job["task_id"], "status": job["status"], "pid": job["pid"]})
+				}
+			}
+			state["running_jobs"] = running
+		}
+	}
+	return result, nil
+}
+
+func (app *application) readFile(ctx context.Context, _ string, args map[string]any) (any, error) {
+	start, exists := args["StartLine"].(int)
+	if !exists {
+		start = 1
+	}
+	converted := map[string]any{"path": args["Path"], "start_line": start}
+	if end, exists := args["EndLine"].(int); exists {
+		if start < 1 || end < start || end > 1<<30 || end-start >= 10000 {
+			return nil, errors.New("read_file requires 1 ≤ StartLine ≤ EndLine ≤ 1073741824 and at most 10,000 lines")
+		}
+		converted["max_lines"] = end - start + 1
+	}
+	return app.compute.Call(ctx, "file_read", converted)
+}
+
+func newDesktop(cfg config) (*desktop.Manager, error) {
+	socket := cfg.socketPath()
+	legacySocket := filepath.Join(cfg.WorkspaceRoot, ".harness", "private", "desktop-ipc", "cua-driver.sock")
+	if socket == "" || filepath.Clean(socket) == legacySocket {
+		socket = filepath.Join(cfg.WorkspaceRoot, ".harness", "private", "desktop-go-ipc", "cua.sock")
+	}
+	return desktop.New(desktop.Config{Root: cfg.WorkspaceRoot, Display: cfg.DesktopDisplay, Resolution: cfg.DesktopResolution,
+		ImageMode: cfg.CuaImageMode, SocketPath: socket, JPEGQuality: cfg.CuaJPEGQuality, MaxImageWidth: cfg.CuaMaxImageWidth})
+}
+
+func desktopEntrypoint(args []string) (int, bool) {
+	handled, err := desktop.RunInternal(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1, true
+	}
+	return 0, handled
+}
+
+type desktopResult struct{ desktop.Result }
+
+func (r desktopResult) ToolFailed() bool { return r.IsError }
+
+func (r desktopResult) MCPToolResponse() gateway.ToolResponse {
+	content := r.Content
+	if content == nil {
+		content = []desktop.Content{}
+	}
+	result := gateway.ToolResponse{Content: content, IsError: r.IsError}
+	if r.StructuredContent != nil {
+		result.StructuredContent = r.StructuredContent
+	}
+	return result
+}
+
+func (app *application) callDesktop(ctx context.Context, name string, args map[string]any) (any, error) {
+	if app.desktop == nil {
+		if name == "desktop_manage" && args["action"] == "status" {
+			return map[string]any{"ok": true, "running": false, "enabled": false}, nil
+		}
+		return nil, errors.New("desktop is disabled")
+	}
+	if taskID, _ := args["task_id"].(string); taskID != "" && strings.HasPrefix(name, "cua_") {
+		if _, err := app.workflow.Call(ctx, "task_manage", map[string]any{"action": "get", "task_id": taskID}); err != nil {
+			return nil, err
+		}
+		ctx = desktop.WithTaskID(ctx, taskID)
+		delete(args, "task_id")
+	}
+	value, err := app.desktop.Call(ctx, name, args)
+	if result, ok := value.(desktop.Result); ok {
+		return desktopResult{result}, err
+	}
+	return value, err
+}
+
+func desktopCommand(ctx context.Context, cfg config, action, target string, out io.Writer) (int, error) {
+	action, err := displayAction(action)
+	if err != nil {
+		return 2, err
+	}
+	if err := ensureStateDir(cfg); err != nil {
+		return 1, err
+	}
+	manager, err := newDesktop(cfg)
+	if err != nil {
+		return 1, err
+	}
+	args := map[string]any{"action": action}
+	if action == "launch_browser" {
+		args["url"] = target
+	}
+	value, err := manager.Call(ctx, "desktop_manage", args)
+	if err != nil {
+		return 1, err
+	}
+	return commandResult(printJSON(out, value))
+}
+
+func (app *application) health(context.Context) (any, error) {
+	_, bwrapErr := exec.LookPath("bwrap")
+	status := "ok"
+	if bwrapErr != nil {
+		status = "degraded"
+	}
+	return map[string]any{
+		"ok": bwrapErr == nil, "status": status, "sandbox": map[string]bool{"bwrap": bwrapErr == nil},
+		"desktop_enabled": app.desktop != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
+		"uptime_sec": time.Since(app.started).Seconds(),
+	}, nil
+}
+
+func serve(ctx context.Context, cfg config, noDesktop, resetJobStop bool, level string, out io.Writer, ready *os.File) (err error) {
+	gatewayListener, err := net.Listen("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
+	if err != nil {
+		return fmt.Errorf("listen for MCP: %w", err)
+	}
+	defer gatewayListener.Close()
+	dashboardListener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.DashboardPort)))
+	if err != nil {
+		return fmt.Errorf("listen for loopback dashboard: %w", err)
+	}
+	defer dashboardListener.Close()
+	app, err := newApplication(cfg, noDesktop)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, app.close()) }()
+	dashboardAddr := dashboardListener.Addr().String()
+	dashboard, err := newDashboard(dashboardAddr, app.dispatch, app.dashboardData)
+	if err != nil {
+		return err
+	}
+	if resetJobStop {
+		if err := app.jobs.ResetStop(); err != nil {
+			return fmt.Errorf("reset job admission: %w", err)
+		}
+	}
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mcpHTTP := httpServer(base, app.gateway)
+	localHTTP := httpServer(base, dashboard)
+	errs := make(chan error, 2)
+	go func() { errs <- mcpHTTP.Serve(gatewayListener) }()
+	go func() { errs <- localHTTP.Serve(dashboardListener) }()
+	if ready != nil {
+		_, writeErr := io.WriteString(ready, "ready\n")
+		if err := errors.Join(writeErr, ready.Close()); err != nil {
+			return errors.Join(fmt.Errorf("notify supervisor: %w", err), mcpHTTP.Close(), localHTTP.Close())
+		}
+	}
+	app.dispatch.record("server_start", "", true, app.started)
+	if level == "info" || level == "debug" {
+		fmt.Fprintf(out, "MCP %s/mcp\nDashboard http://%s/\n", localURL(cfg), dashboardAddr)
+	}
+	desktopStartup := make(chan struct{})
+	go func() {
+		defer close(desktopStartup)
+		if app.desktop != nil {
+			started := time.Now()
+			call, err := app.dispatch.prepare("desktop_manage", map[string]any{"action": "start"})
+			if err == nil {
+				_, err = app.dispatch.execute(base, call, true)
+			}
+			if err != nil && base.Err() == nil && app.dispatch.latch.Err() == nil {
+				app.dispatch.record("desktop_unavailable", "", false, started)
+				if level == "debug" || level == "info" || level == "warning" {
+					log.Printf("desktop startup failed: %v", err)
+				}
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+	case err = <-errs:
+	}
+	cancel()
+	<-desktopStartup
+	shutdown, release := context.WithTimeout(context.Background(), 10*time.Second)
+	defer release()
+	app.dispatch.record("server_shutdown", "", true, time.Now())
+	return errors.Join(err, mcpHTTP.Shutdown(shutdown), localHTTP.Shutdown(shutdown))
+}
+
+func httpServer(base context.Context, handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute,
+		MaxHeaderBytes: 16 << 10, BaseContext: func(net.Listener) context.Context { return base }}
+}

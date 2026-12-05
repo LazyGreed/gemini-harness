@@ -1,0 +1,142 @@
+//go:build linux
+
+package jobs
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"syscall"
+)
+
+const (
+	admissionGuard = "admission.open"
+	emergencyLatch = "emergency.stop"
+)
+
+func (s *store) hasMarker(name string) (bool, error) {
+	file, err := s.file(name, syscall.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, file.Close()
+}
+
+func (s *store) setMarker(name string) error {
+	file, err := s.file(name, syscall.O_RDONLY|syscall.O_CREAT)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	return s.dir.Sync()
+}
+
+func (s *store) clearMarker(name string) error {
+	if err := syscall.Unlinkat(int(s.dir.Fd()), name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return s.syncDir()
+}
+
+func (m *Manager) restoreAdmission() error {
+	guard, err := m.store.hasMarker(admissionGuard)
+	if err != nil {
+		return fmt.Errorf("read admission guard: %w", err)
+	}
+	stopped, err := m.store.hasMarker(emergencyLatch)
+	if err != nil {
+		return fmt.Errorf("read emergency stop: %w", err)
+	}
+	// Establish the guard before admission. A crash or an I/O error while
+	// recording emergency stop then leaves a durable reason to deny admission.
+	if err := m.store.setMarker(admissionGuard); err != nil {
+		return fmt.Errorf("persist admission guard: %w", err)
+	}
+	m.unclean, m.stopped, m.stopDurable = guard && !stopped, stopped, stopped
+	return nil
+}
+
+func (m *Manager) enforceStop() error {
+	if !m.stopDurable {
+		if err := m.store.setMarker(emergencyLatch); err != nil {
+			return fmt.Errorf("persist emergency stop: %w", err)
+		}
+		m.stopDurable = true
+	}
+	var errs []error
+	for _, j := range m.order {
+		if j.active() && j.Signal != int(syscall.SIGKILL) {
+			if err := m.requestStop(j, syscall.SIGKILL, "emergency", 0); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", j.ID, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Stop latches admission closed across restarts, cancels queued jobs and
+// requests termination. A live job remains active until its exit is observed.
+func (m *Manager) Stop() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("job manager is closed")
+	}
+	m.stopped = true
+	m.stopErr = m.enforceStop()
+	m.notify()
+	return m.stopErr
+}
+
+// ResetStop reopens admission after an operator has inspected a stopped or
+// interrupted manager. An emergency stop must be durable and all its active
+// jobs must have settled first. This method is reserved for local operators.
+func (m *Manager) ResetStop() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("job manager is closed")
+	}
+	if !m.stopped && !m.unclean {
+		return nil
+	}
+	if m.stopped {
+		if !m.stopDurable || m.stopErr != nil {
+			return errors.New("emergency stop must succeed before reset")
+		}
+		for _, j := range m.order {
+			if j.active() {
+				return fmt.Errorf("job %s is still active", j.ID)
+			}
+		}
+	}
+	if err := m.store.clearMarker(emergencyLatch); err != nil {
+		// Unlink may have succeeded before sync failed. Preserve the admission
+		// guard on Close so restart still requires operator recovery.
+		m.unclean, m.stopDurable = true, false
+		return fmt.Errorf("clear emergency stop: %w", err)
+	}
+	m.stopped, m.stopDurable, m.unclean = false, false, false
+	m.notify()
+	return nil
+}
+
+func (m *Manager) admission() map[string]any {
+	var stopError, persistenceError string
+	if m.stopErr != nil {
+		stopError = m.stopErr.Error()
+	}
+	if m.saveErr != nil {
+		persistenceError = m.saveErr.Error()
+	}
+	return map[string]any{
+		"accepting": !m.stopped && !m.unclean, "emergency_stop": m.stopped,
+		"emergency_stop_durable": m.stopDurable, "unclean_shutdown": m.unclean,
+		"error": stopError, "persistence_error": persistenceError,
+	}
+}

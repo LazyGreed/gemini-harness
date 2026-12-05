@@ -1,0 +1,465 @@
+//go:build linux
+
+// Package jobs manages detached sandbox jobs and their private on-disk state.
+package jobs
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Builder constructs a command from trusted workspace policy. Production
+// builders must return Bubblewrap (optionally via a trusted resource wrapper)
+// with a private PID namespace and without --die-with-parent for detached jobs.
+// The supplied command is a shell program containing the startup handshake.
+// The builder must preserve its stdin and mask .harness in the sandbox.
+type Builder func(context.Context, map[string]any) (*exec.Cmd, error)
+
+// Options sets service-side admission and the trusted telemetry executable.
+// Zero limits select the defaults. GPU and network access default to off.
+type Options struct {
+	MaxRunning          int
+	MaxQueued           int
+	MaxGPU              int
+	AllowGPU            bool
+	AllowNetwork        bool
+	NvidiaSMI           string
+	DisableGPUTelemetry bool
+	// AuthorizeTask checks a remote principal’s access to the supplied task ID.
+	AuthorizeTask func(ctx context.Context, owner, taskID string) error
+	// ReleaseCommandFiles releases builder-owned files after Start or abandonment.
+	// The command has its original ExtraFiles when this callback runs.
+	ReleaseCommandFiles func(*exec.Cmd)
+}
+
+const (
+	queued      = "queued"
+	starting    = "starting"
+	running     = "running"
+	completed   = "completed"
+	failed      = "failed"
+	killed      = "killed"
+	canceled    = "canceled"
+	interrupted = "interrupted"
+	timedOut    = "timed_out"
+	pollEvery   = 100 * time.Millisecond
+)
+
+type record struct {
+	Version          int        `json:"version"`
+	ID               string     `json:"id"`
+	Name             string     `json:"name"`
+	Command          string     `json:"command"`
+	CWD              string     `json:"cwd"`
+	Owner            string     `json:"owner,omitempty"`
+	TaskID           string     `json:"task_id"`
+	EnvProfile       string     `json:"env_profile"`
+	AllowGPU         bool       `json:"allow_gpu"`
+	AllowNetwork     bool       `json:"allow_network"`
+	TimeoutSec       int        `json:"timeout_sec"`
+	MetricRegex      string     `json:"metric_regex"`
+	ArtifactPaths    []string   `json:"artifact_paths"`
+	CheckpointPaths  []string   `json:"checkpoint_paths"`
+	Status           string     `json:"status"`
+	Error            string     `json:"error,omitempty"`
+	BootID           string     `json:"boot_id"`
+	Leader           identity   `json:"leader"`
+	Target           identity   `json:"target"`
+	Sandbox          bool       `json:"sandbox"`
+	ExitCode         *int       `json:"exit_code"`
+	CreatedAt        time.Time  `json:"created_at"`
+	StartedAt        *time.Time `json:"started_at"`
+	FinishedAt       *time.Time `json:"finished_at"`
+	Deadline         time.Time  `json:"deadline,omitempty"`
+	StopReason       string     `json:"stop_reason,omitempty"`
+	KillAfter        time.Time  `json:"kill_after,omitempty"`
+	LaunchPhase      string     `json:"launch_phase,omitempty"`
+	ObservedExitCode *int       `json:"observed_exit_code,omitempty"`
+	PendingSignal    int        `json:"pending_signal,omitempty"`
+	Signal           int        `json:"signal,omitempty"`
+}
+
+type entry struct {
+	record
+	wait *waitState
+}
+
+type waitState struct {
+	done chan struct{}
+	code *int
+	err  error
+}
+
+func startWait(cmd *exec.Cmd, cancel context.CancelFunc) *waitState {
+	wait := &waitState{done: make(chan struct{})}
+	go func() {
+		defer cancel()
+		wait.err = cmd.Wait()
+		if state := cmd.ProcessState; state != nil {
+			code := state.ExitCode()
+			if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				code = -int(status.Signal())
+			}
+			wait.code = &code
+		}
+		close(wait.done)
+	}()
+	return wait
+}
+
+func newID() (string, error) {
+	var value [12]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", err
+	}
+	return "job-" + hex.EncodeToString(value[:]), nil
+}
+
+func validID(id string) bool {
+	if len(id) != 28 || !strings.HasPrefix(id, "job-") {
+		return false
+	}
+	_, err := hex.DecodeString(id[4:])
+	return err == nil && id == strings.ToLower(id)
+}
+
+func (r *record) active() bool {
+	return r.Status == queued || r.Status == starting || r.Status == running
+}
+
+func (r *record) monitoring() bool {
+	return r.Status == running || r.Status == starting && r.LaunchPhase == releasePending
+}
+
+func (r *record) validStatus() bool {
+	return r.active() || r.Status == completed || r.Status == failed || r.Status == killed || r.Status == canceled || r.Status == interrupted || r.Status == timedOut
+}
+
+func terminal(r *record, status string, code *int, message string) {
+	now := time.Now().UTC()
+	r.Status, r.ExitCode, r.Error, r.FinishedAt = status, code, message, &now
+}
+
+func (r *record) view() map[string]any {
+	var pid, group, code, observed, startedAt, finishedAt any
+	if r.Leader.PID != 0 {
+		pid, group = r.Leader.PID, r.Leader.Group
+	}
+	if r.ExitCode != nil {
+		code = *r.ExitCode
+	}
+	if r.ObservedExitCode != nil {
+		observed = *r.ObservedExitCode
+	}
+	if r.StartedAt != nil {
+		startedAt = *r.StartedAt
+	}
+	if r.FinishedAt != nil {
+		finishedAt = *r.FinishedAt
+	}
+	return map[string]any{
+		"id": r.ID, "name": r.Name, "command": r.Command, "cwd": r.CWD,
+		"owner": r.Owner, "task_id": r.TaskID, "env_profile": r.EnvProfile, "status": r.Status,
+		"pid": pid, "pgid": group, "exit_code": code, "error": r.Error,
+		"allow_gpu": r.AllowGPU, "allow_network": r.AllowNetwork, "timeout_sec": r.TimeoutSec,
+		"metric_regex": r.MetricRegex, "log_path": filepath.Join(storePath, r.ID+".log"),
+		"artifact_paths": append([]string{}, r.ArtifactPaths...), "checkpoint_paths": append([]string{}, r.CheckpointPaths...),
+		"created_at": r.CreatedAt, "started_at": startedAt, "finished_at": finishedAt,
+		"stop_reason": r.StopReason, "launch_phase": r.LaunchPhase, "observed_exit_code": observed,
+		"pending_signal": r.PendingSignal, "delivered_signal": r.Signal,
+	}
+}
+
+// Manager owns admission and monitoring for one workspace. Its private store
+// is locked exclusively until Close. Every state transition is journaled.
+type Manager struct {
+	root    string
+	store   *store
+	build   Builder
+	options Options
+	bootID  string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wake    chan struct{}
+	done    chan struct{}
+	gpuSlot chan struct{}
+
+	mu          sync.Mutex
+	closed      bool
+	stopped     bool
+	stopDurable bool
+	unclean     bool
+	jobs        map[string]*entry
+	order       []*entry
+	stopErr     error
+	saveErr     error
+
+	launches  sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func New(root string, build Builder) (*Manager, error) {
+	return NewWithOptions(root, build, Options{})
+}
+
+func NewWithOptions(root string, build Builder, options Options) (*Manager, error) {
+	if root == "" || build == nil {
+		return nil, errors.New("workspace root and sandbox builder are required")
+	}
+	if options.MaxRunning < 0 || options.MaxQueued < 0 || options.MaxGPU < 0 {
+		return nil, errors.New("job limits must be nonnegative")
+	}
+	if options.MaxRunning == 0 {
+		options.MaxRunning = 4
+	}
+	if options.MaxQueued == 0 {
+		options.MaxQueued = 32
+	}
+	if options.MaxGPU == 0 {
+		options.MaxGPU = 1
+	}
+	if options.NvidiaSMI == "" {
+		options.NvidiaSMI = "/usr/bin/nvidia-smi"
+	}
+	absolute, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	root, err = filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return nil, err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return nil, fmt.Errorf("read Linux boot identity: %w", err)
+	}
+	probe, err := openPidfd(os.Getpid())
+	if err != nil {
+		return nil, fmt.Errorf("job control requires Linux pidfd support: %w", err)
+	}
+	err = signalPidfd(probe, 0, 0)
+	syscall.Close(probe)
+	if err != nil {
+		return nil, fmt.Errorf("job control requires pidfd signals: %w", err)
+	}
+	s, err := openStore(root)
+	if err != nil {
+		return nil, err
+	}
+	records, err := s.load()
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].CreatedAt.Before(records[j].CreatedAt) })
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &Manager{
+		root: root, store: s, build: build, options: options, bootID: strings.TrimSpace(string(boot)),
+		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		gpuSlot: make(chan struct{}, 1), jobs: make(map[string]*entry),
+	}
+	if err := m.restoreAdmission(); err != nil {
+		cancel()
+		s.close()
+		return nil, err
+	}
+	for _, r := range records {
+		j := &entry{record: *r}
+		m.jobs[j.ID], m.order = j, append(m.order, j)
+		if j.Status == starting && !j.monitoring() {
+			terminal(&j.record, interrupted, nil, "daemon exited before confirming launch")
+			err = s.save(&j.record)
+		} else if j.monitoring() {
+			_, err = m.refresh(j, time.Now().UTC())
+		}
+		if err != nil {
+			cancel()
+			s.close()
+			return nil, err
+		}
+	}
+	go m.loop()
+	m.notify()
+	return m, nil
+}
+
+func (m *Manager) persist(j *entry, next record) error {
+	if err := m.store.save(&next); err != nil {
+		if m.saveErr == nil {
+			m.saveErr = err
+		}
+		return err
+	}
+	j.record = next
+	return nil
+}
+
+func (m *Manager) notify() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) find(owner, id string) (*entry, error) {
+	if m.closed {
+		return nil, errors.New("job manager is closed")
+	}
+	job := m.jobs[id]
+	if job == nil || !job.visibleTo(owner) {
+		return nil, fmt.Errorf("unknown job_id %q", id)
+	}
+	return job, nil
+}
+
+func (m *Manager) loop() {
+	defer close(m.done)
+	ticker := time.NewTicker(pollEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-ticker.C:
+		case <-m.wake:
+		}
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return
+		}
+		job := m.schedule()
+		m.mu.Unlock()
+		if job != nil {
+			m.launches.Add(1)
+			go func() {
+				defer m.launches.Done()
+				m.launch(job)
+				m.notify()
+			}()
+			m.notify()
+		}
+	}
+}
+
+func (m *Manager) schedule() *entry {
+	now := time.Now().UTC()
+	if m.stopped {
+		m.stopErr = m.enforceStop()
+	}
+	var active, gpu int
+	for _, j := range m.order {
+		if j.monitoring() {
+			m.refresh(j, now)
+		}
+		if j.Status == running || j.Status == starting {
+			active++
+			if j.AllowGPU {
+				gpu++
+			}
+		}
+	}
+	if m.stopped || m.unclean || active >= m.options.MaxRunning {
+		return nil
+	}
+	for _, j := range m.order {
+		if j.Status != queued {
+			continue
+		}
+		next := j.record
+		if (j.AllowGPU && !m.options.AllowGPU) || (j.AllowNetwork && !m.options.AllowNetwork) {
+			terminal(&next, failed, nil, "job permissions disabled by current configuration")
+			m.persist(j, next)
+			continue
+		}
+		if j.AllowGPU && gpu >= m.options.MaxGPU {
+			continue
+		}
+		next.Status, next.LaunchPhase = starting, launchPreparing
+		if m.persist(j, next) == nil {
+			return j
+		}
+		return nil
+	}
+	return nil
+}
+
+func (m *Manager) start(ctx context.Context, owner string, args map[string]any) (any, error) {
+	r, err := m.startRequest(args)
+	if err != nil {
+		return nil, err
+	}
+	r.Owner = owner
+	if err := m.authorizeAssociation(ctx, r); err != nil {
+		return nil, err
+	}
+	r.ID, err = newID()
+	if err != nil {
+		return nil, err
+	}
+	if r.Name == "" {
+		r.Name = r.ID
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.stopped || m.unclean {
+		return nil, errors.New("job manager is not accepting jobs")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pending := 0
+	for _, j := range m.order {
+		if j.Status == queued {
+			pending++
+		}
+	}
+	if pending >= m.options.MaxQueued {
+		return nil, errors.New("job queue is full")
+	}
+	for _, path := range append(append([]string{}, r.ArtifactPaths...), r.CheckpointPaths...) {
+		if _, err := m.store.artifact(path); err != nil {
+			return nil, err
+		}
+	}
+	r.CreatedAt = time.Now().UTC()
+	j := &entry{}
+	if err := m.persist(j, *r); err != nil {
+		return nil, err
+	}
+	m.jobs[r.ID], m.order = j, append(m.order, j)
+	m.notify()
+	return j.view(), nil
+}
+
+// Close stops scheduling and monitoring. Active sandbox jobs and queued jobs
+// survive; the next manager adopts them. A launch without startup confirmation
+// is aborted. Close leaves successfully released payloads untouched.
+func (m *Manager) Close() error {
+	m.closeOnce.Do(func() {
+		m.mu.Lock()
+		m.closed = true
+		m.cancel()
+		m.mu.Unlock()
+		<-m.done
+		m.launches.Wait()
+		var guardErr error
+		if !m.unclean && (!m.stopped || m.stopDurable) && m.saveErr == nil {
+			guardErr = m.store.clearMarker(admissionGuard)
+		}
+		m.closeErr = errors.Join(m.saveErr, m.stopErr, guardErr, m.store.close())
+	})
+	return m.closeErr
+}

@@ -1,0 +1,369 @@
+// Package compute provides workspace file tools and Bubblewrap execution on Linux.
+package compute
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Config is trusted server configuration. Each Engine has one workspace root.
+type Config struct {
+	Root              string
+	AllowGPU          bool
+	DefaultTimeoutSec int
+	MaxTimeoutSec     int
+	MaxOutputChars    int
+	TasksMax          int
+	MemoryMax         string
+	CPUQuota          string
+	// RepositoryRoots lists trusted nested primary repositories, relative to Root.
+	// Managed worktrees may be created only under the startup-reserved .wt
+	// directories. Drain full-workspace sandboxes before adding repositories.
+	RepositoryRoots []string
+	// RequireAggregateLimits rejects execution when a systemd scope is unavailable.
+	RequireAggregateLimits bool
+}
+
+// Request describes a shell command. A zero TimeoutSec leaves Command's
+// lifetime to the caller. Engine.Call supplies a finite default timeout.
+type Request struct {
+	Command      string
+	CWD          string
+	EnvProfile   string
+	ReadOnly     bool
+	AllowGPU     bool
+	AllowNetwork bool
+	LoginShell   bool
+	// Detached is for trusted job managers that supervise the sandbox lifetime.
+	Detached   bool
+	TimeoutSec int
+}
+
+var workspaceSetupMu sync.Mutex
+
+type Engine struct {
+	cfg             Config
+	root            *os.File
+	mount           string
+	bwrap           string
+	systemd         string
+	prlimit         string
+	memory          uint64
+	hostEnv         []string
+	socketFilter    *os.File
+	scoped          bool
+	worktreeDirs    map[string]os.FileInfo
+	startupMetadata map[string]bool
+	closeOnce       sync.Once
+	closeErr        error
+
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	active  map[*context.CancelFunc]struct{}
+}
+
+func New(cfg Config) (*Engine, error) {
+	return newEngine(cfg, false)
+}
+
+// NewScoped opens one canonical checkout under .wt for the trusted workflow
+// runner. It mounts only that checkout and creates no host runtime directories.
+// The caller must validate the checkout against its workspace and plan first.
+func NewScoped(cfg Config) (*Engine, error) {
+	cfg.AllowGPU = false
+	return newEngine(cfg, true)
+}
+
+func newEngine(cfg Config, scoped bool) (*Engine, error) {
+	if cfg.Root == "" {
+		return nil, errors.New("workspace root is required")
+	}
+	absolute, err := filepath.Abs(cfg.Root)
+	if err != nil {
+		return nil, err
+	}
+	canonical, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return nil, err
+	}
+	if scoped && cfg.Root != canonical {
+		return nil, errors.New("scoped checkout requires a canonical absolute path")
+	}
+	cfg.Root = canonical
+	workspaceSetupMu.Lock()
+	defer workspaceSetupMu.Unlock()
+	if err = validateRoot(cfg.Root, scoped); err != nil {
+		return nil, err
+	}
+	if cfg.MaxTimeoutSec <= 0 {
+		cfg.MaxTimeoutSec = 1800
+	}
+	cfg.MaxTimeoutSec = min(cfg.MaxTimeoutSec, int(math.MaxInt64/int64(time.Second)))
+	if cfg.DefaultTimeoutSec <= 0 {
+		cfg.DefaultTimeoutSec = 60
+	}
+	cfg.DefaultTimeoutSec = min(cfg.DefaultTimeoutSec, cfg.MaxTimeoutSec)
+	if cfg.MaxOutputChars <= 0 {
+		cfg.MaxOutputChars = 12000
+	}
+	cfg.MaxOutputChars = min(cfg.MaxOutputChars, 1<<20)
+	if cfg.TasksMax <= 0 {
+		cfg.TasksMax = 512
+	}
+	if cfg.MemoryMax == "" {
+		cfg.MemoryMax = "8G"
+	}
+	if cfg.CPUQuota == "" {
+		cfg.CPUQuota = "800%"
+	}
+	if err := validateQuota(cfg.CPUQuota); err != nil {
+		return nil, err
+	}
+	memory, err := memoryBytes(cfg.MemoryMax)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := syscall.Open(cfg.Root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace directory: %w", err)
+	}
+	root := os.NewFile(uintptr(fd), cfg.Root)
+	mount, err := mountID(root)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	e := &Engine{
+		cfg: cfg, root: root, mount: mount, memory: memory, scoped: scoped,
+		bwrap: trustedTool("bwrap"), prlimit: trustedTool("prlimit"),
+		hostEnv: []string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Getuid())},
+		active:  make(map[*context.CancelFunc]struct{}),
+	}
+	if err = e.checkSubmounts(); err == nil {
+		switch {
+		case !scoped:
+			var dir *os.File
+			dir, err = e.openDir(".harness", true)
+			if err == nil {
+				dir.Close()
+			}
+		case e.bwrap == "":
+			err = errors.New("Bubblewrap is required for a scoped checkout")
+		default:
+			var metadata *os.File
+			metadata, _, err = e.openPath(".git")
+			if err == nil {
+				metadata.Close()
+			}
+		}
+	}
+	if err == nil && !scoped {
+		err = e.reserveWorktreeDirs()
+	}
+	if err == nil && e.bwrap != "" {
+		err = e.loadStartupMetadata()
+	}
+	if err != nil {
+		root.Close()
+		return nil, fmt.Errorf("prepare workspace: %w", err)
+	}
+	if e.bwrap != "" {
+		e.socketFilter, err = newSocketFilter()
+		if err != nil {
+			root.Close()
+			return nil, fmt.Errorf("prepare socket isolation: %w", err)
+		}
+		e.systemd = e.probeSystemd()
+	}
+	return e, nil
+}
+
+// Close releases the engine after its calls have returned and any commands
+// built with Command have started or been discarded.
+func (e *Engine) Close() error {
+	e.closeOnce.Do(func() {
+		e.closeErr = e.root.Close()
+		if e.socketFilter != nil {
+			e.closeErr = errors.Join(e.closeErr, e.socketFilter.Close())
+		}
+	})
+	return e.closeErr
+}
+
+func validateRoot(root string, scoped bool) error {
+	if root == "/" || root == "/tmp" || root == "/var" || root == "/var/tmp" ||
+		root == "/tmp/compute-home" || strings.HasPrefix(root, "/tmp/compute-home/") {
+		return errors.New("workspace root must be a dedicated directory")
+	}
+	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/dev", "/proc", "/sys", "/run"} {
+		if root == dir || strings.HasPrefix(root, dir+"/") {
+			return errors.New("workspace root overlaps a sandbox system directory")
+		}
+	}
+	if scoped {
+		if !strings.Contains(filepath.Dir(root)+"/", "/.wt/") || !validScopedRoot(root) {
+			return errors.New("scoped checkout must be below .wt and outside protected paths")
+		}
+	} else {
+		for parent := filepath.Dir(root); ; parent = filepath.Dir(parent) {
+			if _, err := os.Lstat(filepath.Join(parent, ".harness")); err == nil {
+				return errors.New("use a scoped runner for a checkout within a compute workspace")
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if parent == "/" {
+				break
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if realHome, err := filepath.EvalSymlinks(home); err == nil && (root == realHome || strings.HasPrefix(realHome, root+"/")) {
+			return errors.New("workspace root would expose the host home directory")
+		}
+	}
+	return nil
+}
+
+func validScopedRoot(root string) bool {
+	for part := range strings.SplitSeq(root, "/") {
+		if part == ".git" || part == ".harness" {
+			return false
+		}
+	}
+	return true
+}
+
+func trustedTool(name string) string {
+	for _, dir := range []string{"/usr/bin", "/bin"} {
+		path := filepath.Join(dir, name)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+			return path
+		}
+	}
+	return ""
+}
+
+// Stop cancels the foreground Call executions currently registered with this
+// Engine. The caller owns the lifetime of commands obtained through Command.
+func (e *Engine) Stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for cancel := range e.active {
+		(*cancel)()
+	}
+}
+
+func (e *Engine) Call(ctx context.Context, name string, args map[string]any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := args["root"]; ok {
+		return nil, errors.New("workspace root is fixed by the server")
+	}
+	if _, ok := args["workspace_root"]; ok {
+		return nil, errors.New("workspace root is fixed by the server")
+	}
+	input := arguments{values: args}
+	switch name {
+	case "shell_exec", "code_run":
+		return e.run(ctx, name, &input)
+	case "file_read", "file_search", "file_tree", "file_write", "file_edit":
+		if e.scoped {
+			return nil, errors.New("scoped checkout only supports sandboxed execution")
+		}
+		return e.fileCall(ctx, name, &input)
+	default:
+		return nil, fmt.Errorf("unknown compute tool %q", name)
+	}
+}
+
+type arguments struct {
+	values map[string]any
+	err    error
+}
+
+func (a *arguments) invalid(key, kind string) {
+	if a.err == nil {
+		a.err = fmt.Errorf("%s must be %s", key, kind)
+	}
+}
+
+func (a *arguments) str(key, fallback string) string {
+	value, ok := a.values[key]
+	if !ok || value == nil {
+		return fallback
+	}
+	if result, ok := value.(string); ok {
+		return result
+	}
+	a.invalid(key, "a string")
+	return fallback
+}
+
+func (a *arguments) required(key string) string {
+	if a.values[key] == nil {
+		a.invalid(key, "a string")
+	}
+	return a.str(key, "")
+}
+
+func (a *arguments) boolean(key string, fallback bool) bool {
+	value, ok := a.values[key]
+	if !ok || value == nil {
+		return fallback
+	}
+	if result, ok := value.(bool); ok {
+		return result
+	}
+	a.invalid(key, "a boolean")
+	return fallback
+}
+
+func (a *arguments) integer(key string, fallback, low, high int) int {
+	value, ok := a.values[key]
+	if !ok || value == nil {
+		return fallback
+	}
+	var number int
+	switch value := value.(type) {
+	case int:
+		number = value
+	case int64:
+		number = int(value)
+		if int64(number) != value {
+			a.invalid(key, "an integer in range")
+			return fallback
+		}
+	case float64:
+		number = int(value)
+		if float64(number) != value {
+			a.invalid(key, "an integer in range")
+			return fallback
+		}
+	case json.Number:
+		var err error
+		number, err = strconv.Atoi(string(value))
+		if err != nil {
+			a.invalid(key, "an integer in range")
+			return fallback
+		}
+	default:
+		a.invalid(key, "an integer")
+		return fallback
+	}
+	if number < low {
+		a.invalid(key, fmt.Sprintf("an integer >= %d", low))
+		return fallback
+	}
+	return min(number, high)
+}

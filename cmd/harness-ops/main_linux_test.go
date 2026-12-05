@@ -1,0 +1,416 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("HARNESS_OPS_TEST_PROCESS") == "1" {
+		main()
+	}
+	os.Exit(m.Run())
+}
+
+const fakeApp = `#!/bin/sh
+set -eu
+case "$3" in
+  init)
+    echo init-secret
+    echo init-error-secret >&2
+    printf '%s\n' "$@" > "$OPS_TEST_ROOT/init"
+    exit "${OPS_TEST_EXIT:-0}"
+    ;;
+  doctor)
+    printf '%s\n' "$@"
+    ;;
+  serve)
+    trap 'if [ -n "${sleeper:-}" ]; then wait "$sleeper" || :; fi; printf stopped > "$OPS_TEST_ROOT/app-stop"; exit 0' TERM
+    if [ "$OPS_TEST_MODE" = stubborn ]; then trap '' TERM; fi
+    printf '%s\n' "$@" > "$OPS_TEST_ROOT/serve"
+    case "$OPS_TEST_MODE" in
+      exit) exit "${OPS_TEST_EXIT:-0}" ;;
+      stubborn) exec /bin/sleep 20 ;;
+    esac
+    if [ "${4:-}" = '--ready-fd=3' ]; then
+      case "$OPS_TEST_MODE" in
+        bad-ready) printf 'wrong\n' >&3; exec 3>&- ;;
+        close-ready) exec 3>&- ;;
+        no-ready) ;;
+        *)
+          while [ ! -f "$OPS_TEST_ROOT/release-ready" ]; do /bin/sleep 0.01; done
+          printf 'ready\n' >&3
+          exec 3>&-
+          ;;
+      esac
+    fi
+    /bin/sleep 20 &
+    sleeper=$!
+    wait "$sleeper"
+    exit 2
+    ;;
+  *) exit 3 ;;
+esac
+`
+
+const fakeTunnel = `#!/bin/sh
+set -eu
+trap 'printf stopped > "$OPS_TEST_ROOT/tunnel-stop"; exit 0' TERM
+if [ -n "${TUNNEL_TOKEN:-}" ]; then exit 11; fi
+echo cloudflare-credential-secret
+echo cloudflare-error-secret >&2
+printf '%s\n' "$@" > "$OPS_TEST_ROOT/tunnel"
+if [ ! -f "$OPS_TEST_ROOT/release-ready" ]; then
+  printf early > "$OPS_TEST_ROOT/tunnel-early"
+  exit 12
+fi
+for n in 1 2 3 4 5 6 7 8 9 10; do
+  if [ -f "$OPS_TEST_ROOT/fail-tunnel" ]; then exit 7; fi
+  /bin/sleep 1
+done
+exit 2
+`
+
+type fixture struct {
+	root, app, path, config string
+}
+
+func newFixture(t *testing.T) fixture {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(root, "bin")
+	private := filepath.Join(root, ".harness", "private")
+	for _, dir := range []string{path, private} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := fixture{root, filepath.Join(root, "app"), path, filepath.Join(private, "cloudflared-config.yml")}
+	put(t, f.app, fakeApp, 0o700)
+	put(t, filepath.Join(path, "cloudflared"), fakeTunnel, 0o700)
+	for _, binary := range []string{"git", "bwrap"} {
+		put(t, filepath.Join(path, binary), "#!/bin/sh\nexit 0\n", 0o700)
+	}
+	return f
+}
+
+func put(t *testing.T, path, contents string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(contents), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f fixture) command(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Dir = f.root
+	cmd.Env = append(os.Environ(), "HARNESS_OPS_TEST_PROCESS=1", "PATH="+f.path,
+		"GEMINI_HARNESS_WORKSPACE_ROOT="+f.root, "OPS_TEST_ROOT="+f.root, "OPS_TEST_MODE=exit", "OPS_TEST_EXIT=0")
+	return cmd
+}
+
+func requireExit(t *testing.T, err error, code int, logs string) {
+	t.Helper()
+	if err == nil && code == 0 {
+		return
+	}
+	var failure *exec.ExitError
+	if code == 0 || !errors.As(err, &failure) || failure.ExitCode() != code {
+		t.Fatalf("want exit %d, got %v\n%s", code, err, logs)
+	}
+}
+
+func requireFile(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func TestLocalStartAndDoctor(t *testing.T) {
+	f := newFixture(t)
+	put(t, f.config, "tunnel: use-existing\n", 0o600)
+	for _, args := range [][]string{{"start"}, {"start", "--local-only"}} {
+		cmd := f.command(t, append(args, "--harness-binary", f.app)...)
+		logs, err := cmd.CombinedOutput()
+		requireExit(t, err, 0, string(logs))
+		requireFile(t, filepath.Join(f.root, "serve"), "--workspace-root\n"+f.root+"\nserve\n")
+		if _, err := os.Stat(filepath.Join(f.root, "tunnel")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("local start launched cloudflared")
+		}
+	}
+	cmd := f.command(t, "--harness-binary", f.app, "doctor")
+	logs, err := cmd.CombinedOutput()
+	requireExit(t, err, 0, string(logs))
+	if got, want := string(logs), "--workspace-root\n"+f.root+"\ndoctor\n"; got != want {
+		t.Fatalf("doctor output = %q, want %q", got, want)
+	}
+	cmd = f.command(t, "--harness-binary", f.app, "start")
+	cmd.Env = append(cmd.Env, "OPS_TEST_EXIT=9")
+	logs, err = cmd.CombinedOutput()
+	requireExit(t, err, 9, string(logs))
+}
+
+func TestTunnelOptInAndShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+		code int
+	}{
+		{"interrupt", syscall.SIGINT, 130},
+		{"terminate", syscall.SIGTERM, 143},
+		{"hangup", syscall.SIGHUP, 129},
+		{"tunnel-failure", 0, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			const config = "tunnel: use-existing\ncredentials-file: .harness/private/cloudflared-credentials.json\n"
+			credentials := filepath.Join(filepath.Dir(f.config), "cloudflared-credentials.json")
+			put(t, f.config, config, 0o600)
+			put(t, credentials, `{"TunnelSecret":"fake"}`, 0o600)
+			cmd := f.command(t, "start", "--tunnel", "--harness-binary", f.app)
+			cmd.Env = append(cmd.Env, "OPS_TEST_MODE=wait", "TUNNEL_TOKEN=ignored-environment-token")
+			var logs bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &logs, &logs
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer cmd.Process.Kill()
+			waitForFile(t, filepath.Join(f.root, "serve"))
+			requireFile(t, filepath.Join(f.root, "serve"), "--workspace-root\n"+f.root+"\nserve\n--ready-fd=3\n")
+			put(t, filepath.Join(f.root, "release-ready"), "", 0o600)
+			waitForFile(t, filepath.Join(f.root, "tunnel"))
+			if tc.sig == 0 {
+				put(t, filepath.Join(f.root, "fail-tunnel"), "", 0o600)
+			} else if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			err := cmd.Wait()
+			requireExit(t, err, tc.code, logs.String())
+			if strings.Contains(logs.String(), "secret") {
+				t.Fatalf("cloudflared output leaked: %s", logs.String())
+			}
+			requireFile(t, f.config, config)
+			requireAbsent(t, filepath.Join(f.root, "tunnel-early"))
+			requireFile(t, credentials, `{"TunnelSecret":"fake"}`)
+			requireFile(t, filepath.Join(f.root, "tunnel"), "tunnel\n--config\n"+f.config+"\n--no-autoupdate\nrun\n")
+			requireFile(t, filepath.Join(f.root, "app-stop"), "stopped")
+			if tc.sig != 0 {
+				requireFile(t, filepath.Join(f.root, "tunnel-stop"), "stopped")
+			}
+		})
+	}
+}
+
+func requireAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s to be absent, stat returned %v", path, err)
+	}
+}
+
+func TestTunnelRejectsUnreadyApplication(t *testing.T) {
+	for _, tc := range []struct{ name, mode, diagnostic string }{
+		{"exit", "exit", "readiness"},
+		{"closed-pipe", "close-ready", "closed its readiness pipe"},
+		{"invalid-message", "bad-ready", "invalid readiness message"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			put(t, f.config, "tunnel: use-existing\n", 0o600)
+			cmd := f.command(t, "start", "--tunnel", "--harness-binary", f.app)
+			cmd.Env = append(cmd.Env, "OPS_TEST_MODE="+tc.mode)
+			logs, err := cmd.CombinedOutput()
+			requireExit(t, err, 1, string(logs))
+			if !strings.Contains(string(logs), tc.diagnostic) {
+				t.Fatalf("want readiness diagnostic %q, got %s", tc.diagnostic, logs)
+			}
+			requireAbsent(t, filepath.Join(f.root, "tunnel"))
+		})
+	}
+}
+
+func TestTunnelReadinessTimeout(t *testing.T) {
+	f := newFixture(t)
+	app := exec.Command(f.app, "--workspace-root", f.root, "serve")
+	app.Env = append(os.Environ(), "OPS_TEST_ROOT="+f.root, "OPS_TEST_MODE=no-ready")
+	cf := exec.Command(filepath.Join(f.path, "cloudflared"))
+	cf.Env = append(os.Environ(), "OPS_TEST_ROOT="+f.root)
+	code, err := supervise(nil, service{name: "harness serve", cmd: app, readyWithin: 250 * time.Millisecond}, service{name: "cloudflared", cmd: cf})
+	if code != 1 || err == nil || !strings.Contains(err.Error(), "no readiness message within 250ms") {
+		t.Fatalf("timeout returned %d, %v", code, err)
+	}
+	requireFile(t, filepath.Join(f.root, "app-stop"), "stopped")
+	requireAbsent(t, filepath.Join(f.root, "tunnel"))
+}
+
+func TestHangupBeforeTunnelReadiness(t *testing.T) {
+	f := newFixture(t)
+	put(t, f.config, "tunnel: use-existing\n", 0o600)
+	cmd := f.command(t, "start", "--tunnel", "--harness-binary", f.app)
+	cmd.Env = append(cmd.Env, "OPS_TEST_MODE=no-ready")
+	var logs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &logs, &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	waitForFile(t, filepath.Join(f.root, "serve"))
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	requireExit(t, err, 129, logs.String())
+	requireFile(t, filepath.Join(f.root, "app-stop"), "stopped")
+	requireAbsent(t, filepath.Join(f.root, "tunnel"))
+}
+
+func TestShutdownEscalates(t *testing.T) {
+	f := newFixture(t)
+	cmd := f.command(t, "start", "--harness-binary", f.app)
+	cmd.Env = append(cmd.Env, "OPS_TEST_MODE=stubborn")
+	var logs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &logs, &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	waitForFile(t, filepath.Join(f.root, "serve"))
+	start := time.Now()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	requireExit(t, err, 143, logs.String())
+	if elapsed := time.Since(start); elapsed < shutdownGrace || elapsed > 2*shutdownGrace+2*time.Second {
+		t.Fatalf("shutdown took %s with a grace period of %s", elapsed, shutdownGrace)
+	}
+}
+
+func TestStartRejectsMissingConfigAndSymlink(t *testing.T) {
+	f := newFixture(t)
+	cmd := f.command(t, "start", "--tunnel", "--harness-binary", f.app)
+	logs, err := cmd.CombinedOutput()
+	requireExit(t, err, 1, string(logs))
+	if !strings.Contains(string(logs), "cloudflared-config.yml") {
+		t.Fatalf("missing tunnel config error: %s", logs)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "serve")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("app launched when requested tunnel config was missing")
+	}
+	link := filepath.Join(f.root, "app-link")
+	if err := os.Symlink(f.app, link); err != nil {
+		t.Fatal(err)
+	}
+	cmd = f.command(t, "start", "--harness-binary", link)
+	logs, err = cmd.CombinedOutput()
+	requireExit(t, err, 1, string(logs))
+	if !strings.Contains(string(logs), "symlinks are refused") {
+		t.Fatalf("missing symlink error: %s", logs)
+	}
+	private := filepath.Dir(f.config)
+	moved := filepath.Join(f.root, "moved-private")
+	if err := os.Rename(private, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, private); err != nil {
+		t.Fatal(err)
+	}
+	cmd = f.command(t, "install")
+	logs, err = cmd.CombinedOutput()
+	requireExit(t, err, 1, string(logs))
+	if !strings.Contains(string(logs), "symlinks are refused") {
+		t.Fatalf("missing runtime symlink error: %s", logs)
+	}
+}
+
+func TestInstallPrebuilt(t *testing.T) {
+	f := newFixture(t)
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(fakeApp)))
+	installed := filepath.Join(f.root, ".harness", "private", "bin", "gemini-harness")
+	cmd := f.command(t, "install", "--package", f.app, "--sha256", strings.Repeat("0", 64))
+	logs, err := cmd.CombinedOutput()
+	requireExit(t, err, 1, string(logs))
+	if _, err := os.Stat(filepath.Join(f.root, "init")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("executed an unverified package")
+	}
+	cmd = f.command(t, "install", "--package", f.app, "--sha256", digest)
+	logs, err = cmd.CombinedOutput()
+	requireExit(t, err, 0, string(logs))
+	if strings.Contains(string(logs), "secret") {
+		t.Fatalf("init output leaked: %s", logs)
+	}
+	requireFile(t, installed, fakeApp)
+	requireFile(t, filepath.Join(f.root, "init"), "--workspace-root\n"+f.root+"\ninit\n")
+	cmd = f.command(t, "start")
+	logs, err = cmd.CombinedOutput()
+	requireExit(t, err, 0, string(logs))
+	bad := strings.Replace(fakeApp, "echo init-secret", "echo failed-init-secret", 1)
+	put(t, f.app, bad, 0o700)
+	cmd = f.command(t, "install", "--package", f.app, "--sha256", fmt.Sprintf("%x", sha256.Sum256([]byte(bad))))
+	cmd.Env = append(cmd.Env, "OPS_TEST_EXIT=8")
+	logs, err = cmd.CombinedOutput()
+	requireExit(t, err, 8, string(logs))
+	requireFile(t, installed, fakeApp)
+}
+
+func TestInstallFromSource(t *testing.T) {
+	f := newFixture(t)
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := t.TempDir()
+	app := filepath.Join(source, "cmd", "gemini-harness")
+	if err := os.MkdirAll(app, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(source, "go.mod"), "module example.com/test-harness\n\ngo 1.20\n", 0o600)
+	put(t, filepath.Join(app, "main.go"), `package main
+import "os"
+func main() {
+	if len(os.Args) != 4 || os.Args[1] != "--workspace-root" || os.Args[3] != "init" {
+		os.Exit(3)
+	}
+	if err := os.WriteFile(os.Args[2]+"/source-init", []byte("built from source"), 0600); err != nil {
+		os.Exit(4)
+	}
+}
+`, 0o600)
+	cmd := f.command(t, "install", "--source-root", source)
+	cmd.Env = append(cmd.Env, "PATH="+f.path+string(os.PathListSeparator)+filepath.Dir(goBin),
+		"GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "CGO_ENABLED=0")
+	logs, err := cmd.CombinedOutput()
+	requireExit(t, err, 0, string(logs))
+	requireFile(t, filepath.Join(f.root, "source-init"), "built from source")
+}

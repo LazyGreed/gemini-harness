@@ -1,0 +1,244 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+)
+
+type argument struct {
+	Type     string `json:"type"`
+	Required bool   `json:"required,omitempty"`
+	Default  any    `json:"default,omitempty"`
+}
+
+type operation struct {
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	ReadOnly    bool                `json:"read_only"`
+	Arguments   map[string]argument `json:"arguments"`
+	Actions     map[string]bool     `json:"actions_read_only,omitempty"`
+	InputSchema json.RawMessage     `json:"input_schema,omitempty"`
+	backend     string
+}
+
+type arg struct {
+	name string
+	argument
+}
+
+func required(name, kind string) arg {
+	return arg{name, argument{Type: kind, Required: true}}
+}
+
+func optional(name, kind string) arg {
+	return arg{name, argument{Type: kind}}
+}
+
+func defaulted(name string, value any) arg {
+	var kind string
+	switch value.(type) {
+	case string:
+		kind = "string"
+	case int:
+		kind = "integer"
+	case bool:
+		kind = "boolean"
+	default:
+		panic("invalid argument default")
+	}
+	return arg{name, argument{Type: kind, Default: value}}
+}
+
+func signature(backend, name, description string, readOnly bool, args ...arg) operation {
+	properties := make(map[string]argument, len(args))
+	for _, a := range args {
+		properties[a.name] = a.argument
+	}
+	return operation{Name: name, Description: description, ReadOnly: readOnly, Arguments: properties, backend: backend}
+}
+
+func actions(op operation, reads, writes string) operation {
+	op.Actions = make(map[string]bool)
+	for _, name := range strings.Fields(reads) {
+		op.Actions[name] = true
+	}
+	for _, name := range strings.Fields(writes) {
+		op.Actions[name] = false
+	}
+	return op
+}
+
+func harnessCatalog(defaultTimeout int) []operation {
+	s := func(name string) arg { return optional(name, "string") }
+	i := func(name string) arg { return optional(name, "integer") }
+	r := func(name string) arg { return required(name, "string") }
+	d := defaulted
+	return []operation{
+		signature("workflow", "workspace_bootstrap", "Read workspace identity, memory, active tasks, GPU telemetry and desktop status.", true, s("project_id")),
+		signature("compute", "file_read", "Read numbered lines from a workspace file or list a directory.", true, r("path"), d("start_line", 1), d("max_lines", 200)),
+		signature("compute", "file_search", "Find matching lines in workspace files.", true, r("pattern"), d("path", "."), d("regex", false), s("glob"), d("max_results", 50)),
+		signature("compute", "file_tree", "List files and directories in a bounded workspace tree.", true, d("path", "."), d("max_depth", 3), d("max_entries", 200)),
+		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
+		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number")),
+		signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")),
+		actions(signature("workflow", "memory_manage", "Read, search, append to or replace a section in workspace or project memory.", false,
+			d("action", "read"), s("content"), s("section"), s("query"), s("project_id"), s("expected_sha256")), "read search", "append replace_section"),
+		actions(signature("workflow", "skill_manage", "Read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
+			d("action", "read"), s("name"), s("source"), s("project_id"), s("path")), "read read_file", "install_local install_git remove"),
+		signature("compute", "file_write", "Write a workspace file atomically with an optional expected SHA-256.", false,
+			r("path"), r("content"), s("expected_sha256"), d("create_parents", true)),
+		signature("compute", "file_edit", "Replace exact text in a workspace file with an optional expected SHA-256.", false,
+			r("path"), r("old_text"), r("new_text"), d("replace_all", false), s("expected_sha256")),
+		signature("compute", "shell_exec", "Run a foreground shell command in the Bubblewrap sandbox.", false,
+			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_network", false), d("allow_gpu", true), s("memory_max"), s("credential_profile")),
+		signature("jobs", "job_start", "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. A timeout of zero leaves the job without a deadline. Remote task associations are unavailable because workspace tasks have no principal ownership.", false,
+			r("command"), d("cwd", "."), s("name"), d("allow_network", false), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile"), s("env_profile"), optional("artifact_paths", "array"), optional("checkpoint_paths", "array"), s("checkpoint_path")),
+		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
+			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
+		actions(signature("workflow", "project_manage", "List, get or upsert workspace projects.", false,
+			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("description")), "list get", "upsert"),
+		actions(signature("workflow", "task_manage", "List, get, create, update or checkpoint workspace tasks.", false,
+			d("action", "list"), s("task_id"), s("project_id"), s("title"), s("status"), s("goal"), s("label"), s("git_ref"), s("state_json"), s("root_path"),
+			s("stream_id"), s("session_id"), s("expected_ref"), s("command"), s("handoff"), i("timeout_sec"), i("cursor"), i("limit"), s("result"), s("summary")),
+			"list get list_checkpoints poll session", "create update checkpoint schedule handoff cancel complete_handoff"),
+		actions(signature("workflow", "recovery_ledger", "Inspect or transition a task's V2 recovery ledger.", false,
+			r("task_id"), d("action", "status"), s("scope"), s("evidence"), i("limit"), i("attempt"), s("kind"), s("result"), s("failures_csv"), s("check_set"), d("incomparable", false), s("progress_key"), s("progress_evidence"), d("assumption", false), i("block_sequence")),
+			"status", "init baseline begin finish reopen strategy assumption replan block unblock"),
+		actions(signature("workflow", "worktree_manage", "List, verify, create or remove V2 linked Git worktrees.", false,
+			d("action", "list"), d("repo_path", "."), s("task_id"), d("kind", "stream"), s("stream_id"), i("attempt"), s("commit"), s("branch"), s("path"), d("force", false), d("include_ignored", false), d("recover", false)),
+			"list verify", "create remove"),
+		actions(signature("workflow", "v2_stream_plan", "List, define or gate a V2 stream plan.", false,
+			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), s("write_globs_csv"), s("read_globs_csv"), s("depends_csv"), s("read_depends_csv"), d("status", "planned"), s("repo_path"), s("integration_worktree"), s("integration_ref")),
+			"list", "define_stream preflight ready invalidate join_check"),
+		signature("workflow", "v2_verify_stream", "Verify Git stream ownership and run bounded Bubblewrap checks.", false,
+			r("stream_id"), r("worktree_path"), r("base_ref"), r("write_globs_csv"), r("check_commands_json"), r("task_id"), s("expected_ref"), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
+		signature("workflow", "v2_verify_integration", "Verify a bound integration checkout using read-only Bubblewrap checks.", false,
+			r("task_id"), r("integration_ref"), r("check_commands_json"), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
+		signature("workflow", "v2_record_verdict", "Record a V2 verdict bound to revisions and evidence.", false,
+			r("stream_id"), r("verdict"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), s("gui_evidence_ids_csv"), d("reviewer_kind", "self_review"), s("verified_against"), s("summary")),
+		actions(signature("desktop", "desktop_manage", "Inspect desktop status or evidence, or manage the isolated desktop.", false,
+			d("action", "status"), s("url"), s("task_id"), d("limit", 20)), "status list_evidence", "start stop restart launch_browser"),
+	}
+}
+
+func toolSignatures(mode string, catalog map[string]operation) []operation {
+	compact := []operation{
+		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args_json", "string")),
+		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments.", false, required("name", "string"), optional("args_json", "string")),
+		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification.", true, optional("name", "string")),
+		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. calls_json is a JSON array of {name,args} entries. Results retain input order.", true, required("calls_json", "string")),
+		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read. calls_json is a JSON array of {name,args} entries.", false,
+			required("calls_json", "string"), defaulted("parallel", false), optional("stop_on_error", "boolean")),
+		codeSignature(),
+	}
+	switch mode {
+	case "legacy":
+		return append([]operation{compact[2]}, sortedOperations(catalog)...)
+	case "antigravity":
+		return append(compact, catalog["read_file"])
+	default:
+		return compact
+	}
+}
+
+func readFileSignature() operation {
+	return signature("read_file", "read_file", "Read workspace lines with 1-based inclusive StartLine and EndLine, up to 10,000 lines. ByteOffset is unsupported.", true,
+		required("Path", "string"), optional("StartLine", "integer"), optional("EndLine", "integer"))
+}
+
+func codeSignature() operation {
+	return signature("code", "code_run", "Run code in Bubblewrap without network, GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
+		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"))
+}
+
+func sortedOperations(catalog map[string]operation) []operation {
+	ops := make([]operation, 0, len(catalog))
+	for _, op := range catalog {
+		ops = append(ops, op)
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i].Name < ops[j].Name })
+	return ops
+}
+
+func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
+	args := make(map[string]any, len(raw))
+	for name, value := range raw {
+		arg, known := op.Arguments[name]
+		if !known {
+			return nil, false, fmt.Errorf("%s: unknown argument %q", op.Name, name)
+		}
+		if value == nil && !arg.Required && arg.Default == nil {
+			continue
+		}
+		checked, valid := checkedArgument(arg.Type, value)
+		if !valid {
+			return nil, false, fmt.Errorf("%s: %s must be %s", op.Name, name, arg.Type)
+		}
+		args[name] = checked
+	}
+	for name, arg := range op.Arguments {
+		if _, present := args[name]; present {
+			continue
+		}
+		if arg.Required {
+			return nil, false, fmt.Errorf("%s: missing argument %q", op.Name, name)
+		}
+		if arg.Default != nil {
+			args[name] = arg.Default
+		}
+	}
+	if op.Actions == nil {
+		return args, op.ReadOnly, nil
+	}
+	action := strings.ToLower(strings.TrimSpace(args["action"].(string)))
+	readOnly, known := op.Actions[action]
+	if !known {
+		return nil, false, fmt.Errorf("%s: unknown action %q", op.Name, action)
+	}
+	args["action"] = action
+	return args, readOnly, nil
+}
+
+func checkedArgument(kind string, value any) (any, bool) {
+	switch kind {
+	case "string":
+		_, ok := value.(string)
+		return value, ok
+	case "boolean":
+		_, ok := value.(bool)
+		return value, ok
+	case "integer":
+		switch n := value.(type) {
+		case int:
+			return n, true
+		case json.Number:
+			i, err := n.Int64()
+			return int(i), err == nil && int64(int(i)) == i
+		case float64:
+			if n >= -math.Exp2(63) && n < math.Exp2(63) && math.Trunc(n) == n {
+				i := int64(n)
+				return int(i), int64(int(i)) == i
+			}
+		}
+	case "number":
+		switch n := value.(type) {
+		case json.Number:
+			f, err := n.Float64()
+			return f, err == nil
+		case float64:
+			return n, !math.IsInf(n, 0) && !math.IsNaN(n)
+		case int:
+			return float64(n), true
+		}
+	case "array":
+		_, ok := value.([]any)
+		return value, ok
+	case "object":
+		_, ok := value.(map[string]any)
+		return value, ok
+	}
+	return nil, false
+}

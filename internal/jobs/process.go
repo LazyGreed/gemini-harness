@@ -1,0 +1,247 @@
+//go:build linux
+
+package jobs
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+const (
+	pidfdSendSignal = 424
+	pidfdOpen       = 434
+	pidfdGroup      = 1 << 2
+	maxStatusBytes  = 16 << 10
+)
+
+type identity struct {
+	PID     int    `json:"pid"`
+	Group   int    `json:"group"`
+	Session int    `json:"session"`
+	Start   uint64 `json:"start_ticks"`
+	Inode   uint64 `json:"proc_inode"`
+}
+
+type proc struct {
+	identity
+	parent  int
+	state   string
+	rssKB   *int
+	threads int
+}
+
+func processInfo(pid int) (proc, error) {
+	var info proc
+	dir, err := os.Open(filepath.Join("/proc", strconv.Itoa(pid)))
+	if err != nil {
+		return info, err
+	}
+	defer dir.Close()
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(int(dir.Fd()), &stat); err != nil {
+		return info, err
+	}
+	file, err := openChild(dir, "stat", syscall.O_RDONLY, 0)
+	if err != nil {
+		return info, err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 8192))
+	file.Close()
+	if err != nil {
+		return info, err
+	}
+	end := bytes.LastIndexByte(data, ')')
+	if end < 0 {
+		return info, errors.New("invalid /proc stat record")
+	}
+	fields := strings.Fields(string(data[end+1:]))
+	if len(fields) < 22 {
+		return info, errors.New("incomplete /proc stat record")
+	}
+	parent, e1 := strconv.Atoi(fields[1])
+	group, e2 := strconv.Atoi(fields[2])
+	session, e3 := strconv.Atoi(fields[3])
+	threads, e4 := strconv.Atoi(fields[17])
+	start, e5 := strconv.ParseUint(fields[19], 10, 64)
+	rss, e6 := strconv.Atoi(fields[21])
+	if err := errors.Join(e1, e2, e3, e4, e5, e6); err != nil {
+		return info, err
+	}
+	info = proc{identity: identity{PID: pid, Group: group, Session: session, Start: start, Inode: stat.Ino}, parent: parent, state: fields[0], threads: threads}
+	if rss >= 0 {
+		rssKB := rss * (os.Getpagesize() / 1024)
+		info.rssKB = &rssKB
+	}
+	return info, nil
+}
+
+func (p proc) alive() bool {
+	return p.state != "Z" && p.state != "X" && p.state != "x"
+}
+
+func (p proc) view() map[string]any {
+	return map[string]any{"pid": p.PID, "state": p.state, "rss_kb": p.rssKB, "threads": p.threads}
+}
+
+func syscallPIDFD(number uintptr) uintptr {
+	switch runtime.GOARCH {
+	case "mips", "mipsle":
+		return 4000 + number
+	case "mips64", "mips64le":
+		return 5000 + number
+	default:
+		return number
+	}
+}
+
+func openPidfd(pid int) (int, error) {
+	if pid < 2 {
+		return -1, errors.New("invalid job PID")
+	}
+	fd, _, err := syscall.Syscall(syscallPIDFD(pidfdOpen), uintptr(pid), 0, 0)
+	if err != 0 {
+		return -1, err
+	}
+	return int(fd), nil
+}
+
+func signalPidfd(fd int, sig syscall.Signal, flags uintptr) error {
+	_, _, err := syscall.Syscall6(syscallPIDFD(pidfdSendSignal), uintptr(fd), uintptr(sig), 0, flags, 0, 0)
+	if err != 0 {
+		return err
+	}
+	return nil
+}
+
+// Reopen a process handle before reading its identity. All signals use that
+// handle, so a replacement PID cannot be signaled after validation.
+func verifiedProcess(id identity) (int, proc, error) {
+	var info proc
+	if id.PID == 0 {
+		return -1, info, nil
+	}
+	fd, err := openPidfd(id.PID)
+	if errors.Is(err, syscall.ESRCH) {
+		return -1, info, nil
+	}
+	if err != nil {
+		return -1, info, err
+	}
+	info, err = processInfo(id.PID)
+	if err == nil && info.Start == id.Start && info.Inode == id.Inode && info.alive() {
+		err = signalPidfd(fd, 0, 0)
+		if err == nil {
+			return fd, info, nil
+		}
+	}
+	syscall.Close(fd)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		err = nil
+	}
+	return -1, info, err
+}
+
+type sandboxStatus struct {
+	ChildPID     int    `json:"child-pid"`
+	PIDNamespace uint64 `json:"pid-namespace"`
+	ExitCode     *int   `json:"exit-code"`
+}
+
+func (s *store) sandboxStatus(id string) (sandboxStatus, error) {
+	var result sandboxStatus
+	data, err := s.read(id+".status", maxStatusBytes)
+	if err != nil {
+		return result, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	for {
+		var entry sandboxStatus
+		if err := decoder.Decode(&entry); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return result, nil
+			}
+			return result, err
+		}
+		if entry.ChildPID != 0 {
+			result.ChildPID, result.PIDNamespace = entry.ChildPID, entry.PIDNamespace
+		}
+		if entry.ExitCode != nil && *entry.ExitCode >= 0 && *entry.ExitCode <= 255 {
+			result.ExitCode = entry.ExitCode
+		}
+	}
+}
+
+func sandboxChild(status sandboxStatus, leader proc) (identity, error) {
+	if status.ChildPID <= 1 || status.PIDNamespace == 0 {
+		return identity{}, errors.New("bubblewrap did not report an isolated PID namespace")
+	}
+	info, err := processInfo(status.ChildPID)
+	if err != nil {
+		return identity{}, err
+	}
+	if !info.alive() || info.Start < leader.Start || !descendsFrom(info, leader) {
+		return identity{}, errors.New("bubblewrap child identity failed validation")
+	}
+	namespace, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", info.PID))
+	if err != nil {
+		return identity{}, err
+	}
+	outer, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return identity{}, err
+	}
+	if namespace != fmt.Sprintf("pid:[%d]", status.PIDNamespace) || namespace == outer {
+		return identity{}, errors.New("bubblewrap child PID namespace failed validation")
+	}
+	return info.identity, nil
+}
+
+func descendsFrom(child, ancestor proc) bool {
+	for depth := 0; depth < 8 && child.parent > 1; depth++ {
+		parent, err := processInfo(child.parent)
+		if err != nil || parent.Start > child.Start || parent.Start < ancestor.Start {
+			return false
+		}
+		if parent.PID == ancestor.PID {
+			return parent.Inode == ancestor.Inode && parent.Start == ancestor.Start
+		}
+		child = parent
+	}
+	return false
+}
+
+func (m *Manager) jobProcess(record *record, sandboxOnly bool) (int, proc, error) {
+	if record.BootID != m.bootID {
+		return -1, proc{}, nil
+	}
+	fd, info, err := verifiedProcess(record.Target)
+	if fd >= 0 || err != nil || sandboxOnly && record.Sandbox {
+		return fd, info, err
+	}
+	return verifiedProcess(record.Leader)
+}
+
+func signalProcess(fd int, info proc, sandbox bool, sig syscall.Signal) (bool, error) {
+	var err error
+	if (sig != syscall.SIGKILL || !sandbox) && info.Group == info.PID {
+		err = signalPidfd(fd, sig, pidfdGroup)
+		if errors.Is(err, syscall.EINVAL) && sandbox {
+			err = signalPidfd(fd, sig, 0)
+		}
+	} else {
+		err = signalPidfd(fd, sig, 0)
+	}
+	if errors.Is(err, syscall.ESRCH) {
+		return false, nil
+	}
+	return err == nil, err
+}

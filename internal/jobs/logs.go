@@ -1,0 +1,318 @@
+//go:build linux
+
+package jobs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	maxLogRead       = 256 << 10
+	maxLineBytes     = 16 << 10
+	maxTail          = 200
+	maxMetricHistory = 128
+	maxMetricKeys    = 128
+)
+
+type logView struct {
+	lines      []string
+	metrics    map[string]any
+	history    []map[string]any
+	cursor     int64
+	nextCursor int64
+	size       int64
+	total      any
+	truncated  bool
+}
+
+func emptyLog() logView {
+	return logView{lines: []string{}, metrics: map[string]any{}, history: []map[string]any{}, total: 0}
+}
+
+func (s *store) inspectLog(r record, cursor *int64, tail int) (logView, error) {
+	view := emptyLog()
+	file, err := s.file(r.ID+".log", syscall.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		if cursor != nil && *cursor != 0 {
+			return view, errors.New("cursor exceeds log size")
+		}
+		return view, nil
+	}
+	if err != nil {
+		return view, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return view, err
+	}
+	view.size = info.Size()
+	start := max(int64(0), view.size-maxLogRead)
+	if cursor != nil {
+		start = *cursor
+	}
+	if start > view.size {
+		return view, errors.New("cursor exceeds log size")
+	}
+	view.cursor, view.nextCursor = start, start
+	length := min(int64(maxLogRead), view.size-start)
+	data := make([]byte, length)
+	if n, err := file.ReadAt(data, start); err != nil && !errors.Is(err, io.EOF) {
+		return view, err
+	} else {
+		data = data[:n]
+	}
+	if start != 0 {
+		view.total = nil
+	}
+	if start != 0 && len(data) > 0 {
+		var previous [1]byte
+		if _, err := file.ReadAt(previous[:], start-1); err != nil {
+			return view, err
+		}
+		if previous[0] != '\n' {
+			newline := bytes.IndexByte(data, '\n')
+			if newline < 0 {
+				view.nextCursor += int64(len(data))
+				view.truncated = true
+				return view, nil
+			}
+			view.nextCursor += int64(newline + 1)
+			data = data[newline+1:]
+			view.truncated = true
+		}
+	}
+	view.truncated = view.truncated || cursor == nil && start != 0
+	var pattern *regexp.Regexp
+	if r.MetricRegex != "" {
+		pattern, err = regexp.Compile(r.MetricRegex)
+		if err != nil {
+			return view, fmt.Errorf("compile stored metric regex: %w", err)
+		}
+	}
+	count := 0
+	for len(data) > 0 {
+		if cursor != nil && tail > 0 && len(view.lines) >= tail {
+			break
+		}
+		line, remaining, complete := bytes.Cut(data, []byte{'\n'})
+		if !complete && (r.active() || view.nextCursor+int64(len(line)) < view.size) {
+			if len(line) > maxLineBytes {
+				// Advance past oversized fragments even when no newline fits in this page.
+				view.nextCursor += int64(len(line))
+				view.truncated = true
+			}
+			break
+		}
+		view.nextCursor += int64(len(line))
+		if complete {
+			view.nextCursor++
+		}
+		count++
+		data = remaining
+		if len(line) > maxLineBytes {
+			view.truncated = true
+			continue
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		text := strings.ToValidUTF8(string(line), "\uFFFD")
+		if tail > 0 {
+			view.lines = append(view.lines, text)
+		}
+		if metric := parseMetric(text, pattern); len(metric) > 0 {
+			view.history = boundedAppend(view.history, metric, maxMetricHistory)
+			for key, value := range metric {
+				if _, old := view.metrics[key]; old || len(view.metrics) < maxMetricKeys {
+					view.metrics[key] = value
+				} else {
+					view.truncated = true
+				}
+			}
+		}
+	}
+	if len(view.lines) > tail {
+		view.lines = view.lines[len(view.lines)-tail:]
+	}
+	if start == 0 && view.nextCursor == view.size && !view.truncated {
+		view.total = count
+	} else {
+		view.total = nil
+	}
+	return view, nil
+}
+
+func boundedAppend[T any](items []T, element T, limit int) []T {
+	if len(items) == limit {
+		copy(items, items[1:])
+		items[len(items)-1] = element
+		return items
+	}
+	return append(items, element)
+}
+
+func parseMetric(line string, pattern *regexp.Regexp) map[string]any {
+	line = strings.TrimSpace(line)
+	if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
+		var object map[string]any
+		decoder := json.NewDecoder(strings.NewReader(line))
+		decoder.UseNumber()
+		if err := decoder.Decode(&object); err == nil && len(object) <= maxMetricKeys {
+			if _, err := decoder.Token(); errors.Is(err, io.EOF) {
+				return object
+			}
+		}
+	}
+	if pattern == nil {
+		return nil
+	}
+	indices := pattern.FindStringSubmatchIndex(line)
+	if indices == nil {
+		return nil
+	}
+	entry := map[string]any{}
+	named := false
+	for index, name := range pattern.SubexpNames() {
+		if name != "" {
+			named = true
+			if start := indices[index*2]; start >= 0 {
+				entry[name] = scalar(line[start:indices[index*2+1]])
+			}
+		}
+	}
+	if named {
+		return entry
+	}
+	switch {
+	case len(indices) >= 6 && indices[2] >= 0 && indices[4] >= 0:
+		entry[line[indices[2]:indices[3]]] = scalar(line[indices[4]:indices[5]])
+	case len(indices) == 4 && indices[2] >= 0:
+		entry["value"] = scalar(line[indices[2]:indices[3]])
+	case len(indices) == 2:
+		entry["match"] = line[indices[0]:indices[1]]
+	}
+	return entry
+}
+
+func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any) (any, error) {
+	id, err := stringArg(args, "job_id", "", 64)
+	if err != nil {
+		return nil, err
+	}
+	if id == "" {
+		return m.list(owner)
+	}
+	tail, err := numberArg(args, "tail_lines", 80, maxTail, true)
+	if err != nil {
+		return nil, err
+	}
+	var cursor *int64
+	if args["cursor"] != nil {
+		value, err := numberArg(args, "cursor", 0, 1<<53-1, true)
+		if err != nil {
+			return nil, err
+		}
+		offset := int64(value)
+		cursor = &offset
+	}
+	seconds, err := numberArg(args, "wait_sec", 0, maxWait.Seconds(), false)
+	if err != nil {
+		return nil, err
+	}
+	if cursor == nil && seconds > 0 {
+		return nil, errors.New("job_inspect wait_sec requires a cursor")
+	}
+	deadline := time.Now().Add(time.Duration(seconds * float64(time.Second)))
+	for {
+		m.mu.Lock()
+		j, err := m.find(owner, id)
+		var stats *proc
+		if err == nil {
+			stats, err = m.refresh(j, time.Now().UTC())
+		}
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		// Open and read under the manager lock so Close cannot reuse its store FD.
+		r := j.record
+		log, err := m.store.inspectLog(r, cursor, int(tail))
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if cursor == nil || log.nextCursor > *cursor || !r.active() || !time.Now().Before(deadline) {
+			view := r.view()
+			view["proc_stats"] = procView(stats)
+			view["tail"], view["tail_lines"], view["total_lines"] = strings.Join(log.lines, "\n"), log.lines, log.total
+			view["metrics"], view["metric_history"] = log.metrics, log.history
+			view["cursor"], view["next_cursor"], view["log_size"], view["log_truncated"] = log.cursor, log.nextCursor, log.size, log.truncated
+			view["artifacts"], view["checkpoints"] = m.pathStatus(r.ArtifactPaths), m.pathStatus(r.CheckpointPaths)
+			m.mu.Unlock()
+			return view, nil
+		}
+		m.mu.Unlock()
+		if err := m.waitPoll(ctx, deadline); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func procView(stats *proc) any {
+	if stats == nil {
+		return nil
+	}
+	return stats.view()
+}
+
+func (m *Manager) pathStatus(paths []string) []map[string]any {
+	status := make([]map[string]any, 0, len(paths))
+	for _, path := range paths {
+		available, err := m.store.artifact(path)
+		entry := map[string]any{"path": path, "available": available}
+		if err != nil {
+			entry["error"] = err.Error()
+		}
+		status = append(status, entry)
+	}
+	return status
+}
+
+func (m *Manager) list(owner string) (any, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, errors.New("job manager is closed")
+	}
+	items := make([]map[string]any, 0, min(len(m.order), 30))
+	for index := len(m.order) - 1; index >= 0 && len(items) < 30; index-- {
+		j := m.order[index]
+		if !j.visibleTo(owner) {
+			continue
+		}
+		stats, err := m.refresh(j, time.Now().UTC())
+		view := j.view()
+		if err != nil {
+			if owner != "" {
+				return nil, err
+			}
+			view["refresh_error"] = err.Error()
+		}
+		view["proc_stats"] = procView(stats)
+		items = append(items, view)
+	}
+	view := map[string]any{"jobs": items, "count": len(items)}
+	if owner == "" {
+		view["admission"] = m.admission()
+	}
+	return view, nil
+}

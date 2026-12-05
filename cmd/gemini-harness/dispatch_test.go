@@ -1,0 +1,274 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func testDispatcher(t *testing.T, backend callBackend) *dispatcher {
+	t.Helper()
+	ops := harnessCatalog(60)
+	ops = append(ops, codeSignature())
+	return newDispatcher(ops, toolSignatures("compact", nil), map[string]callBackend{
+		"compute": backend, "workflow": backend, "code": backend,
+	}, nil, nil)
+}
+
+func TestDispatchPreflightAndOrder(t *testing.T) {
+	var called []string
+	d := testDispatcher(t, func(_ context.Context, name string, args map[string]any) (any, error) {
+		called = append(called, name)
+		if args["path"] == "missing" {
+			return map[string]any{"ok": false}, nil
+		}
+		return args, nil
+	})
+	ctx := context.Background()
+	for _, check := range []struct{ tool, input string }{
+		{"batch_read", `[{"name":"file_read","args":{"path":"ok"}},{"name":"file_write","args":{"path":"file","content":"write"}}]`},
+		{"batch", `[{"name":"file_write","args":{"path":"file","content":"write"}},{"name":"file_read","args":{"path":"first","path":"second"}}]`},
+		{"batch", `[{"name":"file_write","args":{"path":"file","content":"write"}},{"name":"inspect","args":{"name":"file_read"}}]`},
+	} {
+		if _, err := d.call(ctx, check.tool, map[string]any{"calls_json": check.input}); err == nil || len(called) != 0 {
+			t.Fatalf("expected preflight error before side effects, got %v with calls %v", err, called)
+		}
+	}
+	for _, check := range []struct{ name, input string }{
+		{"file_write", `{"path":"test","content":"write"}`},
+		{"file_read", `{"path":"test","other":1}`},
+		{"file_read", `{"path":4}`},
+		{"task_manage", `{"action":"new"}`},
+	} {
+		if _, err := d.call(ctx, "inspect", map[string]any{"name": check.name, "args_json": check.input}); err == nil || len(called) != 0 {
+			t.Fatalf("expected validation error before dispatch, got %v with calls %v", err, called)
+		}
+	}
+	input := `[{"name":"file_write","args":{"path":"file","content":"write"}},{"name":"file_read","args":{"path":"missing"}},{"name":"file_read","args":{"path":"last"}}]`
+	value, err := d.call(ctx, "batch", map[string]any{"calls_json": input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := value.(batchResponse)
+	if response.OK || len(called) != 2 || !response.Results[0].OK || response.Results[1].OK || !response.Results[2].Skip {
+		t.Fatalf("unexpected stop-on-error response %+v, calls %v", response, called)
+	}
+	called = nil
+	value, err = d.call(ctx, "batch", map[string]any{"calls_json": input, "stop_on_error": false})
+	if err != nil || len(called) != 3 || !value.(batchResponse).Results[2].OK {
+		t.Fatalf("continue-on-error response %+v, error %v, calls %v", value, err, called)
+	}
+	called = nil
+	_, err = d.call(ctx, "inspect", map[string]any{"name": "task_manage"})
+	if err != nil || len(called) != 1 || called[0] != "task_manage" {
+		t.Fatalf("default action should be a read, got %v, %v", called, err)
+	}
+}
+
+func TestBatchReadConcurrencyAndStableOrder(t *testing.T) {
+	var active, peak atomic.Int32
+	started := make(chan string, maxParallelReads)
+	release := make(chan struct{})
+	d := testDispatcher(t, func(ctx context.Context, _ string, args map[string]any) (any, error) {
+		n := active.Add(1)
+		for previous := peak.Load(); n > previous && !peak.CompareAndSwap(previous, n); previous = peak.Load() {
+		}
+		defer active.Add(-1)
+		select {
+		case started <- args["path"].(string):
+		default:
+		}
+		select {
+		case <-release:
+			return args["path"], nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	calls := make([]string, maxBatchCalls)
+	for i := range calls {
+		calls[i] = fmt.Sprintf(`{"name":"file_read","args":{"path":"%d"}}`, i)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	responses := make(chan batchResponse, 1)
+	go func() {
+		value, err := d.call(ctx, "batch_read", map[string]any{"calls_json": "[" + strings.Join(calls, ",") + "]"})
+		if err != nil {
+			t.Error(err)
+			responses <- batchResponse{}
+			return
+		}
+		responses <- value.(batchResponse)
+	}()
+	for range maxParallelReads {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("parallel reads did not start")
+		}
+	}
+	close(release)
+	response := <-responses
+	if !response.OK || peak.Load() != maxParallelReads || len(response.Results) != len(calls) {
+		t.Fatalf("unexpected parallel result %+v, peak %d", response, peak.Load())
+	}
+	for i, item := range response.Results {
+		if string(item.Result) != fmt.Sprintf(`"%d"`, i) {
+			t.Fatalf("result %d is out of order: %s", i, item.Result)
+		}
+	}
+}
+
+func TestDashboardStopGuardsAndAuditRedaction(t *testing.T) {
+	active := make(chan struct{})
+	d := testDispatcher(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
+		if name == "file_read" {
+			return args, nil
+		}
+		close(active)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	d.audit = &auditLog{path: filepath.Join(t.TempDir(), "audit.jsonl"), maxBytes: 2048}
+	const host = "127.0.0.1:8766"
+	handler, err := newDashboard(host, d, func(context.Context) dashboardData {
+		return dashboardData{JobsStopFailed: true, Sections: []dashboardSection{{Title: "Tasks", Rows: []dashboardRow{{Title: "<script>alert(1)</script>"}}}}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, host, origin, path, form string, forwarded ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://"+host+path, strings.NewReader(form))
+		req.RemoteAddr = "127.0.0.1:12345"
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, header := range forwarded {
+			req.Header.Set(header, "127.0.0.1")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	page := request("GET", host, "", "/", "")
+	if page.Code != 200 || strings.Contains(page.Body.String(), "<script>") || !strings.Contains(page.Body.String(), "&lt;script&gt;") || page.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected dashboard response %d %s", page.Code, page.Body.String())
+	}
+	token := handler.(*dashboard).token
+	form := url.Values{"token": {token}}.Encode()
+	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "CF-Connecting-IP", "Via"} {
+		if w := request("GET", host, "", "/", "", name); w.Code != 403 {
+			t.Fatalf("GET with %s returned %d", name, w.Code)
+		}
+		if w := request("POST", host, "http://"+host, "/emergency-stop", form, name); w.Code != 403 || d.latch.Err() != nil {
+			t.Fatalf("POST with %s returned %d", name, w.Code)
+		}
+	}
+	for _, tc := range []struct {
+		host, origin, path, body string
+	}{
+		{"other.test:8766", "http://" + host, "/emergency-stop", form},
+		{host, "", "/emergency-stop", form},
+		{host, "http://other.test", "/emergency-stop", form},
+		{host, "http://" + host, "/emergency-stop", "token=invalid"},
+		{host, "http://" + host, "/emergency-stop?" + form, ""},
+	} {
+		w := request("POST", tc.host, tc.origin, tc.path, tc.body)
+		if w.Code != 403 || d.latch.Err() != nil {
+			t.Fatalf("unexpected stop request result %d", w.Code)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := d.call(ctx, "code_run", map[string]any{"code": "private input"})
+		finished <- err
+	}()
+	select {
+	case <-active:
+	case <-ctx.Done():
+		t.Fatal("mutation did not start")
+	}
+	if w := request("POST", host, "http://"+host, "/emergency-stop", form); w.Code != 303 {
+		t.Fatalf("valid stop got %d", w.Code)
+	}
+	if page := request("GET", host, "", "/", ""); !strings.Contains(page.Body.String(), "Job cancellation failed.") {
+		t.Fatal("dashboard hid a job cancellation failure")
+	}
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled mutation, got %v", err)
+	}
+	if _, err := d.call(ctx, "code_run", map[string]any{"code": "private input"}); !errors.Is(err, errEmergencyStop) {
+		t.Fatalf("latch did not block mutation: %v", err)
+	}
+	if _, err := d.call(ctx, "inspect", map[string]any{"name": "file_read", "args_json": `{"path":"private input"}`}); err != nil {
+		t.Fatalf("latch blocked read: %v", err)
+	}
+	content, err := os.ReadFile(d.audit.path)
+	if err != nil || strings.Contains(string(content), "private input") || strings.Contains(string(content), token) {
+		t.Fatalf("audit read or redaction failure: %v", err)
+	}
+	entries, err := d.audit.recent(10)
+	if err != nil || len(entries) != 5 {
+		t.Fatalf("unexpected audit entries %v, %v", entries, err)
+	}
+}
+
+func TestDiscoveryCatalogAndConfig(t *testing.T) {
+	d := testDispatcher(t, nil)
+	value, err := d.call(context.Background(), "describe", map[string]any{"name": "task_manage"})
+	if err != nil || !value.(operation).Actions["get"] || value.(operation).Actions["create"] {
+		t.Fatalf("unexpected task discovery response %+v, %v", value, err)
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil || !strings.Contains(string(encoded), `"default":"list"`) {
+		t.Fatalf("missing argument default in discovery %s, %v", encoded, err)
+	}
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(cuaCatalog, &entries); err != nil {
+		t.Fatal(err)
+	}
+	names := make(map[string]bool, len(entries))
+	for name := range entries {
+		names["cua_"+name] = true
+	}
+	cua, err := desktopCatalog(names)
+	if err != nil || len(cua) != 42 {
+		t.Fatalf("expected 42 CUA signatures, got %d, %v", len(cua), err)
+	}
+	root, other := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".harness"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".harness", "config.toml")
+	if err := os.WriteFile(path, []byte("port=9876\ntool_mode='legacy'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{envPrefix + "WORKSPACE_ROOT": other, envPrefix + "ALLOW_GPU": "off", envPrefix + "PORT": "9877"}
+	cfg, gotPath, err := loadConfig(root, "", func(key string) string { return env[key] })
+	if err != nil || gotPath != path || cfg.WorkspaceRoot != root || cfg.Port != 9877 || cfg.ToolMode != "legacy" || cfg.AllowGPU {
+		t.Fatalf("incorrect precedence: %+v %s %v", cfg, gotPath, err)
+	}
+	if err := ensureStateDir(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeConfig(cfg, path, false); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(content), "port=9876") {
+		t.Fatalf("existing config replaced without --overwrite-config: %v", err)
+	}
+}

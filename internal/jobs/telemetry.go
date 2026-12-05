@@ -1,0 +1,206 @@
+//go:build linux
+
+package jobs
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const gpuQuery = "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw"
+
+type boundedOutput struct {
+	bytes.Buffer
+	remaining int
+	truncated bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	count := len(p)
+	if count > b.remaining {
+		p = p[:b.remaining]
+		b.truncated = true
+	}
+	b.remaining -= len(p)
+	b.Buffer.Write(p)
+	return count, nil
+}
+
+func trustedTelemetry(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", errors.New("nvidia-smi path must be an absolute trusted path")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved != filepath.Clean(path) || filepath.Base(resolved) != "nvidia-smi" {
+		return "", errors.New("nvidia-smi must be configured by its canonical executable path")
+	}
+	for current := resolved; ; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat.Uid != 0 || info.Mode().Perm()&0o022 != 0 || info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("nvidia-smi path is not trusted: %s", current)
+		}
+		if current == "/" {
+			break
+		}
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return "", errors.New("nvidia-smi is not an executable file")
+	}
+	return resolved, nil
+}
+
+func csvNumber(value string) any {
+	value = strings.TrimSpace(value)
+	if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return n
+	}
+	if n, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
+		return n
+	}
+	return nil
+}
+
+func parseGPU(data []byte) ([]map[string]any, error) {
+	reader := csv.NewReader(bytes.NewReader(data))
+	reader.FieldsPerRecord = 7
+	reader.TrimLeadingSpace = true
+	gpus := []map[string]any{}
+	for {
+		cols, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid nvidia-smi output: %w", err)
+		}
+		if csvNumber(cols[0]) == nil || strings.TrimSpace(cols[1]) == "" || len(gpus) >= 128 {
+			return nil, errors.New("invalid or excessively large nvidia-smi data")
+		}
+		gpus = append(gpus, map[string]any{
+			"index": csvNumber(cols[0]), "name": strings.TrimSpace(cols[1]), "utilization_gpu_pct": csvNumber(cols[2]),
+			"memory_used_mb": csvNumber(cols[3]), "memory_total_mb": csvNumber(cols[4]), "temperature_c": csvNumber(cols[5]), "power_draw_w": csvNumber(cols[6]),
+		})
+	}
+	if len(gpus) == 0 {
+		return nil, errors.New("nvidia-smi reported no devices")
+	}
+	return gpus, nil
+}
+
+func (m *Manager) queryGPU(ctx context.Context) ([]map[string]any, error) {
+	if m.options.DisableGPUTelemetry {
+		return nil, errors.New("GPU telemetry is disabled by configuration")
+	}
+	select {
+	case m.gpuSlot <- struct{}{}:
+		defer func() { <-m.gpuSlot }()
+	default:
+		return nil, errors.New("GPU telemetry query already running")
+	}
+	path, err := trustedTelemetry(m.options.NvidiaSMI)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, gpuQuery, "--format=csv,noheader,nounits")
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
+	cmd.Dir = "/"
+	cmd.WaitDelay = time.Second
+	out := &boundedOutput{remaining: 64 << 10}
+	errOut := &boundedOutput{remaining: 4096}
+	cmd.Stdout, cmd.Stderr = out, errOut
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("nvidia-smi: %w: %s", err, strings.TrimSpace(errOut.String()))
+	}
+	if out.truncated {
+		return nil, errors.New("nvidia-smi output exceeds size limit")
+	}
+	return parseGPU(out.Bytes())
+}
+
+func (m *Manager) gpuStatus(ctx context.Context) (any, error) {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return nil, errors.New("job manager is closed")
+	}
+	gpus, err := m.queryGPU(ctx)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var gpuError any
+	if err != nil {
+		gpuError = err.Error()
+		gpus = []map[string]any{}
+	}
+	return map[string]any{"gpu_available": err == nil, "gpu_error": gpuError, "gpus": gpus, "host": hostStatus(m.root)}, nil
+}
+
+func hostStatus(root string) map[string]any {
+	host := map[string]any{"cpu_count": runtime.NumCPU(), "disk_path": root}
+	mem, err := os.ReadFile("/proc/meminfo")
+	if err == nil {
+		for _, line := range strings.Split(string(mem), "\n") {
+			key, rest, _ := strings.Cut(line, ":")
+			var field string
+			switch key {
+			case "MemTotal":
+				field = "mem_total_mb"
+			case "MemAvailable":
+				field = "mem_available_mb"
+			case "MemFree":
+				field = "mem_free_mb"
+			default:
+				continue
+			}
+			if parts := strings.Fields(rest); len(parts) > 0 {
+				if kb, err := strconv.ParseUint(parts[0], 10, 64); err == nil {
+					host[field] = math.Round(float64(kb)*10/1024) / 10
+				}
+			}
+		}
+	} else {
+		host["mem_error"] = err.Error()
+	}
+	var disk syscall.Statfs_t
+	if err = syscall.Statfs(root, &disk); err == nil {
+		gb := func(blocks uint64) float64 {
+			return math.Round(float64(blocks)*float64(disk.Bsize)*100/(1<<30)) / 100
+		}
+		host["disk_total_gb"] = gb(disk.Blocks)
+		host["disk_used_gb"] = gb(disk.Blocks - disk.Bfree)
+		host["disk_free_gb"] = gb(disk.Bavail)
+	} else {
+		host["disk_error"] = err.Error()
+	}
+	return host
+}

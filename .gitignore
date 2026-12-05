@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.harness/
+.wt/
+.sandbox_home/
+.cache/
+projects/
+*.sqlite3*
+*.log

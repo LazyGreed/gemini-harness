@@ -1,0 +1,369 @@
+package compute
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func engine(t *testing.T, options func(*Config)) *Engine {
+	t.Helper()
+	cfg := Config{Root: t.TempDir(), MaxOutputChars: 256, DefaultTimeoutSec: 5}
+	if options != nil {
+		options(&cfg)
+	}
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	return e
+}
+
+func call(t *testing.T, e *Engine, name string, args map[string]any) map[string]any {
+	t.Helper()
+	result, err := e.Call(context.Background(), name, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result.(map[string]any)
+}
+
+func failCall(t *testing.T, e *Engine, name string, args map[string]any) {
+	t.Helper()
+	if result, err := e.Call(context.Background(), name, args); err == nil {
+		t.Fatalf("%s accepted invalid request: %v", name, result)
+	}
+}
+
+func writeFixture(t *testing.T, name, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFileTools(t *testing.T) {
+	e := engine(t, nil)
+	w := call(t, e, "file_write", map[string]any{"path": "src/app.py", "content": "alpha\r\nbeta\n\nbeta\n"})
+	if w["created"] != true {
+		t.Fatal(w)
+	}
+	r := call(t, e, "file_read", map[string]any{"path": filepath.Join(e.cfg.Root, "src/app.py"), "max_lines": json.Number("2")})
+	if r["content"] != "1: alpha\n2: beta" || r["total_lines"] != 4 || r["next_start_line"] != 3 || r["sha256"] != w["sha256"] {
+		t.Fatal(r)
+	}
+	failCall(t, e, "file_write", map[string]any{"path": "src/app.py", "content": "changed", "expected_sha256": "bad"})
+	failCall(t, e, "file_edit", map[string]any{"path": "src/app.py", "old_text": "beta", "new_text": "BETA"})
+	ed := call(t, e, "file_edit", map[string]any{"path": "src/app.py", "old_text": "beta", "new_text": "BETA", "replace_all": true, "expected_sha256": w["sha256"]})
+	if ed["replacements"] != 2 || !strings.Contains(ed["diff"].(string), "-beta") || !strings.Contains(ed["diff"].(string), "+BETA") {
+		t.Fatal(ed)
+	}
+	writeFixture(t, filepath.Join(e.cfg.Root, "file:with:colons.txt"), "BETA\n")
+	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/secret.txt"), "BETA\n")
+	writeFixture(t, filepath.Join(e.cfg.Root, ".git/config"), "BETA\n")
+	writeFixture(t, filepath.Join(e.cfg.Root, "src/skip.bin"), "BETA\x00")
+	s := call(t, e, "file_search", map[string]any{"pattern": "B.TA", "regex": true})
+	if s["count"] != 3 {
+		t.Fatal(s)
+	}
+	s = call(t, e, "file_search", map[string]any{"pattern": "BETA", "glob": "**/*.py", "max_results": float64(1)})
+	if s["count"] != 1 || s["truncated"] != true || s["matches"].([]map[string]any)[0]["path"] != "src/app.py" {
+		t.Fatal(s)
+	}
+	tree := call(t, e, "file_tree", nil)
+	if text := tree["tree"].(string); !strings.Contains(text, "app.py") || strings.Contains(text, ".harness") || strings.Contains(text, ".git") {
+		t.Fatal(tree)
+	}
+	bin := call(t, e, "file_read", map[string]any{"path": "src/skip.bin"})
+	if bin["is_binary"] != true || bin["size_bytes"] != 5 {
+		t.Fatal(bin)
+	}
+}
+
+func TestFileBoundaries(t *testing.T) {
+	e := engine(t, func(cfg *Config) {
+		writeFixture(t, filepath.Join(cfg.Root, "nested/.harness/state/auth.db"), "nested state")
+	})
+	outside := filepath.Join(t.TempDir(), "outside")
+	writeFixture(t, outside, "outside")
+	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/auth.json"), "private")
+	nested := filepath.Join(e.cfg.Root, "nested")
+	if child, err := New(Config{Root: nested}); err == nil {
+		child.Close()
+		t.Fatal("nested compute engine could provision control-plane files in the parent workspace")
+	}
+	for name, target := range map[string]string{"escape": outside, "inroot": ".harness/private/auth.json", "alias": "nested/.harness/state", "local": "nested"} {
+		if err := os.Symlink(target, filepath.Join(e.cfg.Root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(outside, filepath.Join(e.cfg.Root, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(e.cfg.Root, "fifo"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{outside, "../outside", "escape", "inroot", "alias/auth.db", "local/new", "hardlink", "fifo", ".harness/private/auth.json", "nested/.harness/state/auth.db", ".git/config", "nested/.git/config"} {
+		failCall(t, e, "file_read", map[string]any{"path": path})
+		failCall(t, e, "file_write", map[string]any{"path": path, "content": "changed"})
+	}
+	failCall(t, e, "file_read", map[string]any{"path": ".", "root": filepath.Dir(outside)})
+	failCall(t, e, "shell_exec", map[string]any{"command": ":", "cwd": "local"})
+	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
+	if err := os.Remove(filepath.Join(e.cfg.Root, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	r := call(t, e, "shell_exec", map[string]any{"command": "test ! -e .harness/state/auth.db", "cwd": "nested"})
+	if r["exit_code"] != 0 {
+		t.Fatal(r)
+	}
+	if data, err := os.ReadFile(outside); err != nil || string(data) != "outside" {
+		t.Fatalf("external file changed: %q %v", data, err)
+	}
+}
+
+func TestBubblewrapIsolationAndReadOnly(t *testing.T) {
+	e := engine(t, nil)
+	outside := filepath.Join(t.TempDir(), "host-marker")
+	writeFixture(t, outside, "host")
+	for _, rel := range []string{".harness/private/auth-credentials.json", ".harness/state/harness.sqlite3", ".harness/desktop/profile", ".harness/config.toml"} {
+		writeFixture(t, filepath.Join(e.cfg.Root, rel), "protected")
+	}
+	if err := os.Symlink(".harness/private/auth-credentials.json", filepath.Join(e.cfg.Root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	hostNetwork, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOST_ONLY_SECRET", "host-secret")
+	r := call(t, e, "shell_exec", map[string]any{"command": fmt.Sprintf(`set -eu
+[ ! -e %q ] && [ ! -e %q ] && [ ! -e /etc/shadow ] && [ ! -e /run/user/%d/bus ]
+[ ! -e alias ] && [ -z "$(ls -A .harness)" ]
+! mkdir .harness/try 2>/dev/null
+! mv .harness renamed 2>/dev/null
+[ "${HOST_ONLY_SECRET-}" = '' ] && [ "$HOME" = /tmp/compute-home ]
+[ "$(readlink /proc/self/ns/net)" != %q ]
+[ ! -e /dev/nvidia0 ] && [ ! -e /dev/dri ]
+printf sandbox > normal.txt
+printf 'isolated\n'`, outside, hostHome, os.Getuid(), hostNetwork)})
+	if r["exit_code"] != 0 || r["stdout"] != "isolated\n" || r["allow_gpu"] != false {
+		t.Fatal(r)
+	}
+	r = call(t, e, "shell_exec", map[string]any{"command": "printf blocked > normal.txt", "read_only": true})
+	if r["exit_code"] == 0 || r["ok"] != false {
+		t.Fatal(r)
+	}
+	if data, err := os.ReadFile(filepath.Join(e.cfg.Root, "normal.txt")); err != nil || string(data) != "sandbox" {
+		t.Fatalf("workspace file = %q, %v", data, err)
+	}
+	failCall(t, e, "shell_exec", map[string]any{"command": ":", "allow_network": true})
+}
+
+func TestCodeAndScopedEnvironment(t *testing.T) {
+	e := engine(t, nil)
+	work := filepath.Join(e.cfg.Root, "child")
+	if err := os.Mkdir(work, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/scoped_env.json"), `{"test":{"SCOPED_TOKEN":"example"},"forbidden":{"MCP_BROKER_TOKEN":"protected"}}`)
+	r := call(t, e, "shell_exec", map[string]any{"command": `printf '%s' "$SCOPED_TOKEN"`, "credential_profile": "test"})
+	if r["stdout"] != "example" {
+		t.Fatal(r)
+	}
+	failCall(t, e, "shell_exec", map[string]any{"command": ":", "env_profile": "forbidden"})
+	failCall(t, e, "code_run", map[string]any{"code": ":", "env_profile": "test"})
+	r = call(t, e, "code_run", map[string]any{"language": "shell", "code": `read -r line; printf '%s:%s:%s' "$line" "${PWD##*/}" "${SCOPED_TOKEN-}"; exit 7`, "stdin": "from stdin\n", "cwd": "child"})
+	if r["exit_code"] != 7 || r["stdout"] != "from stdin:child:" || r["cwd"] != "child" {
+		t.Fatal(r)
+	}
+	r = call(t, e, "code_run", map[string]any{"language": "python3", "code": `import sys; print(sys.stdin.read().strip().upper())`, "stdin": "real code\n"})
+	if r["exit_code"] != 0 || r["stdout"] != "REAL CODE\n" {
+		t.Fatal(r)
+	}
+	failCall(t, e, "code_run", map[string]any{"code": ":", "stdin": strings.Repeat("x", maxInputSize+1)})
+	marker := filepath.Join(e.cfg.Root, "should-not-exist")
+	for _, unavailable := range []string{"", "/dev/null"} {
+		e.bwrap = unavailable
+		result, err := e.Call(context.Background(), "code_run", map[string]any{"code": "touch should-not-exist"})
+		if err == nil && result.(map[string]any)["ok"] == true {
+			t.Fatal("executed without Bubblewrap")
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("code ran outside Bubblewrap: %v", err)
+		}
+	}
+}
+
+func TestBoundedOutputTimeoutAndStop(t *testing.T) {
+	e := engine(t, nil)
+	r := call(t, e, "shell_exec", map[string]any{"command": `printf '\033[31mred\033[0m\n'; printf 'tick\ntick\ntick\n'; head -c 5000000 /dev/zero | tr '\000' x; head -c 5000000 /dev/zero | tr '\000' y >&2`})
+	if r["exit_code"] != 0 || r["truncated"] != true || len(r["output"].(string)) > 256 || len(r["stderr"].(string)) > 256 || !strings.HasPrefix(r["stdout"].(string), "red\ntick\n[repeated x2]\n") {
+		t.Fatal(r)
+	}
+	r = call(t, e, "code_run", map[string]any{"code": "sleep 30", "timeout_sec": 1})
+	if r["timed_out"] != true || r["exit_code"] != 124 || r["duration_sec"].(float64) > 3 {
+		t.Fatal(r)
+	}
+	result := make(chan any, 1)
+	go func() {
+		r, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "touch ready; (sleep 2; touch survived) & wait", "timeout_sec": 15})
+		if err != nil {
+			result <- err
+			return
+		}
+		result <- r
+	}()
+	waitForFile(t, filepath.Join(e.cfg.Root, "ready"))
+	e.Stop()
+	select {
+	case got := <-result:
+		r, ok := got.(map[string]any)
+		if !ok || r["canceled"] != true || r["exit_code"] != 130 {
+			t.Fatal(got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not terminate the sandbox")
+	}
+	time.Sleep(2100 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(e.cfg.Root, "survived")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sandbox descendant survived Stop: %v", err)
+	}
+}
+
+func waitForFile(t *testing.T, name string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(name); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("sandbox never created %s", name)
+}
+
+func sandboxTestStderr(t *testing.T) *os.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sandbox-stderr")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		file.Close()
+		if t.Failed() {
+			if data, err := os.ReadFile(path); err != nil {
+				t.Logf("read sandbox stderr: %v", err)
+			} else if len(data) != 0 {
+				t.Logf("sandbox stderr: %s", data)
+			}
+		}
+	})
+	return file
+}
+
+func TestCommandRenameAndGPU(t *testing.T) {
+	e := engine(t, func(c *Config) { c.AllowGPU = true })
+	writeFixture(t, filepath.Join(e.cfg.Root, "cwd/marker"), "original")
+	cmd, err := e.Command(context.Background(), Request{Command: "cat marker", CWD: "cwd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(e.cfg.Root, "cwd"), filepath.Join(e.cfg.Root, "other")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other", filepath.Join(e.cfg.Root, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	var status *exec.ExitError
+	defer ReleaseCommandFiles(cmd)
+	if data, err := cmd.CombinedOutput(); !errors.As(err, &status) || status.ExitCode() != 125 || len(data) != 0 {
+		t.Fatalf("renamed working directory result %q: %v", data, err)
+	}
+	t.Run("NVIDIA", func(t *testing.T) {
+		if trustedTool("nvidia-smi") == "" {
+			t.Skip("NVIDIA tooling unavailable")
+		}
+		if _, err := os.Stat("/dev/nvidia0"); err != nil {
+			t.Skip("NVIDIA device unavailable")
+		}
+		r := call(t, e, "shell_exec", map[string]any{"command": "nvidia-smi -L", "allow_gpu": true})
+		if r["exit_code"] != 0 || !strings.Contains(r["stdout"].(string), "GPU 0:") {
+			t.Fatal(r)
+		}
+	})
+}
+
+func TestCommandAndResourceLimits(t *testing.T) {
+	e := engine(t, func(c *Config) {
+		c.MemoryMax, c.CPUQuota, c.TasksMax = "256M", "50%", 32
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd, err := e.Command(ctx, Request{Command: "touch ready; sleep 30"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Start()
+	ReleaseCommandFiles(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			cancel()
+			cmd.Wait()
+		}
+	})
+	waitForFile(t, filepath.Join(e.cfg.Root, "ready"))
+	if e.systemd != "" {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", cmd.Process.Pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "0::")
+		if !ok {
+			t.Fatalf("expected a cgroup v2 scope, got %q", data)
+		}
+		for file, want := range map[string]string{"memory.max": "268435456", "pids.max": "32", "cpu.max": "50000 100000"} {
+			data, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", path, file))
+			if err != nil || strings.TrimSpace(string(data)) != want {
+				t.Fatalf("%s = %q, %v", file, data, err)
+			}
+		}
+	} else {
+		t.Log("systemd user scopes unavailable")
+	}
+	cancel()
+	var status *exec.ExitError
+	err = cmd.Wait()
+	waited = true
+	if !errors.As(err, &status) {
+		t.Fatalf("expected canceled command exit, got %v", err)
+	}
+
+	// The fallback still runs Bubblewrap and enforces a hard address-space limit.
+	e.systemd = ""
+	r := call(t, e, "shell_exec", map[string]any{"command": "ulimit -v; exit 23"})
+	if r["exit_code"] != 23 || r["used_systemd_scope"] != false || r["stdout"] != "262144\n" {
+		t.Fatal(r)
+	}
+}

@@ -1,0 +1,419 @@
+package gateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	testIssuer   = "https://harness.example"
+	testCallback = "https://oauth-redirect.googleusercontent.com/r/gemini-test?existing=1"
+)
+
+func testServer(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	if cfg.Root == "" {
+		cfg.Root = t.TempDir()
+	}
+	if cfg.PublicURL == "" {
+		cfg.PublicURL = testIssuer
+	}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func request(s *Server, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, s.publicURL+path, strings.NewReader(body))
+	for name, value := range headers {
+		if name == "Host" {
+			r.Host = value
+		} else if name == "RemoteAddr" {
+			r.RemoteAddr = value
+		} else {
+			r.Header.Set(name, value)
+		}
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func form(s *Server, path string, data url.Values, headers map[string]string) *httptest.ResponseRecorder {
+	h := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	for name, value := range headers {
+		h[name] = value
+	}
+	return request(s, http.MethodPost, path, data.Encode(), h)
+}
+
+func expectStatus(t *testing.T, w *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if w.Code != status {
+		t.Fatalf("status = %d, want %d (%s)", w.Code, status, w.Body.String())
+	}
+}
+
+func response[T any](t *testing.T, w *httptest.ResponseRecorder, status int) T {
+	t.Helper()
+	expectStatus(t, w, status)
+	var parsed T
+	if err := json.Unmarshal(w.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}
+
+func oauthError(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	if got := response[oauthProblem](t, w, status).Code; got != code {
+		t.Fatalf("error = %q, want %q", got, code)
+	}
+}
+
+func registrationBody(callback, method string) string {
+	body, _ := json.Marshal(registration{Name: "<Gemini>", Redirects: []string{callback}, AuthMethod: method})
+	return string(body)
+}
+
+func registerTestClient(t *testing.T, s *Server, callback, method string) registeredClient {
+	t.Helper()
+	return response[registeredClient](t, request(s, http.MethodPost, "/register", registrationBody(callback, method),
+		map[string]string{"Content-Type": "application/json"}), http.StatusCreated)
+}
+
+var hiddenCSRF = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
+
+func authorizationParams(clientID, verifier, callback string) url.Values {
+	digest := sha256.Sum256([]byte(verifier))
+	return url.Values{
+		"client_id": {clientID}, "response_type": {"code"}, "redirect_uri": {callback},
+		"scope": {"mcp"}, "code_challenge_method": {"S256"},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(digest[:])}, "state": {"opaque state + %"},
+	}
+}
+
+func startConsent(t *testing.T, s *Server, params url.Values) (url.Values, map[string]string) {
+	t.Helper()
+	started := request(s, http.MethodGet, "/authorize?"+params.Encode(), "", nil)
+	expectStatus(t, started, http.StatusFound)
+	loc, err := url.Parse(started.Header().Get("Location"))
+	if err != nil || loc.Host != "harness.example" || loc.Path != "/oauth/consent" {
+		t.Fatal("authorization did not redirect to gateway consent")
+	}
+	page := request(s, http.MethodGet, loc.RequestURI(), "", nil)
+	expectStatus(t, page, http.StatusOK)
+	if !strings.Contains(page.Body.String(), "oauth-redirect.googleusercontent.com") ||
+		strings.Contains(page.Body.String(), "<Gemini>") || page.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("consent response omitted callback, escaped label, or no-store")
+	}
+	cookies := page.Result().Cookies()
+	match := hiddenCSRF.FindStringSubmatch(page.Body.String())
+	if len(cookies) != 1 || len(match) != 2 || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatal("missing consent CSRF protections")
+	}
+	return url.Values{"req": {loc.Query().Get("req")}, "csrf": {match[1]}}, map[string]string{"Cookie": cookies[0].Name + "=" + cookies[0].Value}
+}
+
+func approve(t *testing.T, s *Server, fields url.Values, cookie map[string]string) string {
+	t.Helper()
+	creds, _ := s.Credentials()
+	fields.Set("passphrase", creds["operator_passphrase"])
+	fields.Set("decision", "approve")
+	w := form(s, "/oauth/consent", fields, cookie)
+	expectStatus(t, w, http.StatusFound)
+	loc, err := url.Parse(w.Header().Get("Location"))
+	if err != nil || loc.Host != "oauth-redirect.googleusercontent.com" || loc.Query().Get("state") != "opaque state + %" || loc.Query().Get("existing") != "1" {
+		t.Fatal("approval did not preserve callback and state")
+	}
+	return loc.Query().Get("code")
+}
+
+func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
+	var caller = Config{Tools: []Tool{{Name: "whoami", ReadOnly: true}},
+		Call: func(ctx context.Context, _ string, _ map[string]any) (any, error) {
+			return map[string]string{"principal": Principal(ctx)}, nil
+		}}
+	s := testServer(t, caller)
+	caller.Root = s.cfg.Root
+	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
+		meta := response[map[string]any](t, request(s, http.MethodGet, path, "", nil), http.StatusOK)
+		if meta["resource"] != testIssuer+"/mcp" {
+			t.Fatalf("incorrect protected resource metadata: %#v", meta)
+		}
+	}
+	metadata := response[map[string]any](t, request(s, http.MethodGet, "/.well-known/oauth-authorization-server", "", nil), http.StatusOK)
+	if metadata["issuer"] != testIssuer || metadata["registration_endpoint"] != testIssuer+"/register" ||
+		metadata["revocation_endpoint"] != testIssuer+"/revoke" || metadata["code_challenge_methods_supported"].([]any)[0] != "S256" {
+		t.Fatalf("incorrect issuer metadata: %#v", metadata)
+	}
+	const googlePath = "/.well-known/google-connected-apps"
+	oauthError(t, request(s, http.MethodGet, googlePath, "", nil), http.StatusNotFound, "not_configured")
+	if err := s.store.root.WriteFile("google-verification.json", []byte(`{"verified":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !response[map[string]bool](t, request(s, http.MethodGet, googlePath, "", nil), http.StatusOK)["verified"] {
+		t.Fatal("verification metadata missing")
+	}
+	if err := s.store.root.WriteFile("google-verification.json", []byte(`{} {}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oauthError(t, request(s, http.MethodGet, googlePath, "", nil), http.StatusInternalServerError, "invalid_verification_file")
+
+	c := registerTestClient(t, s, testCallback, authPost)
+	other := registerTestClient(t, s, testCallback, authPost)
+	verifier := randomToken(48)
+	p := authorizationParams(c.ID, verifier, testCallback)
+	p.Set("resource", s.resource)
+	fields, cookie := startConsent(t, s, p)
+	expectStatus(t, form(s, "/oauth/consent", fields, nil), http.StatusForbidden)
+	csrf := fields.Get("csrf")
+	fields.Set("csrf", "invalid")
+	expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusForbidden)
+	fields.Set("csrf", csrf)
+	cookie["Origin"] = "https://gemini.google.com"
+	expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusForbidden)
+	delete(cookie, "Origin")
+	fields.Set("passphrase", "unexpected")
+	expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusUnauthorized)
+
+	code := approve(t, s, fields, cookie)
+	oauthError(t, form(s, "/oauth/consent", fields, cookie), http.StatusBadRequest, "invalid_request")
+	grant := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {grantCode},
+		"code": {code}, "code_verifier": {randomToken(48)}, "redirect_uri": {testCallback}}
+	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
+	grant.Set("code_verifier", verifier)
+	grant.Set("resource", "https://else.example/mcp")
+	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_target")
+	grant.Set("resource", s.resource)
+	grant.Set("redirect_uri", strings.TrimSuffix(testCallback, "?existing=1"))
+	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
+	grant.Set("redirect_uri", testCallback)
+	first := response[tokenResponse](t, form(s, "/token", grant, nil), http.StatusOK)
+	if !validRandomToken(first.Access, 32) || !validRandomToken(first.Refresh, 48) || first.Type != "Bearer" ||
+		first.Expires != 3600 || first.Scope != "mcp" {
+		t.Fatal("initial tokens are invalid")
+	}
+	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
+
+	key := sha256Hex(first.Refresh)
+	shortExpiry := time.Now().Unix() + 30
+	if err := s.store.update(context.Background(), func(data *state) error {
+		g := data.Refresh[key]
+		g.Expires = shortExpiry
+		data.Refresh[key] = g
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secondServer := testServer(t, caller)
+	refresh := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {grantRefresh}, "refresh_token": {first.Refresh}}
+	wrongClient := url.Values{"client_id": {other.ID}, "client_secret": {other.Secret}, "grant_type": {grantRefresh}, "refresh_token": {first.Refresh}}
+	oauthError(t, form(secondServer, "/token", wrongClient, nil), http.StatusBadRequest, "invalid_grant")
+	refresh.Set("scope", "mcp other")
+	oauthError(t, form(secondServer, "/token", refresh, nil), http.StatusBadRequest, "invalid_scope")
+	refresh.Del("scope")
+
+	ready, answers := make(chan struct{}), make(chan *httptest.ResponseRecorder, 8)
+	for i := range 8 {
+		endpoint := []*Server{s, secondServer}[i%2]
+		go func() {
+			<-ready
+			answers <- form(endpoint, "/token", refresh, nil)
+		}()
+	}
+	close(ready)
+	access := map[string]bool{first.Access: true}
+	for range 8 {
+		result := response[tokenResponse](t, <-answers, http.StatusOK)
+		if result.Refresh != first.Refresh || access[result.Access] || result.Access == "" {
+			t.Fatal("refresh changed the linking token or repeated an access token")
+		}
+		access[result.Access] = true
+	}
+	data, err := s.store.load()
+	if err != nil || data.Refresh[key].Expires < time.Now().Unix()+refreshTTL-5 {
+		t.Fatal("persistent refresh expiry did not slide")
+	}
+	stored, err := s.store.root.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{code, first.Refresh, first.Access, c.Secret, fields.Get("req"), fields.Get("csrf")} {
+		if strings.Contains(string(stored), raw) {
+			t.Fatal("plaintext credential in grant store")
+		}
+	}
+	var linkedPrincipal string
+	for token := range access {
+		res := response[struct {
+			Result struct{ Content []textContent } `json:"result"`
+		}](t, mcpTestRequest(secondServer, token, `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"whoami"}}`, nil), 200)
+		if len(res.Result.Content) != 1 || !strings.Contains(res.Result.Content[0].Text, `"principal":"link:`) {
+			t.Fatal("missing linking identity")
+		}
+		text := res.Result.Content[0].Text
+		if linkedPrincipal != "" && linkedPrincipal != text {
+			t.Fatal("refresh changed the linking identity")
+		}
+		linkedPrincipal = text
+	}
+	wrongRevoke := url.Values{"client_id": {other.ID}, "client_secret": {other.Secret}, "token": {first.Refresh}}
+	expectStatus(t, form(s, "/revoke", wrongRevoke, nil), http.StatusOK)
+	expectStatus(t, mcpTestRequest(s, first.Access, `{"jsonrpc":"2.0","method":"ping","id":1}`, nil), 200)
+	revoke := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "token": {first.Access}}
+	expectStatus(t, form(s, "/revoke", revoke, nil), http.StatusOK)
+	restarted := testServer(t, Config{Root: s.cfg.Root})
+	for token := range access {
+		expectStatus(t, mcpTestRequest(restarted, token, `{"jsonrpc":"2.0","method":"ping","id":1}`, nil), 401)
+	}
+	oauthError(t, form(restarted, "/token", refresh, nil), http.StatusBadRequest, "invalid_grant")
+}
+
+func TestOAuthRedirectAndClientRejection(t *testing.T) {
+	s := testServer(t, Config{StaticRedirectURIs: []string{testCallback}})
+	for _, host := range []string{"oauth-redirect.googleusercontent.com", "oauth-redirect-sandbox.googleusercontent.com", "oauth-redirect-test.googleusercontent.com"} {
+		for _, prefix := range []string{"r", "a"} {
+			if _, ok := googleRedirect("https://" + host + "/" + prefix + "/app-id"); !ok {
+				t.Fatalf("Google callback pattern rejected: %s/%s", host, prefix)
+			}
+		}
+	}
+	for _, uri := range []string{"http://127.0.0.1:49123/callback", "https://evil.example/r/a",
+		"https://oauth-redirect.googleusercontent.com:443/r/a", "https://oauth-redirect.googleusercontent.com/r/%2e%2e/a",
+		"https://oauth-redirect.googleusercontent.com/r/", "https://oauth-redirect.googleusercontent.com@evil.example/r/a",
+		"https://oauth-redirect.googleusercontent.com/r/a#fragment"} {
+		oauthError(t, request(s, http.MethodPost, "/register", registrationBody(uri, authPost),
+			map[string]string{"Content-Type": "application/json"}), http.StatusBadRequest, "invalid_redirect_uri")
+	}
+	header := map[string]string{"Content-Type": "application/json"}
+	register := `{"redirect_uris":["` + testCallback + `"],"grant_types":["client_credentials"]}`
+	oauthError(t, request(s, http.MethodPost, "/register", register, header), http.StatusBadRequest, "invalid_client_metadata")
+	register = `{"redirect_uris":["` + testCallback + `"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`
+	oauthError(t, request(s, http.MethodPost, "/register", register, header), http.StatusBadRequest, "invalid_client_metadata")
+	c := registerTestClient(t, s, testCallback, authNone)
+	if c.Secret != "" || len(c.Grants) != 1 || c.Grants[0] != grantCode {
+		t.Fatal("public DCR unexpectedly received credentials or refresh access")
+	}
+	creds, _ := s.Credentials()
+	for _, id := range []string{c.ID, creds["client_id"]} {
+		p := authorizationParams(id, randomToken(48), testCallback+"&changed=1")
+		oauthError(t, request(s, http.MethodGet, "/authorize?"+p.Encode(), "", nil), http.StatusBadRequest, "invalid_request")
+	}
+	p := authorizationParams(creds["client_id"], randomToken(48), testCallback)
+	p.Set("code_challenge_method", "plain")
+	oauthError(t, request(s, http.MethodGet, "/authorize?"+p.Encode(), "", nil), http.StatusBadRequest, "invalid_request")
+	p.Set("code_challenge_method", "S256")
+	p.Set("scope", "other")
+	oauthError(t, request(s, http.MethodGet, "/authorize?"+p.Encode(), "", nil), http.StatusBadRequest, "invalid_scope")
+	p.Set("scope", "mcp")
+	fields, cookie := startConsent(t, s, p)
+	fields.Set("decision", "deny")
+	w := form(s, "/oauth/consent", fields, cookie)
+	expectStatus(t, w, http.StatusFound)
+	redirect, err := url.Parse(w.Header().Get("Location"))
+	if err != nil || redirect.Query().Get("error") != "access_denied" || redirect.Query().Get("state") != p.Get("state") {
+		t.Fatal("consent denial did not return the correct OAuth redirect")
+	}
+
+	cc := url.Values{"client_id": {creds["client_id"]}, "client_secret": {"wrong"}, "grant_type": {grantClient}}
+	oauthError(t, form(s, "/token", cc, nil), http.StatusUnauthorized, "invalid_client")
+	cc.Set("client_secret", creds["client_secret"])
+	plain := response[tokenResponse](t, form(s, "/token", cc, nil), http.StatusOK)
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte(creds["client_id"]+":"+creds["client_secret"]))
+	viaBasic := response[tokenResponse](t, form(s, "/token", url.Values{"grant_type": {grantClient}},
+		map[string]string{"Authorization": basic}), http.StatusOK)
+	if plain.Refresh != "" || viaBasic.Refresh != "" || plain.Access == viaBasic.Access {
+		t.Fatal("incorrect static client credentials response")
+	}
+
+	verifier := randomToken(48)
+	fields, cookie = startConsent(t, s, authorizationParams(creds["client_id"], verifier, testCallback))
+	code := approve(t, s, fields, cookie)
+	staticGrant := url.Values{"client_id": {creds["client_id"]}, "client_secret": {creds["client_secret"]},
+		"grant_type": {grantCode}, "code": {code}, "code_verifier": {verifier}, "redirect_uri": {testCallback}}
+	linked := response[tokenResponse](t, form(s, "/token", staticGrant, nil), 200)
+	changed := testServer(t, Config{Root: s.cfg.Root})
+	staticGrant.Set("grant_type", grantRefresh)
+	staticGrant.Set("refresh_token", linked.Refresh)
+	oauthError(t, form(changed, "/token", staticGrant, nil), http.StatusBadRequest, "invalid_grant")
+	expectStatus(t, mcpTestRequest(changed, linked.Access, `{"jsonrpc":"2.0","method":"ping","id":1}`, nil), 401)
+}
+
+func TestConsentRateLimitUsesPeerAddress(t *testing.T) {
+	s := testServer(t, Config{})
+	c := registerTestClient(t, s, testCallback, authPost)
+	fields, cookie := startConsent(t, s, authorizationParams(c.ID, randomToken(48), testCallback))
+	fields.Set("passphrase", "incorrect")
+	for range maxConsentFailures {
+		expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusUnauthorized)
+	}
+	cookie["CF-Connecting-IP"] = "192.0.2.3"
+	limited := form(s, "/oauth/consent", fields, cookie)
+	expectStatus(t, limited, http.StatusTooManyRequests)
+	if limited.Header().Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After")
+	}
+	cookie["RemoteAddr"] = "192.0.2.3:443"
+	approve(t, s, fields, cookie)
+}
+
+func TestLegacyCredentialReuse(t *testing.T) {
+	seed := testServer(t, Config{})
+	creds := seed.creds
+	root := t.TempDir()
+	private := filepath.Join(root, privatePath)
+	if err := os.MkdirAll(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(private, "auth-credentials.json")
+	encoded, _ := json.Marshal(creds)
+	if err := os.WriteFile(legacy, encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(private, "oauth.sqlite3")
+	if err := os.WriteFile(db, []byte("legacy sqlite fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t, Config{Root: root})
+	actual, _ := s.Credentials()
+	if actual["operator_passphrase"] != creds.Passphrase || actual["client_secret"] != creds.Static.Secret ||
+		actual["client_id"] != creds.Static.ID || actual["operator_bearer_token"] == creds.Bearer ||
+		!validBearer(actual["operator_bearer_token"]) {
+		t.Fatal("legacy credentials were incorrectly reused or replaced")
+	}
+	for path, want := range map[string]string{legacy: string(encoded), db: "legacy sqlite fixture"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("legacy file changed: %s", path)
+		}
+	}
+	for key, name := range map[string]string{"credentials_path": credentialsFile, "oauth_state_path": stateFile} {
+		if want := filepath.Join(private, name); actual[key] != want {
+			t.Fatalf("%s = %q, want %q", key, actual[key], want)
+		}
+		info, err := os.Stat(actual[key])
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("non-private or missing %s", key)
+		}
+	}
+	fresh := testServer(t, Config{Root: root})
+	freshCreds, _ := fresh.Credentials()
+	if freshCreds["operator_bearer_token"] != actual["operator_bearer_token"] {
+		t.Fatal("Go loopback bearer changed on restart")
+	}
+}

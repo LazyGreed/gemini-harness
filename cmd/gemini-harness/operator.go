@@ -1,0 +1,439 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
+)
+
+var workspaceResources = []gateway.Resource{
+	{URI: "harness://workspace/identity", Name: "Workspace identity", MIMEType: "text/markdown"},
+	{URI: "harness://workspace/personality", Name: "Workspace personality", MIMEType: "text/markdown"},
+	{URI: "harness://workspace/agents", Name: "Workspace instructions", MIMEType: "text/markdown"},
+	{URI: "harness://workspace/memory", Name: "Workspace memory", MIMEType: "text/markdown"},
+	{URI: "harness://tasks", Name: "Workspace projects, tasks and jobs", MIMEType: "application/json"},
+}
+
+func (app *application) readResource(ctx context.Context, uri string) (string, error) {
+	if uri == "harness://tasks" {
+		projects, projectErr := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
+		tasks, taskErr := app.workflow.Call(ctx, "task_manage", map[string]any{"action": "list"})
+		jobs, jobErr := app.callJobs(ctx, "job_inspect", map[string]any{"tail_lines": 0})
+		if err := errors.Join(projectErr, taskErr, jobErr); err != nil {
+			return "", err
+		}
+		body, err := json.Marshal(map[string]any{
+			"projects": firstRows(projects, "projects", 50), "tasks": firstRows(tasks, "tasks", 50), "jobs": firstRows(jobs, "jobs", 30),
+		})
+		return string(body), err
+	}
+	filename := map[string]string{
+		"harness://workspace/identity": "IDENTITY.md", "harness://workspace/personality": "PERSONALITY.md",
+		"harness://workspace/agents": "AGENTS.md", "harness://workspace/memory": "MEMORY.md",
+	}[uri]
+	if filename == "" {
+		return "", errors.New("unknown resource")
+	}
+	root, err := os.OpenRoot(app.cfg.WorkspaceRoot)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	file, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("workspace resource must be a regular file")
+	}
+	const maxResource = 256 << 10
+	content, err := io.ReadAll(io.LimitReader(file, maxResource+1))
+	if len(content) > maxResource {
+		return "", errors.New("workspace resource exceeds 256 KiB")
+	}
+	return string(content), err
+}
+
+func initWorkspace(cfg config, configPath string, overwrite bool, out io.Writer) (int, error) {
+	if err := ensureStateDir(cfg); err != nil {
+		return 1, err
+	}
+	if err := writeConfig(cfg, configPath, overwrite); err != nil {
+		return 1, err
+	}
+	creds, err := operatorCredentials(cfg)
+	if err != nil {
+		return 1, err
+	}
+	return commandResult(printJSON(out, map[string]any{
+		"ok": true, "workspace_root": cfg.WorkspaceRoot, "config_path": configPath, "runtime_dir": cfg.appStateDir(),
+		"auth": credentialSummary(creds, false),
+	}))
+}
+
+func operatorCredentials(cfg config) (map[string]string, error) {
+	s, err := gateway.New(gateway.Config{Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), StaticRedirectURIs: cfg.StaticRedirectURIs})
+	if err != nil {
+		return nil, err
+	}
+	creds, err := s.Credentials()
+	return creds, errors.Join(err, s.Close())
+}
+
+func credentialSummary(creds map[string]string, reveal bool) map[string]any {
+	selected := map[string]any{"ok": true}
+	for _, key := range []string{"credentials_path", "oauth_state_path", "public_url", "mcp_url", "client_id", "created_at"} {
+		if value, present := creds[key]; present {
+			selected[key] = value
+		}
+	}
+	for _, key := range []string{"client_secret", "operator_passphrase", "operator_bearer_token"} {
+		if value, present := creds[key]; present {
+			if reveal {
+				selected[key] = value
+			} else {
+				selected[key] = "[redacted]"
+			}
+		}
+	}
+	return selected
+}
+
+func showCredentials(cfg config, reveal bool, out io.Writer) error {
+	if err := ensureStateDir(cfg); err != nil {
+		return err
+	}
+	creds, err := operatorCredentials(cfg)
+	if err != nil {
+		return err
+	}
+	return printJSON(out, credentialSummary(creds, reveal))
+}
+
+type httpCheck struct {
+	OK     bool   `json:"ok"`
+	Status int    `json:"status_code,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func doctor(ctx context.Context, cfg config, public, noDesktop bool, out io.Writer) (int, error) {
+	bwrap, bwrapErr := exec.LookPath("bwrap")
+	systemd, systemdErr := exec.LookPath("systemd-run")
+	driver := filepath.Join(cfg.WorkspaceRoot, ".harness", "bin", "cua-driver")
+	stat, driverErr := os.Stat(driver)
+	driverOK := driverErr == nil && stat.Mode().IsRegular() && stat.Mode().Perm()&0o111 != 0
+	desktopOK := noDesktop
+	var desk any = map[string]any{"skipped": true}
+	if !noDesktop {
+		manager, err := newDesktop(cfg)
+		if err == nil {
+			desk, err = manager.Call(ctx, "desktop_manage", map[string]any{"action": "status"})
+			if values, ok := desk.(map[string]any); ok {
+				desktopOK = values["running"] == true
+				if details, ok := values["doctor"].(map[string]any); ok {
+					desktopOK = desktopOK && details["ok"] != false
+				}
+			}
+		}
+		if err != nil {
+			desk = map[string]any{"ok": false, "error": err.Error()}
+		}
+	}
+	local := localURL(cfg)
+	var bearer string
+	if address, err := url.Parse(local); err == nil && isLoopback(address.Hostname()) {
+		if info, err := os.Stat(filepath.Join(cfg.WorkspaceRoot, ".harness", "private", "go-oauth", "credentials.json")); err == nil && info.Mode().IsRegular() {
+			if creds, err := operatorCredentials(cfg); err == nil {
+				bearer = creds["operator_bearer_token"]
+			}
+		}
+	}
+	localChecks, localOK := probeHTTP(ctx, local, bearer)
+	var publicHTTP any
+	publicOK := true
+	if public {
+		var checks map[string]httpCheck
+		checks, publicOK = probeHTTP(ctx, cfg.PublicURL, "")
+		publicHTTP = map[string]any{"base_url": cfg.PublicURL, "checks": checks}
+	}
+	ok := bwrapErr == nil && desktopOK && (noDesktop || driverOK) && localOK && publicOK
+	err := printJSON(out, map[string]any{
+		"ok": ok, "workspace_root": cfg.WorkspaceRoot, "bwrap": map[string]any{"ok": bwrapErr == nil, "path": bwrap},
+		"systemd_run": map[string]any{"available": systemdErr == nil, "path": systemd},
+		"cua_driver":  map[string]any{"ok": driverOK, "path": driver}, "desktop": desk,
+		"local_http": map[string]any{"base_url": local, "checks": localChecks}, "public_http": publicHTTP,
+	})
+	if !ok {
+		return 1, err
+	}
+	return commandResult(err)
+}
+
+const googleConnectedAppsPath = "/.well-known/google-connected-apps"
+
+func probeHTTP(ctx context.Context, base, bearer string) (map[string]httpCheck, bool) {
+	base = strings.TrimRight(base, "/")
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	checks := make(map[string]httpCheck)
+	all := true
+	probe := func(label, method, path string, body []byte, token string, expect int) {
+		req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(body))
+		res := httpCheck{}
+		if err == nil {
+			if method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+			}
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			var resp *http.Response
+			resp, err = client.Do(req)
+			if err == nil {
+				defer resp.Body.Close()
+				res.Status = resp.StatusCode
+				if path == googleConnectedAppsPath {
+					res.OK = googleMetadataOK(resp)
+				} else {
+					res.OK = resp.StatusCode == expect && (expect != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != "")
+				}
+				if res.OK && token != "" {
+					var reply struct {
+						Result json.RawMessage `json:"result"`
+					}
+					res.OK = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&reply) == nil && len(reply.Result) > 0
+				}
+			}
+		}
+		if err != nil {
+			res.Error = err.Error()
+		}
+		checks[label] = res
+		all = all && res.OK
+	}
+	for _, path := range []string{"/healthz", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", googleConnectedAppsPath} {
+		probe(path, http.MethodGet, path, nil, "", http.StatusOK)
+	}
+	init := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"gemini-harness-doctor","version":"1"}}}`)
+	probe("/mcp (unauth)", http.MethodPost, "/mcp", init, "", http.StatusUnauthorized)
+	if bearer != "" {
+		probe("/mcp (auth initialize)", http.MethodPost, "/mcp", init, bearer, http.StatusOK)
+	}
+	return checks, all
+}
+
+func googleMetadataOK(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return false
+	}
+	if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType != "application/json" {
+		return false
+	}
+	const maxMetadata = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadata+1))
+	var metadata map[string]json.RawMessage
+	if err != nil || len(body) > maxMetadata || json.Unmarshal(body, &metadata) != nil || metadata == nil {
+		return false
+	}
+	if resp.StatusCode == http.StatusOK {
+		return metadata["error"] == nil
+	}
+	var code string
+	return len(metadata) == 1 && json.Unmarshal(metadata["error"], &code) == nil && code == "not_configured"
+}
+
+func firstRows(result any, key string, maxRows int) []map[string]any {
+	object, _ := result.(map[string]any)
+	switch rows := object[key].(type) {
+	case []map[string]any:
+		return rows[:min(maxRows, len(rows))]
+	case []any:
+		limit := min(maxRows, len(rows))
+		out := make([]map[string]any, 0, limit)
+		for _, row := range rows[:limit] {
+			if item, ok := row.(map[string]any); ok {
+				out = append(out, item)
+			}
+		}
+		return out
+	default:
+		return []map[string]any{}
+	}
+}
+
+func (app *application) dashboardData(ctx context.Context) dashboardData {
+	data := dashboardData{JobsStopFailed: app.jobsStopFailed.Load()}
+	tasks, taskErr := app.workflow.Call(ctx, "task_manage", map[string]any{"action": "list"})
+	taskRows := firstRows(tasks, "tasks", 20)
+	sessions := dashboardSection{Title: "Sessions", State: "MCP uses stateless HTTP."}
+	for _, row := range taskRows {
+		if id, _ := row["session_id"].(string); id != "" {
+			sessions.Rows = append(sessions.Rows, dashboardRow{Title: clippedText(id), Detail: fieldText(row, "status")})
+		}
+	}
+	workerEvents, err := app.workflow.Call(ctx, "worker_manage", map[string]any{"action": "poll", "limit": 1})
+	if sample, ok := workerEvents.(map[string]any); ok && err == nil {
+		if latest, ok := sample["latest_cursor"].(float64); ok {
+			workerEvents, _ = app.workflow.Call(ctx, "worker_manage", map[string]any{"action": "poll", "cursor": max(0, latest-50), "limit": 50})
+		}
+	}
+	events := firstRows(workerEvents, "events", 50)
+	seen := make(map[string]bool)
+	for i := len(events) - 1; i >= 0 && len(seen) < 10; i-- {
+		id := fieldText(events[i], "session_id")
+		if id != "" && !seen[id] {
+			seen[id] = true
+			sessions.Rows = append(sessions.Rows, dashboardRow{Title: id, Detail: "Worker · " + fieldText(events[i], "status")})
+		}
+	}
+	if taskErr != nil {
+		sessions.State += " Task sessions unavailable."
+	} else if len(sessions.Rows) == 0 {
+		sessions.State += " No task sessions yet."
+	}
+	data.Sections = append(data.Sections, sessions, listSection("Tasks", "No tasks yet.", taskRows, taskErr, "title"))
+	jobList, jobErr := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0})
+	jobSection := listSection("Jobs", "No jobs yet.", firstRows(jobList, "jobs", 20), jobErr, "name")
+	if snapshot, ok := jobList.(map[string]any); ok {
+		if admission, ok := snapshot["admission"].(map[string]any); ok {
+			stopError, _ := admission["error"].(string)
+			data.JobsStopFailed = data.JobsStopFailed || stopError != ""
+			if admission["accepting"] == false {
+				jobSection.State = "Job admission is paused. After inspecting jobs, restart with gemini-harness serve --reset-job-stop to resume admission."
+			}
+		}
+	}
+	data.Sections = append(data.Sections, jobSection)
+	data.Sections = append(data.Sections, app.permissionSection())
+	gpu, gpuErr := app.jobs.Call(ctx, "gpu_status", nil)
+	data.GPU, data.GPUState = gpuMetrics(gpu, gpuErr)
+	logs, err := app.dispatch.audit.recent(60)
+	data.AuditErr = err != nil
+	for _, row := range logs {
+		switch row.Event {
+		case "tool_request", "operation":
+			if _, known := app.dispatch.catalog[row.Tool]; !known {
+				if _, known := app.dispatch.published[row.Tool]; !known {
+					row.Tool = ""
+				}
+			}
+			data.Audit = append(data.Audit, row)
+		case "server_start", "server_shutdown", "desktop_unavailable", "emergency_stop", "stop_error", "job_stop_error":
+			data.Events = append(data.Events, row)
+		}
+	}
+	return data
+}
+
+func (app *application) permissionSection() dashboardSection {
+	gpu := "GPU devices disabled."
+	if app.cfg.AllowGPU {
+		gpu = "GPU devices available to permitted shell commands and jobs."
+	}
+	desktop := "Disabled."
+	if app.desktop != nil {
+		desktop = "Allowlisted operations in the isolated desktop."
+	}
+	return dashboardSection{Title: "Permissions", Rows: []dashboardRow{
+		{Title: "Gateway", Detail: "OAuth authorization required. Chats using the same OAuth connection share its identity."},
+		{Title: "Compute", Detail: "Bubblewrap required. Network access disabled. " + gpu},
+		{Title: "Code", Detail: "No network, GPU devices or scoped credentials."},
+		{Title: "Desktop", Detail: desktop},
+	}}
+}
+
+func listSection(title, empty string, rows []map[string]any, err error, nameKey string) dashboardSection {
+	section := dashboardSection{Title: title}
+	switch {
+	case err != nil:
+		section.State = "Unavailable."
+	case len(rows) == 0:
+		section.State = empty
+	default:
+		for _, row := range rows {
+			name := fieldText(row, nameKey)
+			if name == "" {
+				name = fieldText(row, "id")
+			}
+			section.Rows = append(section.Rows, dashboardRow{Title: name, Detail: fieldText(row, "status")})
+		}
+	}
+	return section
+}
+
+func fieldText(row map[string]any, key string) string {
+	value, _ := row[key].(string)
+	return clippedText(value)
+}
+
+func clippedText(value string) string {
+	if len(value) > 160 {
+		return strings.ToValidUTF8(value[:160], "") + "…"
+	}
+	return value
+}
+
+func gpuMetrics(result any, err error) ([]dashboardMetric, string) {
+	rows := firstRows(result, "gpus", 16)
+	if err != nil || len(rows) == 0 {
+		return nil, "GPU telemetry unavailable."
+	}
+	metrics := make([]dashboardMetric, 0, 2*len(rows))
+	var unavailable bool
+	for _, row := range rows {
+		name := fieldText(row, "name")
+		util, hasUtil := telemetryNumber(row["utilization_gpu_pct"])
+		if hasUtil && util >= 0 && util <= 100 {
+			metrics = append(metrics, dashboardMetric{Name: name + " utilization", Value: util, Max: 100, Text: fmt.Sprintf("%g%%", util)})
+		} else {
+			unavailable = true
+		}
+		used, hasUsed := telemetryNumber(row["memory_used_mb"])
+		total, hasTotal := telemetryNumber(row["memory_total_mb"])
+		if hasUsed && hasTotal && total > 0 && used >= 0 && used <= total {
+			metrics = append(metrics, dashboardMetric{Name: name + " VRAM", Value: used, Max: total, Text: fmt.Sprintf("%g / %g MiB", used, total)})
+		} else {
+			unavailable = true
+		}
+	}
+	if unavailable {
+		return metrics, "Some GPU measurements are unavailable."
+	}
+	return metrics, ""
+}
+
+func telemetryNumber(value any) (float64, bool) {
+	switch n := value.(type) {
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
+}

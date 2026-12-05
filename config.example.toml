@@ -1,0 +1,51 @@
+# Copy settings to .harness/config.toml or let gemini-harness init create it.
+# Nonempty GEMINI_HARNESS_<KEY_UPPER> values override TOML settings.
+# An explicit --workspace-root takes precedence over workspace_root.
+# workspace_root = "/absolute/path/to/workspace"
+
+# Keep the MCP listener on loopback for private use and for a local tunnel.
+# --local-only skips cloudflared. GEMINI_HARNESS_HOST still overrides host.
+host = "127.0.0.1"
+port = 8765
+# For a tunnel, use its HTTPS origin without /mcp. Set the tunnel UUID,
+# credential path, and ingress in .harness/private/cloudflared-config.yml.
+public_url = "http://127.0.0.1:8765"
+# Use the Cloudflare visitor IP for per-address limits on dynamic client
+# registration, authorization requests, and consent submissions. Requires a
+# nonlocal HTTPS issuer and a loopback bind. Enable only if your own tunnel
+# is the sole remote route and local access to the listener is trusted.
+trust_cloudflare = false
+# Optional exact registered Google redirect URIs for manual OAuth client setup.
+# static_redirect_uris = []
+# The legacy tunnel_name setting does not select a tunnel for harness-ops.
+# The UUID in cloudflared-config.yml selects it.
+
+# The dashboard always binds to 127.0.0.1. Zero selects a free port.
+dashboard_port = 8766
+# compact advertises dispatch tools, legacy advertises direct names, and
+# antigravity adds the read_file alias to the compact catalog.
+tool_mode = "compact"
+
+# User systemd scopes enforce these resource limits when available.
+# The prlimit fallback still uses Bubblewrap and caps address space.
+default_timeout_sec = 60
+max_timeout_sec = 1800
+memory_max = "8G"
+cpu_quota = "800%"
+tasks_max = 512
+# Require systemd user scopes for compute and refuse execution without them.
+require_aggregate_limits = false
+max_output_chars = 12000
+allow_gpu = true
+
+# Xvfb and Cua Driver. text_only archives JPEG evidence without image data
+# in the desktop result. multimodal enables image data in the backend.
+desktop_display = ":99"
+desktop_resolution = "1280x800"
+cua_image_mode = "multimodal"
+cua_jpeg_quality = 75
+cua_max_image_width = 1280
+# cua_socket_path = ".harness/private/desktop-go-ipc/cua.sock"
+
+# Rotate the Go tool audit log at this size in bytes.
+audit_max_bytes = 10485760
