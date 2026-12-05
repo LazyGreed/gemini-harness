@@ -64,6 +64,7 @@ type Engine struct {
 	socketFilter    *os.File
 	scoped          bool
 	worktreeDirs    map[string]os.FileInfo
+	metadataMu      sync.RWMutex
 	startupMetadata map[string]bool
 	closeOnce       sync.Once
 	closeErr        error
@@ -171,7 +172,7 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 	if err == nil && !scoped {
 		err = e.reserveWorktreeDirs()
 	}
-	if err == nil && e.bwrap != "" {
+	if err == nil {
 		err = e.loadStartupMetadata()
 	}
 	if err != nil {

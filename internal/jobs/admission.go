@@ -126,6 +126,24 @@ func (m *Manager) ResetStop() error {
 	return nil
 }
 
+// CheckIdle checks every job, including restored jobs, regardless of owner.
+// The caller must prevent new job admission until the idle workspace is released.
+func (m *Manager) CheckIdle() error {
+	if !m.mu.TryLock() {
+		return errors.New("workspace job tracking is busy; retry shortly")
+	}
+	defer m.mu.Unlock()
+	if m.closed || m.unclean || m.stopErr != nil || m.saveErr != nil {
+		return errors.New("workspace job tracking cannot confirm that jobs are idle")
+	}
+	for _, j := range m.order {
+		if j.active() {
+			return errors.New("workspace has queued or active jobs; retry when they finish")
+		}
+	}
+	return nil
+}
+
 func (m *Manager) admission() map[string]any {
 	var stopError, persistenceError string
 	if m.stopErr != nil {

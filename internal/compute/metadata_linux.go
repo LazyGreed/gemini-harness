@@ -78,22 +78,65 @@ func (e *Engine) loadStartupMetadata() error {
 	if e.scoped {
 		return nil
 	}
+	return e.writeMetadataInventory(paths, nil)
+}
+
+// EnrollProjectMetadata reserves the Git metadata path of a validated top-level
+// checkout. The caller must exclude full-workspace sandboxes until publication.
+func (e *Engine) EnrollProjectMetadata(slug string) error {
+	if e.scoped || !filepath.IsLocal(slug) || filepath.Base(slug) != slug || slug == "." || protected(strings.ToLower(slug)) || strings.ContainsRune(slug, 0) {
+		return errors.New("project metadata requires a top-level checkout in the full workspace")
+	}
+	path := filepath.Join(slug, ".git")
+	e.metadataMu.Lock()
+	defer e.metadataMu.Unlock()
+	if e.startupMetadata[path] {
+		return nil
+	}
+	file, info, err := e.openPath(metadataInventory)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if !info.Mode().IsRegular() {
+		return errors.New("compute metadata inventory must be a regular file")
+	}
+	paths := make([]string, 0, len(e.startupMetadata)+1)
+	for known := range e.startupMetadata {
+		paths = append(paths, known)
+	}
+	if err := e.writeMetadataInventory(append(paths, path), info); err != nil {
+		return err
+	}
+	e.startupMetadata[path] = true
+	return nil
+}
+
+func (e *Engine) writeMetadataInventory(paths []string, original os.FileInfo) error {
 	slices.Sort(paths)
 	data, err := json.Marshal(paths)
 	if err != nil {
 		return err
+	}
+	if len(data)+1 > maxFileSize {
+		return errors.New("compute metadata inventory capacity exceeded")
 	}
 	dir, err := e.openDir(".harness", false)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return e.atomicWrite(dir, ".harness", filepath.Base(metadataInventory), string(data)+"\n", 0600, nil)
+	if err := e.atomicWrite(dir, ".harness", filepath.Base(metadataInventory), string(data)+"\n", 0600, original); err != nil {
+		return err
+	}
+	return dir.Sync()
 }
 
 // Discover metadata using no-follow descriptors. The caller must quiesce
 // running compute before introducing or moving trusted metadata on the host.
 func (e *Engine) metadataMasks(ctx context.Context) ([]metadataMask, error) {
+	e.metadataMu.RLock()
+	defer e.metadataMu.RUnlock()
 	root, err := e.openDir(".", false)
 	if err != nil {
 		return nil, err

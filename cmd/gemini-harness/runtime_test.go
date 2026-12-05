@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
 )
 
 func runtimeFixture(t *testing.T, cfg config) *application {
@@ -103,13 +105,13 @@ func TestRuntimeCompactDesktopResponse(t *testing.T) {
 func TestRuntimeProjectRegistration(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.WorkspaceRoot = t.TempDir()
+	app := runtimeFixture(t, cfg)
 	checkout := filepath.Join(cfg.WorkspaceRoot, "gemini-harness")
 	if err := os.Mkdir(checkout, 0700); err != nil {
 		t.Fatal(err)
 	}
 	initRuntimeRepo(t, checkout)
 	gitRuntimeFixture(t, checkout, "remote", "add", "origin", "https://github.com/LazyGreed/gemini-harness.git")
-	app := runtimeFixture(t, cfg)
 	var tools struct {
 		Tools []struct{ Name, Description string }
 	}
@@ -149,6 +151,201 @@ func TestRuntimeProjectRegistration(t *testing.T) {
 	}, &registered)
 	if registered.Project.ID == "" || registered.Project.Root != "gemini-harness" {
 		t.Fatalf("URL upsert did not register the checkout: %+v", registered)
+	}
+	body, err := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ".harness", "compute-metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	if err := json.Unmarshal(body, &paths); err != nil || !slices.Contains(paths, "gemini-harness/.git") {
+		t.Fatalf("URL upsert did not persist the metadata mask: %q, %v", body, err)
+	}
+}
+
+func compactProjectImport(ctx context.Context, app *application) (any, error) {
+	return app.dispatch.call(ctx, "act", map[string]any{
+		"name": "project_manage", "args_json": `{"action":"upsert","repo_url":"https://github.com/LazyGreed/gemini-harness"}`,
+	})
+}
+
+func waitRuntimeMarker(t *testing.T, path string, done <-chan error) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("call finished before creating marker: %v", err)
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %s", path)
+		case <-tick.C:
+		}
+	}
+}
+
+func projectCloneFixture(t *testing.T, script string) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestRuntimeProjectImportRejectsLiveCompute(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("Bubblewrap is unavailable")
+	}
+	if out, err := exec.Command("bwrap", "--unshare-user", "--uid", "0", "--gid", "0", "--ro-bind", "/", "/", "--", "true").CombinedOutput(); err != nil {
+		t.Skipf("Bubblewrap namespace unavailable: %v %s", err, out)
+	}
+	projectCloneFixture(t, "exit 99")
+	for _, name := range []string{"shell_exec", "code_run"} {
+		t.Run(name, func(t *testing.T) {
+			app := runtimeFixture(t, defaultConfig())
+			ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+			defer cancel()
+			const script = `: > started; while [ ! -e release ]; do sleep 0.02; done`
+			args := map[string]any{"command": script}
+			if name == "code_run" {
+				args = map[string]any{"code": script, "language": "shell"}
+			}
+			call, err := app.dispatch.prepare(name, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				value, err := app.dispatch.execute(ctx, call, false)
+				if !callSucceeded(value, err) {
+					err = fmt.Errorf("%s failed: %v, %v", name, value, err)
+				}
+				done <- err
+			}()
+			waitRuntimeMarker(t, filepath.Join(app.cfg.WorkspaceRoot, "started"), done)
+			if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "shell, code or job admission is active") {
+				t.Fatalf("import during live %s: %v", name, err)
+			}
+			if _, err := os.Stat(filepath.Join(app.cfg.WorkspaceRoot, "gemini-harness")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("blocked import changed destination: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(app.cfg.WorkspaceRoot, "release"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if !app.projectImport.TryLock() {
+				t.Fatal("completed compute call retained its admission lock")
+			}
+			app.projectImport.Unlock()
+		})
+	}
+}
+
+func TestRuntimeProjectImportBlocksComputeAndJobAdmission(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "cloning")
+	projectCloneFixture(t, fmt.Sprintf(": > %q\nexec sleep 15", marker))
+	app := runtimeFixture(t, defaultConfig())
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := compactProjectImport(ctx, app)
+		done <- err
+	}()
+	waitRuntimeMarker(t, marker, done)
+	for _, tc := range []struct{ tool, args string }{
+		{"shell_exec", `{"command":"true"}`},
+		{"code_run", `{"code":"true","language":"shell"}`},
+		{"job_start", `{"command":"true"}`},
+	} {
+		_, err := app.dispatch.call(ctx, "act", map[string]any{"name": tc.tool, "args_json": tc.args})
+		if !errors.Is(err, errProjectImportBusy) {
+			t.Errorf("%s during clone: %v", tc.tool, err)
+		}
+	}
+	for _, name := range []string{"file_tree", "project_manage"} {
+		if _, err := app.dispatch.call(ctx, "inspect", map[string]any{"name": name}); err != nil {
+			t.Errorf("%s during clone: %v", name, err)
+		}
+	}
+	app.dispatch.emergencyStop()
+	select {
+	case err := <-done:
+		if err == nil || (!errors.Is(err, context.Canceled) && err.Error() != "workflow manager stopped") {
+			t.Fatalf("emergency stop did not cancel clone: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("clone and emergency stop waited for each other")
+	}
+	if !app.projectImport.TryRLock() {
+		t.Fatal("canceled clone retained its admission lock")
+	}
+	app.projectImport.RUnlock()
+}
+
+func TestRuntimeProjectImportRejectsDetachedJobs(t *testing.T) {
+	projectCloneFixture(t, "exit 99")
+	cfg := defaultConfig()
+	cfg.WorkspaceRoot = t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	owner := jobs.WithOwner(ctx, "fixture:another-principal")
+	manager, err := jobs.NewWithOptions(cfg.WorkspaceRoot, func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", args["command"].(string))
+		cmd.Dir = cfg.WorkspaceRoot
+		return cmd, nil
+	}, jobs.Options{MaxRunning: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	start := func() map[string]any {
+		t.Helper()
+		value, err := manager.Call(owner, "job_start", map[string]any{
+			"command": `: > job-started; exec sleep 10`, "timeout_sec": 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value.(map[string]any)
+	}
+	active := start()
+	waitRuntimeMarker(t, filepath.Join(cfg.WorkspaceRoot, "job-started"), nil)
+	queued := start()
+	queueState, err := manager.Call(owner, "job_inspect", map[string]any{"job_id": queued["id"]})
+	if err != nil || queueState.(map[string]any)["status"] != "queued" {
+		t.Fatalf("second job should stay queued: %v, %v", queueState, err)
+	}
+	if _, err := manager.Call(owner, "job_control", map[string]any{"job_id": queued["id"], "action": "kill"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	app := runtimeFixture(t, cfg)
+	t.Cleanup(app.dispatch.emergencyStop)
+	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace has queued or active jobs") || strings.Contains(err.Error(), active["id"].(string)) {
+		t.Fatalf("import did not reject restored cross-principal job safely: %v", err)
+	}
+	if _, err := app.jobs.Call(owner, "job_control", map[string]any{"job_id": active["id"], "action": "kill"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.jobs.CheckIdle(); err != nil {
+		t.Fatalf("stopped job still blocks registration: %v", err)
 	}
 }
 

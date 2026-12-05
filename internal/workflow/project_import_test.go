@@ -190,6 +190,48 @@ func TestProjectImportFailedClone(t *testing.T) {
 	assertProjectImportClean(t, m)
 }
 
+func TestProjectImportChecksCapacityAndEnrollsBeforePublication(t *testing.T) {
+	root, source, _ := fixture(t)
+	projectGitShim(t, source, "")
+	m := start(t, root, nil)
+	dest := filepath.Join(root, "gemini-harness")
+	args := record{"action": "upsert", "repo_url": projectTestURL}
+	calls := 0
+	m.SetProjectMetadataEnroller(func(slug string) error {
+		calls++
+		if slug != "gemini-harness" {
+			t.Errorf("unexpected slug %q", slug)
+		}
+		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("checkout already visible during enrollment: %v", err)
+		}
+		if calls == 1 {
+			return errors.New("inventory write failed")
+		}
+		return nil
+	})
+	m.mu.Lock()
+	m.evidenceReserved = maxState
+	m.mu.Unlock()
+	rejected(t, m, "project_manage", args, "state capacity")
+	if calls != 0 {
+		t.Fatalf("capacity rejection called enrollment %d times", calls)
+	}
+	assertProjectImportClean(t, m)
+	m.mu.Lock()
+	m.evidenceReserved = 0
+	m.mu.Unlock()
+	rejected(t, m, "project_manage", args, "inventory write failed")
+	assertProjectImportClean(t, m)
+	call(t, m, "project_manage", args)
+	if calls != 2 {
+		t.Fatalf("wanted two enrollment attempts, got %d", calls)
+	}
+	if _, err := os.Stat(filepath.Join(dest, ".git", "HEAD")); err != nil {
+		t.Fatalf("successful enrollment did not publish the checkout: %v", err)
+	}
+}
+
 func TestProjectImportRetryAfterStateWriteFailure(t *testing.T) {
 	root, source, _ := fixture(t)
 	calls := projectGitShim(t, source, "")

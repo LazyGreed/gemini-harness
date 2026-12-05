@@ -111,8 +111,9 @@ type Manager struct {
 	active           map[string]context.CancelFunc
 	checking         map[string]bool
 
-	guiEvidenceValidator  func(ctx context.Context, taskID string, evidenceIDs []string) error
-	worktreeRootValidator func(repoRoot string) error
+	guiEvidenceValidator    func(ctx context.Context, taskID string, evidenceIDs []string) error
+	worktreeRootValidator   func(repoRoot string) error
+	projectMetadataEnroller func(slug string) error
 }
 
 // New opens a single-writer local state store under the workspace. Legacy SQL
@@ -173,6 +174,15 @@ func (m *Manager) SetWorktreeRootValidator(validate func(repoRoot string) error)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.worktreeRootValidator = validate
+}
+
+// SetProjectMetadataEnroller installs the app callback that reserves the Git
+// metadata path of a validated project before publication or registration.
+// It runs under the manager lock and must not call back into the manager.
+func (m *Manager) SetProjectMetadataEnroller(enroll func(slug string) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.projectMetadataEnroller = enroll
 }
 
 func (m *Manager) open() error {
@@ -277,17 +287,26 @@ func (m *Manager) commitState(terminal bool) error {
 	if m.failure != nil {
 		return m.failure
 	}
-	body, err := json.Marshal(m.state)
+	body, err := m.encodeState(m.state, terminal)
 	if err != nil {
 		return m.rejectState(err)
 	}
-	size := len(body) + m.evidenceReserved
-	switch {
-	case size > maxStoredState:
-		return m.rejectState(errStateCapacity)
-	case !terminal && size > maxState && len(body) >= len(m.committed):
-		return m.rejectState(errStateCapacity)
+	return m.writeState(body)
+}
+
+func (m *Manager) encodeState(next state, terminal bool) ([]byte, error) {
+	body, err := json.Marshal(next)
+	if err != nil {
+		return nil, err
 	}
+	size := len(body) + m.evidenceReserved
+	if size > maxStoredState || !terminal && size > maxState && len(body) >= len(m.committed) {
+		return nil, errStateCapacity
+	}
+	return body, nil
+}
+
+func (m *Manager) writeState(body []byte) error {
 	if err := m.atomicWrite(filepath.Join(m.dir, "state.json"), body, maxStoredState); err != nil {
 		m.failure = fmt.Errorf("persist workflow state: %w", err)
 		m.cancel()

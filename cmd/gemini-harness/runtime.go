@@ -35,7 +35,12 @@ type application struct {
 	gateway        *gateway.Server
 	started        time.Time
 	jobsStopFailed atomic.Bool
+
+	// Publishing a clone adds Git metadata that existing sandbox mounts cannot mask.
+	projectImport sync.RWMutex
 }
+
+var errProjectImportBusy = errors.New("workspace is importing a GitHub project; retry when it finishes")
 
 func computeConfig(cfg config, root string) compute.Config {
 	return compute.Config{
@@ -81,6 +86,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		return nil, err
 	}
 	app.workflow.SetWorktreeRootValidator(app.compute.CheckWorktreeRoot)
+	app.workflow.SetProjectMetadataEnroller(app.compute.EnrollProjectMetadata)
 	if app.desktop != nil {
 		app.workflow.SetGUIEvidenceValidator(app.desktop.ValidateTaskEvidence)
 	}
@@ -108,7 +114,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	}
 	published := toolSignatures(cfg.ToolMode, catalog)
 	app.dispatch = newDispatcher(ops, published, map[string]callBackend{
-		"compute": app.compute.Call, "code": app.compute.Call, "read_file": app.readFile,
+		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
 	}, newAuditLog(cfg), app.stop)
 	app.gateway, err = gateway.New(gateway.Config{
@@ -185,11 +191,25 @@ func (app *application) stop() {
 	stopping.Wait()
 }
 
+func (app *application) callCompute(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name == "shell_exec" || name == "code_run" {
+		if !app.projectImport.TryRLock() {
+			return nil, errProjectImportBusy
+		}
+		defer app.projectImport.RUnlock()
+	}
+	return app.compute.Call(ctx, name, args)
+}
+
 func (app *application) callJobs(ctx context.Context, name string, args map[string]any) (any, error) {
 	if name == "job_start" {
 		if timeout, present := args["timeout_sec"].(int); present && (timeout < 0 || timeout > app.cfg.MaxTimeoutSec) {
 			return nil, fmt.Errorf("job timeout_sec must be between 0 and %d", app.cfg.MaxTimeoutSec)
 		}
+		if !app.projectImport.TryRLock() {
+			return nil, errProjectImportBusy
+		}
+		defer app.projectImport.RUnlock()
 	}
 	return app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
 }
@@ -258,6 +278,15 @@ func workflowTimeoutSeconds(remaining time.Duration, maximum int) int {
 }
 
 func (app *application) callWorkflow(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name == "project_manage" && args["action"] == "upsert" && args["repo_url"] != nil {
+		if !app.projectImport.TryLock() {
+			return nil, errors.New("workspace shell, code or job admission is active, or another GitHub project import is in progress; retry when it finishes")
+		}
+		defer app.projectImport.Unlock()
+		if err := app.jobs.CheckIdle(); err != nil {
+			return nil, err
+		}
+	}
 	if name == "task_manage" && args["action"] == "session" {
 		id, _ := args["session_id"].(string)
 		if id == "" {

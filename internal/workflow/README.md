@@ -10,7 +10,7 @@ Ask Gemini “Register https://github.com/LazyGreed/gemini-harness” or call th
 {"name":"project_manage","args_json":"{\"action\":\"upsert\",\"repo_url\":\"https://github.com/LazyGreed/gemini-harness\"}"}
 ```
 
-This clones the public repository into `<workspace>/gemini-harness` and uses `gemini-harness` as the default project name. A repeat call reuses a full checkout with a matching origin, keeps its project ID, and updates metadata only when supplied. For an existing local directory, use `project_manage/upsert` with `root_path` and `name`.
+This clones the public repository into `<workspace>/gemini-harness` and uses `gemini-harness` as the default project name. A repeat call reuses a full checkout with a matching origin, keeps its project ID, and updates metadata only when supplied. URL registration requires full-workspace shell and code calls and detached jobs to be idle. Retry once active calls and queued jobs have finished. For an existing local directory, use `project_manage/upsert` with `root_path` and `name`. To create managed linked worktrees for an imported repository, drain full-workspace sandboxes and detached jobs, add the repository’s workspace-relative path to `repository_roots` in `.harness/config.toml`, then restart the harness. [Managed worktree setup](../../docs/go-migration.md#managed-worktrees)
 
 ## Run and verify a local worker
 

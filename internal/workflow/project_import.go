@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,7 +61,7 @@ func (m *Manager) importProject(ctx context.Context, args record) (record, error
 		if err != nil {
 			return nil, fmt.Errorf("project destination %q already exists. A safe full checkout with a matching GitHub origin is required", slug)
 		}
-		return m.saveImportedProject(id, slug, url, args)
+		return m.finishProjectImport(ctx, id, slug, url, "", args)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("cannot check project destination %q: %w", slug, err)
 	}
@@ -109,10 +110,7 @@ func (m *Manager) importProject(ctx context.Context, args record) (record, error
 	if _, err := m.projectImportID(id, slug, url); err != nil {
 		return nil, err
 	}
-	if err := m.publishProject(ctx, stage, slug); err != nil {
-		return nil, err
-	}
-	return m.saveImportedProject(id, slug, url, args)
+	return m.finishProjectImport(ctx, id, slug, url, stage, args)
 }
 
 func (m *Manager) projectImportID(id, slug, url string) (string, error) {
@@ -126,7 +124,7 @@ func (m *Manager) projectImportID(id, slug, url string) (string, error) {
 	return id, nil
 }
 
-func (m *Manager) saveImportedProject(id, slug, url string, args record) (record, error) {
+func (m *Manager) finishProjectImport(ctx context.Context, id, slug, url, stage string, args record) (record, error) {
 	p := &project{ID: id, Root: slug, RepoURL: url, Name: slug}
 	previous := m.state.Projects[id]
 	if previous != nil {
@@ -144,10 +142,37 @@ func (m *Manager) saveImportedProject(id, slug, url string, args record) (record
 	if args["description"] != nil {
 		p.Description = str(args, "description")
 	}
-	if previous != nil && *previous == *p {
-		return record{"ok": true, "project": previous}, nil
+	next := m.state
+	var body []byte
+	if previous == nil || *previous != *p {
+		next.Projects = maps.Clone(next.Projects)
+		next.Projects[id] = p
+		var err error
+		body, err = m.encodeState(next, false)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return m.saveProject(p)
+	if m.projectMetadataEnroller != nil {
+		if err := m.projectMetadataEnroller(slug); err != nil {
+			return nil, fmt.Errorf("reserve project Git metadata: %w", err)
+		}
+	}
+	if err := m.projectImportStatus(ctx); err != nil {
+		return nil, err
+	}
+	if stage != "" {
+		if err := m.publishProject(ctx, stage, slug); err != nil {
+			return nil, err
+		}
+	}
+	if body != nil {
+		if err := m.writeState(body); err != nil {
+			return nil, err
+		}
+		m.state = next
+	}
+	return record{"ok": true, "project": p}, nil
 }
 
 func (m *Manager) projectImportStatus(ctx context.Context) error {
