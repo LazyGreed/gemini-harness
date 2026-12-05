@@ -361,13 +361,14 @@ thead th {
   color: var(--secondary);
   font-size: .8125rem;
   font-weight: 675;
+  white-space: nowrap;
 }
 tbody tr { border-block-start: 1px solid var(--rule); }
-tbody th { inline-size: 100%; font-weight: 620; }
+tbody th { font-weight: 620; }
 .event-detail { display: block; color: var(--secondary); font-size: .8125rem; font-weight: 400; }
 .elapsed { text-align: end; }
 .numeric, time { white-space: nowrap; color: var(--secondary); font-size: .875rem; }
-.result { font-weight: 620; }
+.result { font-weight: 620; white-space: nowrap; }
 .success { color: var(--accent); }
 .failure { color: var(--danger); }
 .runtime-row { grid-template-columns: max-content minmax(0, 1fr); }
