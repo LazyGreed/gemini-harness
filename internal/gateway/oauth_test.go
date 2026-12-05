@@ -68,6 +68,13 @@ func expectStatus(t *testing.T, w *httptest.ResponseRecorder, status int) {
 	}
 }
 
+func expectReferrerPolicy(t *testing.T, w *httptest.ResponseRecorder, want string) {
+	t.Helper()
+	if got := w.Header().Get("Referrer-Policy"); got != want {
+		t.Errorf("Referrer-Policy = %q, want %q", got, want)
+	}
+}
+
 func response[T any](t *testing.T, w *httptest.ResponseRecorder, status int) T {
 	t.Helper()
 	expectStatus(t, w, status)
@@ -111,12 +118,14 @@ func startConsent(t *testing.T, s *Server, params url.Values) (url.Values, map[s
 	t.Helper()
 	started := request(s, http.MethodGet, "/authorize?"+params.Encode(), "", nil)
 	expectStatus(t, started, http.StatusFound)
+	expectReferrerPolicy(t, started, "no-referrer")
 	loc, err := url.Parse(started.Header().Get("Location"))
 	if err != nil || loc.Host != "harness.example" || loc.Path != "/oauth/consent" {
 		t.Fatal("authorization did not redirect to gateway consent")
 	}
 	page := request(s, http.MethodGet, loc.RequestURI(), "", nil)
 	expectStatus(t, page, http.StatusOK)
+	expectReferrerPolicy(t, page, "strict-origin")
 	if !strings.Contains(page.Body.String(), "oauth-redirect.googleusercontent.com") ||
 		strings.Contains(page.Body.String(), "<Gemini>") || page.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("consent response omitted callback, escaped label, or no-store")
@@ -136,6 +145,7 @@ func approve(t *testing.T, s *Server, fields url.Values, cookie map[string]strin
 	fields.Set("decision", "approve")
 	w := form(s, "/oauth/consent", fields, cookie)
 	expectStatus(t, w, http.StatusFound)
+	expectReferrerPolicy(t, w, "no-referrer")
 	loc, err := url.Parse(w.Header().Get("Location"))
 	if err != nil || loc.Host != "oauth-redirect.googleusercontent.com" || loc.Query().Get("state") != "opaque state + %" || loc.Query().Get("existing") != "1" {
 		t.Fatal("approval did not preserve callback and state")
@@ -185,14 +195,24 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 	fields.Set("csrf", "invalid")
 	expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusForbidden)
 	fields.Set("csrf", csrf)
-	cookie["Origin"] = "https://gemini.google.com"
-	expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusForbidden)
-	delete(cookie, "Origin")
+	for _, origin := range []string{"null", "https://gemini.google.com"} {
+		cookie["Origin"] = origin
+		blocked := form(s, "/oauth/consent", fields, cookie)
+		expectStatus(t, blocked, http.StatusForbidden)
+		if got := strings.TrimSpace(blocked.Body.String()); got != "Invalid Origin" {
+			t.Fatalf("rejection for Origin %q = %q, want Invalid Origin", origin, got)
+		}
+	}
+	cookie["Origin"] = testIssuer
 	fields.Set("passphrase", "unexpected")
-	expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusUnauthorized)
+	retry := form(s, "/oauth/consent", fields, cookie)
+	expectStatus(t, retry, http.StatusUnauthorized)
+	expectReferrerPolicy(t, retry, "strict-origin")
 
 	code := approve(t, s, fields, cookie)
-	oauthError(t, form(s, "/oauth/consent", fields, cookie), http.StatusBadRequest, "invalid_request")
+	replay := form(s, "/oauth/consent", fields, cookie)
+	oauthError(t, replay, http.StatusBadRequest, "invalid_request")
+	expectReferrerPolicy(t, replay, "no-referrer")
 	grant := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {grantCode},
 		"code": {code}, "code_verifier": {randomToken(48)}, "redirect_uri": {testCallback}}
 	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
@@ -325,6 +345,7 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 	fields.Set("decision", "deny")
 	w := form(s, "/oauth/consent", fields, cookie)
 	expectStatus(t, w, http.StatusFound)
+	expectReferrerPolicy(t, w, "no-referrer")
 	redirect, err := url.Parse(w.Header().Get("Location"))
 	if err != nil || redirect.Query().Get("error") != "access_denied" || redirect.Query().Get("state") != p.Get("state") {
 		t.Fatal("consent denial did not return the correct OAuth redirect")

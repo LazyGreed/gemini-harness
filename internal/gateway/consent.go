@@ -202,6 +202,8 @@ func renderConsent(w http.ResponseWriter, status int, request, csrf string, p co
 	if c.Name != "" {
 		label = c.Name + " (" + label + ")"
 	}
+	// Browsers send Origin: null on form POSTs from a no-referrer document.
+	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_ = consentPage.Execute(w, struct{ Request, CSRF, Client, Host, Error string }{request, csrf, label, u.Host, message})
