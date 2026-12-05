@@ -1,4 +1,4 @@
-package main
+package ops
 
 import (
 	"crypto/sha256"
@@ -18,9 +18,12 @@ type workspace struct {
 	runtime string
 	private string
 	bin     string
+	config  string
+	out     io.Writer
+	err     io.Writer
 }
 
-func openWorkspace(root string) (workspace, error) {
+func openWorkspace(root, config string, stdout, stderr io.Writer) (workspace, error) {
 	if root == "" {
 		root = "."
 	}
@@ -32,17 +35,21 @@ func openWorkspace(root string) (workspace, error) {
 	if err != nil {
 		return workspace{}, fmt.Errorf("resolve workspace root: %w", err)
 	}
-	ws := workspace{root: root, runtime: filepath.Join(root, ".harness")}
+	ws := workspace{root: root, runtime: filepath.Join(root, ".harness"), out: stdout, err: stderr}
 	ws.private = filepath.Join(ws.runtime, "private")
 	ws.bin = filepath.Join(ws.private, "bin")
+	ws.config = config
 	if err := checkDir(ws.root, 0o022, false); err != nil {
 		return workspace{}, err
 	}
 	if err := ws.checkRuntime(false); err != nil {
 		return workspace{}, err
 	}
-	cfg := filepath.Join(ws.runtime, "config.toml")
-	if err := checkFile(cfg, false, true); err != nil && !errors.Is(err, os.ErrNotExist) {
+	configFile := ws.config
+	if configFile == "" {
+		configFile = filepath.Join(ws.runtime, "config.toml")
+	}
+	if err := checkFile(configFile, false, true); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return workspace{}, err
 	}
 	return ws, nil
@@ -110,25 +117,25 @@ func checkFile(path string, executable, managed bool) error {
 	return nil
 }
 
-func (ws workspace) application(override string) (string, error) {
-	if override != "" {
-		path, err := filepath.Abs(override)
-		if err != nil {
-			return "", err
-		}
-		return path, checkFile(path, true, false)
+func (ws workspace) application(self string) (string, error) {
+	path, err := filepath.Abs(self)
+	if err != nil {
+		return "", err
 	}
-	path := filepath.Join(ws.bin, "gemini-harness")
-	if err := checkFile(path, true, true); err != nil {
-		return "", fmt.Errorf("cannot use the installed app: %w (run harness-ops install or pass --harness-binary)", err)
+	if err := checkFile(path, true, false); err != nil {
+		return "", fmt.Errorf("cannot use the running executable: %w (pass --harness-binary)", err)
 	}
 	return path, nil
 }
 
 func (ws workspace) command(binary string, args ...string) *exec.Cmd {
-	cmd := exec.Command(binary, append([]string{"--workspace-root", ws.root}, args...)...)
+	base := []string{"--workspace-root", ws.root}
+	if ws.config != "" {
+		base = append(base, "--config", ws.config)
+	}
+	cmd := exec.Command(binary, append(base, args...)...)
 	cmd.Dir = ws.root
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = ws.out, ws.err
 	return cmd
 }
 
@@ -155,7 +162,20 @@ func (o installOptions) validate() error {
 	return nil
 }
 
-func (o installOptions) run(ws workspace, signals <-chan os.Signal) (int, error) {
+func (o installOptions) run(ws workspace, self string, signals <-chan os.Signal) (int, error) {
+	if o.pkg == "" && o.source == "" {
+		if harnessCheckout(".") {
+			o.source = "."
+		} else if self != "" {
+			sum, err := fileSHA256(self)
+			if err != nil {
+				return 1, fmt.Errorf("read the running executable: %w", err)
+			}
+			o.pkg, o.sha256 = self, sum
+		} else {
+			return 1, errors.New("set --source-root or --package (cannot determine an install source)")
+		}
+	}
 	if err := ws.checkRuntime(true); err != nil {
 		return 1, err
 	}
@@ -172,7 +192,7 @@ func (o installOptions) run(ws workspace, signals <-chan os.Signal) (int, error)
 		if err := staged.Close(); err != nil {
 			return 1, err
 		}
-		build, err := o.build(staged.Name())
+		build, err := o.build(staged.Name(), ws.out, ws.err)
 		if err != nil {
 			return 1, err
 		}
@@ -180,9 +200,11 @@ func (o installOptions) run(ws workspace, signals <-chan os.Signal) (int, error)
 			return code, err
 		}
 	} else {
-		copyErr := o.copyPackage(staged)
-		closeErr := staged.Close()
-		if err := errors.Join(copyErr, closeErr); err != nil {
+		if err := o.copyPackage(staged); err != nil {
+			_ = staged.Close()
+			return 1, err
+		}
+		if err := staged.Close(); err != nil {
 			return 1, err
 		}
 	}
@@ -200,11 +222,19 @@ func (o installOptions) run(ws workspace, signals <-chan os.Signal) (int, error)
 	if err := os.Rename(staged.Name(), dst); err != nil {
 		return 1, fmt.Errorf("publish %s: %w", dst, err)
 	}
-	fmt.Fprintln(os.Stdout, "Installed", dst)
+	fmt.Fprintln(ws.out, "Installed", dst)
 	return 0, nil
 }
 
-func (o installOptions) build(dst string) (*exec.Cmd, error) {
+func harnessCheckout(root string) bool {
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(root, "cmd", "gemini-harness"))
+	return err == nil && info.IsDir()
+}
+
+func (o installOptions) build(dst string, stdout, stderr io.Writer) (*exec.Cmd, error) {
 	source := o.source
 	if source == "" {
 		source = "."
@@ -219,7 +249,7 @@ func (o installOptions) build(dst string) (*exec.Cmd, error) {
 	cmd := exec.Command(goBin, "build", "-mod=readonly", "-trimpath", "-o", dst, "./cmd/gemini-harness")
 	cmd.Dir = source
 	cmd.Env = append(os.Environ(), "GO111MODULE=on", "GOWORK=off")
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	return cmd, nil
 }
 
@@ -244,4 +274,17 @@ func (o installOptions) copyPackage(dst *os.File) error {
 		return errors.New("prebuilt executable SHA-256 mismatch; check the file and the trusted digest")
 	}
 	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	src, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, src); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }

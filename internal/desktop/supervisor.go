@@ -187,7 +187,7 @@ func (s *supervisor) startServices(start, run context.Context) error {
 	}); err != nil {
 		return err
 	}
-	return s.startService(start, "cua_driver", []string{innerDriver, "serve", "--embedded", "--socket", s.socket, "--pid-file", "/tmp/cua.pid", "--no-overlay", "--grant", "existing-profile"}, func(ctx context.Context) error {
+	err = s.startService(start, "cua_driver", []string{innerDriver, "serve", "--embedded", "--socket", s.socket, "--pid-file", "/tmp/cua.pid", "--no-overlay", "--grant", "existing-profile"}, func(ctx context.Context) error {
 		var metadata struct {
 			Version  string `json:"driver_version"`
 			Embedded bool   `json:"embedded"`
@@ -195,11 +195,15 @@ func (s *supervisor) startServices(start, run context.Context) error {
 		if err := driverRPC(ctx, s.socket, driverRequest{Method: "metadata"}, &metadata); err != nil {
 			return err
 		}
-		if metadata.Version != driverVersion || !metadata.Embedded {
-			return fmt.Errorf("expected embedded cua-driver %s, got %q", driverVersion, metadata.Version)
+		if strings.TrimSpace(metadata.Version) == "" || !metadata.Embedded {
+			return fmt.Errorf("expected embedded cua-driver metadata with a version, got embedded=%t and version=%q", metadata.Embedded, metadata.Version)
 		}
 		return os.Chmod(s.socket, 0600)
 	})
+	if err != nil {
+		return fmt.Errorf("start cua-driver with the embedded CLI and Unix socket protocol: %w", err)
+	}
+	return nil
 }
 
 func socketReady(ctx context.Context, path string) error {

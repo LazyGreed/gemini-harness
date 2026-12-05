@@ -10,8 +10,13 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/LazyGreed/gemini-harness/internal/bench"
+	"github.com/LazyGreed/gemini-harness/internal/ops"
+	"github.com/LazyGreed/gemini-harness/internal/release"
 )
 
 func main() {
@@ -34,18 +39,67 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 	global.SetOutput(stderr)
 	workspace := global.String("workspace-root", "", "workspace root (defaults to the current repository)")
 	configPath := global.String("config", "", "TOML configuration path")
+	showVersion := global.Bool("version", false, "print the version")
 	global.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: gemini-harness [--workspace-root DIR] [--config FILE] <init|serve|doctor|auth|desktop> [flags]")
+		fmt.Fprintln(stderr, "Usage: gemini-harness [--workspace-root DIR] [--config FILE] [--version] <command> [flags]")
+		fmt.Fprintln(stderr, "Commands: start install serve doctor auth init desktop bench update version")
 		global.PrintDefaults()
 	}
 	if err := global.Parse(args); err != nil {
 		return flagError(err)
+	}
+	if *showVersion {
+		fmt.Fprintf(stdout, "gemini-harness v%s\n", release.Version)
+		return 0, nil
 	}
 	if global.NArg() == 0 {
 		global.Usage()
 		return 2, nil
 	}
 	command, rest := global.Arg(0), global.Args()[1:]
+	if *configPath != "" {
+		path, err := filepath.Abs(*configPath)
+		if err != nil {
+			return 2, err
+		}
+		*configPath = path
+	}
+
+	switch command {
+	case "install", "start":
+		signals := make(chan os.Signal, 2)
+		signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		defer signal.Stop(signals)
+		self, err := os.Executable()
+		if err != nil {
+			return 1, fmt.Errorf("locate the running executable: %w", err)
+		}
+		return ops.Run(ops.Options{WorkspaceRoot: *workspace, ConfigPath: *configPath, Self: self}, global.Args(), signals, stdout, stderr)
+	case "bench":
+		return bench.Run(ctx, rest, stdout, stderr), nil
+	case "update":
+		flags := flag.NewFlagSet("gemini-harness update", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		flags.Usage = func() { fmt.Fprintln(stderr, "Usage: gemini-harness update") }
+		if err := flags.Parse(rest); err != nil {
+			return flagError(err)
+		}
+		if flags.NArg() != 0 {
+			return 2, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		}
+		return commandResult(release.Update(ctx, stdout))
+	case "version":
+		if len(rest) != 0 {
+			if len(rest) == 1 && isHelp(rest[0]) {
+				fmt.Fprintln(stdout, "Usage: gemini-harness version")
+				return 0, nil
+			}
+			return 2, fmt.Errorf("unexpected argument %q", rest[0])
+		}
+		fmt.Fprintf(stdout, "gemini-harness v%s\n", release.Version)
+		return 0, nil
+	}
+
 	flags := flag.NewFlagSet("gemini-harness "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var apply func(config, string) (int, error)

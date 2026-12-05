@@ -227,6 +227,69 @@ func TestRuntimeDoctorRegistry(t *testing.T) {
 	}
 }
 
+func TestDoctorOptionalDesktop(t *testing.T) {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip("Bubblewrap is unavailable")
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(bwrap, filepath.Join(bin, "bwrap")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	cfg := defaultConfig()
+	cfg.Port = listener.Addr().(*net.TCPAddr).Port
+	app := runtimeFixture(t, cfg)
+	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: app.gateway}}
+	server.Start()
+	t.Cleanup(server.Close)
+
+	check := func(noDesktop, wantSkip bool, wantExit int) {
+		t.Helper()
+		var report bytes.Buffer
+		exit, err := doctor(context.Background(), app.cfg, false, noDesktop, &report)
+		if err != nil || exit != wantExit {
+			t.Fatalf("doctor exit %d, want %d, error %v: %s", exit, wantExit, err, &report)
+		}
+		var result struct {
+			Desktop map[string]any `json:"desktop"`
+			Driver  map[string]any `json:"cua_driver"`
+		}
+		if err := json.Unmarshal(report.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if (result.Desktop["skipped"] == true) != wantSkip || (result.Driver["skipped"] == true) != wantSkip {
+			t.Fatalf("driver and desktop skipped = %v, %v, want %t", result.Driver, result.Desktop, wantSkip)
+		}
+		if !wantSkip && (result.Desktop["error"] == nil || result.Driver["error"] == nil) {
+			t.Fatalf("expected desktop and driver errors: %s", &report)
+		}
+	}
+	check(false, true, 0)
+
+	driver := filepath.Join(bin, "cua-driver")
+	if err := os.WriteFile(driver, []byte("unsafe fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(driver, 0777); err != nil {
+		t.Fatal(err)
+	}
+	check(false, false, 1)
+	check(true, true, 0)
+
+	if err := os.Remove(driver); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	check(false, false, 1)
+}
+
 func TestRuntimeDoctorRejectsBadRegistryResponse(t *testing.T) {
 	for _, tc := range []struct {
 		status int

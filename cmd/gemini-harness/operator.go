@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 )
 
@@ -138,26 +139,6 @@ type httpCheck struct {
 func doctor(ctx context.Context, cfg config, public, noDesktop bool, out io.Writer) (int, error) {
 	bwrap, bwrapErr := exec.LookPath("bwrap")
 	systemd, systemdErr := exec.LookPath("systemd-run")
-	driver := filepath.Join(cfg.WorkspaceRoot, ".harness", "bin", "cua-driver")
-	stat, driverErr := os.Stat(driver)
-	driverOK := driverErr == nil && stat.Mode().IsRegular() && stat.Mode().Perm()&0o111 != 0
-	desktopOK := noDesktop
-	var desk any = map[string]any{"skipped": true}
-	if !noDesktop {
-		manager, err := newDesktop(cfg)
-		if err == nil {
-			desk, err = manager.Call(ctx, "desktop_manage", map[string]any{"action": "status"})
-			if values, ok := desk.(map[string]any); ok {
-				desktopOK = values["running"] == true
-				if details, ok := values["doctor"].(map[string]any); ok {
-					desktopOK = desktopOK && details["ok"] != false
-				}
-			}
-		}
-		if err != nil {
-			desk = map[string]any{"ok": false, "error": err.Error()}
-		}
-	}
 	local := localURL(cfg)
 	var bearer string
 	if address, err := url.Parse(local); err == nil && isLoopback(address.Hostname()) {
@@ -175,11 +156,45 @@ func doctor(ctx context.Context, cfg config, public, noDesktop bool, out io.Writ
 		checks, publicOK = probeHTTP(ctx, cfg.PublicURL, "")
 		publicHTTP = map[string]any{"base_url": cfg.PublicURL, "checks": checks}
 	}
-	ok := bwrapErr == nil && desktopOK && (noDesktop || driverOK) && localOK && publicOK
+	desktopOK := noDesktop
+	driver := map[string]any{"ok": false, "path": "", "skipped": true}
+	var desk any = map[string]any{"skipped": true}
+	if !noDesktop {
+		manager, err := newDesktop(cfg)
+		var path string
+		if err == nil {
+			path, err = manager.DriverPath()
+		}
+		driver = map[string]any{"ok": err == nil, "path": path}
+		switch {
+		case errors.Is(err, desktop.ErrDriverUnavailable) && localOK:
+			desktopOK = true
+			driver["skipped"], driver["reason"] = true, err.Error()
+			desk = map[string]any{"skipped": true, "reason": "cua-driver is unavailable"}
+		case err != nil:
+			driver["error"] = err.Error()
+			desk = map[string]any{"ok": false, "error": err.Error()}
+		default:
+			desk, err = manager.Call(ctx, "desktop_manage", map[string]any{"action": "status"})
+			if values, ok := desk.(map[string]any); ok {
+				desktopOK = values["running"] == true
+				if details, ok := values["doctor"].(map[string]any); ok {
+					desktopOK = desktopOK && details["ok"] != false
+				}
+				if !desktopOK {
+					values["error"] = "desktop is unavailable; check the server startup log and the driver's embedded CLI and Unix socket compatibility"
+				}
+			}
+			if err != nil {
+				desk = map[string]any{"ok": false, "error": err.Error()}
+			}
+		}
+	}
+	ok := bwrapErr == nil && desktopOK && localOK && publicOK
 	err := printJSON(out, map[string]any{
 		"ok": ok, "workspace_root": cfg.WorkspaceRoot, "bwrap": map[string]any{"ok": bwrapErr == nil, "path": bwrap},
 		"systemd_run": map[string]any{"available": systemdErr == nil, "path": systemd},
-		"cua_driver":  map[string]any{"ok": driverOK, "path": driver}, "desktop": desk,
+		"cua_driver":  driver, "desktop": desk,
 		"local_http": map[string]any{"base_url": local, "checks": localChecks}, "public_http": publicHTTP,
 	})
 	if !ok {

@@ -1,4 +1,4 @@
-package main
+package ops
 
 import (
 	"bytes"
@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,14 +18,33 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("HARNESS_OPS_TEST_PROCESS") == "1" {
-		main()
+		self, _ := os.Executable()
+		code, err := Run(Options{WorkspaceRoot: os.Getenv("GEMINI_HARNESS_WORKSPACE_ROOT"), Self: self}, os.Args[1:], nil, os.Stdout, os.Stderr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(code)
 	}
 	os.Exit(m.Run())
 }
 
 const fakeApp = `#!/bin/sh
 set -eu
-case "$3" in
+cmd=
+skip=
+for arg in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$arg" in
+    --workspace-root|--config) skip=1 ;;
+    --*) ;;
+    *) cmd=$arg; break ;;
+  esac
+done
+ready=no
+for arg in "$@"; do
+  if [ "$arg" = '--ready-fd=3' ]; then ready=yes; fi
+done
+case "$cmd" in
   init)
     echo init-secret
     echo init-error-secret >&2
@@ -42,7 +62,7 @@ case "$3" in
       exit) exit "${OPS_TEST_EXIT:-0}" ;;
       stubborn) exec /bin/sleep 20 ;;
     esac
-    if [ "${4:-}" = '--ready-fd=3' ]; then
+    if [ "$ready" = yes ]; then
       case "$OPS_TEST_MODE" in
         bad-ready) printf 'wrong\n' >&3; exec 3>&- ;;
         close-ready) exec 3>&- ;;
@@ -157,7 +177,7 @@ func waitForFile(t *testing.T, path string) {
 	t.Fatalf("timed out waiting for %s", path)
 }
 
-func TestLocalStartAndDoctor(t *testing.T) {
+func TestLocalStart(t *testing.T) {
 	f := newFixture(t)
 	put(t, f.config, "tunnel: use-existing\n", 0o600)
 	for _, args := range [][]string{{"start"}, {"start", "--local-only"}} {
@@ -169,16 +189,31 @@ func TestLocalStartAndDoctor(t *testing.T) {
 			t.Fatal("local start launched cloudflared")
 		}
 	}
-	cmd := f.command(t, "--harness-binary", f.app, "doctor")
+	cmd := f.command(t, "--harness-binary", f.app, "start")
+	cmd.Env = append(cmd.Env, "OPS_TEST_EXIT=9")
+	logs, err := cmd.CombinedOutput()
+	requireExit(t, err, 9, string(logs))
+}
+
+func TestStartUsesSelfByDefault(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv("OPS_TEST_ROOT", f.root)
+	t.Setenv("OPS_TEST_MODE", "exit")
+	code, err := Run(Options{WorkspaceRoot: f.root, Self: f.app}, []string{"start", "--local-only"}, nil, io.Discard, io.Discard)
+	if code != 0 || err != nil {
+		t.Fatalf("start with the running executable returned %d, %v", code, err)
+	}
+	requireFile(t, filepath.Join(f.root, "serve"), "--workspace-root\n"+f.root+"\nserve\n")
+}
+
+func TestRelativeConfigIsForwardedAbsolute(t *testing.T) {
+	f := newFixture(t)
+	config := filepath.Join(f.root, "custom.toml")
+	put(t, config, "tunnel: use-existing\n", 0o600)
+	cmd := f.command(t, "start", "--local-only", "--config", "custom.toml", "--harness-binary", f.app)
 	logs, err := cmd.CombinedOutput()
 	requireExit(t, err, 0, string(logs))
-	if got, want := string(logs), "--workspace-root\n"+f.root+"\ndoctor\n"; got != want {
-		t.Fatalf("doctor output = %q, want %q", got, want)
-	}
-	cmd = f.command(t, "--harness-binary", f.app, "start")
-	cmd.Env = append(cmd.Env, "OPS_TEST_EXIT=9")
-	logs, err = cmd.CombinedOutput()
-	requireExit(t, err, 9, string(logs))
+	requireFile(t, filepath.Join(f.root, "serve"), "--workspace-root\n"+f.root+"\n--config\n"+config+"\nserve\n")
 }
 
 func TestTunnelOptInAndShutdown(t *testing.T) {
@@ -372,7 +407,7 @@ func TestInstallPrebuilt(t *testing.T) {
 	}
 	requireFile(t, installed, fakeApp)
 	requireFile(t, filepath.Join(f.root, "init"), "--workspace-root\n"+f.root+"\ninit\n")
-	cmd = f.command(t, "start")
+	cmd = f.command(t, "start", "--harness-binary", installed)
 	logs, err = cmd.CombinedOutput()
 	requireExit(t, err, 0, string(logs))
 	bad := strings.Replace(fakeApp, "echo init-secret", "echo failed-init-secret", 1)
@@ -382,6 +417,29 @@ func TestInstallPrebuilt(t *testing.T) {
 	logs, err = cmd.CombinedOutput()
 	requireExit(t, err, 8, string(logs))
 	requireFile(t, installed, fakeApp)
+}
+
+func TestInstallIgnoresUnrelatedGoProject(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv("OPS_TEST_ROOT", f.root)
+	put(t, filepath.Join(f.path, "go"), "#!/bin/sh\nprintf called > \"$OPS_TEST_ROOT/go-called\"\nexit 1\n", 0o700)
+	t.Setenv("PATH", f.path)
+	project := t.TempDir()
+	put(t, filepath.Join(project, "go.mod"), "module example.com/unrelated\n\ngo 1.20\n", 0o600)
+	t.Chdir(project)
+
+	ws, err := openWorkspace(f.root, "", io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := (installOptions{}).run(ws, f.app, nil)
+	if code != 0 || err != nil {
+		t.Fatalf("install = %d, %v; want success from the running executable", code, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "go-called")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("install built from an unrelated Go project")
+	}
+	requireFile(t, filepath.Join(f.root, ".harness", "private", "bin", "gemini-harness"), fakeApp)
 }
 
 func TestInstallFromSource(t *testing.T) {

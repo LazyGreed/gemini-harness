@@ -1,5 +1,5 @@
-// harness-bench measures a local harness over MCP Streamable HTTP.
-package main
+// Package bench measures a local harness over MCP Streamable HTTP.
+package bench
 
 import (
 	"bufio"
@@ -17,14 +17,12 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
-	"os/signal"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -76,7 +74,7 @@ type options struct {
 func parseOptions(args []string, help io.Writer) (options, error) {
 	var cfg options
 	var endpoint string
-	flags := flag.NewFlagSet("harness-bench", flag.ContinueOnError)
+	flags := flag.NewFlagSet("gemini-harness bench", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&endpoint, "url", "", "required local MCP URL, for example http://127.0.0.1:8765/mcp")
 	flags.StringVar(&cfg.tokenFile, "token-file", "", "private regular file containing only the bearer token (alternative to GEMINI_HARNESS_BENCH_TOKEN)")
@@ -93,7 +91,7 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			flags.SetOutput(help)
-			fmt.Fprintln(help, "Usage: harness-bench -url http://127.0.0.1:8765/mcp [options]")
+			fmt.Fprintln(help, "Usage: gemini-harness bench -url http://127.0.0.1:8765/mcp [options]")
 			flags.PrintDefaults()
 			return cfg, flag.ErrHelp
 		}
@@ -1308,8 +1306,7 @@ func run(ctx context.Context, args []string, output, diagnostics io.Writer) int 
 	return 0
 }
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+// Run executes the benchmark CLI with the given arguments.
+func Run(ctx context.Context, args []string, output, diagnostics io.Writer) int {
+	return run(ctx, args, output, diagnostics)
 }

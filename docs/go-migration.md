@@ -72,7 +72,7 @@ Return one row per check with check | PASS/FAIL/NOT RUN | client | job/task/exec
 
 ## Historical local benchmark
 
-The historic Python baseline `3bf20a151e8d3bcd0bb2b12e607c62391daf3a02` recorded **34 passed** in the full pytest suite. Its `tests/benchmark.py --iterations 15` run listed 64 tools in a 129,539-byte `tools/list` JSON-RPC payload. Reproducing the Python run requires a retained pre-rewrite checkout containing that baseline. The HTTP comparison below uses the same Go driver on both servers. [Benchmark driver](../cmd/harness-bench/README.md)
+The historic Python baseline `3bf20a151e8d3bcd0bb2b12e607c62391daf3a02` recorded **34 passed** in the full pytest suite. Its `tests/benchmark.py --iterations 15` run listed 64 tools in a 129,539-byte `tools/list` JSON-RPC payload. Reproducing the Python run requires a retained pre-rewrite checkout containing that baseline. The HTTP comparison below uses the same Go driver on both servers. [Benchmark driver](bench.md)
 
 The Go migration build used the assembled integration package tree from the reviewed stream tips, including app `e83ad119da5faa777b78ca36541914eff7bcbb5e` and gateway `d165639c4bd9e708a6895d0a3606a6f0f6b3dac6`. A clean rebuild from the retained pre-rewrite local integration commit `6bc9807538fffa5e62a465f8efc96f353233d9aa` reproduced the historical server binary byte for byte, matching SHA-256 `c4b7a8c32e44f0e527f53c157c0bde51ef368d06d5cf7c01c8bea645f07950b2`. The benchmark driver revision was `29fccd55fa4593d9a33ba7180634c2e68938612a`.
 
@@ -92,23 +92,23 @@ For each CLI, pass `--workspace-root` before `init` and `serve`. Run one profile
 
 #### Build the driver and run the fixture
 
-From the Go checkout, build the driver and populate the two files at each initialized workspace root. Set the `*_workspace` variables to absolute workspace paths and the `*_url` variables to loopback origins without `/mcp`. Set the corresponding `*_token_file` and `*_pid` variables for the active server. Run each invocation while its server is running.
+From the Go checkout, build the CLI and populate the two files at each initialized workspace root. Set the `*_workspace` variables to absolute workspace paths and the `*_url` variables to loopback origins without `/mcp`. Set the corresponding `*_token_file` and `*_pid` variables for the active server. Run each invocation while its server is running.
 
 ```sh
-go build -o /tmp/harness-bench cmd/harness-bench/main.go
+go build -o /tmp/gemini-harness ./cmd/gemini-harness
 
 for bench_workspace in "$legacy_workspace" "$compact_workspace" "$direct_workspace" "$agy_workspace"; do
   printf '%s\n' harness_bench_ok > "$bench_workspace/harness-bench.txt"
   printf '%s\n' harness_bench_second_ok > "$bench_workspace/harness-bench-second.txt"
 done
 
-/tmp/harness-bench -url "$legacy_url/mcp" -token-file "$legacy_token_file" \
+/tmp/gemini-harness bench -url "$legacy_url/mcp" -token-file "$legacy_token_file" \
   -iterations 30 -concurrency 4 -profile auto -pid "$legacy_pid" -jobs -shell > legacy-http.json
-/tmp/harness-bench -url "$compact_url/mcp" -token-file "$compact_token_file" \
+/tmp/gemini-harness bench -url "$compact_url/mcp" -token-file "$compact_token_file" \
   -iterations 30 -concurrency 4 -profile compact -pid "$compact_pid" -jobs -shell > go-compact-http.json
-/tmp/harness-bench -url "$direct_url/mcp" -token-file "$direct_token_file" \
+/tmp/gemini-harness bench -url "$direct_url/mcp" -token-file "$direct_token_file" \
   -iterations 30 -concurrency 4 -profile direct -pid "$direct_pid" -jobs -shell > go-direct-http.json
-/tmp/harness-bench -url "$agy_url/mcp" -token-file "$agy_token_file" \
+/tmp/gemini-harness bench -url "$agy_url/mcp" -token-file "$agy_token_file" \
   -iterations 30 -concurrency 4 -profile agy -pid "$agy_pid" -agy-workspace "$agy_workspace" > go-agy-http.json
 ```
 

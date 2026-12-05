@@ -26,7 +26,7 @@ Harness task IDs track local workflow state. The operator initiates any external
 
 ### Where the browser can go
 
-Use an operator-provided fixture from `http://127.0.0.1:8766/` inside the isolated browser. That listener reads `.harness/private/desktop-fixtures/`. Host loopback services and external sites are unreachable from the desktop namespace. The pinned Cua Driver is for Linux amd64. `cua_browser_set_input_files` and `cua_browser_download` are disabled. Check `desktop_manage` with `action = "status"` for runtime availability. [Desktop dependencies](gemini-setup.md#desktop-dependencies)
+Use an operator-provided fixture from `http://127.0.0.1:8766/` inside the isolated browser. That listener reads `.harness/private/desktop-fixtures/`. Host loopback services and external sites are unreachable from the desktop namespace. The desktop requires a Linux driver compatible with the embedded CLI and Unix socket protocol. Desktop end-to-end testing currently covers amd64. `cua_browser_set_input_files` and `cua_browser_download` are disabled. Check `desktop_manage` with `action = "status"` for runtime availability. [Desktop dependencies](gemini-setup.md#desktop-dependencies)
 
 ### How to record a check
 

@@ -1,6 +1,6 @@
 # Harness benchmark
 
-Use the same synthetic workload to compare local MCP servers. The driver measures discovery payloads, transport latency, and harness throughput. Model call accuracy remains unmeasured. [Historical HTTP benchmark](../../docs/go-migration.md#historical-local-benchmark)
+Use the same synthetic workload to compare local MCP servers. The driver measures discovery payloads, transport latency, and harness throughput. Model call accuracy remains unmeasured. [Historical HTTP benchmark](go-migration.md#historical-local-benchmark)
 
 ## Prepare the workspaces
 
@@ -15,14 +15,14 @@ Run one server at a time or use distinct free ports. The example uses two MCP po
 
 ## Run a matched comparison
 
-Use the verified `harness-bench` executable from the [release archive](../../docs/gemini-setup.md#download-and-verify-v010) or build it from the checkout. Adjust the executable path in the examples if using the archive.
+Use the installed `gemini-harness` executable from the [release install](gemini-setup.md#install-v011) or build it from the checkout. Adjust the executable path in the examples if needed.
 
 ```sh
-go build -o /tmp/harness-bench cmd/harness-bench/main.go
-/tmp/harness-bench -url http://127.0.0.1:8765/mcp \
+go build -o /tmp/gemini-harness ./cmd/gemini-harness
+/tmp/gemini-harness bench -url http://127.0.0.1:8765/mcp \
   -token-file "$legacy_bench_token_file" -iterations 30 -concurrency 4 -shell -jobs \
   > legacy-bench.json
-/tmp/harness-bench -url http://127.0.0.1:8775/mcp \
+/tmp/gemini-harness bench -url http://127.0.0.1:8775/mcp \
   -token-file "$candidate_bench_token_file" -iterations 30 -concurrency 4 -shell -jobs \
   > candidate-bench.json
 ```
@@ -60,5 +60,5 @@ Exit status `0` means all requested checks passed. `1` means a benchmark or repo
 ## Check the driver from source
 
 ```sh
-go test -race cmd/harness-bench/main.go cmd/harness-bench/main_test.go
+go test -race ./internal/bench
 ```

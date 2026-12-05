@@ -460,11 +460,22 @@ func serve(ctx context.Context, cfg config, noDesktop, resetJobStop bool, level 
 			started := time.Now()
 			call, err := app.dispatch.prepare("desktop_manage", map[string]any{"action": "start"})
 			if err == nil {
-				_, err = app.dispatch.execute(base, call, true)
+				var value any
+				value, err = app.dispatch.execute(base, call, false)
+				if !errors.Is(err, desktop.ErrDriverUnavailable) {
+					app.dispatch.record("operation", call.op.Name, callSucceeded(value, err), started)
+				}
 			}
 			if err != nil && base.Err() == nil && app.dispatch.latch.Err() == nil {
+				logEnabled := level == "debug" || level == "info" || level == "warning"
+				if errors.Is(err, desktop.ErrDriverUnavailable) {
+					if logEnabled {
+						log.Printf("optional desktop skipped: %v", err)
+					}
+					return
+				}
 				app.dispatch.record("desktop_unavailable", "", false, started)
-				if level == "debug" || level == "info" || level == "warning" {
+				if logEnabled {
 					log.Printf("desktop startup failed: %v", err)
 				}
 			}

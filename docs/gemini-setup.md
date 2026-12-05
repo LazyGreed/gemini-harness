@@ -1,110 +1,111 @@
 # Set up Gemini Harness
 
-[Download v0.1.0](#download-and-verify-v010) · [Build from source](#build-from-source) · [Connect Gemini](#connect-gemini)
+[Install v0.1.1](#install-v011) · [Build from source](#build-from-source) · [Connect Gemini](#connect-gemini)
 
 ## Before you install
 
 Use a dedicated Linux workspace owned by the account running the harness. Install Git and a current Bubblewrap with unprivileged user namespaces, file-descriptor bind mounts, and `--json-status-fd` for detached jobs. Compute uses Bash and standard Linux utilities, including `prlimit` on hosts without user systemd scopes. Install interpreters for the workloads you plan to run. NVIDIA passthrough and telemetry require the host driver. [Workspace trust](../SECURITY.md#workspace-and-compute)
 
-## Download and verify v0.1.0
+## Install v0.1.1
 
-The Linux amd64 and arm64 archives contain `gemini-harness`, `harness-ops`, `harness-bench`, `LICENSE`, and bundled `SHA256SUMS`. The separate release `SHA256SUMS` covers the archives. Download the matching archive and that checksum file into an empty directory. [Release assets](https://github.com/LazyGreed/gemini-harness/releases/tag/v0.1.0)
+The release ships one executable per architecture, `gemini-harness_linux_amd64` and `gemini-harness_linux_arm64`, plus `SHA256SUMS`, `install.sh`, and `LICENSE`. There are no archives. [Release assets](https://github.com/LazyGreed/gemini-harness/releases/tag/v0.1.1)
 
-### Verify both checksum files
-
-Set `archive` to the filename for your host. On arm64, use `gemini-harness_0.1.0_linux_arm64.tar.gz`. If you downloaded from the release page, set the variable and skip the `gh` command.
+The installer needs only `curl`, a SHA-256 tool, and POSIX shell utilities. It checks the executable against the release `SHA256SUMS` and installs to `${HOME}/.local/bin` by default.
 
 ```sh
-archive=gemini-harness_0.1.0_linux_amd64.tar.gz
-gh release download v0.1.0 --repo LazyGreed/gemini-harness \
-  --pattern "$archive" --pattern SHA256SUMS
+curl -fsSL https://github.com/LazyGreed/gemini-harness/releases/latest/download/install.sh | sh
 ```
 
-Check the archive before extracting it, then check the bundled files.
+Set `GEMINI_HARNESS_INSTALL_DIR` to install elsewhere, then add that directory to `PATH`. The installer refuses to replace a symlink.
+
+To verify by hand instead, download the executable for your host and `SHA256SUMS` into an empty directory, then check the digest before installing.
 
 ```sh
+asset=gemini-harness_linux_amd64
+gh release download v0.1.1 --repo LazyGreed/gemini-harness \
+  --pattern "$asset" --pattern SHA256SUMS
 sha256sum --ignore-missing --check SHA256SUMS &&
-  tar -xzf "$archive" &&
-  cd "${archive%.tar.gz}" &&
-  sha256sum --check SHA256SUMS
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 0755 "$asset" "$HOME/.local/bin/gemini-harness"
 ```
 
 ### Install into a workspace
 
-Continue from the extracted directory after the archive and bundled files pass verification. For a fresh local installation, set the loopback bind and issuer while installing.
+Create a dedicated workspace and register the executable with it. For a fresh local installation, set the loopback bind and issuer while installing.
 
 ```sh
 workspace="$HOME/gemini-workspace"
+cli="$HOME/.local/bin/gemini-harness"
 mkdir -p -m 700 "$workspace" &&
   GEMINI_HARNESS_HOST=127.0.0.1 \
   GEMINI_HARNESS_PUBLIC_URL=http://127.0.0.1:8765 \
-  ./harness-ops --workspace-root "$workspace" install \
-    --package ./gemini-harness \
-    --sha256 "$(sha256sum ./gemini-harness | cut -d ' ' -f 1)"
-harness_ops="$PWD/harness-ops"
+  "$cli" --workspace-root "$workspace" install
 ```
 
-The installer initializes `.harness/config.toml` if absent and places the server at `.harness/private/bin/gemini-harness` inside the workspace. Keep the verified `harness-ops` and `harness-bench` executables in the extracted directory or another trusted location.
+`install` initializes `.harness/config.toml` if absent and places the executable at `.harness/private/bin/gemini-harness` inside the workspace. Without a checkout it installs the running executable; in a source checkout it builds `./cmd/gemini-harness`, and `--source-root DIR` selects another checkout. `--package FILE --sha256 DIGEST` installs a verified local executable instead.
+
+Update the installed executable in place with `gemini-harness update`. It verifies the latest release `SHA256SUMS` and atomically replaces the executable; a failed download leaves the working binary untouched.
 
 ## Build from source
 
-Install Go 1.25 or later. Clone the repository and build the operator CLI. It builds and installs the server from that checkout into your dedicated workspace.
+Install Go 1.25 or later. Clone the repository, build the single CLI, and install it into your dedicated workspace from that checkout.
 
 ```sh
 git clone https://github.com/LazyGreed/gemini-harness.git
 cd gemini-harness
 workspace="$HOME/gemini-workspace"
-harness_ops="$PWD/.harness/harness-ops"
+cli="$PWD/.harness/gemini-harness"
 mkdir -p .harness && mkdir -p -m 700 "$workspace" &&
-  go build -o "$harness_ops" ./cmd/harness-ops &&
+  go build -o "$cli" ./cmd/gemini-harness &&
   GEMINI_HARNESS_HOST=127.0.0.1 \
   GEMINI_HARNESS_PUBLIC_URL=http://127.0.0.1:8765 \
-  "$harness_ops" --workspace-root "$workspace" install --source-root .
+  "$cli" --workspace-root "$workspace" install --source-root .
 ```
 
 ## Launch and check
 
-Use the absolute `workspace` and `harness_ops` paths from installation. Set those variables again in each new terminal. The default MCP endpoint is `http://127.0.0.1:8765/mcp` and the operator dashboard is `http://127.0.0.1:8766/`.
+Use the absolute `workspace`, `cli`, and `harness` paths from installation. Set those variables again in each new terminal. `start` runs the executable you invoked unless `--harness-binary FILE` selects another. The examples use the workspace copy for `serve`, `doctor`, `auth`, and `desktop`, which read the workspace configuration. The default MCP endpoint is `http://127.0.0.1:8765/mcp` and the operator dashboard is `http://127.0.0.1:8766/`.
 
 > [!IMPORTANT]
 > For local use, keep `host = "127.0.0.1"`, `trust_cloudflare = false`, and `public_url` set to the matching loopback origin in `.harness/config.toml`. Inspect inherited `GEMINI_HARNESS_*` overrides. `--local-only` controls tunnel launch. The configured host controls the listener. Edit the existing config directly to change the issuer or ports. [Configuration reference](../config.example.toml)
 
+```sh
+harness="$workspace/.harness/private/bin/gemini-harness"
+```
+
 ### Without the desktop
 
-Use this path for arm64 or whenever you only need MCP tools and jobs. Start the installed app in one terminal. In another terminal, run the check against the running gateway.
+Use `--no-desktop` if you want to disable desktop tools and skip driver discovery. Start the installed app in one terminal. In another terminal, run the check against the running gateway.
 
 ```sh
-app="$workspace/.harness/private/bin/gemini-harness"
-GEMINI_HARNESS_HOST=127.0.0.1 "$app" --workspace-root "$workspace" serve --no-desktop
+GEMINI_HARNESS_HOST=127.0.0.1 "$harness" --workspace-root "$workspace" serve --no-desktop
 ```
 
 ```sh
-app="$workspace/.harness/private/bin/gemini-harness"
-"$app" --workspace-root "$workspace" doctor --no-desktop
+"$harness" --workspace-root "$workspace" doctor --no-desktop
 ```
 
 ### With the isolated desktop
 
-Install the Linux amd64 [desktop dependencies](#desktop-dependencies). Start the foreground supervisor, then run `doctor` in another terminal.
+Install the [desktop dependencies](#desktop-dependencies). Start the foreground supervisor, then run `doctor` in another terminal.
 
 ```sh
 GEMINI_HARNESS_HOST=127.0.0.1 \
-  "$harness_ops" --workspace-root "$workspace" start --local-only
+  "$cli" --workspace-root "$workspace" start --local-only
 ```
 
 ```sh
-"$harness_ops" --workspace-root "$workspace" doctor
+"$harness" --workspace-root "$workspace" doctor
 ```
 
-Press Ctrl+C in the foreground terminal to stop. Verify detached job status by ID separately if you need those jobs to stop. [Job lifecycle](../internal/jobs/README.md#shutdown-and-recovery)
+When Cua Driver is missing, startup skips the optional desktop and still serves MCP and the dashboard. Doctor reports the desktop as skipped when the local MCP checks pass. An invalid driver or a driver that fails to start is a desktop error. Press Ctrl+C in the foreground terminal to stop. Verify detached job status by ID separately if you need those jobs to stop. [Job lifecycle](../internal/jobs/README.md#shutdown-and-recovery)
 
 ## Use a local MCP client
 
 Connect a Streamable HTTP MCP client to `http://127.0.0.1:8765/mcp`. Run this in a private terminal and use the `operator_bearer_token` as the Bearer token in the client's `Authorization` header.
 
 ```sh
-"$workspace/.harness/private/bin/gemini-harness" \
-  --workspace-root "$workspace" auth show --reveal
+"$harness" --workspace-root "$workspace" auth show --reveal
 ```
 
 The operator Bearer works on loopback requests. Keep the token and the rest of the command output out of chat, logs, and shell history. Once connected, call `inspect` with `name = "workspace_bootstrap"` to verify access. [Tool dispatch](architecture.md#tool-dispatch)
@@ -157,15 +158,14 @@ Stop the local instance first. With desktop dependencies installed, run the fore
 
 ```sh
 GEMINI_HARNESS_HOST=127.0.0.1 \
-  "$harness_ops" --workspace-root "$workspace" start --tunnel
+  "$cli" --workspace-root "$workspace" start --tunnel
 ```
 
 In another terminal, check the running local and public endpoints.
 
 ```sh
-"$harness_ops" --workspace-root "$workspace" doctor
-"$workspace/.harness/private/bin/gemini-harness" \
-  --workspace-root "$workspace" doctor --public
+"$harness" --workspace-root "$workspace" doctor
+"$harness" --workspace-root "$workspace" doctor --public
 ```
 
 For a desktop-free installation, keep the HTTPS `public_url` and follow [the desktop-free launch](#without-the-desktop). Run `cloudflared tunnel --config "$workspace/.harness/private/cloudflared-config.yml" run` in a separate terminal when the gateway is ready. Use `doctor --no-desktop --public` while both are running and stop both processes when finished.
@@ -176,7 +176,7 @@ For a desktop-free installation, keep the HTTPS `public_url` and follow [the des
 2. Choose dynamic client registration in **Authentication**. Check the displayed client and Google redirect during consent. Run this command in a private terminal and enter only the `operator_passphrase` on the harness consent page. Keep the output out of chat, logs, and shell history. Reserve the operator Bearer for local requests.
 
    ```sh
-   "$workspace/.harness/private/bin/gemini-harness" --workspace-root "$workspace" auth show --reveal
+   "$harness" --workspace-root "$workspace" auth show --reveal
    ```
 
 3. Save the app and choose **Tool Schemas > Sync schema**. `@`-mention the app and ask it to inspect `workspace_bootstrap`. Check the actual call in **Event Log**. Sync again each time you change catalog mode. [Gemini Developer Mode](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
@@ -184,14 +184,14 @@ For a desktop-free installation, keep the HTTPS `public_url` and follow [the des
 
 ## Desktop dependencies
 
-For Cua tools on Linux amd64, install Xvfb, xkbcomp, a D-Bus session daemon, `gdbus`, AT-SPI2, and a supported system browser. The manager recognizes Chromium at `/usr/lib/chromium/chromium` or `/usr/lib64/chromium-browser/chromium-browser`, and Chrome at `/opt/google/chrome/chrome`.
+For Cua tools, use Linux with Bubblewrap and unprivileged user namespaces. Install Xvfb, xkbcomp, a D-Bus session daemon, `gdbus`, AT-SPI2, and a supported system browser. Desktop end-to-end testing currently covers Linux amd64. The manager recognizes Chromium at `/usr/lib/chromium/chromium` or `/usr/lib64/chromium-browser/chromium-browser`, and Chrome at `/opt/google/chrome/chrome`.
 
-Extract the Linux x86-64 Cua Driver v0.73.1 release and place the executable at `.harness/bin/cua-driver` inside your workspace. The desktop launcher verifies the executable's pinned SHA-256. Install desktop dependencies separately from the harness archive. [Cua Driver v0.73.1 release](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.73.1)
+Install the official Cua Driver for your Linux architecture on the operator’s `PATH` before launching the harness. You can also copy the executable to `.harness/bin/cua-driver` inside the workspace to give it precedence. Keep the executable and its installation directories protected from group and world writes. The harness supports an installer symlink on `PATH` and a local override symlink into the protected `.harness/cua-driver/` installation tree. The driver must support the embedded CLI and Unix socket protocol used by the harness. The harness has been tested with Cua Driver 0.73.1; a driver with different tool schemas may start but fail at the first desktop tool call. Install desktop dependencies separately from the harness executable. [Cua releases](https://github.com/trycua/cua/releases)
 
-Check desktop availability from the workspace you installed.
+Check desktop availability from the workspace you installed. Use `desktop start` to explicitly start the desktop after installing the driver.
 
 ```sh
-"$workspace/.harness/private/bin/gemini-harness" --workspace-root "$workspace" desktop status
+"$harness" --workspace-root "$workspace" desktop status
 ```
 
 Stage fixture files such as `index.html` in `.harness/private/desktop-fixtures/` and navigate to `http://127.0.0.1:8766/` **inside the isolated browser**. The listener there serves fixtures read-only. On the host, port 8766 defaults to the operator dashboard. A self-contained `data:` page also works. [Desktop limitations](gemini-limitations.md#desktop-and-evidence)
@@ -204,7 +204,7 @@ Stage fixture files such as `index.html` in `.harness/private/desktop-fixtures/`
 Stop the current app or supervisor, then start the installed app directly as the workspace operator. Add `--no-desktop` if you used the desktop-free launch.
 
 ```sh
-GEMINI_HARNESS_HOST=127.0.0.1 "$workspace/.harness/private/bin/gemini-harness" \
+GEMINI_HARNESS_HOST=127.0.0.1 "$harness" \
   --workspace-root "$workspace" serve --reset-job-stop
 ```
 

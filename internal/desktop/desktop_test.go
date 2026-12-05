@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -255,8 +256,9 @@ func TestLifecycleValidation(t *testing.T) {
 			t.Errorf("accepted bad desktop arguments: %v", args)
 		}
 	}
-	if _, err := m.Call(ctx, "desktop_manage", map[string]any{"action": "start"}); err == nil || !strings.Contains(err.Error(), "pinned cua-driver") {
-		t.Fatalf("start must fail closed without the pinned driver: %v", err)
+	t.Setenv("PATH", t.TempDir())
+	if _, err := m.Call(ctx, "desktop_manage", map[string]any{"action": "start"}); !errors.Is(err, ErrDriverUnavailable) {
+		t.Fatalf("start without a driver: %v", err)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
@@ -337,19 +339,21 @@ func TestStopRecoversClosedSockets(t *testing.T) {
 func TestBubblewrapDesktopSmoke(t *testing.T) {
 	installed := os.Getenv("GEMINI_DESKTOP_TEST_DRIVER")
 	if installed == "" {
-		t.Skip("set GEMINI_DESKTOP_TEST_DRIVER to the pinned executable for a disposable Bubblewrap desktop")
+		t.Skip("set GEMINI_DESKTOP_TEST_DRIVER to an installed cua-driver for a disposable Bubblewrap desktop")
 	}
 	root := testRoot(t)
 	m := newTestManager(t, Config{Root: root, Resolution: "640x480", ImageMode: "text_only"})
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
-	bin := filepath.Join(root, ".harness", "bin")
-	if err := os.MkdirAll(bin, 0700); err != nil {
+	installed, err := filepath.Abs(installed)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.CommandContext(ctx, "/usr/bin/cp", "--reflink=auto", "--", installed, filepath.Join(bin, "cua-driver")).CombinedOutput(); err != nil {
-		t.Fatalf("prepare pinned smoke driver: %s: %v", output, err)
+	bin := t.TempDir()
+	if err := os.Symlink(installed, filepath.Join(bin, driverName)); err != nil {
+		t.Fatalf("prepare smoke driver PATH entry: %v", err)
 	}
+	t.Setenv("PATH", bin)
 	fixtures := filepath.Join(m.private, fixtureDir)
 	if err := os.MkdirAll(fixtures, 0700); err != nil {
 		t.Fatal(err)
@@ -379,7 +383,7 @@ func TestBubblewrapDesktopSmoke(t *testing.T) {
 	}
 	catalog, err := m.ToolSchemas(ctx)
 	if err != nil || len(catalog) != len(Names())-1 {
-		t.Fatalf("curated pinned driver catalog: %d tools, %v", len(catalog), err)
+		t.Fatalf("curated driver catalog: %d tools, %v", len(catalog), err)
 	}
 	for _, entry := range catalog {
 		annotation, ok := Names()[entry.Name]

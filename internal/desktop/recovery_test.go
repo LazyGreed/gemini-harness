@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,41 +14,6 @@ import (
 	"testing"
 	"time"
 )
-
-func TestPinnedDriverDigestRequired(t *testing.T) {
-	for _, arch := range []string{"arm64", "riscv64"} {
-		if digest, err := pinnedDigest(arch); err == nil || digest != "" {
-			t.Fatalf("%s startup must fail closed without a verified digest", arch)
-		}
-	}
-	digest, err := pinnedDigest("amd64")
-	decoded, decodeErr := hex.DecodeString(digest)
-	if err != nil || decodeErr != nil || len(decoded) != 32 {
-		t.Fatalf("invalid amd64 digest %q: %v, %v", digest, err, decodeErr)
-	}
-	root := testRoot(t)
-	m := newTestManager(t, Config{Root: root})
-	private, err := privateDir(m.private, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	private.Close()
-	path := filepath.Join(root, "driver-fixture")
-	if err := os.WriteFile(path, []byte("unverified"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	if staged, err := m.stageDriver(file, int64(len("unverified")), digest); err == nil || staged != nil {
-		t.Fatalf("staged bytes with a mismatched digest: %v, %v", staged, err)
-	}
-	if files, err := os.ReadDir(m.private); err != nil || len(files) != 0 {
-		t.Fatalf("driver stage leaked after failed verification: %v, %v", files, err)
-	}
-}
 
 func testEvidenceRecord(taskID string) evidence {
 	const step = "cua_verify_state"

@@ -21,9 +21,8 @@ import (
 )
 
 const (
-	controlName   = "go-desktop-ctl.sock"
-	controlKey    = "desktop-control.key"
-	driverVersion = "0.73.1"
+	controlName = "go-desktop-ctl.sock"
+	controlKey  = "desktop-control.key"
 )
 
 var (
@@ -459,6 +458,11 @@ func (m *Manager) start(ctx context.Context) error {
 	if _, err := m.control(ctx, controlRequest{Op: "ping"}); !errors.Is(err, errStopped) {
 		return err
 	}
+	driver, err := m.openDriver()
+	if err != nil {
+		return err
+	}
+	defer driver.Close()
 	ipc, err := privateDir(filepath.Dir(m.cfg.SocketPath), true)
 	if err != nil {
 		return err
@@ -490,14 +494,18 @@ func (m *Manager) start(ctx context.Context) error {
 		return err
 	}
 	defer fixtures.Close()
-	cmd, readInfo, writeInfo, err := m.command(ipc, runtimeDir, token, fixtures)
+	staged, err := m.stageDriver(driver)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(staged.Name())
+	defer staged.Close()
+	cmd, readInfo, writeInfo, err := m.command(ipc, runtimeDir, staged, token, fixtures)
 	if err != nil {
 		return err
 	}
 	defer readInfo.Close()
 	defer writeInfo.Close()
-	defer os.Remove(cmd.ExtraFiles[2].Name())
-	defer cmd.ExtraFiles[2].Close()
 	defer cmd.ExtraFiles[3].Close()
 	log, err := openAt(runtimeDir, "supervisor.log", os.O_WRONLY|os.O_CREATE|os.O_APPEND)
 	if err != nil {

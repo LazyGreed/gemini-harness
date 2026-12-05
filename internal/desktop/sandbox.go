@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"syscall"
 	"time"
 )
@@ -26,25 +24,17 @@ const (
 	innerBrowser  = "/usr/bin/chromium"
 )
 
-func (m *Manager) command(ipc, desktop, token, fixtures *os.File) (*exec.Cmd, *os.File, *os.File, error) {
+func (m *Manager) command(ipc, desktop, driver, token, fixtures *os.File) (*exec.Cmd, *os.File, *os.File, error) {
 	bwrap, err := systemFile("/usr/bin/bwrap", "/bin/bwrap")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	driver, err := m.pinnedDriver()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	self, err := os.Open("/proc/self/exe")
 	if err != nil {
-		driver.Close()
-		_ = os.Remove(driver.Name())
 		return nil, nil, nil, err
 	}
 	readInfo, writeInfo, err := os.Pipe()
 	if err != nil {
-		driver.Close()
-		_ = os.Remove(driver.Name())
 		self.Close()
 		return nil, nil, nil, err
 	}
@@ -104,48 +94,13 @@ func systemFile(candidates ...string) (string, error) {
 	return "", fmt.Errorf("required desktop executable unavailable: %v", candidates)
 }
 
-func (m *Manager) pinnedDriver() (*os.File, error) {
-	digest, err := pinnedDigest(runtime.GOARCH)
-	if err != nil {
-		return nil, err
-	}
-	path := filepath.Join(m.cfg.Root, ".harness", "bin", "cua-driver")
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, fmt.Errorf("pinned cua-driver %s is unavailable: %w", driverVersion, err)
-	}
-	release := filepath.Join(m.cfg.Root, ".harness", "cua-driver", "packages", "releases", driverVersion+"-x86_64-unknown-linux-gnu", "cua-driver")
-	if resolved != path && resolved != release {
-		return nil, fmt.Errorf("pinned cua-driver must resolve to the local %s installation", driverVersion)
-	}
-	dir, err := openDir(filepath.Dir(resolved), false)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(resolved), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), resolved)
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || info.Size() > 128<<20 {
-		return nil, fmt.Errorf("pinned cua-driver %s must be an executable file under 128 MiB", driverVersion)
-	}
-	return m.stageDriver(f, info.Size(), digest)
-}
-
-func pinnedDigest(arch string) (string, error) {
-	if arch != "amd64" {
-		return "", fmt.Errorf("pinned cua-driver %s is unsupported on linux/%s: no verified executable SHA-256", driverVersion, arch)
-	}
-	return "ac3af2ceda49641087c9f1425c2baa1dc18c20dd425dfb1e2f3df0618caf8c9e", nil
-}
-
 // Copy the selected executable out of the workspace before launching it. A
 // read-only bind of the original inode would still let compute mutate its bytes.
-func (m *Manager) stageDriver(source *os.File, size int64, expectedDigest string) (result *os.File, err error) {
+func (m *Manager) stageDriver(source *os.File) (result *os.File, err error) {
+	size, err := driverSize(source)
+	if err != nil {
+		return nil, err
+	}
 	dir, err := privateDir(m.private, false)
 	if err != nil {
 		return nil, err
@@ -162,18 +117,17 @@ func (m *Manager) stageDriver(source *os.File, size int64, expectedDigest string
 			_ = syscall.Unlinkat(int(dir.Fd()), name)
 		}
 	}()
-	digest := sha256.New()
-	copied, err := io.Copy(io.MultiWriter(staged, digest), io.LimitReader(source, size+1))
+	copied, err := io.Copy(staged, io.LimitReader(source, size+1))
 	if err != nil {
 		return nil, err
 	}
-	if copied != size || fmt.Sprintf("%x", digest.Sum(nil)) != expectedDigest {
-		return nil, fmt.Errorf("pinned cua-driver %s checksum mismatch", driverVersion)
+	if copied != size {
+		return nil, fmt.Errorf("cua-driver %q changed size during staging", source.Name())
 	}
 	if err := staged.Chmod(0500); err != nil {
 		return nil, err
 	}
-	return os.Open(filepath.Join(m.private, name))
+	return openDriverAt(dir, name)
 }
 
 func sandboxChild(ctx context.Context, source *os.File) (*os.Process, error) {

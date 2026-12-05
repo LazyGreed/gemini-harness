@@ -13,7 +13,7 @@ flowchart TD
 ## Gateway and supervisor
 
 - `cmd/gemini-harness` serves `POST /mcp` over the configured host and port (default `127.0.0.1:8765`) and exposes `/healthz`. It negotiates MCP `2025-11-25`. Clients poll for background work.
-- `cmd/harness-ops` installs, checks, and supervises the app. `--local-only` skips the tunnel. The dashboard defaults to `127.0.0.1:8766`.
+- `cmd/gemini-harness` is the single executable. It serves the gateway, installs and supervises the app, runs the benchmark driver, and updates itself: `start`, `install`, `serve`, `doctor`, `auth`, `init`, `desktop`, `bench`, `update`, and `version`. `install` publishes the executable into the workspace; `start` runs the foreground app, and `--local-only` skips the tunnel. The dashboard defaults to `127.0.0.1:8766`.
 - `internal/gateway` handles MCP initialization, discovery, resources, and tool calls. OAuth uses authorization code grants with PKCE S256. Access tokens expire after one hour. A successful refresh issues a new access token, returns the same refresh token, and extends its server-side expiry. Live Gemini refresh remains an acceptance check.
 
 ## Tool dispatch

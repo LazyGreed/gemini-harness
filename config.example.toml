@@ -17,7 +17,7 @@ public_url = "http://127.0.0.1:8765"
 trust_cloudflare = false
 # Optional exact registered Google redirect URIs for manual OAuth client setup.
 # static_redirect_uris = []
-# The legacy tunnel_name setting does not select a tunnel for harness-ops.
+# The legacy tunnel_name setting does not select a tunnel for gemini-harness.
 # The UUID in cloudflared-config.yml selects it.
 
 # The dashboard always binds to 127.0.0.1. Zero selects a free port.
