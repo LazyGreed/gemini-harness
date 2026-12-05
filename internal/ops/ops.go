@@ -65,7 +65,8 @@ func (o *options) flags(name string) *flag.FlagSet {
 	return flags
 }
 
-// Run executes an ops command and returns its exit status.
+// Run executes an ops command and returns its exit status. For start --tunnel,
+// stderr may receive concurrent writes from the application and the tunnel status writer.
 func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr io.Writer) (int, error) {
 	if signals == nil {
 		owned := make(chan os.Signal, 2)
@@ -151,7 +152,9 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	if !tunnel {
 		return supervise(signals, app)
 	}
-	cf, err := ws.tunnel()
+	notices, finish := startTunnelNotices(stderr)
+	defer finish()
+	cf, err := ws.tunnel(notices)
 	if err != nil {
 		return 1, err
 	}
@@ -175,7 +178,7 @@ func checkDependencies() error {
 	return nil
 }
 
-func (ws workspace) tunnel() (service, error) {
+func (ws workspace) tunnel(notices chan<- string) (service, error) {
 	cfg := filepath.Join(ws.private, "cloudflared-config.yml")
 	if err := checkFile(cfg, false, true); err != nil {
 		return service{}, fmt.Errorf("cannot use the existing tunnel config: %w (restore the named tunnel config or use --local-only)", err)
@@ -184,10 +187,11 @@ func (ws workspace) tunnel() (service, error) {
 	if err != nil {
 		return service{}, fmt.Errorf("make cloudflared available on PATH or use --local-only: %w", err)
 	}
-	// The config selects the named tunnel and contains the credential file path.
-	// Keep cloudflared output off the operator console, including startup errors.
+	status := &tunnelLog{notices: notices}
 	cmd := exec.Command(binary, "tunnel", "--config", cfg, "--no-autoupdate", "run")
 	cmd.Dir = ws.root
+	cmd.Stderr = status
+	cmd.WaitDelay = shutdownGrace
 	env := cmd.Environ()
 	cmd.Env = make([]string, 0, len(env))
 	for _, variable := range env {
@@ -196,8 +200,9 @@ func (ws workspace) tunnel() (service, error) {
 		}
 	}
 	return service{
-		name: "cloudflared",
-		cmd:  cmd,
-		hint: "check the existing cloudflared config and its credentials-file path and permissions",
+		name:        "cloudflared",
+		cmd:         cmd,
+		hint:        "check the existing cloudflared config and its credentials-file path and permissions",
+		beforeStart: func() { status.notice("Cloudflare tunnel connecting") },
 	}, nil
 }

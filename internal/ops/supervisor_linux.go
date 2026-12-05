@@ -23,6 +23,7 @@ type service struct {
 	name        string
 	cmd         *exec.Cmd
 	hint        string
+	beforeStart func()
 	readyWithin time.Duration
 }
 
@@ -128,6 +129,9 @@ start:
 }
 
 func (child service) start() (*os.File, error) {
+	if child.beforeStart != nil {
+		child.beforeStart()
+	}
 	child.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if child.readyWithin == 0 {
 		return nil, child.cmd.Start()

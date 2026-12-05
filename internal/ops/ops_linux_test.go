@@ -74,6 +74,10 @@ case "$cmd" in
           ;;
       esac
     fi
+    if [ "$OPS_TEST_MODE" = stdout-after-tunnel ]; then
+      while [ ! -f "$OPS_TEST_ROOT/release-app-output" ]; do /bin/sleep 0.01; done
+      printf 'normal application output\n'
+    fi
     /bin/sleep 20 &
     sleeper=$!
     wait "$sleeper"
@@ -93,6 +97,33 @@ printf '%s\n' "$@" > "$OPS_TEST_ROOT/tunnel"
 if [ ! -f "$OPS_TEST_ROOT/release-ready" ]; then
   printf early > "$OPS_TEST_ROOT/tunnel-early"
   exit 12
+fi
+if [ -n "$OPS_TEST_TUNNEL_EVENT" ]; then
+  stamp=2026-12-05T22:12:09Z
+  connection=12345678-1234-4234-9234-123456789abc
+  fields="connIndex=0 connection=$connection event=0 ip=192.0.2.3 location=iad10 protocol=quic"
+  registration="$stamp INF Registered tunnel connection $fields"
+  diagnostic="$stamp ERR Register tunnel error from server side error=\"Unauthorized: Invalid tunnel secret\" connIndex=0"
+  printf '%s\n' "$registration" "$diagnostic"
+  printf '%s padding=%17000s\n' "$registration" '' >&2
+  printf '%s\000\n' "$registration" >&2
+  printf '%s\n' "$stamp INF Starting tunnel token=private-token" >&2
+  printf '%s\n' "$stamp WRN Registered tunnel connection $fields" >&2
+  printf '%s\n' "invalid-timestamp INF Registered tunnel connection $fields" >&2
+  printf '%s\n' "$stamp INF Registered tunnel connection" >&2
+  printf '%s\n' "$stamp ERR Request failed error=\"Unauthorized: Invalid tunnel secret\" headers=private-authorization" >&2
+  printf '%s\n' "$stamp ERR Register tunnel error from server side error=\"Unauthorized: Invalid tunnel secret suffix\"" >&2
+  printf '%s\n' "$stamp ERR Register tunnel error from server side headers=\"$diagnostic\"" >&2
+  case "$OPS_TEST_TUNNEL_EVENT" in
+    registered) printf '%s\n' "$registration" "$registration" >&2 ;;
+    registered-json)
+      json='{"level":"info","time":"2026-12-05T22:12:09Z","message":"Registered tunnel connection","connIndex":0,"connection":"12345678-1234-4234-9234-123456789abc"}'
+      printf '%s\n' "$json" "$json" >&2
+      ;;
+    invalid-secret|invalid-secret-exit) printf '%s\n' "$diagnostic" "$diagnostic" >&2 ;;
+  esac
+  printf sent > "$OPS_TEST_ROOT/tunnel-events"
+  if [ "$OPS_TEST_TUNNEL_EVENT" = invalid-secret-exit ]; then exit 7; fi
 fi
 for n in 1 2 3 4 5 6 7 8 9 10; do
   if [ -f "$OPS_TEST_ROOT/fail-tunnel" ]; then exit 7; fi
@@ -143,7 +174,7 @@ func (f fixture) command(t *testing.T, args ...string) *exec.Cmd {
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = f.root
 	cmd.Env = append(os.Environ(), "HARNESS_OPS_TEST_PROCESS=1", "PATH="+f.path,
-		"GEMINI_HARNESS_WORKSPACE_ROOT="+f.root, "OPS_TEST_ROOT="+f.root, "OPS_TEST_MODE=exit", "OPS_TEST_EXIT=0")
+		"GEMINI_HARNESS_WORKSPACE_ROOT="+f.root, "OPS_TEST_ROOT="+f.root, "OPS_TEST_MODE=exit", "OPS_TEST_EXIT=0", "OPS_TEST_TUNNEL_EVENT=")
 	return cmd
 }
 
@@ -229,7 +260,7 @@ func TestTunnelOptInAndShutdown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
-			const config = "tunnel: use-existing\ncredentials-file: .harness/private/cloudflared-credentials.json\n"
+			const config = "tunnel: use-existing\ncredentials-file: .harness/private/cloudflared-credentials.json\nloglevel: warn\nlogfile: .harness/private/custom.log\n"
 			credentials := filepath.Join(filepath.Dir(f.config), "cloudflared-credentials.json")
 			put(t, f.config, config, 0o600)
 			put(t, credentials, `{"TunnelSecret":"fake"}`, 0o600)
@@ -265,6 +296,166 @@ func TestTunnelOptInAndShutdown(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTunnelReportsSanitizedStatus(t *testing.T) {
+	const connecting = "Cloudflare tunnel connecting"
+	const connected = "Cloudflare tunnel connected"
+	const rejected = "Cloudflare rejected the tunnel secret"
+	for _, tc := range []struct {
+		event, diagnostic, unexpected string
+		earlyExit                     bool
+	}{
+		{"registered", connected, rejected, false},
+		{"registered-json", connected, rejected, false},
+		{"invalid-secret", rejected, connected, false},
+		{"invalid-secret-exit", rejected, connected, true},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			f := newFixture(t)
+			put(t, f.config, "tunnel: use-existing\n", 0o600)
+			logFile, err := os.Create(filepath.Join(f.root, "console"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer logFile.Close()
+			cmd := f.command(t, "start", "--tunnel", "--harness-binary", f.app)
+			cmd.Env = append(cmd.Env, "OPS_TEST_MODE=wait", "OPS_TEST_TUNNEL_EVENT="+tc.event)
+			cmd.Stdout, cmd.Stderr = logFile, logFile
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Signal(syscall.SIGTERM)
+					_ = cmd.Wait()
+				}
+			}()
+			waitForFile(t, filepath.Join(f.root, "serve"))
+			requireFile(t, logFile.Name(), "")
+			put(t, filepath.Join(f.root, "release-ready"), "", 0o600)
+			wantExit := 7
+			if !tc.earlyExit {
+				waitForFile(t, filepath.Join(f.root, "tunnel-events"))
+				waitForLog(t, logFile.Name(), tc.diagnostic)
+				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+				wantExit = 143
+			}
+			err = cmd.Wait()
+			contents, readErr := os.ReadFile(logFile.Name())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			logs := string(contents)
+			requireExit(t, err, wantExit, logs)
+			if !strings.HasPrefix(logs, connecting) || strings.Count(logs, connecting) != 1 || strings.Count(logs, tc.diagnostic) != 1 || strings.Contains(logs, tc.unexpected) {
+				t.Fatalf("unexpected tunnel status output: %q", logs)
+			}
+			if tc.diagnostic == rejected && !strings.Contains(logs, "credentials for the configured tunnel") {
+				t.Fatalf("missing credential repair instructions: %q", logs)
+			}
+			for _, raw := range []string{"cloudflare-credential-secret", "cloudflare-error-secret", "private-", "Unauthorized:", "Registered tunnel connection", "12345678-1234-4234-9234-123456789abc", "192.0.2.3", "\x00"} {
+				if strings.Contains(logs, raw) {
+					t.Fatalf("cloudflared output leaked: %q", logs)
+				}
+			}
+			if !tc.earlyExit {
+				requireFile(t, filepath.Join(f.root, "tunnel-stop"), "stopped")
+			}
+			requireFile(t, filepath.Join(f.root, "app-stop"), "stopped")
+		})
+	}
+}
+
+type blockedTunnelStatus struct {
+	message string
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w blockedTunnelStatus) Write(p []byte) (int, error) {
+	if string(p) == w.message+"\n" {
+		close(w.started)
+		<-w.release
+	}
+	return len(p), nil
+}
+
+func TestTunnelBlockedStatusPreservesOutputAndInterrupt(t *testing.T) {
+	for _, status := range []string{"connecting", "connected"} {
+		t.Run(status, func(t *testing.T) {
+			f := newFixture(t)
+			put(t, f.config, "tunnel: use-existing\n", 0o600)
+			t.Setenv("PATH", f.path)
+			t.Setenv("OPS_TEST_ROOT", f.root)
+			t.Setenv("OPS_TEST_MODE", "stdout-after-tunnel")
+			t.Setenv("OPS_TEST_TUNNEL_EVENT", "registered")
+			appOutput, err := os.Create(filepath.Join(f.root, "app-output"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer appOutput.Close()
+			blocked := blockedTunnelStatus{"Cloudflare tunnel " + status, make(chan struct{}), make(chan struct{})}
+			signals := make(chan os.Signal, 1)
+			done := make(chan struct{})
+			var code int
+			var runErr error
+			go func() {
+				defer close(done)
+				code, runErr = Run(Options{WorkspaceRoot: f.root, Self: f.app}, []string{"start", "--tunnel"}, signals, struct{ io.Writer }{appOutput}, blocked)
+			}()
+			defer func() {
+				close(blocked.release)
+				select {
+				case signals <- os.Interrupt:
+				default:
+				}
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("supervisor did not return during cleanup")
+				}
+			}()
+			waitForFile(t, filepath.Join(f.root, "serve"))
+			put(t, filepath.Join(f.root, "release-ready"), "", 0o600)
+			select {
+			case <-blocked.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("tunnel status writer never started")
+			}
+			waitForFile(t, filepath.Join(f.root, "tunnel-events"))
+			put(t, filepath.Join(f.root, "release-app-output"), "", 0o600)
+			waitForLog(t, appOutput.Name(), "normal application output")
+			signals <- os.Interrupt
+			select {
+			case <-done:
+				if code != 130 || runErr != nil {
+					t.Fatalf("interrupt returned %d, %v", code, runErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("interrupt waited for blocked tunnel status output")
+			}
+			requireFile(t, filepath.Join(f.root, "tunnel-stop"), "stopped")
+			requireFile(t, filepath.Join(f.root, "app-stop"), "stopped")
+		})
+	}
+}
+
+func waitForLog(t *testing.T, path, want string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		logs, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(logs), want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q", want)
 }
 
 func requireAbsent(t *testing.T, path string) {

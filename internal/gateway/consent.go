@@ -19,25 +19,165 @@ const (
 	maxConsentFailures = 10
 	maxConsentAttempts = 120
 	globalConsentLimit = "global"
+	consentPolicy      = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
+
+const consentStyles = `
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  --canvas: #f6f4ee;
+  --panel: #fffefa;
+  --ink: #202822;
+  --secondary: #4a564d;
+  --line: #d7dcd3;
+  --control-line: #747f74;
+  --primary: #235840;
+  --primary-hover: #194c36;
+  --primary-active: #143c2b;
+  --primary-text: #fffefa;
+  --neutral-hover: #eef0e8;
+  --neutral-active: #e2e7dc;
+  --error: #8d2d28;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #181c18;
+    --panel: #212722;
+    --ink: #eef1e9;
+    --secondary: #bdc9bd;
+    --line: #3a463e;
+    --control-line: #78897b;
+    --primary: #9bd4b3;
+    --primary-hover: #b3e5c7;
+    --primary-active: #87c6a2;
+    --primary-text: #14251c;
+    --neutral-hover: #303a32;
+    --neutral-active: #3b473d;
+    --error: #f2a6a0;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--canvas);
+  line-height: 1.5;
+}
+.masthead {
+  padding-inline: 1rem;
+  border-block-end: 1px solid var(--line);
+}
+.brand {
+  max-inline-size: 38rem;
+  margin: 0 auto;
+  padding-block: .9rem;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+main {
+  max-inline-size: 38rem;
+  margin: clamp(1.25rem, 5vw, 3rem) auto;
+  inline-size: calc(100% - 2rem);
+  padding: clamp(1.125rem, 4vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--panel);
+}
+h1 {
+  margin: 0;
+  font-size: clamp(1.5rem, 4vw, 2rem);
+  line-height: 1.2;
+  letter-spacing: -.035em;
+}
+.intro { margin: .5rem 0 0; color: var(--secondary); }
+.review { margin: 1.5rem 0; border-block: 1px solid var(--line); }
+.review > div { display: grid; gap: .125rem; padding-block: .625rem; }
+.review > div + div { border-block-start: 1px solid var(--line); }
+dt, .client-id, .help { color: var(--secondary); font-size: .875rem; }
+dt { font-weight: 600; }
+dd { margin: 0; overflow-wrap: anywhere; }
+.client-id { display: block; }
+code { font: .875rem ui-monospace, monospace; }
+label { display: block; margin-block-end: .375rem; font-weight: 650; }
+#passphrase, button {
+  min-block-size: 3rem;
+  padding: .625rem .875rem;
+  border: 1px solid var(--control-line);
+  border-radius: .375rem;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+#passphrase { inline-size: 100%; }
+#passphrase[aria-invalid="true"] { border-color: var(--error); }
+.help, .error { margin: .375rem 0 0; }
+.error { color: var(--error); font-weight: 600; }
+.actions { display: flex; flex-wrap: wrap; gap: .625rem; margin-block-start: 1.25rem; }
+button { flex: 1; cursor: pointer; font-weight: 650; }
+button:hover { background: var(--neutral-hover); }
+button:active { background: var(--neutral-active); }
+.approve { border-color: var(--primary); background: var(--primary); color: var(--primary-text); }
+.approve:hover { border-color: var(--primary-hover); background: var(--primary-hover); }
+.approve:active { border-color: var(--primary-active); background: var(--primary-active); }
+:focus-visible { outline: 3px solid var(--primary); outline-offset: 3px; }
+@media (min-width: 34rem) {
+  .review > div { grid-template-columns: 7rem minmax(0, 1fr); gap: 1rem; }
+  .actions { justify-content: flex-end; }
+  button { flex: none; min-inline-size: 5.75rem; }
+}
+`
+
+var consentStyleDirective = func() string {
+	digest := sha256.Sum256([]byte(consentStyles))
+	return "; style-src 'sha256-" + base64.StdEncoding.EncodeToString(digest[:]) + "'"
+}()
 
 var consentPage = template.Must(template.New("consent").Parse(`<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorize Gemini connection</title></head>
-<body><main>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Authorize Gemini connection</title>
+<style>` + consentStyles + `</style>
+</head>
+<body>
+<header class="masthead"><p class="brand">Gemini Harness</p></header>
+<main>
 <h1>Authorize Gemini connection</h1>
-<p>{{.Client}} requests MCP access to this workspace.</p>
-<p>Callback <code>{{.Host}}</code></p>
-<p>Scope <code>mcp</code></p>
-{{if .Error}}<p role="alert">{{.Error}}</p>{{end}}
+<p class="intro">An app is requesting MCP access to this workspace.</p>
+<dl class="review">
+<div>
+<dt>Registered app</dt>
+<dd>{{if .ClientName}}<strong><bdi>{{.ClientName}}</bdi></strong>
+<bdi class="client-id">{{.ClientID}}</bdi>{{else}}<strong><bdi>{{.ClientID}}</bdi></strong>{{end}}</dd>
+</div>
+<div>
+<dt>Callback URL</dt>
+<dd><code dir="ltr">{{.Callback}}</code></dd>
+</div>
+<div>
+<dt>Scope</dt>
+<dd><code>{{.Scope}}</code></dd>
+</div>
+</dl>
 <form method="post" action="/oauth/consent">
 <input type="hidden" name="req" value="{{.Request}}">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>Operator passphrase <input type="password" name="passphrase" autocomplete="current-password" required></label>
-<button type="submit" name="decision" value="approve">Approve</button>
+<label for="passphrase">Operator passphrase</label>
+<input id="passphrase" type="password" name="passphrase" autocomplete="current-password" required
+  {{if .Error}}aria-invalid="true" aria-describedby="passphrase-error passphrase-help" autofocus{{else}}aria-invalid="false" aria-describedby="passphrase-help"{{end}}>
+{{if .Error}}<p id="passphrase-error" class="error">{{.Error}}</p>{{end}}
+<p id="passphrase-help" class="help">Required to approve.</p>
+<div class="actions">
+<button type="submit" name="decision" value="approve" class="approve">Approve</button>
 <button type="submit" name="decision" value="deny" formnovalidate>Deny</button>
+</div>
 </form>
-</main></body></html>`))
+</main>
+</body>
+</html>`))
 
 var (
 	consentExpired = oauthBad("invalid_request", "Authorization request expired or not found")
@@ -63,7 +203,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", consentPolicy)
 	if r.Method == http.MethodGet {
 		s.showConsent(w, r)
 		return
@@ -197,14 +337,23 @@ func (s *Server) reserveConsentAttempt(r *http.Request, key, ip string) (consent
 }
 
 func renderConsent(w http.ResponseWriter, status int, request, csrf string, p consentGrant, c client, message string) {
-	u, _ := url.Parse(p.Redirect)
-	label := p.ClientID
-	if c.Name != "" {
-		label = c.Name + " (" + label + ")"
+	policy := consentPolicy
+	if callback, ok := googleRedirect(p.Redirect); ok {
+		// Chromium applies form-action to the callback reached after the form POST redirects.
+		policy += " " + callback.Scheme + "://" + strings.ToLower(callback.Host)
 	}
+	// Browsers send Origin: null on form POSTs from a no-referrer document.
+	w.Header().Set("Referrer-Policy", "strict-origin")
+	w.Header().Set("Content-Security-Policy", policy+consentStyleDirective)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	_ = consentPage.Execute(w, struct{ Request, CSRF, Client, Host, Error string }{request, csrf, label, u.Host, message})
+	_ = consentPage.Execute(w, struct {
+		Request, CSRF, ClientName, ClientID, Callback, Scope, Error string
+	}{
+		Request: request, CSRF: csrf,
+		ClientName: c.Name, ClientID: p.ClientID, Callback: p.Redirect, Scope: p.Scope,
+		Error: message,
+	})
 }
 
 func (s *Server) requestIP(r *http.Request) string {

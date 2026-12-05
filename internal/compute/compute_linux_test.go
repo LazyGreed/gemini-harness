@@ -54,6 +54,49 @@ func writeFixture(t *testing.T, name, content string) {
 	}
 }
 
+func TestWorkspaceRootBelowHome(t *testing.T) {
+	parent := t.TempDir()
+	home := filepath.Join(parent, "home")
+	writeFixture(t, filepath.Join(home, ".harness/private/auth.json"), "auth-only state")
+	root := filepath.Join(home, "workspace")
+	nested := filepath.Join(root, ".wt", "task", "stream")
+	writeFixture(t, filepath.Join(root, ".harness/state/db"), "compute state")
+	writeFixture(t, filepath.Join(nested, "README"), "scoped checkout")
+	alias := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	if err := validateRoot(nested, false, alias); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", root)) || !strings.Contains(err.Error(), ".wt directory with task_manage/schedule") {
+		t.Fatalf("missing nested workspace refusal with location and scoped checkout hint: %v", err)
+	}
+	if e, err := New(Config{Root: nested}); err == nil {
+		e.Close()
+		t.Fatal("compute engine accepted a nested workspace after overriding HOME")
+	} else if !strings.Contains(err.Error(), fmt.Sprintf("%q", root)) {
+		t.Fatalf("missing containing workspace in refusal: %v", err)
+	}
+	if err := validateRoot(root, false, alias); err == nil || !strings.Contains(err.Error(), "would expose the host home directory") {
+		t.Fatalf("environment home was accepted as a workspace: %v", err)
+	}
+	t.Setenv("HOME", "")
+	if err := validateRoot(root, false, alias); err != nil {
+		t.Fatalf("workspace below home with auth state was rejected: %v", err)
+	}
+	if err := validateRoot(nested, true, alias); err != nil {
+		t.Fatalf("scoped checkout was rejected: %v", err)
+	}
+	for _, path := range []string{home, parent} {
+		if err := validateRoot(path, false, alias); err == nil || !strings.Contains(err.Error(), "would expose the host home directory") {
+			t.Fatalf("workspace exposing account home %q was accepted: %v", path, err)
+		}
+	}
+	writeFixture(t, filepath.Join(parent, ".harness/state/db"), "outer compute state")
+	if err := validateRoot(root, false, alias); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", parent)) {
+		t.Fatalf("compute workspace above home was missed: %v", err)
+	}
+}
+
 func TestFileTools(t *testing.T) {
 	e := engine(t, nil)
 	w := call(t, e, "file_write", map[string]any{"path": "src/app.py", "content": "alpha\r\nbeta\n\nbeta\n"})
