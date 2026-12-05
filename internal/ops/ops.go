@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -143,6 +144,11 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	if err != nil {
 		return 1, err
 	}
+	if tunnel {
+		var consoleMu sync.Mutex
+		ws.out = lockOutput(ws.out, &consoleMu)
+		ws.err = lockOutput(ws.err, &consoleMu)
+	}
 	app := service{
 		name: "harness serve",
 		cmd:  ws.command(binary, "serve"),
@@ -184,10 +190,12 @@ func (ws workspace) tunnel() (service, error) {
 	if err != nil {
 		return service{}, fmt.Errorf("make cloudflared available on PATH or use --local-only: %w", err)
 	}
-	// The config selects the named tunnel and contains the credential file path.
-	// Keep cloudflared output off the operator console, including startup errors.
-	cmd := exec.Command(binary, "tunnel", "--config", cfg, "--no-autoupdate", "run")
+	// Cloudflared writes its JSON logfile to stdout and its console logs to stderr.
+	status := &tunnelLog{out: ws.err}
+	cmd := exec.Command(binary, "tunnel", "--config", cfg, "--no-autoupdate", "--loglevel", "info", "--logfile", "/dev/stdout", "run")
 	cmd.Dir = ws.root
+	cmd.Stdout = status
+	cmd.WaitDelay = shutdownGrace
 	env := cmd.Environ()
 	cmd.Env = make([]string, 0, len(env))
 	for _, variable := range env {
@@ -196,8 +204,28 @@ func (ws workspace) tunnel() (service, error) {
 		}
 	}
 	return service{
-		name: "cloudflared",
-		cmd:  cmd,
-		hint: "check the existing cloudflared config and its credentials-file path and permissions",
+		name:        "cloudflared",
+		cmd:         cmd,
+		hint:        "check the existing cloudflared config and its credentials-file path and permissions",
+		beforeStart: func() { status.print("Cloudflare tunnel connecting") },
 	}, nil
+}
+
+// The harness and tunnel can write to the caller's console concurrently.
+func lockOutput(out io.Writer, mu *sync.Mutex) io.Writer {
+	if _, isFile := out.(*os.File); out == nil || isFile {
+		return out
+	}
+	return lockedOutput{out, mu}
+}
+
+type lockedOutput struct {
+	out io.Writer
+	mu  *sync.Mutex
+}
+
+func (w lockedOutput) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.out.Write(p)
 }

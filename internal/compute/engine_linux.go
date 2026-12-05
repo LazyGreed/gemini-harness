@@ -2,6 +2,7 @@
 package compute
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -102,7 +103,7 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 	cfg.Root = canonical
 	workspaceSetupMu.Lock()
 	defer workspaceSetupMu.Unlock()
-	if err = validateRoot(cfg.Root, scoped); err != nil {
+	if err = validateRoot(cfg.Root, scoped, accountHomeDir()); err != nil {
 		return nil, err
 	}
 	if cfg.MaxTimeoutSec <= 0 {
@@ -200,7 +201,7 @@ func (e *Engine) Close() error {
 	return e.closeErr
 }
 
-func validateRoot(root string, scoped bool) error {
+func validateRoot(root string, scoped bool, accountHome string) error {
 	if root == "/" || root == "/tmp" || root == "/var" || root == "/var/tmp" ||
 		root == "/tmp/compute-home" || strings.HasPrefix(root, "/tmp/compute-home/") {
 		return errors.New("workspace root must be a dedicated directory")
@@ -210,28 +211,57 @@ func validateRoot(root string, scoped bool) error {
 			return errors.New("workspace root overlaps a sandbox system directory")
 		}
 	}
+	accountHome = canonicalHomeDir(accountHome)
+	envHome, _ := os.UserHomeDir()
+	for _, home := range []string{accountHome, canonicalHomeDir(envHome)} {
+		if root == home || strings.HasPrefix(home, root+"/") {
+			return errors.New("workspace root would expose the host home directory")
+		}
+	}
 	if scoped {
 		if !strings.Contains(filepath.Dir(root)+"/", "/.wt/") || !validScopedRoot(root) {
 			return errors.New("scoped checkout must be below .wt and outside protected paths")
 		}
-	} else {
-		for parent := filepath.Dir(root); ; parent = filepath.Dir(parent) {
+		return nil
+	}
+	for parent := filepath.Dir(root); ; parent = filepath.Dir(parent) {
+		if parent != accountHome {
 			if _, err := os.Lstat(filepath.Join(parent, ".harness")); err == nil {
-				return errors.New("use a scoped runner for a checkout within a compute workspace")
+				return fmt.Errorf("workspace root is nested inside the compute workspace %q. Run the harness from that directory and schedule the checkout under its .wt directory with task_manage/schedule", parent)
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			if parent == "/" {
-				break
-			}
+		}
+		if parent == "/" {
+			return nil
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		if realHome, err := filepath.EvalSymlinks(home); err == nil && (root == realHome || strings.HasPrefix(realHome, root+"/")) {
-			return errors.New("workspace root would expose the host home directory")
+}
+
+func accountHomeDir() string {
+	// A static Go build can fall back to HOME in os/user. Only the account record can grant the exemption.
+	passwd, err := os.Open("/etc/passwd")
+	if err != nil {
+		return ""
+	}
+	defer passwd.Close()
+	uid := strconv.Itoa(os.Geteuid())
+	scanner := bufio.NewScanner(passwd)
+	for scanner.Scan() {
+		fields := strings.SplitN(scanner.Text(), ":", 7)
+		if len(fields) == 7 && fields[2] == uid {
+			return fields[5]
 		}
 	}
-	return nil
+	return ""
+}
+
+func canonicalHomeDir(home string) string {
+	if !filepath.IsAbs(home) {
+		return ""
+	}
+	canonical, _ := filepath.EvalSymlinks(home)
+	return canonical
 }
 
 func validScopedRoot(root string) bool {
