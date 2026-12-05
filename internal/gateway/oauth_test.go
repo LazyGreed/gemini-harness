@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -75,6 +76,30 @@ func expectReferrerPolicy(t *testing.T, w *httptest.ResponseRecorder, want strin
 	}
 }
 
+func expectConsentPolicy(t *testing.T, w *httptest.ResponseRecorder, rendered bool, callbackOrigin string) {
+	t.Helper()
+	want := "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	if callbackOrigin != "" {
+		want += " " + callbackOrigin
+	}
+	if rendered {
+		body := w.Body.String()
+		_, styleAndRest, found := strings.Cut(body, "<style>")
+		style, _, closed := strings.Cut(styleAndRest, "</style>")
+		if !found || !closed || style == "" || strings.Count(body, "<style>") != 1 {
+			t.Fatal("consent page must contain a single inline stylesheet")
+		}
+		digest := sha256.Sum256([]byte(style))
+		want += "; style-src 'sha256-" + base64.StdEncoding.EncodeToString(digest[:]) + "'"
+		if got := w.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+			t.Errorf("consent Content-Type = %q", got)
+		}
+	}
+	if got := w.Header().Values("Content-Security-Policy"); len(got) != 1 || got[0] != want {
+		t.Errorf("consent Content-Security-Policy = %q, want %q", got, want)
+	}
+}
+
 func response[T any](t *testing.T, w *httptest.ResponseRecorder, status int) T {
 	t.Helper()
 	expectStatus(t, w, status)
@@ -126,12 +151,35 @@ func startConsent(t *testing.T, s *Server, params url.Values) (url.Values, map[s
 	page := request(s, http.MethodGet, loc.RequestURI(), "", nil)
 	expectStatus(t, page, http.StatusOK)
 	expectReferrerPolicy(t, page, "strict-origin")
-	if !strings.Contains(page.Body.String(), "oauth-redirect.googleusercontent.com") ||
-		strings.Contains(page.Body.String(), "<Gemini>") || page.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("consent response omitted callback, escaped label, or no-store")
+	callback, err := url.Parse(params.Get("redirect_uri"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectConsentPolicy(t, page, true, callback.Scheme+"://"+strings.ToLower(callback.Host))
+	if page.Header().Get("Cache-Control") != "no-store" || page.Header().Get("X-Frame-Options") != "DENY" {
+		t.Error("consent response omitted no-store or framing protection")
+	}
+	body := page.Body.String()
+	for _, want := range []string{
+		`<code dir="ltr">` + html.EscapeString(params.Get("redirect_uri")) + `</code>`,
+		`>` + html.EscapeString(params.Get("client_id")) + `</bdi>`,
+		`<code>mcp</code>`,
+		`<form method="post" action="/oauth/consent">`,
+		`<label for="passphrase">Operator passphrase</label>`,
+		`id="passphrase" type="password" name="passphrase" autocomplete="current-password" required`,
+		`aria-invalid="false" aria-describedby="passphrase-help"`,
+		`name="decision" value="approve"`,
+		`name="decision" value="deny" formnovalidate`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("consent page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<Gemini>") || strings.Contains(body, `id="passphrase-error"`) {
+		t.Fatal("initial consent rendered an unescaped app name or a passphrase error")
 	}
 	cookies := page.Result().Cookies()
-	match := hiddenCSRF.FindStringSubmatch(page.Body.String())
+	match := hiddenCSRF.FindStringSubmatch(body)
 	if len(cookies) != 1 || len(match) != 2 || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteStrictMode {
 		t.Fatal("missing consent CSRF protections")
 	}
@@ -146,11 +194,31 @@ func approve(t *testing.T, s *Server, fields url.Values, cookie map[string]strin
 	w := form(s, "/oauth/consent", fields, cookie)
 	expectStatus(t, w, http.StatusFound)
 	expectReferrerPolicy(t, w, "no-referrer")
+	expectConsentPolicy(t, w, false, "")
 	loc, err := url.Parse(w.Header().Get("Location"))
 	if err != nil || loc.Host != "oauth-redirect.googleusercontent.com" || loc.Query().Get("state") != "opaque state + %" || loc.Query().Get("existing") != "1" {
 		t.Fatal("approval did not preserve callback and state")
 	}
 	return loc.Query().Get("code")
+}
+
+func TestConsentPolicyUsesValidatedCallbackOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, callback, origin string
+	}{
+		{"sandbox", "https://OAUTH-REDIRECT-SANDBOX.googleusercontent.com/r/app?existing=1", "https://oauth-redirect-sandbox.googleusercontent.com"},
+		{"test", "https://oauth-redirect-test.googleusercontent.com/a/app", "https://oauth-redirect-test.googleusercontent.com"},
+		{"arbitrary host", "https://oauth-redirect.googleusercontent.com.example.net/r/app", ""},
+		{"CSP delimiter", "https://oauth-redirect.googleusercontent.com;script-src https://example.net/r/app", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			pending := consentGrant{codeGrant: codeGrant{grant: grant{Redirect: tc.callback}}}
+			renderConsent(w, http.StatusOK, "request", "csrf", pending, client{}, "")
+			expectStatus(t, w, http.StatusOK)
+			expectConsentPolicy(t, w, true, tc.origin)
+		})
+	}
 }
 
 func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
@@ -208,11 +276,20 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 	retry := form(s, "/oauth/consent", fields, cookie)
 	expectStatus(t, retry, http.StatusUnauthorized)
 	expectReferrerPolicy(t, retry, "strict-origin")
+	expectConsentPolicy(t, retry, true, "https://oauth-redirect.googleusercontent.com")
+	body := retry.Body.String()
+	if !strings.Contains(body, `aria-invalid="true" aria-describedby="passphrase-error passphrase-help" autofocus`) ||
+		!strings.Contains(body, `id="passphrase-error" class="error">Invalid operator passphrase.</p>`) ||
+		!strings.Contains(body, `&lt;Gemini&gt;`) || strings.Contains(body, "<Gemini>") ||
+		strings.Contains(body, fields.Get("passphrase")) {
+		t.Fatal("consent retry must link the error, escape the app name, and omit the submitted passphrase")
+	}
 
 	code := approve(t, s, fields, cookie)
 	replay := form(s, "/oauth/consent", fields, cookie)
 	oauthError(t, replay, http.StatusBadRequest, "invalid_request")
 	expectReferrerPolicy(t, replay, "no-referrer")
+	expectConsentPolicy(t, replay, false, "")
 	grant := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {grantCode},
 		"code": {code}, "code_verifier": {randomToken(48)}, "redirect_uri": {testCallback}}
 	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
@@ -346,6 +423,7 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 	w := form(s, "/oauth/consent", fields, cookie)
 	expectStatus(t, w, http.StatusFound)
 	expectReferrerPolicy(t, w, "no-referrer")
+	expectConsentPolicy(t, w, false, "")
 	redirect, err := url.Parse(w.Header().Get("Location"))
 	if err != nil || redirect.Query().Get("error") != "access_denied" || redirect.Query().Get("state") != p.Get("state") {
 		t.Fatal("consent denial did not return the correct OAuth redirect")
@@ -377,8 +455,9 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 
 func TestConsentRateLimitUsesPeerAddress(t *testing.T) {
 	s := testServer(t, Config{})
-	c := registerTestClient(t, s, testCallback, authPost)
-	fields, cookie := startConsent(t, s, authorizationParams(c.ID, randomToken(48), testCallback))
+	callback := testCallback + "&next=%3Cexample%3E"
+	c := registerTestClient(t, s, callback, authPost)
+	fields, cookie := startConsent(t, s, authorizationParams(c.ID, randomToken(48), callback))
 	fields.Set("passphrase", "incorrect")
 	for range maxConsentFailures {
 		expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusUnauthorized)
