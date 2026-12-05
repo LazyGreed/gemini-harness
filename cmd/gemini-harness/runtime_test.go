@@ -100,6 +100,58 @@ func TestRuntimeCompactDesktopResponse(t *testing.T) {
 	}
 }
 
+func TestRuntimeProjectRegistration(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.WorkspaceRoot = t.TempDir()
+	checkout := filepath.Join(cfg.WorkspaceRoot, "gemini-harness")
+	if err := os.Mkdir(checkout, 0700); err != nil {
+		t.Fatal(err)
+	}
+	initRuntimeRepo(t, checkout)
+	gitRuntimeFixture(t, checkout, "remote", "add", "origin", "https://github.com/LazyGreed/gemini-harness.git")
+	app := runtimeFixture(t, cfg)
+	var tools struct {
+		Tools []struct{ Name, Description string }
+	}
+	appRPC(t, app, "tools/list", map[string]any{}, &tools)
+	if !slices.ContainsFunc(tools.Tools, func(tool struct{ Name, Description string }) bool {
+		return tool.Name == "act" && strings.Contains(tool.Description, "project_manage") && strings.Contains(tool.Description, "repo_url")
+	}) {
+		t.Fatal("compact act schema does not advertise GitHub project registration")
+	}
+	toolCall := func(name string, args map[string]any, value any) {
+		t.Helper()
+		var result struct {
+			Content []struct{ Text string }
+			IsError bool
+		}
+		appRPC(t, app, "tools/call", map[string]any{"name": name, "arguments": args}, &result)
+		if result.IsError || len(result.Content) != 1 {
+			t.Fatalf("%s returned %+v", name, result)
+		}
+		if err := json.Unmarshal([]byte(result.Content[0].Text), value); err != nil {
+			t.Fatalf("decode %s result: %v", name, err)
+		}
+	}
+	var described operation
+	toolCall("describe", map[string]any{"name": "project_manage"}, &described)
+	if repoURL := described.Arguments["repo_url"]; repoURL.Type != "string" || repoURL.Required || !strings.Contains(described.Description, "without shell access or an existing folder") {
+		t.Fatalf("missing URL upsert schema: %+v", described)
+	}
+	var registered struct {
+		Project struct {
+			ID   string `json:"project_id"`
+			Root string `json:"root_path"`
+		}
+	}
+	toolCall("act", map[string]any{
+		"name": "project_manage", "args_json": `{"action":"upsert","repo_url":"https://github.com/LazyGreed/gemini-harness"}`,
+	}, &registered)
+	if registered.Project.ID == "" || registered.Project.Root != "gemini-harness" {
+		t.Fatalf("URL upsert did not register the checkout: %+v", registered)
+	}
+}
+
 func TestRuntimeWorkflowReadsAfterStop(t *testing.T) {
 	app := runtimeFixture(t, defaultConfig())
 	const task = "retained-workflow-task"

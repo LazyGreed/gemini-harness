@@ -39,7 +39,7 @@ func gitWithIndex(ctx context.Context, repo, indexPath, input string, args ...st
 	defer cancel()
 	base := []string{"-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null", "-c", "core.untrackedCache=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true", "-c", "core.ignoreStat=false"}
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/dev/null", "XDG_CONFIG_HOME=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_PROTOCOL_FROM_USER=0", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}
+	cmd.Env = workflowGitEnv("")
 	if indexPath != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+indexPath)
 		cmd.Stdin = strings.NewReader(input)
@@ -58,6 +58,10 @@ func gitWithIndex(ctx context.Context, repo, indexPath, input string, args ...st
 		return "", fmt.Errorf("git %s: %w %s", args[0], err, msg)
 	}
 	return out.String(), nil
+}
+
+func workflowGitEnv(protocol string) []string {
+	return []string{"PATH=" + os.Getenv("PATH"), "HOME=/dev/null", "XDG_CONFIG_HOME=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_PROTOCOL_FROM_USER=0", "GIT_ALLOW_PROTOCOL=" + protocol, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}
 }
 
 func gitLine(ctx context.Context, repo string, args ...string) (string, error) {
@@ -137,6 +141,10 @@ func (m *Manager) repo(ctx context.Context, raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return m.primaryRepo(ctx, rel)
+}
+
+func (m *Manager) primaryRepo(ctx context.Context, rel string) (string, error) {
 	repo := filepath.Join(m.root, rel)
 	gitDir := filepath.Join(rel, ".git")
 	if err := m.noSymlinks(gitDir); err != nil {

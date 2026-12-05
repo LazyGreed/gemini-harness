@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func (m *Manager) projects(args record) (any, error) {
+func (m *Manager) projects(ctx context.Context, args record) (any, error) {
 	id := str(args, "project_id")
 	switch act := action(args, "list"); act {
 	case "list":
@@ -28,6 +28,9 @@ func (m *Manager) projects(args record) (any, error) {
 		}
 		return nil, errors.New("unknown project")
 	case "upsert":
+		if args["repo_url"] != nil {
+			return m.importProject(ctx, args)
+		}
 		name := strings.TrimSpace(str(args, "name"))
 		if name == "" {
 			return nil, errors.New("project name required")
@@ -36,40 +39,55 @@ func (m *Manager) projects(args record) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if id == "" {
-			for _, p := range m.state.Projects {
-				if p.Root == root {
-					id = p.ID
-					break
-				}
-			}
-			if id == "" {
-				id = uid()
-			}
-		}
-		if !validID(id) {
-			return nil, errors.New("invalid project_id")
-		}
-		if p := m.state.Projects[id]; p != nil && p.Root != root {
-			return nil, errors.New("project root binding is immutable")
-		}
-		if m.state.Projects[id] == nil && len(m.state.Projects) >= maxTasks {
-			return nil, errors.New("project limit reached")
-		}
-		for _, p := range m.state.Projects {
-			if p.ID != id && p.Root == root {
-				return nil, errors.New("project root is already registered")
-			}
-		}
-		p := &project{ID: id, Name: name, Root: root, Description: str(args, "description")}
-		m.state.Projects[id] = p
-		if err := m.persist(); err != nil {
+		id, err := m.projectID(id, root)
+		if err != nil {
 			return nil, err
 		}
-		return record{"ok": true, "project": p}, nil
+		p := &project{ID: id, Name: name, Root: root, Description: str(args, "description")}
+		if previous := m.state.Projects[id]; previous != nil {
+			p.RepoURL = previous.RepoURL
+		}
+		return m.saveProject(p)
 	default:
 		return nil, fmt.Errorf("unsupported project action %q", act)
 	}
+}
+
+func (m *Manager) projectID(id, root string) (string, error) {
+	if id == "" {
+		for _, p := range m.state.Projects {
+			if p.Root == root {
+				id = p.ID
+				break
+			}
+		}
+		if id == "" {
+			id = uid()
+		}
+	}
+	if !validID(id) {
+		return "", errors.New("invalid project_id")
+	}
+	if p := m.state.Projects[id]; p != nil && p.Root != root {
+		return "", errors.New("project root binding is immutable")
+	}
+	if m.state.Projects[id] == nil && len(m.state.Projects) >= maxTasks {
+		return "", errors.New("project limit reached")
+	}
+	for _, p := range m.state.Projects {
+		if p.ID != id && p.Root == root {
+			return "", errors.New("project root is already registered")
+		}
+	}
+	return id, nil
+}
+
+func (m *Manager) saveProject(p *project) (record, error) {
+	m.state.Projects[p.ID] = p
+	if err := m.persist(); err != nil {
+		return nil, err
+	}
+	return record{"ok": true, "project": p}, nil
 }
 
 func (m *Manager) projectRoot(id string) (string, error) {

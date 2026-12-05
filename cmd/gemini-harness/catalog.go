@@ -98,8 +98,8 @@ func harnessCatalog(defaultTimeout int) []operation {
 			r("command"), d("cwd", "."), s("name"), d("allow_network", false), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile"), s("env_profile"), optional("artifact_paths", "array"), optional("checkpoint_paths", "array"), s("checkpoint_path")),
 		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
 			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
-		actions(signature("workflow", "project_manage", "List, get or upsert workspace projects.", false,
-			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("description")), "list get", "upsert"),
+		actions(signature("workflow", "project_manage", "List or get workspace projects. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url. Omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name.", false,
+			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert"),
 		actions(signature("workflow", "task_manage", "List, get, create, update or checkpoint workspace tasks.", false,
 			d("action", "list"), s("task_id"), s("project_id"), s("title"), s("status"), s("goal"), s("label"), s("git_ref"), s("state_json"), s("root_path"),
 			s("stream_id"), s("session_id"), s("expected_ref"), s("command"), s("handoff"), i("timeout_sec"), i("cursor"), i("limit"), s("result"), s("summary")),
@@ -127,7 +127,7 @@ func harnessCatalog(defaultTimeout int) []operation {
 func toolSignatures(mode string, catalog map[string]operation) []operation {
 	compact := []operation{
 		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args_json", "string")),
-		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments.", false, required("name", "string"), optional("args_json", "string")),
+		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments. To register a public GitHub repository, call project_manage with action upsert and repo_url.", false, required("name", "string"), optional("args_json", "string")),
 		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification.", true, optional("name", "string")),
 		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. calls_json is a JSON array of {name,args} entries. Results retain input order.", true, required("calls_json", "string")),
 		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read. calls_json is a JSON array of {name,args} entries.", false,

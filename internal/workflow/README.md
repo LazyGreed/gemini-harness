@@ -2,6 +2,16 @@
 
 Quintet V2 binds a task to linked checkouts, owned paths, and Git revisions. A command runs in its assigned checkout. The operator reviews and commits the patch, then mechanical checks bind evidence to that revision. [Architecture](../../docs/architecture.md#worktrees-and-verification)
 
+## Register a project
+
+Ask Gemini “Register https://github.com/LazyGreed/gemini-harness” or call the compact MCP tool `act` with these arguments.
+
+```json
+{"name":"project_manage","args_json":"{\"action\":\"upsert\",\"repo_url\":\"https://github.com/LazyGreed/gemini-harness\"}"}
+```
+
+This clones the public repository into `<workspace>/gemini-harness` and uses `gemini-harness` as the default project name. A repeat call reuses a full checkout with a matching origin, keeps its project ID, and updates metadata only when supplied. For an existing local directory, use `project_manage/upsert` with `root_path` and `name`.
+
 ## Run and verify a local worker
 
 1. Register an existing project directory with `project_manage/upsert`, or supply a workspace-relative `root_path` to `task_manage/create`. Task records have a distinct persisted `session_id`. Project and task roots are fixed after registration.
@@ -19,7 +29,7 @@ Use `task_manage/handoff` with the task and stream IDs, `expected_ref`, and expl
 
 ### Runner contract
 
-`workflow.New(workspaceRoot, runner)` opens the workflow manager. `Call(ctx, tool, arguments)` takes decoded JSON arguments. `Stop()` cancels live commands and verification, waits for the runner, and records cancellation. `Close()` also releases the store and reports persistence errors. A runner must terminate its entire process tree on context cancellation and return an error on nonzero exit or cancellation.
+`workflow.New(workspaceRoot, runner)` opens the workflow manager. `Call(ctx, tool, arguments)` takes decoded JSON arguments. `Stop()` cancels live commands, verification, and project clones, waits for active work, and records worker cancellation. `Close()` also releases the store and reports persistence errors. A runner must terminate its entire process tree on context cancellation and return an error on nonzero exit or cancellation.
 
 The app supplies the bwrap `Runner`. For command workers, bind only the selected checkout as writable. If the app makes other workspace files visible, mount them read-only. Hide control-plane and private directories and any credential material. Keep the linked Git admin and common directories read-only or absent. Disable network access and GPU exposure for this runner profile. For a verification call (`readOnly=true`), pin every workspace mount read-only and provide scratch space separately. The command and check interfaces accept operator-specified shell code. They never execute commands inferred from Git hooks, project memory, or skill content.
 
@@ -27,7 +37,7 @@ The app supplies the bwrap `Runner`. For command workers, bind only the selected
 
 The sandbox isolates the checkout as a whole. Write globs govern plan conflicts and are enforced against observable changed paths after a shell worker returns, then against each commit and the net patch during mechanical verification. They are not a filesystem write allowlist. Transient or ignored edits are outside the shell worker's path audit. The read-only check compares a repository snapshot before and after commands and checks the verification bindings again before recording evidence. The snapshot covers the clean checkout, index, HEAD/ref and bounded ignored content present in Git's enumeration. It cannot replace the read-only mount.
 
-Host Git receives an allowlisted environment, disabled hooks and fsmonitor, and no network protocol or lazy fetch. Repositories with include directives, external filters, externally directed Git metadata, or alternate/partial object storage are rejected. The manager verifies the linked registration, pointer, admin backlink, common directory and current ref. The clean gate and worker audit check operation markers in the linked checkout’s Git admin directory and compare executable modes, symlink types, and contents with a private index rebuilt without cached stat data. Dirty worktrees, hidden index entries, populated submodules, non-linear stream history, and out-of-scope changes fail the appropriate gates. Nonforced removal is limited to unbound, clean, already-landed checkouts.
+Host Git for workflow checks receives an allowlisted environment, disabled hooks and fsmonitor, and no network protocol or lazy fetch. Repositories with include directives, external filters, externally directed Git metadata, or alternate/partial object storage are rejected. The manager verifies the linked registration, pointer, admin backlink, common directory and current ref. The clean gate and worker audit check operation markers in the linked checkout’s Git admin directory and compare executable modes, symlink types, and contents with a private index rebuilt without cached stat data. Dirty worktrees, hidden index entries, populated submodules, non-linear stream history, and out-of-scope changes fail the appropriate gates. Nonforced removal is limited to unbound, clean, already-landed checkouts.
 
 ### Evidence and integration
 

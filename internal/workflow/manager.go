@@ -51,6 +51,7 @@ type project struct {
 	Name        string `json:"name"`
 	Root        string `json:"root_path"`
 	Description string `json:"description,omitempty"`
+	RepoURL     string `json:"repo_url,omitempty"`
 }
 
 type task struct {
@@ -106,6 +107,7 @@ type Manager struct {
 	state            state
 	committed        []byte
 	evidenceReserved int
+	importingProject bool
 	active           map[string]context.CancelFunc
 	checking         map[string]bool
 
@@ -570,7 +572,7 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	var output any
 	switch name {
 	case "project_manage":
-		output, err = m.projects(args)
+		output, err = m.projects(ctx, args)
 	case "task_manage", "worker_manage":
 		output, err = m.tasks(ctx, args)
 	case "worktree_manage":
