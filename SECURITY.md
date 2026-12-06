@@ -1,74 +1,57 @@
-# Security policy
+# Security Policy
 
-A connected app can read and change files and run commands in the folder you share. Use a dedicated workspace, review tool confirmations, and leave your personal files and credentials elsewhere. If several clients use the same workspace, they share its access to files. [Google custom app risks](https://support.google.com/gemini/answer/17209137)
+A connected MCP client can read and modify files and execute commands inside the workspace you share. Use a dedicated workspace folder, review tool confirmations, and keep unrelated private data outside the workspace. [Google custom app risks](https://support.google.com/gemini/answer/17209137)
 
-[Workspace access](#workspace-and-compute) · [Credentials and tunnel exposure](#credentials-and-exposure) · [Emergency stop](#stop-access-and-active-work)
+[Workspace & Compute](#workspace-and-compute) · [Codemode, Swarm, PTY, LSP & CDP](#local-agent-tools) · [Credentials & Exposure](#credentials-and-exposure) · [Emergency Stop](#stop-access-and-active-work)
 
 ## Report a vulnerability
 
-Report it privately through GitHub Security Advisories or directly to a maintainer. Include the affected components, steps to reproduce the problem, and the impact you observed. Remove credentials and unrelated private data. [Repository security page](https://github.com/LazyGreed/gemini-harness/security)
+Report security issues privately via [GitHub Security Advisories](https://github.com/LazyGreed/gemini-harness/security) or directly to a maintainer. Include affected components, reproduction steps, and observed impact with all credentials redacted.
 
 ## Workspace and compute
 
-### Files and processes
+### Execution modes (`sandbox` vs `host`)
 
-- Share only files you want the app to use. Keep secrets, mounts that expose sensitive folders on the Linux host, and aliases to private data outside the workspace. Give mutually untrusted users separate workspaces.
-- File tools stay inside the workspace and exclude `.harness` and `.git`. Shell commands can change project files in their mounted workspace. They always run in Bubblewrap, a Linux sandbox that clears the environment and hides harness state and existing Git metadata, including linked-worktree `.git` files. Host binaries and libraries may be visible read-only. GPU passthrough exposes host device and driver interfaces when enabled.
-- For workflow commands, the selected checkout is the writable folder. Write globs audit changed paths after the worker exits and validate commits during verification. The operator inspects and commits patches on the host. Review any changes from connected clients before building from a shared source checkout. [Execution boundaries](docs/architecture.md#execution-boundaries)
+- **`sandbox` (default):** Compute commands run inside Linux Bubblewrap (`--unshare-all`, `--unshare-user`, `--disable-userns`, `--cap-drop ALL`, `--seccomp`, `--clearenv`), hiding `.harness`, `.wt`, and (by default) `.git`. Set `allow_git = true` to expose `.git` inside full-workspace sandboxes, and `allow_network = true` to enable host IP networking. Configure `/tmp` via `tmp_size` (default `1G`) or `tmp_host_path` (validated with `O_NOFOLLOW|O_DIRECTORY` and blocked from overlapping `/`, `$HOME`, system directories, or the workspace).
+- **`host` (opt-in local CLI mode):** Intended for single-operator trusted workstations. Commands execute directly as the host user (inheriting `$HOME`, `git`/`gh` credentials, network, GPU, and Unix sockets) while enforcing workspace `cwd` confinement, process-group cancellation, audit logging, and emergency stop. Do **not** enable `host` mode for shared or untrusted workspaces.
+- **Scoped V2 verification:** `v2_verify_stream` and `v2_verify_integration` always force `sandbox` mode (`allow_gpu = false`, `allow_git = false`), even when the workspace is configured for `host` mode.
 
-### Network access for commands
+### Files, patching, and checkpoints
 
-In v0.1.3 and later, one workspace setting controls networking for shell commands, code runs, background jobs, and workflow checks. Access to the host IP network is off by default. Setting `allow_network = true` gives new compute commands IPv4 and IPv6 access to the host network, including localhost and local network services. Restart to apply a change. Jobs already running keep the network namespace they started with. In network-enabled mode the host resolver and hosts files are mounted read-only. The socket policy continues to block new Unix sockets and `io_uring`. [Change the workspace network setting](docs/gemini-setup.md#workspace-network-access)
-
-### Public GitHub imports
-
-In v0.1.3 and later, the harness can use host Git to clone a public repository from `github.com` over HTTPS while workspace commands stay offline. It clones anonymously in an isolated Git environment with redirects, proxies, credential helpers, prompts, hooks, and submodule recursion disabled.
-
-The harness stages the clone under protected workflow state. Before publishing it to an unused path, it saves the Git metadata location so full-workspace sandboxes can hide it on launch. Imports require the full workspace to be idle. An active shell or code call, any queued, starting, or running job, or an unavailable job tracker blocks the import. The harness also blocks new full-workspace commands and job starts while an import is in progress. [Register a public GitHub project](docs/gemini-setup.md#register-a-public-github-project)
+- `file_read`, `file_search`, `file_tree`, `file_write`, `file_edit`, `apply_patch`, and `checkpoint_manage` stay confined to the workspace root, validate symlinks, and block `.harness` and `.git`.
+- Public GitHub imports (`project_manage` `upsert`/`refresh`) run anonymously over HTTPS with credential helpers, hooks, prompts, and submodule recursion disabled, and require full-workspace compute/jobs to be idle.
 
 ### Resource limits
 
-User systemd scopes apply memory, CPU, and task limits when available. The `prlimit` fallback keeps Bubblewrap and caps address space. CPU and task caps depend on the scope. Set `require_aggregate_limits = true` to refuse compute if the host lacks user scopes. The operator manages disk capacity for job output and evidence. [Configuration reference](config.example.toml)
+User `systemd-run` scopes enforce `memory_max`, `cpu_quota`, and `tasks_max` in `sandbox` mode when available, falling back to `prlimit`. Set `require_aggregate_limits = true` to refuse sandboxed compute without a systemd user scope.
 
-### Isolated desktop
+## Local agent tools
 
-The optional browser has its own profile and driver socket and runs in a separate Bubblewrap mount and network namespace. Chromium's own sandbox is disabled inside it. External sites are unreachable. The browser can read files staged in `.harness/private/desktop-fixtures/`. Stage only files for that session and keep personal accounts and browser profiles out of it.
+- **Codemode (`codemode`):** Each invocation spins up an ephemeral `127.0.0.1:0` HTTP RPC bridge authenticated by a fresh 256-bit random `X-Codemode-Token`. Nested `codemode` calls are blocked, tool invocations are capped (`max_tool_calls`), and every RPC call executes through the main dispatcher (subject to audit logging and emergency stop).
+- **Subagents & `/swarm` (`swarm_manage`):** Confines working directories to the workspace, enforces read-only tool presets (`read,grep,find,ls`) on `vera`/`nora`/`iris` roles, runs in isolated process groups, and cancels all active subagents on emergency stop.
+- **Interactive PTY (`pty_session`):** Confines `cwd` to the workspace (blocking `.harness`), bounds output buffers, and terminates all active sessions on emergency stop.
+- **LSP (`lsp_query`):** Confines document sync, `rename`, and `format` edits strictly inside the workspace root.
+- **Chrome CDP (`browser_cdp`):** Enforces loopback-only `cdp_url` (`127.0.0.1` / `::1` / `localhost`) to prevent SSRF to remote hosts. Only attach to a browser profile intended for development.
 
-Supply Cua Driver through a protected workspace override or a protected absolute install on `PATH` outside the workspace. The harness checks directory ownership and write permissions, copies the selected executable to private state, and runs it inside Bubblewrap. [Desktop setup](docs/gemini-setup.md#desktop-dependencies)
+### Optional isolated desktop
+
+When enabled (`disable_desktop = false`), the isolated browser runs in its own Bubblewrap mount and network namespace with no external network access and can read only `.harness/private/desktop-fixtures/`.
 
 ## Credentials and exposure
 
 ### Protect operator credentials
 
-Keep `.harness/private/` owned by the operator with permissions `0700` (only the owner has access). It holds the OAuth store and any local Cloudflare Tunnel credentials. The operator credentials file contains the passphrase and the local Bearer token in plain text. Protect that file and its backups. Reveal credentials only in a private terminal and enter the passphrase only on the harness approval page. [Connect Gemini](docs/gemini-setup.md#link-the-custom-app)
+Keep `.harness/private/` owned by the operator with mode `0700`. It stores OAuth grants (SHA-256 digests of tokens/codes, PBKDF2-HMAC-SHA-256 passphrase hashes), local credentials, Cloudflare Tunnel config, swarm sessions, and checkpoints.
 
-OAuth uses authorization-code grants with PKCE S256 and registered redirects. The grant store keeps SHA-256 digests of issued access and refresh tokens and authorization codes. Passphrase validation uses PBKDF2-HMAC-SHA-256. The gateway checks Host and Origin and accepts the operator Bearer only on loopback requests. Registration, authorization, and consent rate limits use the direct TCP peer by default. Clients behind the same local proxy share that address.
+`gemini-harness update` verifies release `SHA256SUMS` before replacing the binary and refuses group- or world-writable install directories.
 
-Keep the install directory writable only by the operator. `gemini-harness update` checks the release `SHA256SUMS` and replaces the executable in place. It refuses a target or directory writable by group or other users. [Update checklist](docs/gemini-setup.md#update-checklist)
+### Limit public exposure & Control Center hardening
 
-### Limit public exposure
-
-Set `host = "127.0.0.1"` to keep the listener on the harness computer and check for `GEMINI_HARNESS_HOST` overrides. For private use, run `gemini-harness serve --no-desktop` or `gemini-harness start --local-only` from the workspace. For public access, forward only the harness MCP origin through your tunnel. Keep the dashboard on loopback. [Tunnel setup](docs/gemini-setup.md#create-or-reuse-a-named-tunnel)
-
-<details>
-<summary>Cloudflare visitor IP and rate limits</summary>
-
-`trust_cloudflare` defaults to `false`. Enable it only if your tunnel is the sole remote route and only trusted local processes can access the listener. The app requires a loopback bind and a nonlocal HTTPS `public_url`.
-
-For `/register`, `/authorize`, and `/oauth/consent` rate limits, the gateway accepts the visitor IP from a loopback peer whose Host matches that HTTPS authority. It requires exactly one of each header below.
-
-| Header | Required value |
-| --- | --- |
-| `X-Forwarded-Proto` | `https` |
-| `CF-Ray` | 16 hex digits, a hyphen, and three uppercase letters |
-| `CF-Connecting-IP` | Nonprivate global unicast IP without a zone |
-
-If any check fails, the gateway uses the direct TCP peer. Limit local access because local senders can supply those headers.
-
-</details>
+- Bind the MCP gateway to `127.0.0.1` (`host = "127.0.0.1"`) and expose only `/mcp` + OAuth endpoints through your HTTPS tunnel.
+- The Control Center dashboard (`127.0.0.1:8766`) rejects non-loopback peers, mismatched `Host` headers, and all proxy forwarding headers (`Forwarded`, `X-Forwarded-*`, `CF-Connecting-IP`, `Via`). Every mutating POST requires same-origin `Origin` plus a constant-time per-process CSRF token, and HTML responses enforce `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`.
 
 ## Stop access and active work
 
-1. If you need to stop work now, use **Emergency stop** on the local dashboard. This requests cancellation and prevents new jobs. Check each job by ID until it finishes or stops.
-2. To stop the foreground harness, press **Ctrl+C** in its terminal. This stops a tunnel started by the supervisor. A separately started connector and detached jobs have their own lifecycles. [Stop the harness](docs/gemini-setup.md#stop-the-harness)
-3. When ready to allow jobs again, follow the local reset procedure. A normal restart leaves jobs paused after emergency stop. [Resume job admission](docs/gemini-setup.md#resume-job-admission)
+1. Click **Engage emergency stop** on `http://127.0.0.1:8766/` to immediately cancel active compute, PTY terminals, subagents, jobs, and desktop actions and latch all mutating tools off until restart.
+2. Press **Ctrl+C** in the server terminal to stop the gateway and supervisor-managed tunnel.
+3. After inspecting stopped or interrupted jobs, restart with `gemini-harness serve --reset-job-stop` to resume background job admission.
