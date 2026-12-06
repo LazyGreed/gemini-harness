@@ -21,7 +21,11 @@ const mockBearer = "mock-benchmark-token"
 func mockSchema(name string, props ...string) map[string]any {
 	properties := make(map[string]any)
 	for _, prop := range props {
-		properties[prop] = map[string]string{"type": "string"}
+		name, kind, typed := strings.Cut(prop, ":")
+		if !typed {
+			kind = "string"
+		}
+		properties[name] = map[string]string{"type": kind}
 	}
 	return map[string]any{"name": name, "inputSchema": map[string]any{"type": "object", "properties": properties}}
 }
@@ -34,6 +38,7 @@ type harnessMock struct {
 	t           *testing.T
 	profile     string
 	sse         bool
+	native      bool
 	badRead     string
 	neverFinish bool
 	alterList   func([]any) []any
@@ -121,12 +126,20 @@ func (m *harnessMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			cursor, _ := field[string](req.Params, "cursor")
 			if cursor == "" {
-				response["result"] = map[string]any{"tools": []any{mockSchema("inspect", "name", "args_json"), mockSchema("act", "name", "args_json")}, "nextCursor": "page-two"}
+				args := "args_json"
+				if m.native {
+					args = "args:object"
+				}
+				response["result"] = map[string]any{"tools": []any{mockSchema("inspect", "name", args), mockSchema("act", "name", args)}, "nextCursor": "page-two"}
 			} else {
 				if cursor != "page-two" {
 					m.t.Error("invalid pagination cursor")
 				}
-				tools := []any{mockSchema("batch_read", "calls_json")}
+				calls := "calls_json"
+				if m.native {
+					calls = "calls:array"
+				}
+				tools := []any{mockSchema("batch_read", calls)}
 				if m.profile == "agy" {
 					tools = append(tools, mockSchema("read_file", "Path"), mockSchema("run_command", "CommandLine"))
 				}
@@ -139,9 +152,13 @@ func (m *harnessMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if name == "inspect" || name == "act" {
 			route := name
 			name, _ = field[string](args, "name")
-			encoded, _ := field[string](args, "args_json")
 			var valid bool
-			args, valid = jsonObject([]byte(encoded))
+			if m.native {
+				args, valid = field[object](args, "args")
+			} else {
+				encoded, _ := field[string](args, "args_json")
+				args, valid = jsonObject([]byte(encoded))
+			}
 			if !valid || ((name == "shell_exec" || name == "job_start") != (route == "act")) {
 				m.t.Error("tool used incorrect compact route or arguments")
 			}
@@ -215,12 +232,16 @@ func (m *harnessMock) tool(name string, args object) (map[string]any, string) {
 		}
 		return map[string]any{"count": 1, "matches": []any{map[string]any{"path": firstFile, "line": 1, "text": marker}}}, ""
 	case "batch_read":
-		encoded, _ := field[string](args, "calls_json")
+		encoded := args["calls"]
+		if !m.native {
+			packed, _ := field[string](args, "calls_json")
+			encoded = []byte(packed)
+		}
 		var calls []struct {
 			Name string
 			Args object
 		}
-		if err := json.Unmarshal([]byte(encoded), &calls); err != nil || len(calls) != 2 {
+		if err := json.Unmarshal(encoded, &calls); err != nil || len(calls) != 2 {
 			m.t.Error("batch missed two calls")
 			return nil, ""
 		}
@@ -272,9 +293,10 @@ func (m *harnessMock) tool(name string, args object) (map[string]any, string) {
 
 func TestBenchmarkOverHTTP(t *testing.T) {
 	t.Setenv("GEMINI_HARNESS_BENCH_TOKEN", mockBearer)
-	for _, profile := range []string{"direct", "compact", "agy"} {
-		t.Run(profile, func(t *testing.T) {
-			mock := &harnessMock{t: t, profile: profile, sse: profile != "direct", polls: map[string]int{}}
+	for _, endpoint := range []string{"direct", "compact-packed", "compact-native", "agy"} {
+		t.Run(endpoint, func(t *testing.T) {
+			profile, _, _ := strings.Cut(endpoint, "-")
+			mock := &harnessMock{t: t, profile: profile, sse: profile != "direct", native: endpoint == "compact-native", polls: map[string]int{}}
 			server := httptest.NewServer(mock)
 			defer server.Close()
 			profileFlag := "auto"

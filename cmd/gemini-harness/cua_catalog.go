@@ -33,8 +33,7 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 		}
 		var schema struct {
 			Properties map[string]struct {
-				Type    string `json:"type"`
-				Default any    `json:"default"`
+				Type string `json:"type"`
 			} `json:"properties"`
 			Required []string `json:"required"`
 		}
@@ -45,6 +44,10 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 		switch name {
 		case "cua_browser_download", "cua_browser_set_input_files":
 			description = "Disabled in the isolated desktop. Browser file transfers are unavailable."
+		case "cua_hotkey":
+			description = "Press a combination of keys simultaneously, such as Control and C."
+		case "cua_list_apps":
+			description = "List installed and running Linux applications with their current state."
 		}
 		op := signature("desktop", name, description, readOnly)
 		var publicSchema map[string]json.RawMessage
@@ -56,8 +59,6 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 			return nil, err
 		}
 		properties["task_id"] = json.RawMessage(`{"type":"string","description":"Optional harness task association for desktop evidence."}`)
-		publicSchema["properties"], _ = json.Marshal(properties)
-		op.InputSchema, _ = json.Marshal(publicSchema)
 		for key, field := range schema.Properties {
 			op.Arguments[key] = argument{Type: field.Type}
 		}
@@ -70,6 +71,35 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 			field.Required = true
 			op.Arguments[key] = field
 		}
+		if field, exists := op.Arguments["session"]; exists {
+			field.alias = "session"
+			op.Arguments["session_id"] = field
+			delete(op.Arguments, "session")
+			properties["session_id"] = properties["session"]
+			delete(properties, "session")
+			if field.Required {
+				for i, key := range schema.Required {
+					if key == "session" {
+						schema.Required[i] = "session_id"
+					}
+				}
+				publicSchema["required"], _ = json.Marshal(schema.Required)
+			}
+		}
+		if name == "cua_click" {
+			for _, key := range []string{"pid", "window_id"} {
+				if field := op.Arguments[key]; !field.Required {
+					field.hidden = true
+					op.Arguments[key] = field
+					delete(properties, key)
+				}
+			}
+		}
+		if name == "cua_page" {
+			op.hideFromDescribe, op.hideFromTools = true, true
+		}
+		publicSchema["properties"], _ = json.Marshal(properties)
+		op.InputSchema, _ = json.Marshal(publicSchema)
 		ops = append(ops, op)
 	}
 	if len(ops) != len(snapshot) {

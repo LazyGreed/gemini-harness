@@ -580,8 +580,9 @@ func (tools catalog) has(name string) bool {
 }
 
 type toolCall struct {
-	name, via string
-	args      map[string]any
+	name, via  string
+	args       map[string]any
+	nativeArgs bool
 }
 
 func (call toolCall) method() string {
@@ -669,11 +670,18 @@ func decodeTool(result object) (toolOutput, error) {
 func (c *client) call(ctx context.Context, call toolCall) (toolOutput, traffic, error) {
 	name, args := call.name, call.args
 	if call.via != "" {
-		encoded, err := json.Marshal(call.args)
-		if err != nil {
-			return toolOutput{}, traffic{}, benchmarkError("invalid_request")
+		name, args = call.via, map[string]any{"name": call.name}
+		if call.args != nil {
+			if call.nativeArgs {
+				args["args"] = call.args
+			} else {
+				encoded, err := json.Marshal(call.args)
+				if err != nil {
+					return toolOutput{}, traffic{}, benchmarkError("invalid_request")
+				}
+				args["args_json"] = string(encoded)
+			}
 		}
-		name, args = call.via, map[string]any{"name": call.name, "args_json": string(encoded)}
 	}
 	result, counts, err := c.rpc(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
 	if err != nil {
@@ -887,14 +895,15 @@ func jobOperation(c *client, cfg options, start, inspect toolCall) operation {
 	}}
 }
 
-func (tools catalog) hasStringProperty(tool, name string) bool {
+func (tools catalog) hasProperty(tool, name, kind string) bool {
 	properties, _ := tools[tool].input["properties"].(map[string]any)
 	property, _ := properties[name].(map[string]any)
-	return property["type"] == "string"
+	return property["type"] == kind
 }
 
 func (tools catalog) hasDispatcher(tool string) bool {
-	return tools.hasStringProperty(tool, "name") && tools.hasStringProperty(tool, "args_json")
+	return tools.hasProperty(tool, "name", "string") &&
+		(tools.hasProperty(tool, "args", "object") || tools.hasProperty(tool, "args_json", "string"))
 }
 
 func chooseProfile(tools catalog, requested string) (string, error) {
@@ -916,7 +925,7 @@ func chooseProfile(tools catalog, requested string) (string, error) {
 			return requested, nil
 		}
 	case "agy":
-		if tools.hasStringProperty("read_file", "Path") {
+		if tools.hasProperty("read_file", "Path", "string") {
 			return requested, nil
 		}
 	}
@@ -928,6 +937,7 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 		call := toolCall{name: name, args: args}
 		if !tools.has(name) && tools.hasDispatcher(dispatcher) {
 			call.via = dispatcher
+			call.nativeArgs = tools.hasProperty(dispatcher, "args", "object")
 		}
 		return call
 	}
@@ -936,6 +946,7 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 	read := makeCall("file_read", "inspect", readArgs(filename))
 	if profile == "compact" {
 		read.via = "inspect"
+		read.nativeArgs = tools.hasProperty("inspect", "args", "object")
 	}
 	if alias {
 		filename = path.Join(cfg.agyWorkspace, firstFile)
@@ -965,12 +976,17 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 	} else {
 		return operations, skipped, benchmarkError("search_tool_unavailable")
 	}
-	if tools.hasStringProperty("batch_read", "calls_json") {
-		calls, _ := json.Marshal([]map[string]any{
+	nativeBatch := tools.hasProperty("batch_read", "calls", "array")
+	if nativeBatch || tools.hasProperty("batch_read", "calls_json", "string") {
+		calls := []map[string]any{
 			{"name": "file_read", "args": readArgs(firstFile)},
 			{"name": "file_read", "args": readArgs(secondFile)},
-		})
-		batch := toolCall{name: "batch_read", args: map[string]any{"calls_json": string(calls)}}
+		}
+		batch := toolCall{name: "batch_read", args: map[string]any{"calls": calls}}
+		if !nativeBatch {
+			encoded, _ := json.Marshal(calls)
+			batch.args = map[string]any{"calls_json": string(encoded)}
+		}
 		batchOp := toolOperation(c, "batch_read", batch, validateBatch)
 		batchOp.fixtureReads = 2
 		operations = append(operations, batchOp)
@@ -983,7 +999,7 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 		shell := makeCall("shell_exec", "act", map[string]any{
 			"command": command, "read_only": true, "allow_gpu": false, "timeout_sec": 2,
 		})
-		shellAlias := alias && tools.hasStringProperty("run_command", "CommandLine")
+		shellAlias := alias && tools.hasProperty("run_command", "CommandLine", "string")
 		if shellAlias {
 			shell = toolCall{name: "run_command", args: map[string]any{
 				"CommandLine": command, "toolSummary": "Print benchmark marker", "WaitMsBeforeAsync": 1000, "IsDaemon": false,

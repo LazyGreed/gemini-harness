@@ -74,6 +74,51 @@ func TestDispatchPreflightAndOrder(t *testing.T) {
 	}
 }
 
+func TestDispatchNativeValidationAndPreflight(t *testing.T) {
+	called := 0
+	d := testDispatcher(t, func(_ context.Context, _ string, args map[string]any) (any, error) {
+		called++
+		return args, nil
+	})
+	ctx := context.Background()
+	first := map[string]any{"name": "file_write", "args": map[string]any{"path": "first", "content": "ok"}}
+	for _, test := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"inspect", map[string]any{"name": "file_read", "args": map[string]any{"path": "ok"}, "args_json": `{"path":"ok"}`}},
+		{"inspect", map[string]any{"name": "file_read", "args": map[string]any{"path": "ok", "unknown": true}}},
+		{"inspect", map[string]any{"name": "file_read", "args": map[string]any{"path": strings.Repeat("x", maxArgumentJSON)}}},
+		{"inspect", map[string]any{"name": "file_read", "args": nil}},
+		{"batch", map[string]any{"calls": []any{first}, "calls_json": `[]`}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": []any{}}}}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "extra": true}}}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": map[string]any{"path": 3}}}}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": map[string]any{"path": strings.Repeat("x", maxArgumentJSON)}}}}},
+		{"batch", map[string]any{"calls": make([]any, maxBatchCalls+1)}},
+		{"batch_read", map[string]any{"calls": []any{first}}},
+		{"act", map[string]any{"name": "task_manage", "args": map[string]any{"action": "create", "title": "fixture", "state": []any{}}}},
+		{"act", map[string]any{"name": "task_manage", "args": map[string]any{"action": "create", "title": "fixture", "state": map[string]any{}, "state_json": `{}`}}},
+		{"act", map[string]any{"name": "v2_verify_integration", "args": map[string]any{"task_id": "fixture", "integration_ref": "ref", "check_commands": []any{"true", 4}}}},
+	} {
+		if _, err := d.call(ctx, test.tool, test.args); err == nil || called != 0 {
+			t.Fatalf("invalid %s dispatched %d calls: %v", test.tool, called, err)
+		}
+	}
+	second := map[string]any{"name": "file_read", "args": map[string]any{"path": "second"}}
+	value, err := d.call(ctx, "batch", map[string]any{"calls": []any{first, second}})
+	if err != nil || !value.(batchResponse).OK || called != 2 || value.(batchResponse).Results[1].Name != "file_read" {
+		t.Fatalf("native batch failed: %+v, %v", value, err)
+	}
+	d.emergencyStop()
+	if _, err := d.call(ctx, "act", first); !errors.Is(err, errEmergencyStop) || called != 2 {
+		t.Fatalf("native action skipped mutating latch: %v (%d calls)", err, called)
+	}
+	if _, err := d.call(ctx, "inspect", second); err != nil || called != 3 {
+		t.Fatalf("native read failed after stop: %v (%d calls)", err, called)
+	}
+}
+
 func TestBatchReadConcurrencyAndStableOrder(t *testing.T) {
 	var active, peak atomic.Int32
 	started := make(chan string, maxParallelReads)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"mime"
 	"net/http"
@@ -21,12 +22,16 @@ const (
 )
 
 // Tool describes the arguments and side effects of a callable MCP tool.
-// Properties maps argument names to flat JSON Schema types.
+// Properties and Required validate the callable surface, including compatibility arguments.
+// InputSchema optionally supplies the public schema instead of the flat fallback.
 type Tool struct {
 	Name, Description string
 	ReadOnly          bool
+	Hidden            bool
+	InputSchema       json.RawMessage
 	Properties        map[string]string
 	Required          []string
+	RequiredAliases   map[string]string
 }
 
 // ToolResponse is the MCP result supplied by values with an MCPToolResponse method.
@@ -57,7 +62,7 @@ type inputSchema struct {
 type toolInfo struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
-	InputSchema inputSchema     `json:"inputSchema"`
+	InputSchema json.RawMessage `json:"inputSchema"`
 	Annotations map[string]bool `json:"annotations"`
 }
 
@@ -70,7 +75,7 @@ func (s *Server) configureCatalog(tools []Tool, resources []Resource) error {
 		if _, exists := s.tools[spec.Name]; spec.Name == "" || exists {
 			return fmt.Errorf("empty or duplicate gateway tool name %q", spec.Name)
 		}
-		registered := Tool{Name: spec.Name, ReadOnly: spec.ReadOnly, Properties: make(map[string]string, len(spec.Properties))}
+		registered := Tool{Name: spec.Name, Properties: make(map[string]string, len(spec.Properties)), RequiredAliases: make(map[string]string)}
 		schema := inputSchema{Type: "object", Properties: make(map[string]schemaType, len(spec.Properties))}
 		for name, typ := range spec.Properties {
 			if !validSchemaType(typ) || name == "" {
@@ -88,8 +93,26 @@ func (s *Server) configureCatalog(tools []Tool, resources []Resource) error {
 		slices.Sort(schema.Required)
 		schema.Required = slices.Compact(schema.Required)
 		registered.Required = schema.Required
+		for name, alias := range spec.RequiredAliases {
+			if !slices.Contains(schema.Required, name) || alias == name || spec.Properties[alias] == "" {
+				return fmt.Errorf("invalid gateway alias %q for tool %q argument %q", alias, spec.Name, name)
+			}
+			registered.RequiredAliases[name] = alias
+		}
+		public := bytes.Clone(spec.InputSchema)
+		if len(public) == 0 {
+			public, _ = json.Marshal(schema)
+		} else {
+			var root struct{ Type string }
+			if json.Unmarshal(public, &root) != nil || root.Type != "object" {
+				return fmt.Errorf("invalid public input schema for tool %q", spec.Name)
+			}
+		}
 		s.tools[spec.Name] = registered
-		s.toolList = append(s.toolList, toolInfo{Name: spec.Name, Description: spec.Description, InputSchema: schema,
+		if spec.Hidden {
+			continue
+		}
+		s.toolList = append(s.toolList, toolInfo{Name: spec.Name, Description: spec.Description, InputSchema: public,
 			Annotations: map[string]bool{
 				"readOnlyHint": spec.ReadOnly, "destructiveHint": !spec.ReadOnly,
 				"idempotentHint": spec.ReadOnly, "openWorldHint": !spec.ReadOnly,
@@ -110,6 +133,63 @@ func (s *Server) configureCatalog(tools []Tool, resources []Resource) error {
 	slices.SortFunc(s.toolList, func(a, b toolInfo) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(s.resList, func(a, b Resource) int { return strings.Compare(a.URI, b.URI) })
 	return nil
+}
+
+// DecodeJSON reads one JSON value without rounding numbers or accepting duplicate keys.
+func DecodeJSON(input io.Reader, maxDepth int) (any, error) {
+	decoder := json.NewDecoder(input)
+	decoder.UseNumber()
+	value, err := decodeJSONValue(decoder, 0, maxDepth)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, fmt.Errorf("expected exactly one JSON value")
+	}
+	return value, nil
+}
+
+func decodeJSONValue(decoder *json.Decoder, depth, maxDepth int) (any, error) {
+	if depth > maxDepth {
+		return nil, fmt.Errorf("JSON nesting exceeds %d levels", maxDepth)
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch token {
+	case json.Delim('{'):
+		object := make(map[string]any)
+		for decoder.More() {
+			key, err := decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			name := key.(string)
+			if _, duplicate := object[name]; duplicate {
+				return nil, fmt.Errorf("duplicate JSON key %q", name)
+			}
+			object[name], err = decodeJSONValue(decoder, depth+1, maxDepth)
+			if err != nil {
+				return nil, err
+			}
+		}
+		_, err := decoder.Token()
+		return object, err
+	case json.Delim('['):
+		array := make([]any, 0)
+		for decoder.More() {
+			item, err := decodeJSONValue(decoder, depth+1, maxDepth)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, item)
+		}
+		_, err := decoder.Token()
+		return array, err
+	default:
+		return token, nil
+	}
 }
 
 func validSchemaType(value string) bool {
@@ -387,25 +467,28 @@ type textContent struct {
 }
 
 func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessage) {
-	var params struct {
-		Name string         `json:"name"`
-		Args map[string]any `json:"arguments"`
+	// The two wrapper objects leave up to 32 levels in an inner tool payload.
+	value, err := DecodeJSON(bytes.NewReader(call.Params), 34)
+	if err != nil {
+		rpcError(w, http.StatusOK, call.ID, -32602, "Invalid tool parameters: "+err.Error())
+		return
 	}
-	decoder := json.NewDecoder(bytes.NewReader(call.Params))
-	decoder.UseNumber()
-	if decoder.Decode(&params) != nil || params.Name == "" {
+	params, _ := value.(map[string]any)
+	name, _ := params["name"].(string)
+	args, object := params["arguments"].(map[string]any)
+	if name == "" || (params["arguments"] != nil && !object) {
 		rpcError(w, http.StatusOK, call.ID, -32602, "A tool name and object arguments are expected")
 		return
 	}
-	spec, ok := s.tools[params.Name]
+	spec, ok := s.tools[name]
 	if !ok {
 		rpcError(w, http.StatusOK, call.ID, -32602, "Unknown tool")
 		return
 	}
-	if params.Args == nil {
-		params.Args = map[string]any{}
+	if args == nil {
+		args = map[string]any{}
 	}
-	if err := validateArguments(spec, params.Args); err != nil {
+	if err := validateArguments(spec, args); err != nil {
 		rpcError(w, http.StatusOK, call.ID, -32602, err.Error())
 		return
 	}
@@ -418,7 +501,7 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessag
 		return
 	}
 	ctx := context.WithValue(r.Context(), principalKey{}, principal)
-	result, callErr := s.cfg.Call(ctx, params.Name, params.Args)
+	result, callErr := s.cfg.Call(ctx, name, args)
 	isError := false
 	if callErr != nil {
 		result = map[string]any{"ok": false, "error": callErr.Error()}
@@ -444,6 +527,11 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessag
 func validateArguments(spec Tool, args map[string]any) error {
 	for _, required := range spec.Required {
 		if _, ok := args[required]; !ok {
+			if alias := spec.RequiredAliases[required]; alias != "" {
+				if _, ok := args[alias]; ok {
+					continue
+				}
+			}
 			return fmt.Errorf("argument %q is required", required)
 		}
 	}

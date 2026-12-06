@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -132,11 +131,20 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 func gatewayTools(ops []operation) []gateway.Tool {
 	tools := make([]gateway.Tool, 0, len(ops))
 	for _, op := range ops {
-		tool := gateway.Tool{Name: op.Name, Description: op.Description, ReadOnly: op.ReadOnly, Properties: map[string]string{}}
+		tool := gateway.Tool{
+			Name: op.Name, Description: op.Description, ReadOnly: op.ReadOnly, Hidden: op.hideFromTools,
+			InputSchema: op.schema(), Properties: map[string]string{}, RequiredAliases: map[string]string{},
+		}
 		for name, a := range op.Arguments {
 			tool.Properties[name] = a.Type
+			if a.alias != "" {
+				tool.Properties[a.alias] = a.aliasType()
+			}
 			if a.Required {
 				tool.Required = append(tool.Required, name)
+				if a.alias != "" {
+					tool.RequiredAliases[name] = a.alias
+				}
 			}
 		}
 		tools = append(tools, tool)
@@ -297,14 +305,6 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 			return map[string]any{"ok": true, "session": result["session"], "independent_verification": false}, nil
 		}
 		return value, err
-	}
-	if input, present := args["check_commands_json"].(string); present {
-		var commands []string
-		if err := json.Unmarshal([]byte(input), &commands); err != nil || commands == nil {
-			return nil, errors.New("check_commands_json must be an array of command strings")
-		}
-		delete(args, "check_commands_json")
-		args["check_commands"] = commands
 	}
 	value, err := app.workflow.Call(ctx, name, args)
 	if name != "workspace_bootstrap" || err != nil {
