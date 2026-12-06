@@ -19,9 +19,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 const maxCapturedEvents = 200
+
+var errSessionClosed = errors.New("cdp session closed")
 
 // Target represents an inspectable Chrome DevTools Protocol target (tab/page).
 type Target struct {
@@ -64,8 +69,16 @@ type Client struct {
 	root     string
 	mu       sync.RWMutex
 	cdpURL   string
+	hostMode func() bool
 	http     *http.Client
 	sessions map[string]*targetSession
+}
+
+// SetHostMode registers a dynamic check for execution_mode == "host".
+func (c *Client) SetHostMode(fn func() bool) {
+	c.mu.Lock()
+	c.hostMode = fn
+	c.mu.Unlock()
 }
 
 // New creates a CDP client targeting cdpURL (defaults to http://127.0.0.1:9222).
@@ -104,15 +117,17 @@ func (c *Client) SetURL(cdpURL string) error {
 	if err := validateLoopbackURL(cdpURL); err != nil {
 		return err
 	}
+	var toClose map[string]*targetSession
 	c.mu.Lock()
 	if c.cdpURL != strings.TrimRight(cdpURL, "/") {
-		for _, s := range c.sessions {
-			s.close()
-		}
+		toClose = c.sessions
 		c.sessions = make(map[string]*targetSession)
 	}
 	c.cdpURL = strings.TrimRight(cdpURL, "/")
 	c.mu.Unlock()
+	for _, s := range toClose {
+		s.close()
+	}
 	return nil
 }
 
@@ -164,7 +179,7 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 	if name != "browser_cdp" {
 		return nil, fmt.Errorf("unknown cdp tool %q", name)
 	}
-	action := strArg(args, "action", "targets")
+	action := argutil.Str(args, "action", "targets")
 	switch action {
 	case "targets":
 		snap := c.Snapshot(ctx)
@@ -173,48 +188,40 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		}
 		return map[string]any{"ok": true, "url": snap.URL, "connected": true, "browser": snap.Browser, "targets": snap.Targets}, nil
 	case "console":
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, argutil.Str(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		limit := intArg(args, "limit", 50, 1, maxCapturedEvents)
-		clear := boolArg(args, "clear", false)
+		limit := argutil.Int(args, "limit", 50, 1, maxCapturedEvents)
+		clear := argutil.Bool(args, "clear", false)
 		events := sess.readConsole(limit, clear)
 		return map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, nil
 	case "network":
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, argutil.Str(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		limit := intArg(args, "limit", 50, 1, maxCapturedEvents)
-		clear := boolArg(args, "clear", false)
-		errorsOnly := boolArg(args, "errors_only", false)
+		limit := argutil.Int(args, "limit", 50, 1, maxCapturedEvents)
+		clear := argutil.Bool(args, "clear", false)
+		errorsOnly := argutil.Bool(args, "errors_only", false)
 		events := sess.readNetwork(limit, clear, errorsOnly)
 		return map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, nil
 	case "navigate":
-		targetURL := strings.TrimSpace(strArg(args, "url", ""))
+		targetURL := strings.TrimSpace(argutil.Str(args, "url", ""))
 		if targetURL == "" {
 			return nil, errors.New("url is required for navigate")
 		}
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
-		if err != nil {
-			return nil, err
-		}
-		res, err := sess.call(ctx, "Page.navigate", map[string]any{"url": targetURL})
+		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Page.navigate", map[string]any{"url": targetURL})
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "url": targetURL, "result": res}, nil
 	case "eval":
-		expr := strArg(args, "expression", "")
+		expr := argutil.Str(args, "expression", "")
 		if strings.TrimSpace(expr) == "" {
 			return nil, errors.New("expression is required for eval")
 		}
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
-		if err != nil {
-			return nil, err
-		}
-		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{
+		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{
 			"expression":    expr,
 			"returnByValue": true,
 			"awaitPromise":  true,
@@ -224,11 +231,7 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "result": res}, nil
 	case "dom_snapshot":
-		maxChars := intArg(args, "max_chars", 8000, 500, 32000)
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
-		if err != nil {
-			return nil, err
-		}
+		maxChars := argutil.Int(args, "max_chars", 8000, 500, 32000)
 		script := fmt.Sprintf(`(() => {
   const clip = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const headings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 20).map(e => ({tag: e.tagName, text: clip(e.innerText, 120)}));
@@ -238,51 +241,56 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
   }));
   return {title: document.title, url: location.href, headings, links, controls, text: clip(document.body ? document.body.innerText : '', %d)};
 })()`, maxChars)
-		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "snapshot": extractValue(res)}, nil
 	case "click":
-		sel := strArg(args, "selector", "")
+		sel := argutil.Str(args, "selector", "")
 		if strings.TrimSpace(sel) == "" {
 			return nil, errors.New("selector is required for click")
 		}
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
-		if err != nil {
-			return nil, err
-		}
 		selJSON, _ := json.Marshal(sel)
 		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {clicked: false, error: 'not found'}; el.click(); return {clicked: true, tag: el.tagName}; })()`, string(selJSON))
-		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, nil
 	case "type":
-		sel := strArg(args, "selector", "")
-		text := strArg(args, "text", "")
+		sel := argutil.Str(args, "selector", "")
+		text := argutil.Str(args, "text", "")
 		if strings.TrimSpace(sel) == "" {
 			return nil, errors.New("selector is required for type")
-		}
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
-		if err != nil {
-			return nil, err
 		}
 		selJSON, _ := json.Marshal(sel)
 		txtJSON, _ := json.Marshal(text)
 		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {typed: false, error: 'not found'}; el.focus(); el.value = %s; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return {typed: true}; })()`, string(selJSON), string(txtJSON))
-		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, nil
 	case "screenshot":
-		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
-		if err != nil {
-			return nil, err
+		outPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		var fullPath, displayPath string
+		if outPath != "" && c.root != "" {
+			c.mu.RLock()
+			isHost := c.hostMode != nil && c.hostMode()
+			c.mu.RUnlock()
+			resolved, err := hostpath.Resolve(c.root, outPath, isHost)
+			if err != nil {
+				return nil, err
+			}
+			fullPath = resolved
+			if isHost {
+				displayPath = resolved
+			} else {
+				displayPath = filepath.Clean(outPath)
+			}
 		}
-		res, err := sess.call(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})
+		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Page.captureScreenshot", map[string]any{"format": "png"})
 		if err != nil {
 			return nil, err
 		}
@@ -291,19 +299,14 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if err != nil {
 			return nil, err
 		}
-		outPath := strings.TrimSpace(strArg(args, "path", ""))
-		if outPath != "" && c.root != "" {
-			if filepath.IsAbs(outPath) || strings.HasPrefix(filepath.Clean(outPath), "..") {
-				return nil, errors.New("screenshot path must be relative inside workspace")
-			}
-			full := filepath.Join(c.root, filepath.Clean(outPath))
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		if fullPath != "" {
+			if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 				return nil, err
 			}
-			if err := os.WriteFile(full, raw, 0o644); err != nil {
+			if err := os.WriteFile(fullPath, raw, 0o644); err != nil {
 				return nil, err
 			}
-			return map[string]any{"ok": true, "target_id": target.ID, "path": filepath.Clean(outPath), "bytes": len(raw)}, nil
+			return map[string]any{"ok": true, "target_id": target.ID, "path": displayPath, "bytes": len(raw)}, nil
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "bytes": len(raw)}, nil
 	default:
@@ -401,7 +404,10 @@ func (c *Client) sessionFor(ctx context.Context, targetID string) (*targetSessio
 	if err != nil {
 		return nil, Target{}, err
 	}
-	sess := newTargetSession(ws)
+	targetIDKey := chosen.ID
+	sess := newTargetSession(ws, func(closed *targetSession) {
+		c.evictSession(targetIDKey, closed)
+	})
 	c.mu.Lock()
 	if prev := c.sessions[chosen.ID]; prev != nil && !prev.isClosed() {
 		c.mu.Unlock()
@@ -419,6 +425,47 @@ func (c *Client) sessionFor(ctx context.Context, targetID string) (*targetSessio
 	return sess, chosen, nil
 }
 
+func (c *Client) evictSession(targetID string, s *targetSession) {
+	c.mu.Lock()
+	if c.sessions[targetID] == s {
+		delete(c.sessions, targetID)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) callSession(ctx context.Context, targetID, method string, params map[string]any) (map[string]any, Target, error) {
+	sess, target, err := c.sessionFor(ctx, targetID)
+	if err != nil {
+		return nil, Target{}, err
+	}
+	res, err := sess.call(ctx, method, params)
+	if err != nil && isRetryableSessionErr(ctx, err) {
+		c.evictSession(target.ID, sess)
+		sess.close()
+		sess, target, err = c.sessionFor(ctx, targetID)
+		if err != nil {
+			return nil, Target{}, err
+		}
+		res, err = sess.call(ctx, method, params)
+	}
+	return res, target, err
+}
+
+func isRetryableSessionErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, errSessionClosed) {
+		return true
+	}
+	var netErr *net.OpError
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "broken pipe") || strings.Contains(msg, "connection reset") || strings.Contains(msg, "use of closed")
+}
+
 type cdpResp struct {
 	Result map[string]any
 	Err    error
@@ -434,12 +481,14 @@ type targetSession struct {
 	console []ConsoleEvent
 	network []NetworkEvent
 	closed  bool
+	onClose func(*targetSession)
 }
 
-func newTargetSession(ws *wsConn) *targetSession {
+func newTargetSession(ws *wsConn, onClose func(*targetSession)) *targetSession {
 	s := &targetSession{
-		ws:   ws,
-		pend: make(map[int64]chan cdpResp),
+		ws:      ws,
+		pend:    make(map[int64]chan cdpResp),
+		onClose: onClose,
 	}
 	go s.readLoop()
 	return s
@@ -462,8 +511,13 @@ func (s *targetSession) close() {
 		ch <- cdpResp{Err: io.EOF}
 		delete(s.pend, id)
 	}
+	onClose := s.onClose
+	s.onClose = nil
 	s.mu.Unlock()
 	s.ws.close()
+	if onClose != nil {
+		onClose(s)
+	}
 }
 
 func (s *targetSession) readLoop() {
@@ -623,7 +677,7 @@ func (s *targetSession) call(ctx context.Context, method string, params map[stri
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, errors.New("cdp session closed")
+		return nil, errSessionClosed
 	}
 	s.pend[id] = ch
 	s.mu.Unlock()
@@ -661,8 +715,9 @@ func (s *targetSession) call(ctx context.Context, method string, params map[stri
 
 // Minimal RFC 6455 client WebSocket over stdlib net.Dial (zero external deps).
 type wsConn struct {
-	conn net.Conn
-	br   *bufio.Reader
+	conn    net.Conn
+	br      *bufio.Reader
+	writeMu sync.Mutex
 }
 
 func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
@@ -709,33 +764,40 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 
 func (w *wsConn) close() { _ = w.conn.Close() }
 
-func (w *wsConn) writeText(payload []byte) error {
-	var header []byte
-	header = append(header, 0x81) // FIN + text frame
+func (w *wsConn) writeFrame(finOpcode byte, payload []byte) error {
 	n := len(payload)
+	frame := make([]byte, 0, 14+n)
+	frame = append(frame, finOpcode)
 	switch {
 	case n < 126:
-		header = append(header, byte(0x80|n))
+		frame = append(frame, byte(0x80|n))
 	case n < 65536:
-		header = append(header, 0x80|126, byte(n>>8), byte(n))
+		frame = append(frame, 0x80|126, byte(n>>8), byte(n))
 	default:
-		header = append(header, 0x80|127)
+		frame = append(frame, 0x80|127)
 		var b [8]byte
 		binary.BigEndian.PutUint64(b[:], uint64(n))
-		header = append(header, b[:]...)
+		frame = append(frame, b[:]...)
 	}
 	var mask [4]byte
 	_, _ = rand.Read(mask[:])
-	header = append(header, mask[:]...)
-	masked := make([]byte, n)
+	frame = append(frame, mask[:]...)
 	for i := 0; i < n; i++ {
-		masked[i] = payload[i] ^ mask[i%4]
+		frame = append(frame, payload[i]^mask[i%4])
 	}
-	if _, err := w.conn.Write(header); err != nil {
-		return err
-	}
-	_, err := w.conn.Write(masked)
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := w.conn.Write(frame)
 	return err
+}
+
+func (w *wsConn) writeText(payload []byte) error {
+	return w.writeFrame(0x81, payload) // FIN + text frame
+}
+
+func (w *wsConn) writePong(payload []byte) error {
+	return w.writeFrame(0x8A, payload) // FIN + pong frame
 }
 
 func (w *wsConn) readText() ([]byte, error) {
@@ -783,7 +845,11 @@ func (w *wsConn) readText() ([]byte, error) {
 		if opcode == 0x8 {
 			return nil, io.EOF
 		}
-		if opcode == 0x9 || opcode == 0xA {
+		if opcode == 0x9 {
+			_ = w.writePong(buf)
+			continue
+		}
+		if opcode == 0xA {
 			continue
 		}
 		full = append(full, buf...)
@@ -791,37 +857,4 @@ func (w *wsConn) readText() ([]byte, error) {
 			return full, nil
 		}
 	}
-}
-
-func strArg(args map[string]any, key, def string) string {
-	if v, ok := args[key].(string); ok {
-		return v
-	}
-	return def
-}
-
-func boolArg(args map[string]any, key string, def bool) bool {
-	if v, ok := args[key].(bool); ok {
-		return v
-	}
-	return def
-}
-
-func intArg(args map[string]any, key string, def, lo, hi int) int {
-	v := def
-	switch n := args[key].(type) {
-	case int:
-		v = n
-	case int64:
-		v = int(n)
-	case float64:
-		v = int(n)
-	}
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

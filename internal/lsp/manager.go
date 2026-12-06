@@ -17,6 +17,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 type serverSpec struct {
@@ -85,12 +88,12 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	if name != "lsp_query" {
 		return nil, fmt.Errorf("unknown lsp tool %q", name)
 	}
-	action := strArg(args, "action", "servers")
+	action := argutil.Str(args, "action", "servers")
 	switch action {
 	case "servers":
 		return map[string]any{"ok": true, "servers": m.Snapshot()}, nil
 	case "stop":
-		lang := strings.ToLower(strings.TrimSpace(strArg(args, "language", "")))
+		lang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "")))
 		stopped := m.StopLanguage(lang)
 		return map[string]any{"ok": true, "stopped": stopped}, nil
 	case "definition", "references", "hover", "symbols", "diagnostics", "rename", "format":
@@ -118,8 +121,12 @@ func (m *Manager) Snapshot() []ServerStatus {
 	m.mu.Lock()
 	for _, c := range m.clients {
 		c.mu.Lock()
+		closed := c.closed
 		docs := len(c.docs)
 		c.mu.Unlock()
+		if closed {
+			continue
+		}
 		st := seenLang[c.spec.Language]
 		st.Language = c.spec.Language
 		st.Binary = c.spec.Binary
@@ -174,14 +181,14 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) query(ctx context.Context, action string, args map[string]any) (any, error) {
-	relPath := strings.TrimSpace(strArg(args, "path", ""))
-	lang := strings.ToLower(strings.TrimSpace(strArg(args, "language", "")))
+	relPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+	lang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "")))
 	if action == "symbols" && relPath == "" {
-		query := strArg(args, "query", "")
+		query := argutil.Str(args, "query", "")
 		if lang == "" {
 			return nil, errors.New("path or language is required for symbols")
 		}
-		rootDir, relRoot, err := m.resolveDir(strArg(args, "root", "."))
+		rootDir, relRoot, err := m.resolveDir(argutil.Str(args, "root", "."))
 		if err != nil {
 			return nil, err
 		}
@@ -220,8 +227,8 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		return nil, err
 	}
 
-	line := intArg(args, "line", 1, 1, 1<<24) - 1 // 1-indexed input -> 0-indexed LSP
-	char := intArg(args, "character", 1, 1, 1<<16) - 1
+	line := argutil.Int(args, "line", 1, 1, 1<<24) - 1 // 1-indexed input -> 0-indexed LSP
+	char := argutil.Int(args, "character", 1, 1, 1<<16) - 1
 	pos := map[string]any{
 		"textDocument": map[string]any{"uri": uri},
 		"position":     map[string]any{"line": line, "character": char},
@@ -257,7 +264,7 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		diags := c.waitDiagnostics(ctx, uri, 600*time.Millisecond)
 		return map[string]any{"ok": true, "language": c.spec.Language, "uri": uri, "diagnostics": diags}, nil
 	case "rename":
-		newName := strings.TrimSpace(strArg(args, "new_name", ""))
+		newName := strings.TrimSpace(argutil.Str(args, "new_name", ""))
 		if newName == "" {
 			return nil, errors.New("new_name is required for rename")
 		}
@@ -328,27 +335,68 @@ func (m *Manager) applyWorkspaceEdit(edit lspWorkspaceEdit) ([]string, error) {
 			byURI[dc.TextDocument.URI] = append(byURI[dc.TextDocument.URI], dc.Edits...)
 		}
 	}
+	m.mu.Lock()
+	isHost := m.hostMode != nil && m.hostMode()
+	m.mu.Unlock()
+
 	var changed []string
 	for u, edits := range byURI {
 		parsed, err := url.Parse(u)
 		if err != nil || parsed.Scheme != "file" {
 			return nil, fmt.Errorf("unsupported edit URI %q", u)
 		}
-		abs := filepath.Clean(parsed.Path)
-		rel, err := filepath.Rel(m.root, abs)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("workspace edit escapes workspace: %s", u)
+		target := filepath.Clean(parsed.Path)
+		if !isHost {
+			rel, err := filepath.Rel(m.root, target)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("workspace edit escapes workspace: %s", u)
+			}
+			target = rel
 		}
-		if err := applyFileTextEdits(abs, edits); err != nil {
+		resolved, err := hostpath.Resolve(m.root, target, isHost)
+		if err != nil {
+			return nil, fmt.Errorf("workspace edit rejected for %s: %w", u, err)
+		}
+		if err := applyFileTextEdits(resolved, edits); err != nil {
 			return nil, err
 		}
-		changed = append(changed, rel)
+		if isHost {
+			changed = append(changed, resolved)
+		} else {
+			rel, err := filepath.Rel(m.root, resolved)
+			if err != nil {
+				rel = resolved
+			}
+			changed = append(changed, rel)
+		}
 	}
 	sort.Strings(changed)
 	return changed, nil
 }
 
+func utf16ColToByteOffset(line string, utf16Col int) int {
+	if utf16Col <= 0 {
+		return 0
+	}
+	units := 0
+	for i, r := range line {
+		if units >= utf16Col {
+			return i
+		}
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return len(line)
+}
+
 func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
+	perm := os.FileMode(0o644)
+	if st, err := os.Stat(absPath); err == nil {
+		perm = st.Mode().Perm()
+	}
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
 		return err
@@ -368,15 +416,16 @@ func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
 		if p.Line >= len(starts) {
 			return len(text)
 		}
-		off := starts[p.Line] + p.Character
-		if off > len(text) {
-			return len(text)
+		lineStart := starts[p.Line]
+		lineEnd := len(text)
+		if p.Line+1 < len(starts) {
+			lineEnd = starts[p.Line+1] - 1
 		}
-		return off
+		return lineStart + utf16ColToByteOffset(text[lineStart:lineEnd], p.Character)
 	}
 	// Sort edits in reverse document order so offsets remain valid.
 	sorted := append([]lspTextEdit(nil), edits...)
-	sort.Slice(sorted, func(i, j int) bool {
+	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i].Range.Start.Line != sorted[j].Range.Start.Line {
 			return sorted[i].Range.Start.Line > sorted[j].Range.Start.Line
 		}
@@ -389,58 +438,31 @@ func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
 		}
 		text = text[:s] + e.NewText + text[en:]
 	}
-	return os.WriteFile(absPath, []byte(text), 0o644)
+	return os.WriteFile(absPath, []byte(text), perm)
 }
 
 func (m *Manager) resolveFile(rel string) (string, string, error) {
-	if rel == "" {
+	if strings.TrimSpace(rel) == "" {
 		return "", "", errors.New("path is required")
 	}
 	m.mu.Lock()
 	isHost := m.hostMode != nil && m.hostMode()
 	m.mu.Unlock()
-	if isHost {
-		p := rel
-		if p == "~" || strings.HasPrefix(p, "~/") {
-			if home, err := os.UserHomeDir(); err == nil && home != "" {
-				if p == "~" {
-					p = home
-				} else {
-					p = filepath.Join(home, p[2:])
-				}
-			}
-		}
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(m.root, p)
-		}
-		p = filepath.Clean(p)
-		harnessDir := filepath.Join(m.root, ".harness")
-		if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
-			return "", "", errors.New("path cannot access protected .harness directory")
-		}
-		resolved, err := filepath.EvalSymlinks(p)
-		if err != nil {
-			return "", "", err
-		}
-		return resolved, resolved, nil
-	}
-	if filepath.IsAbs(rel) {
-		return "", "", errors.New("path must be relative to the workspace root")
-	}
-	cleaned := filepath.Clean(rel)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", "", errors.New("path escapes workspace root")
-	}
-	full := filepath.Join(m.root, cleaned)
-	resolved, err := filepath.EvalSymlinks(full)
+	resolved, err := hostpath.Resolve(m.root, rel, isHost)
 	if err != nil {
 		return "", "", err
 	}
-	relCheck, err := filepath.Rel(m.root, resolved)
-	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return "", "", errors.New("path symlink escapes workspace root")
+	if _, err := os.Stat(resolved); err != nil {
+		return "", "", err
 	}
-	return resolved, cleaned, nil
+	if isHost {
+		return resolved, resolved, nil
+	}
+	relOut, err := filepath.Rel(m.root, resolved)
+	if err != nil || relOut == "" {
+		relOut = "."
+	}
+	return resolved, relOut, nil
 }
 
 func (m *Manager) resolveDir(rel string) (string, string, error) {
@@ -497,8 +519,11 @@ func (m *Manager) clientFor(ctx context.Context, language, projectRoot, relRoot 
 		return nil, errors.New("lsp manager is closed")
 	}
 	if c, ok := m.clients[key]; ok {
-		m.mu.Unlock()
-		return c, nil
+		if !c.isClosed() {
+			m.mu.Unlock()
+			return c, nil
+		}
+		delete(m.clients, key)
 	}
 	m.mu.Unlock()
 
@@ -506,16 +531,32 @@ func (m *Manager) clientFor(ctx context.Context, language, projectRoot, relRoot 
 	if err != nil {
 		return nil, err
 	}
-	c, err := startClient(ctx, spec, binPath, projectRoot, relRoot)
+	onExit := func(dead *client) {
+		m.mu.Lock()
+		if cur, ok := m.clients[key]; ok && cur == dead {
+			delete(m.clients, key)
+		}
+		m.mu.Unlock()
+	}
+	c, err := startClientWithExit(ctx, spec, binPath, projectRoot, relRoot, onExit)
 	if err != nil {
 		return nil, err
 	}
 
 	m.mu.Lock()
-	if existing, ok := m.clients[key]; ok {
+	if m.closed {
+		m.mu.Unlock()
+		c.close()
+		return nil, errors.New("lsp manager is closed")
+	}
+	if existing, ok := m.clients[key]; ok && !existing.isClosed() {
 		m.mu.Unlock()
 		c.close()
 		return existing, nil
+	}
+	if c.isClosed() {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("language server %s exited during startup", spec.Binary)
 	}
 	m.clients[key] = c
 	m.mu.Unlock()
@@ -530,14 +571,30 @@ type client struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
 	writeMu   sync.Mutex
+	onExit    func(*client)
 
-	nextID atomic.Int64
-	mu     sync.Mutex
-	pend   map[int64]chan rpcResponse
-	docs   map[string]int
-	diags  map[string][]any
-	diagCh chan struct{}
-	closed bool
+	nextID   atomic.Int64
+	mu       sync.Mutex
+	pend     map[int64]chan rpcResponse
+	docs     map[string]int
+	diags    map[string][]any
+	diagCh   chan struct{}
+	closed   bool
+	waitOnce sync.Once
+}
+
+func (c *client) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func (c *client) reap() {
+	c.waitOnce.Do(func() {
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Wait()
+		}
+	})
 }
 
 type rpcResponse struct {
@@ -551,6 +608,10 @@ type rpcError struct {
 }
 
 func startClient(ctx context.Context, spec serverSpec, binPath, root, relRoot string) (*client, error) {
+	return startClientWithExit(ctx, spec, binPath, root, relRoot, nil)
+}
+
+func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, relRoot string, onExit func(*client)) (*client, error) {
 	cmd := exec.Command(binPath, spec.Args...)
 	cmd.Dir = root
 	stdin, err := cmd.StdinPipe()
@@ -574,6 +635,7 @@ func startClient(ctx context.Context, spec serverSpec, binPath, root, relRoot st
 		startedAt: time.Now().UTC(),
 		cmd:       cmd,
 		stdin:     stdin,
+		onExit:    onExit,
 		pend:      make(map[int64]chan rpcResponse),
 		docs:      make(map[string]int),
 		diags:     make(map[string][]any),
@@ -601,13 +663,19 @@ func startClient(ctx context.Context, spec serverSpec, binPath, root, relRoot st
 }
 
 func (c *client) readLoop(r io.Reader) {
+	defer func() {
+		c.failAll()
+		c.reap()
+		if c.onExit != nil {
+			c.onExit(c)
+		}
+	}()
 	br := bufio.NewReader(r)
 	for {
 		length := 0
 		for {
 			line, err := br.ReadString('\n')
 			if err != nil {
-				c.failAll()
 				return
 			}
 			line = strings.TrimSpace(line)
@@ -624,7 +692,6 @@ func (c *client) readLoop(r io.Reader) {
 		}
 		body := make([]byte, length)
 		if _, err := io.ReadFull(br, body); err != nil {
-			c.failAll()
 			return
 		}
 		var env struct {
@@ -790,46 +857,19 @@ func (c *client) waitDiagnostics(ctx context.Context, uri string, wait time.Dura
 
 func (c *client) close() {
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
+	already := c.closed
 	c.closed = true
 	c.mu.Unlock()
-	_ = c.stdin.Close()
-	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-		_ = c.cmd.Wait()
+	if !already {
+		_ = c.stdin.Close()
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
 	}
+	c.reap()
 }
 
 func fileURI(abs string) string {
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
 	return u.String()
-}
-
-func strArg(args map[string]any, key, def string) string {
-	if v, ok := args[key].(string); ok {
-		return v
-	}
-	return def
-}
-
-func intArg(args map[string]any, key string, def, lo, hi int) int {
-	v := def
-	switch n := args[key].(type) {
-	case int:
-		v = n
-	case int64:
-		v = int(n)
-	case float64:
-		v = int(n)
-	}
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

@@ -78,3 +78,86 @@ text(f"{len(found)}:{r1['echoed']}")
 		}
 	}
 }
+
+func TestCodemodeHostModeAndStdinAndPyHelpers(t *testing.T) {
+	root := t.TempDir()
+	var swarmCalls []map[string]any
+	runner := New(
+		root,
+		func(_ context.Context, name string, args map[string]any) (any, error) {
+			if name == "swarm_manage" {
+				swarmCalls = append(swarmCalls, args)
+				switch args["action"] {
+				case "spawn":
+					return map[string]any{"ok": true, "output": "out:" + args["prompt"].(string)}, nil
+				case "swarm":
+					return map[string]any{"ok": true, "group_id": args["group_id"], "count": len(args["agents"].([]any))}, nil
+				}
+			}
+			return map[string]any{"ok": true}, nil
+		},
+		func() []ToolSpec { return []ToolSpec{{Name: "swarm_manage", Description: "Swarm"}} },
+		func(name string) (any, error) { return map[string]any{"name": name}, nil },
+	)
+
+	// Host mode gate: refused when hostMode returns false.
+	runner.SetHostMode(func() bool { return false })
+	if _, err := runner.Call(context.Background(), "codemode", map[string]any{
+		"language": "python",
+		"code":     `text("nope")`,
+	}); err == nil || !strings.Contains(err.Error(), `execution_mode = "host"`) {
+		t.Fatalf("expected host mode refusal, got: %v", err)
+	}
+	runner.SetHostMode(func() bool { return true })
+
+	// Large code payload (>140 KiB) passed via stdin (would fail with E2BIG via env).
+	bigComment := strings.Repeat("# padding-line-for-stdin-test\n", 5000)
+	if _, err := exec.LookPath("python3"); err == nil {
+		res, err := runner.Call(context.Background(), "codemode", map[string]any{
+			"language": "python",
+			"code":     bigComment + "\ntext('big-py-ok')\n",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := res.(map[string]any); m["ok"] != true || strings.TrimSpace(m["output"].(string)) != "big-py-ok" {
+			t.Fatalf("unexpected large py result: %v", m)
+		}
+
+		// Python agent / parallel / pipeline helpers.
+		res, err = runner.Call(context.Background(), "codemode", map[string]any{
+			"language": "python",
+			"code": `
+a = agent({"role": "felix", "prompt": "step0"})
+p = parallel([{"role": "vera", "prompt": "p1"}, {"role": "nora", "prompt": "p2"}], group_id="grp_py")
+pipe = pipeline([
+    {"role": "felix", "prompt": "first"},
+    {"role": "vera", "prompt": "second"},
+])
+text({"a": a["output"], "p": p["count"], "pipe_len": len(pipe), "pipe2": pipe[1]["output"]})
+`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := res.(map[string]any)
+		out := m["output"].(string)
+		if m["ok"] != true || !strings.Contains(out, "out:step0") || !strings.Contains(out, "Previous step output:") {
+			t.Fatalf("unexpected py helper result: %v", m)
+		}
+	}
+
+	if _, err := exec.LookPath("node"); err == nil {
+		jsComment := strings.Repeat("// padding-line-for-stdin-test\n", 5000)
+		res, err := runner.Call(context.Background(), "codemode", map[string]any{
+			"language": "js",
+			"code":     jsComment + "\ntext('big-js-ok');\n",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := res.(map[string]any); m["ok"] != true || strings.TrimSpace(m["output"].(string)) != "big-js-ok" {
+			t.Fatalf("unexpected large js result: %v", m)
+		}
+	}
+}

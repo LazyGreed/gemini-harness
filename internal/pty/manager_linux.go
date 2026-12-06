@@ -3,7 +3,6 @@
 package pty
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -21,11 +20,14 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	defaultMaxSessions = 8
+	maxExitedSessions  = 16
 	defaultBufBytes    = 256 << 10
 	defaultReadBytes   = 16 << 10
 	maxReadBytes       = 64 << 10
@@ -59,14 +61,17 @@ type session struct {
 	rows      int
 	createdAt time.Time
 
-	mu       sync.Mutex
-	buf      []byte
-	dropped  int64
-	total    int64
-	running  bool
-	exitCode *int
-	closed   bool
-	notify   chan struct{}
+	mu        sync.Mutex
+	buf       []byte
+	dropped   int64
+	total     int64
+	running   bool
+	exitCode  *int
+	exitedAt  time.Time
+	closed    bool
+	killTimer *time.Timer
+	readDone  chan struct{}
+	notify    chan struct{}
 }
 
 // Manager manages interactive Linux PTY sessions confined to a workspace root (or host paths in host mode).
@@ -110,7 +115,7 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	if name != "pty_session" {
 		return nil, fmt.Errorf("unknown pty tool %q", name)
 	}
-	action := strArg(args, "action", "list")
+	action := argutil.Str(args, "action", "list")
 	switch action {
 	case "open":
 		return m.open(ctx, args)
@@ -123,7 +128,7 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	case "list":
 		return map[string]any{"ok": true, "sessions": m.Snapshot()}, nil
 	case "close":
-		return m.closeSession(strArg(args, "session_id", ""))
+		return m.closeSession(argutil.Str(args, "session_id", ""))
 	default:
 		return nil, fmt.Errorf("unsupported pty_session action %q", action)
 	}
@@ -199,63 +204,25 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) resolveCWD(raw string) (string, string, error) {
-	if strings.TrimSpace(raw) == "" {
-		raw = "."
-	}
 	m.mu.Lock()
 	isHost := m.hostMode != nil && m.hostMode()
 	m.mu.Unlock()
-	if isHost {
-		p := raw
-		if p == "~" || strings.HasPrefix(p, "~/") {
-			if home, err := os.UserHomeDir(); err == nil && home != "" {
-				if p == "~" {
-					p = home
-				} else {
-					p = filepath.Join(home, p[2:])
-				}
-			}
-		}
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(m.root, p)
-		}
-		p = filepath.Clean(p)
-		harnessDir := filepath.Join(m.root, ".harness")
-		if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
-			return "", "", errors.New("cwd cannot enter .harness")
-		}
-		info, err := os.Stat(p)
-		if err != nil || !info.IsDir() {
-			return "", "", errors.New("cwd must be an existing directory")
-		}
-		return p, p, nil
-	}
-	if filepath.IsAbs(raw) {
-		return "", "", errors.New("cwd must be relative to the workspace root")
-	}
-	cleaned := filepath.Clean(raw)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", "", errors.New("cwd escapes workspace root")
-	}
-	for _, part := range strings.Split(cleaned, string(filepath.Separator)) {
-		if part == ".harness" {
-			return "", "", errors.New("cwd cannot enter .harness")
-		}
-	}
-	full := filepath.Join(m.root, cleaned)
-	resolved, err := filepath.EvalSymlinks(full)
+	resolved, err := hostpath.Resolve(m.root, raw, isHost)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid cwd: %w", err)
-	}
-	rel, err := filepath.Rel(m.root, resolved)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", "", errors.New("cwd symlink escapes workspace root")
+		return "", "", err
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
 		return "", "", errors.New("cwd must be an existing directory")
 	}
-	return resolved, cleaned, nil
+	if isHost {
+		return resolved, resolved, nil
+	}
+	rel, err := filepath.Rel(m.root, resolved)
+	if err != nil || rel == "" {
+		rel = "."
+	}
+	return resolved, rel, nil
 }
 
 func (m *Manager) open(_ context.Context, args map[string]any) (any, error) {
@@ -276,20 +243,20 @@ func (m *Manager) open(_ context.Context, args map[string]any) (any, error) {
 	}
 	m.mu.Unlock()
 
-	command := strings.TrimSpace(strArg(args, "command", ""))
+	command := strings.TrimSpace(argutil.Str(args, "command", ""))
 	if command == "" {
 		command = "/bin/bash"
 		if _, err := os.Stat(command); err != nil {
 			command = "/bin/sh"
 		}
 	}
-	cwdFull, cwdRel, err := m.resolveCWD(strArg(args, "cwd", "."))
+	cwdFull, cwdRel, err := m.resolveCWD(argutil.Str(args, "cwd", "."))
 	if err != nil {
 		return nil, err
 	}
-	cols := intArg(args, "cols", 120, 20, 400)
-	rows := intArg(args, "rows", 36, 5, 200)
-	name := strings.TrimSpace(strArg(args, "name", ""))
+	cols := argutil.Int(args, "cols", 120, 20, 400)
+	rows := argutil.Int(args, "rows", 36, 5, 200)
+	name := strings.TrimSpace(argutil.Str(args, "name", ""))
 
 	master, slave, err := openPTY(cols, rows)
 	if err != nil {
@@ -334,6 +301,7 @@ func (m *Manager) open(_ context.Context, args map[string]any) (any, error) {
 		rows:      rows,
 		createdAt: time.Now().UTC(),
 		running:   true,
+		readDone:  make(chan struct{}),
 		notify:    make(chan struct{}),
 	}
 
@@ -342,24 +310,24 @@ func (m *Manager) open(_ context.Context, args map[string]any) (any, error) {
 	m.mu.Unlock()
 
 	go s.readLoop()
-	go s.waitLoop()
+	go s.waitLoop(m.pruneExited)
 
 	return map[string]any{"ok": true, "session": s.info()}, nil
 }
 
 func (m *Manager) write(args map[string]any) (any, error) {
-	s, err := m.get(strArg(args, "session_id", ""))
+	s, err := m.get(argutil.Str(args, "session_id", ""))
 	if err != nil {
 		return nil, err
 	}
-	if sig := strings.ToUpper(strings.TrimSpace(strArg(args, "signal", ""))); sig != "" {
+	if sig := strings.ToUpper(strings.TrimSpace(argutil.Str(args, "signal", ""))); sig != "" {
 		if err := s.sendSignal(sig); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "session_id": s.id, "signal": sig, "running": s.isRunning()}, nil
 	}
-	input := strArg(args, "input", "")
-	if boolArg(args, "append_newline", false) {
+	input := argutil.Str(args, "input", "")
+	if argutil.Bool(args, "append_newline", false) {
 		input += "\n"
 	}
 	if input == "" {
@@ -373,16 +341,16 @@ func (m *Manager) write(args map[string]any) (any, error) {
 }
 
 func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
-	s, err := m.get(strArg(args, "session_id", ""))
+	s, err := m.get(argutil.Str(args, "session_id", ""))
 	if err != nil {
 		return nil, err
 	}
-	cursor := int64(intArg(args, "cursor", 0, 0, 1<<30))
-	maxBytes := intArg(args, "max_bytes", defaultReadBytes, 256, maxReadBytes)
-	stripANSI := boolArg(args, "strip_ansi", true)
-	waitMS := intArg(args, "wait_ms", 200, 0, 10000)
-	settleMS := intArg(args, "settle_ms", 0, 0, 2000)
-	expectRaw := strings.TrimSpace(strArg(args, "expect_regex", ""))
+	cursor := int64(argutil.Int(args, "cursor", 0, 0, 1<<30))
+	maxBytes := argutil.Int(args, "max_bytes", defaultReadBytes, 256, maxReadBytes)
+	stripANSI := argutil.Bool(args, "strip_ansi", true)
+	waitMS := argutil.Int(args, "wait_ms", 200, 0, 10000)
+	settleMS := argutil.Int(args, "settle_ms", 0, 0, 2000)
+	expectRaw := strings.TrimSpace(argutil.Str(args, "expect_regex", ""))
 	var expectRe *regexp.Regexp
 	if expectRaw != "" {
 		var rErr error
@@ -419,12 +387,12 @@ func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
 }
 
 func (m *Manager) resize(args map[string]any) (any, error) {
-	s, err := m.get(strArg(args, "session_id", ""))
+	s, err := m.get(argutil.Str(args, "session_id", ""))
 	if err != nil {
 		return nil, err
 	}
-	cols := intArg(args, "cols", 120, 20, 400)
-	rows := intArg(args, "rows", 36, 5, 200)
+	cols := argutil.Int(args, "cols", 120, 20, 400)
+	rows := argutil.Int(args, "rows", 36, 5, 200)
 	if err := s.resize(cols, rows); err != nil {
 		return nil, err
 	}
@@ -461,7 +429,36 @@ func (m *Manager) get(id string) (*session, error) {
 	return s, nil
 }
 
+func (m *Manager) pruneExited() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var exited []*session
+	for _, s := range m.sessions {
+		if !s.isRunning() {
+			exited = append(exited, s)
+		}
+	}
+	if len(exited) <= maxExitedSessions {
+		return
+	}
+	sort.Slice(exited, func(i, j int) bool {
+		ei, ej := exited[i].exitTime(), exited[j].exitTime()
+		if !ei.Equal(ej) {
+			return ei.Before(ej)
+		}
+		if !exited[i].createdAt.Equal(exited[j].createdAt) {
+			return exited[i].createdAt.Before(exited[j].createdAt)
+		}
+		return exited[i].id < exited[j].id
+	})
+	excess := len(exited) - maxExitedSessions
+	for i := 0; i < excess; i++ {
+		delete(m.sessions, exited[i].id)
+	}
+}
+
 func (s *session) readLoop() {
+	defer close(s.readDone)
 	tmp := make([]byte, 4096)
 	for {
 		n, err := s.master.Read(tmp)
@@ -477,7 +474,7 @@ func (s *session) readLoop() {
 	}
 }
 
-func (s *session) waitLoop() {
+func (s *session) waitLoop(onExit func()) {
 	err := s.cmd.Wait()
 	code := 0
 	if err != nil {
@@ -489,12 +486,30 @@ func (s *session) waitLoop() {
 		}
 	}
 	s.mu.Lock()
+	if s.killTimer != nil {
+		s.killTimer.Stop()
+		s.killTimer = nil
+	}
 	s.running = false
 	s.exitCode = &code
+	s.exitedAt = time.Now().UTC()
+	master := s.master
 	ch := s.notify
 	s.notify = make(chan struct{})
 	s.mu.Unlock()
 	close(ch)
+	if s.readDone != nil {
+		select {
+		case <-s.readDone:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if master != nil {
+		_ = master.Close()
+	}
+	if onExit != nil {
+		onExit()
+	}
 }
 
 func (s *session) appendOutput(data []byte) {
@@ -540,6 +555,9 @@ func (s *session) waitForPattern(ctx context.Context, cursor int64, re *regexp.R
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
+		s.mu.Lock()
+		ch := s.notify
+		s.mu.Unlock()
 		chunk, _, _, info := s.readFrom(cursor, maxReadBytes)
 		text := string(chunk)
 		if stripANSI {
@@ -548,9 +566,6 @@ func (s *session) waitForPattern(ctx context.Context, cursor int64, re *regexp.R
 		if re.MatchString(text) || !info.Running {
 			return
 		}
-		s.mu.Lock()
-		ch := s.notify
-		s.mu.Unlock()
 		select {
 		case <-ch:
 		case <-timer.C:
@@ -696,21 +711,35 @@ func (s *session) terminate() {
 		return
 	}
 	s.closed = true
+	running := s.running
 	pid := 0
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
 	master := s.master
-	s.mu.Unlock()
-	if pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		time.AfterFunc(300*time.Millisecond, func() {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+	if running && pid > 0 {
+		s.killTimer = time.AfterFunc(300*time.Millisecond, func() {
+			s.mu.Lock()
+			stillRunning := s.running
+			s.mu.Unlock()
+			if stillRunning {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
 		})
+	}
+	s.mu.Unlock()
+	if running && pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
 	}
 	if master != nil {
 		_ = master.Close()
 	}
+}
+
+func (s *session) exitTime() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exitedAt
 }
 
 func (s *session) isRunning() bool {
@@ -782,38 +811,3 @@ func newID() string {
 	_, _ = rand.Read(b[:])
 	return "pty_" + hex.EncodeToString(b[:])
 }
-
-func strArg(args map[string]any, key, def string) string {
-	if v, ok := args[key].(string); ok {
-		return v
-	}
-	return def
-}
-
-func boolArg(args map[string]any, key string, def bool) bool {
-	if v, ok := args[key].(bool); ok {
-		return v
-	}
-	return def
-}
-
-func intArg(args map[string]any, key string, def, lo, hi int) int {
-	v := def
-	switch n := args[key].(type) {
-	case int:
-		v = n
-	case int64:
-		v = int(n)
-	case float64:
-		v = int(n)
-	}
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-var _ = bytes.NewBuffer

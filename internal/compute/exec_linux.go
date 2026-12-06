@@ -514,7 +514,13 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	truncated := stdout.truncated || stderr.truncated
 	cwd := "."
 	if request.CWD != "" {
-		cwd, _ = e.relative(request.CWD)
+		if hostMode && e.isOutsideWorkspace(request.CWD) {
+			if resolved, err := e.resolveHostPath(request.CWD); err == nil {
+				cwd = resolved
+			}
+		} else {
+			cwd, _ = e.relative(request.CWD)
+		}
 	}
 	return map[string]any{
 		"ok": exitCode == 0, "exit_code": exitCode, "timed_out": timedOut, "canceled": canceled,

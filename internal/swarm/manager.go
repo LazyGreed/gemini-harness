@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +15,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 const (
@@ -23,6 +25,7 @@ const (
 	defaultTimeoutSec     = 300
 	maxTimeoutSec         = 1800
 	maxOutputBytes        = 64 << 10
+	maxAgentHistory       = 100
 )
 
 // AgentInfo summarizes a spawned subagent for MCP responses and the dashboard FleetView.
@@ -135,15 +138,15 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	if name != "swarm_manage" {
 		return nil, fmt.Errorf("unknown swarm tool %q", name)
 	}
-	action := strArg(args, "action", "fleet")
+	action := argutil.Str(args, "action", "fleet")
 	switch action {
 	case "roles":
 		return map[string]any{"ok": true, "runner": m.detectRunner(), "roles": m.DiscoverRoles()}, nil
 	case "fleet", "status":
-		if id := strings.TrimSpace(strArg(args, "agent_id", "")); id != "" {
+		if id := strings.TrimSpace(argutil.Str(args, "agent_id", "")); id != "" {
 			return m.inspectAgent(id)
 		}
-		groupID := strings.TrimSpace(strArg(args, "group_id", ""))
+		groupID := strings.TrimSpace(argutil.Str(args, "group_id", ""))
 		return map[string]any{
 			"ok":      true,
 			"runner":  m.detectRunner(),
@@ -161,13 +164,15 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	case "send_message":
 		return m.sendMessage(args)
 	case "read_mailbox":
-		groupID := strings.TrimSpace(strArg(args, "group_id", ""))
-		to := strings.TrimSpace(strArg(args, "to", ""))
-		limit := intArg(args, "limit", 50, 1, 200)
+		groupID := strings.TrimSpace(argutil.Str(args, "group_id", ""))
+		to := strings.TrimSpace(argutil.Str(args, "to", ""))
+		limit := argutil.Int(args, "limit", 50, 1, 200)
 		msgs := m.ReadMailbox(groupID, to, limit)
 		return map[string]any{"ok": true, "messages": msgs, "count": len(msgs)}, nil
 	case "stop":
-		return m.stopTarget(strArg(args, "agent_id", ""), strArg(args, "group_id", ""))
+		return m.stopTarget(argutil.Str(args, "agent_id", ""), argutil.Str(args, "group_id", ""))
+	case "prune":
+		return m.pruneWorktrees(argutil.Str(args, "group_id", ""))
 	default:
 		return nil, fmt.Errorf("unsupported swarm_manage action %q", action)
 	}
@@ -319,8 +324,8 @@ func (m *Manager) spawnOne(ctx context.Context, args map[string]any) (any, error
 	if err != nil {
 		return nil, err
 	}
-	if boolArg(args, "wait", false) {
-		waitSec := intArg(args, "wait_sec", 120, 1, maxTimeoutSec)
+	if argutil.Bool(args, "wait", false) {
+		waitSec := argutil.Int(args, "wait_sec", 120, 1, maxTimeoutSec)
 		waitCtx, cancel := context.WithTimeout(ctx, time.Duration(waitSec)*time.Second)
 		defer cancel()
 		select {
@@ -336,28 +341,27 @@ func (m *Manager) spawnOne(ctx context.Context, args map[string]any) (any, error
 func (m *Manager) spawnSwarm(ctx context.Context, args map[string]any) (any, error) {
 	rawAgents, ok := args["agents"].([]any)
 	if !ok || len(rawAgents) == 0 {
-		if rawStr, ok := args["agents_json"].(string); ok && strings.TrimSpace(rawStr) != "" {
-			if err := json.Unmarshal([]byte(rawStr), &rawAgents); err != nil {
-				return nil, fmt.Errorf("invalid agents_json: %w", err)
-			}
-		}
-	}
-	if len(rawAgents) == 0 {
 		return nil, errors.New("agents array is required for swarm")
 	}
 	if len(rawAgents) > 16 {
 		return nil, errors.New("swarm supports at most 16 agents per call")
 	}
-	groupID := strings.TrimSpace(strArg(args, "group_id", ""))
+	groupID := strings.TrimSpace(argutil.Str(args, "group_id", ""))
 	if groupID == "" {
 		groupID = newID("swm")
 	}
-	defaultIsolate := boolArg(args, "isolate_worktree", false)
-	defaultTaskID := strings.TrimSpace(strArg(args, "task_id", ""))
+	defaultIsolate := argutil.Bool(args, "isolate_worktree", false)
+	defaultTaskID := strings.TrimSpace(argutil.Str(args, "task_id", ""))
 	launched := make([]*agentRun, 0, len(rawAgents))
+	stopLaunched := func() {
+		for _, prev := range launched {
+			prev.stop()
+		}
+	}
 	for _, item := range rawAgents {
 		spec, ok := item.(map[string]any)
 		if !ok {
+			stopLaunched()
 			return nil, errors.New("each swarm agent entry must be an object")
 		}
 		if defaultIsolate {
@@ -372,12 +376,13 @@ func (m *Manager) spawnSwarm(ctx context.Context, args map[string]any) (any, err
 		}
 		r, err := m.launchAgent(spec, groupID)
 		if err != nil {
+			stopLaunched()
 			return nil, err
 		}
 		launched = append(launched, r)
 	}
-	if boolArg(args, "wait", false) {
-		waitSec := intArg(args, "wait_sec", 180, 1, maxTimeoutSec)
+	if argutil.Bool(args, "wait", false) {
+		waitSec := argutil.Int(args, "wait_sec", 180, 1, maxTimeoutSec)
 		return m.waitForRuns(ctx, launched, groupID, time.Duration(waitSec)*time.Second)
 	}
 	infos := make([]AgentInfo, 0, len(launched))
@@ -395,20 +400,20 @@ func (m *Manager) launchAgent(args map[string]any, defaultGroup string) (*agentR
 	}
 	m.mu.Unlock()
 
-	prompt := strings.TrimSpace(strArg(args, "prompt", ""))
+	prompt := strings.TrimSpace(argutil.Str(args, "prompt", ""))
 	if prompt == "" {
 		return nil, errors.New("prompt is required")
 	}
-	role := strings.ToLower(strings.TrimSpace(strArg(args, "role", "felix")))
-	name := strings.TrimSpace(strArg(args, "name", role))
-	groupID := strings.TrimSpace(strArg(args, "group_id", defaultGroup))
-	model := strings.TrimSpace(strArg(args, "model", ""))
-	cwdRel := strings.TrimSpace(strArg(args, "cwd", "."))
+	role := strings.ToLower(strings.TrimSpace(argutil.Str(args, "role", "felix")))
+	name := strings.TrimSpace(argutil.Str(args, "name", role))
+	groupID := strings.TrimSpace(argutil.Str(args, "group_id", defaultGroup))
+	model := strings.TrimSpace(argutil.Str(args, "model", ""))
+	cwdRel := strings.TrimSpace(argutil.Str(args, "cwd", "."))
 	cwdAbs, cwdClean, err := m.resolveCWD(cwdRel)
 	if err != nil {
 		return nil, err
 	}
-	timeoutSec := intArg(args, "timeout_sec", defaultTimeoutSec, 5, maxTimeoutSec)
+	timeoutSec := argutil.Int(args, "timeout_sec", defaultTimeoutSec, 5, maxTimeoutSec)
 
 	runner := m.detectRunner()
 	if runner == "" {
@@ -426,12 +431,15 @@ func (m *Manager) launchAgent(args map[string]any, defaultGroup string) (*agentR
 	if v, ok := args["read_only"].(bool); ok {
 		readOnly = v
 	}
+	if err := validateRunnerCapabilities(runner, readOnly); err != nil {
+		return nil, err
+	}
 
 	id := newID("agt")
 	worktreeRel := ""
-	if boolArg(args, "isolate_worktree", false) {
-		taskID := strings.TrimSpace(strArg(args, "task_id", ""))
-		streamID := strings.TrimSpace(strArg(args, "stream_id", name))
+	if argutil.Bool(args, "isolate_worktree", false) {
+		taskID := strings.TrimSpace(argutil.Str(args, "task_id", ""))
+		streamID := strings.TrimSpace(argutil.Str(args, "stream_id", name))
 		if streamID == "" {
 			streamID = id
 		}
@@ -484,6 +492,7 @@ func (m *Manager) launchAgent(args map[string]any, defaultGroup string) (*agentR
 
 	m.mu.Lock()
 	m.agents[id] = run
+	m.pruneHistoryLocked()
 	m.mu.Unlock()
 
 	go m.executeRun(runCtx, run, runner, cwdAbs, roleSpec, false)
@@ -491,8 +500,15 @@ func (m *Manager) launchAgent(args map[string]any, defaultGroup string) (*agentR
 }
 
 func (m *Manager) steer(ctx context.Context, args map[string]any) (any, error) {
-	id := strings.TrimSpace(strArg(args, "agent_id", ""))
-	prompt := strings.TrimSpace(strArg(args, "prompt", ""))
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("swarm manager is closed")
+	}
+	m.mu.Unlock()
+
+	id := strings.TrimSpace(argutil.Str(args, "agent_id", ""))
+	prompt := strings.TrimSpace(argutil.Str(args, "prompt", ""))
 	if id == "" || prompt == "" {
 		return nil, errors.New("agent_id and prompt are required for steer/resume")
 	}
@@ -513,6 +529,9 @@ func (m *Manager) steer(ctx context.Context, args map[string]any) (any, error) {
 	if runner == "" {
 		return nil, errors.New("no supported subagent CLI runner found")
 	}
+	if err := validateRunnerCapabilities(runner, prevInfo.ReadOnly); err != nil {
+		return nil, err
+	}
 	var roleSpec RoleSpec
 	for _, rs := range m.DiscoverRoles() {
 		if rs.Name == prevInfo.Role {
@@ -520,33 +539,40 @@ func (m *Manager) steer(ctx context.Context, args map[string]any) (any, error) {
 			break
 		}
 	}
-	timeoutSec := intArg(args, "timeout_sec", defaultTimeoutSec, 5, maxTimeoutSec)
+	timeoutSec := argutil.Int(args, "timeout_sec", defaultTimeoutSec, 5, maxTimeoutSec)
 	runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
 	next := &agentRun{
 		info: AgentInfo{
-			ID:         newID("agt"),
-			GroupID:    prevInfo.GroupID,
-			Name:       prevInfo.Name,
-			Role:       prevInfo.Role,
-			Runner:     filepath.Base(runner),
-			Model:      prevInfo.Model,
-			CWD:        prevInfo.CWD,
-			ReadOnly:   prevInfo.ReadOnly,
-			Status:     "queued",
-			SessionDir: prevInfo.SessionDir,
-			StartedAt:  time.Now().UTC(),
+			ID:           newID("agt"),
+			GroupID:      prevInfo.GroupID,
+			Name:         prevInfo.Name,
+			Role:         prevInfo.Role,
+			Runner:       filepath.Base(runner),
+			Model:        prevInfo.Model,
+			CWD:          prevInfo.CWD,
+			WorktreePath: prevInfo.WorktreePath,
+			ReadOnly:     prevInfo.ReadOnly,
+			Status:       "queued",
+			SessionDir:   prevInfo.SessionDir,
+			StartedAt:    time.Now().UTC(),
 		},
 		prompt: prompt,
 		cancel: cancel,
 		done:   make(chan struct{}),
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		cancel()
+		return nil, errors.New("swarm manager is closed")
+	}
 	m.agents[next.info.ID] = next
+	m.pruneHistoryLocked()
 	m.mu.Unlock()
 
 	go m.executeRun(runCtx, next, runner, cwdAbs, roleSpec, true)
-	if boolArg(args, "wait", false) {
-		waitSec := intArg(args, "wait_sec", 120, 1, maxTimeoutSec)
+	if argutil.Bool(args, "wait", false) {
+		waitSec := argutil.Int(args, "wait_sec", 120, 1, maxTimeoutSec)
 		waitCtx, wCancel := context.WithTimeout(ctx, time.Duration(waitSec)*time.Second)
 		defer wCancel()
 		select {
@@ -561,6 +587,11 @@ func (m *Manager) steer(ctx context.Context, args map[string]any) (any, error) {
 
 func (m *Manager) executeRun(ctx context.Context, run *agentRun, runner, cwdAbs string, roleSpec RoleSpec, continueSession bool) {
 	defer close(run.done)
+	defer func() {
+		m.mu.Lock()
+		m.pruneHistoryLocked()
+		m.mu.Unlock()
+	}()
 	defer run.cancel()
 
 	select {
@@ -588,6 +619,10 @@ func (m *Manager) executeRun(ctx context.Context, run *agentRun, runner, cwdAbs 
 	cmd.Stderr = &boundedWriter{buf: &errBuf, max: maxOutputBytes}
 
 	if err := cmd.Start(); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			run.finish("canceled", 130, "canceled")
+			return
+		}
 		run.finish("failed", -1, err.Error())
 		return
 	}
@@ -620,6 +655,19 @@ func (m *Manager) executeRun(ctx context.Context, run *agentRun, runner, cwdAbs 
 		return
 	}
 	run.finish("completed", 0, "")
+}
+
+func validateRunnerCapabilities(runner string, readOnly bool) error {
+	if !readOnly {
+		return nil
+	}
+	base := filepath.Base(runner)
+	switch base {
+	case "claude", "codex":
+		return fmt.Errorf("runner %q cannot enforce read_only mode (use pi or set read_only=false)", base)
+	default:
+		return nil
+	}
 }
 
 func buildRunnerCommand(ctx context.Context, runner string, run *agentRun, roleSpec RoleSpec, continueSession bool) *exec.Cmd {
@@ -657,9 +705,9 @@ func buildRunnerCommand(ctx context.Context, runner string, run *agentRun, roleS
 }
 
 func (m *Manager) wait(ctx context.Context, args map[string]any) (any, error) {
-	agentID := strings.TrimSpace(strArg(args, "agent_id", ""))
-	groupID := strings.TrimSpace(strArg(args, "group_id", ""))
-	waitSec := intArg(args, "wait_sec", 120, 1, maxTimeoutSec)
+	agentID := strings.TrimSpace(argutil.Str(args, "agent_id", ""))
+	groupID := strings.TrimSpace(argutil.Str(args, "group_id", ""))
+	waitSec := argutil.Int(args, "wait_sec", 120, 1, maxTimeoutSec)
 
 	var targets []*agentRun
 	if agentID != "" {
@@ -711,18 +759,18 @@ func (m *Manager) waitForRuns(ctx context.Context, runs []*agentRun, groupID str
 }
 
 func (m *Manager) sendMessage(args map[string]any) (any, error) {
-	from := strings.TrimSpace(strArg(args, "from", "coordinator"))
-	to := strings.TrimSpace(strArg(args, "to", ""))
-	body := strings.TrimSpace(strArg(args, "body", ""))
+	from := strings.TrimSpace(argutil.Str(args, "from", "coordinator"))
+	to := strings.TrimSpace(argutil.Str(args, "to", ""))
+	body := strings.TrimSpace(argutil.Str(args, "body", ""))
 	if to == "" || body == "" {
 		return nil, errors.New("to and body are required for send_message")
 	}
 	msg := MailMessage{
 		ID:        newID("msg"),
-		GroupID:   strings.TrimSpace(strArg(args, "group_id", "")),
+		GroupID:   strings.TrimSpace(argutil.Str(args, "group_id", "")),
 		From:      from,
 		To:        to,
-		Subject:   strings.TrimSpace(strArg(args, "subject", "")),
+		Subject:   strings.TrimSpace(argutil.Str(args, "subject", "")),
 		Body:      body,
 		CreatedAt: time.Now().UTC(),
 	}
@@ -817,56 +865,131 @@ func (m *Manager) get(id string) (*agentRun, error) {
 	return r, nil
 }
 
-func (m *Manager) resolveCWD(raw string) (string, string, error) {
-	if strings.TrimSpace(raw) == "" {
-		raw = "."
+func (m *Manager) pruneHistoryLocked() {
+	if len(m.agents) <= maxAgentHistory {
+		return
 	}
+	type entry struct {
+		id string
+		at time.Time
+	}
+	var terminal []entry
+	for id, r := range m.agents {
+		info := r.snapshot()
+		if info.Status == "completed" || info.Status == "failed" || info.Status == "canceled" {
+			at := info.FinishedAt
+			if at.IsZero() {
+				at = info.StartedAt
+			}
+			terminal = append(terminal, entry{id: id, at: at})
+		}
+	}
+	if len(terminal) == 0 {
+		return
+	}
+	sort.Slice(terminal, func(i, j int) bool {
+		return terminal[i].at.Before(terminal[j].at)
+	})
+	excess := len(m.agents) - maxAgentHistory
+	for i := 0; i < excess && i < len(terminal); i++ {
+		delete(m.agents, terminal[i].id)
+	}
+}
+
+func (m *Manager) pruneWorktrees(groupID string) (any, error) {
+	groupID = strings.TrimSpace(groupID)
+	m.mu.Lock()
+	runs := make([]*agentRun, 0, len(m.agents))
+	for _, r := range m.agents {
+		runs = append(runs, r)
+	}
+	isHost := m.hostMode != nil && m.hostMode()
+	m.mu.Unlock()
+
+	activeWT := make(map[string]bool)
+	candidates := make(map[string]string) // wtAbs -> displayPath
+	wtMarker := string(filepath.Separator) + ".wt" + string(filepath.Separator) + "swarm" + string(filepath.Separator)
+
+	for _, r := range runs {
+		info := r.snapshot()
+		if info.WorktreePath == "" {
+			continue
+		}
+		wtAbs, err := hostpath.Resolve(m.root, info.WorktreePath, isHost)
+		if err != nil {
+			continue
+		}
+		if info.Status == "running" || info.Status == "queued" {
+			activeWT[wtAbs] = true
+			continue
+		}
+		if groupID != "" && info.GroupID != groupID {
+			continue
+		}
+		if info.Status != "completed" && info.Status != "failed" && info.Status != "canceled" {
+			continue
+		}
+		if !strings.Contains(wtAbs, wtMarker) {
+			continue
+		}
+		candidates[wtAbs] = info.WorktreePath
+	}
+
+	removed := 0
+	removedPaths := make([]string, 0)
+	var errs []string
+	for wtAbs, display := range candidates {
+		if activeWT[wtAbs] {
+			continue
+		}
+		if _, err := os.Stat(wtAbs); err != nil {
+			continue
+		}
+		idx := strings.Index(wtAbs, wtMarker)
+		if idx <= 0 {
+			continue
+		}
+		repoTop := wtAbs[:idx]
+		cmd := exec.Command("git", "-C", repoTop, "worktree", "remove", "--force", wtAbs)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v: %s", display, err, strings.TrimSpace(string(out))))
+			continue
+		}
+		removed++
+		removedPaths = append(removedPaths, display)
+	}
+	sort.Strings(removedPaths)
+	res := map[string]any{
+		"ok":      len(errs) == 0,
+		"removed": removed,
+		"paths":   removedPaths,
+	}
+	if len(errs) > 0 {
+		res["errors"] = errs
+	}
+	return res, nil
+}
+
+func (m *Manager) resolveCWD(raw string) (string, string, error) {
 	m.mu.Lock()
 	isHost := m.hostMode != nil && m.hostMode()
 	m.mu.Unlock()
-	if isHost {
-		p := raw
-		if p == "~" || strings.HasPrefix(p, "~/") {
-			if home, err := os.UserHomeDir(); err == nil && home != "" {
-				if p == "~" {
-					p = home
-				} else {
-					p = filepath.Join(home, p[2:])
-				}
-			}
-		}
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(m.root, p)
-		}
-		p = filepath.Clean(p)
-		harnessDir := filepath.Join(m.root, ".harness")
-		if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
-			return "", "", errors.New("cwd cannot enter .harness")
-		}
-		info, err := os.Stat(p)
-		if err != nil || !info.IsDir() {
-			return "", "", fmt.Errorf("invalid cwd %q", raw)
-		}
-		return p, p, nil
+	full, err := hostpath.Resolve(m.root, raw, isHost)
+	if err != nil {
+		return "", "", err
 	}
-	if filepath.IsAbs(raw) {
-		return "", "", errors.New("cwd must be relative to workspace")
-	}
-	cleaned := filepath.Clean(raw)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", "", errors.New("cwd escapes workspace")
-	}
-	for _, part := range strings.Split(cleaned, string(filepath.Separator)) {
-		if part == ".harness" {
-			return "", "", errors.New("cwd cannot enter .harness")
-		}
-	}
-	full := filepath.Join(m.root, cleaned)
 	info, err := os.Stat(full)
 	if err != nil || !info.IsDir() {
 		return "", "", fmt.Errorf("invalid cwd %q", raw)
 	}
-	return full, cleaned, nil
+	if isHost {
+		return full, full, nil
+	}
+	rel, err := filepath.Rel(m.root, full)
+	if err != nil {
+		return full, filepath.Clean(raw), nil
+	}
+	return full, rel, nil
 }
 
 func (r *agentRun) stop() {
@@ -922,37 +1045,4 @@ func newID(prefix string) string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return prefix + "_" + hex.EncodeToString(b[:])
-}
-
-func strArg(args map[string]any, key, def string) string {
-	if v, ok := args[key].(string); ok {
-		return v
-	}
-	return def
-}
-
-func boolArg(args map[string]any, key string, def bool) bool {
-	if v, ok := args[key].(bool); ok {
-		return v
-	}
-	return def
-}
-
-func intArg(args map[string]any, key string, def, lo, hi int) int {
-	v := def
-	switch n := args[key].(type) {
-	case int:
-		v = n
-	case int64:
-		v = int(n)
-	case float64:
-		v = int(n)
-	}
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

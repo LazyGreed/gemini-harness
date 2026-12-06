@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
@@ -101,6 +102,7 @@ type dashboardActions struct {
 	swarmOutput       func(id string) (any, error)
 	swarmStop         func(ctx context.Context, id string) (any, error)
 	projectRefresh    func(ctx context.Context, projectID string) (any, error)
+	lightState        func() map[string]any
 }
 
 func newDashboard(host string, dispatch *dispatcher, snapshot func(context.Context) dashboardData) (http.Handler, error) {
@@ -116,12 +118,15 @@ func newDashboardWithActions(host string, dispatch *dispatcher, snapshot func(co
 	return d, nil
 }
 
+const maxSSEClients = 16
+
 type dashboard struct {
-	host     string
-	token    string
-	dispatch *dispatcher
-	snapshot func(context.Context) dashboardData
-	actions  *dashboardActions
+	host       string
+	token      string
+	dispatch   *dispatcher
+	snapshot   func(context.Context) dashboardData
+	actions    *dashboardActions
+	sseClients atomic.Int32
 }
 
 func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -327,39 +332,56 @@ func (d *dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	if d.sseClients.Add(1) > maxSSEClients {
+		d.sseClients.Add(-1)
+		http.Error(w, "Too many SSE clients", http.StatusServiceUnavailable)
+		return
+	}
+	defer d.sseClients.Add(-1)
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Connection", "keep-alive")
-	send := func() {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		snap := d.snapshot(ctx)
-		cancel()
-		runningJobs := 0
-		for _, j := range snap.Jobs {
-			if j.Status == "running" {
-				runningJobs++
+	send := func() bool {
+		var state map[string]any
+		if d.actions != nil && d.actions.lightState != nil {
+			state = d.actions.lightState()
+		} else {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			snap := d.snapshot(ctx)
+			cancel()
+			runningJobs := 0
+			for _, j := range snap.Jobs {
+				if j.Status == "running" {
+					runningJobs++
+				}
+			}
+			runningSwarm := 0
+			for _, a := range snap.SwarmAgents {
+				if a.Status == "running" || a.Status == "queued" {
+					runningSwarm++
+				}
+			}
+			state = map[string]any{
+				"execution_mode": snap.ExecutionMode,
+				"uptime_sec":     snap.UptimeSec,
+				"pty_count":      len(snap.PTYSessions),
+				"jobs_running":   runningJobs,
+				"swarm_running":  runningSwarm,
+				"stopped":        d.dispatch != nil && d.dispatch.latch.Err() != nil,
 			}
 		}
-		runningSwarm := 0
-		for _, a := range snap.SwarmAgents {
-			if a.Status == "running" || a.Status == "queued" {
-				runningSwarm++
-			}
+		payload, err := json.Marshal(state)
+		if err != nil {
+			return false
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"execution_mode": snap.ExecutionMode,
-			"uptime_sec":     snap.UptimeSec,
-			"pty_count":      len(snap.PTYSessions),
-			"cdp_connected":  snap.CDP.Connected,
-			"cdp_tabs":       len(snap.CDP.Targets),
-			"jobs_running":   runningJobs,
-			"swarm_running":  runningSwarm,
-			"audit_count":    len(snap.Audit),
-			"stopped":        d.dispatch.latch.Err() != nil,
-		})
-		_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", payload)
+		if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", payload); err != nil {
+			return false
+		}
 		flusher.Flush()
+		return true
 	}
-	send()
+	if !send() {
+		return
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -367,7 +389,9 @@ func (d *dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			send()
+			if !send() {
+				return
+			}
 		}
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 func (e *Engine) isHostMode() bool {
@@ -24,46 +26,22 @@ func (e *Engine) isHostMode() bool {
 }
 
 func (e *Engine) isOutsideWorkspace(raw string) bool {
-	if strings.HasPrefix(raw, "/") || raw == "~" || strings.HasPrefix(raw, "~/") {
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
 		return true
+	}
+	if filepath.IsAbs(raw) {
+		rel, err := filepath.Rel(e.cfg.Root, filepath.Clean(raw))
+		if err != nil {
+			return true
+		}
+		return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 	}
 	cleaned := filepath.Clean(raw)
 	return cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator))
 }
 
 func (e *Engine) resolveHostPath(raw string) (string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return e.cfg.Root, nil
-	}
-	if strings.ContainsRune(raw, 0) {
-		return "", errors.New("path contains a NUL byte")
-	}
-	p := raw
-	if p == "~" || strings.HasPrefix(p, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", errors.New("cannot resolve home directory")
-		}
-		if p == "~" {
-			p = home
-		} else {
-			p = filepath.Join(home, p[2:])
-		}
-	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(e.cfg.Root, p)
-	}
-	p = filepath.Clean(p)
-	harnessDir := filepath.Join(e.cfg.Root, ".harness")
-	if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
-		return "", errors.New("path cannot access protected .harness directory")
-	}
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		if resolved == harnessDir || strings.HasPrefix(resolved, harnessDir+string(filepath.Separator)) {
-			return "", errors.New("path symlink targets protected .harness directory")
-		}
-	}
-	return p, nil
+	return hostpath.Resolve(e.cfg.Root, raw, true)
 }
 
 func (e *Engine) hostFileRead(abs string, start, limit int) (any, error) {
@@ -91,6 +69,9 @@ func (e *Engine) hostFileRead(abs string, start, limit int) (any, error) {
 			entries = append(entries, entry(abs, child))
 		}
 		return map[string]any{"path": abs, "type": "directory", "entries": entries, "total_entries": len(entries), "truncated": truncated}, nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("path is not a regular file")
 	}
 	f, err := os.Open(abs)
 	if err != nil {

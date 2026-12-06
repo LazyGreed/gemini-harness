@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -304,7 +305,9 @@ func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, b
 
 func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
-	if _, ok := s.mcpPrincipal(w, r); !ok {
+	beforeStat, beforeErr := s.store.root.Stat(stateFile)
+	principal, ok := s.mcpPrincipal(w, r)
+	if !ok {
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -330,6 +333,12 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		rpcError(w, status, nil, -32700, "Could not read request body")
 		return
 	}
+	if principal != "operator" && s.grantsChanged(beforeStat, beforeErr) {
+		principal, ok = s.mcpPrincipal(w, r)
+		if !ok {
+			return
+		}
+	}
 	if !utf8.Valid(body) || !json.Valid(body) {
 		rpcError(w, http.StatusBadRequest, nil, -32700, "Parse error")
 		return
@@ -343,7 +352,18 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	s.dispatch(w, r, message)
+	s.dispatch(w, r, message, principal)
+}
+
+func (s *Server) grantsChanged(before os.FileInfo, beforeErr error) bool {
+	if beforeErr != nil {
+		return true
+	}
+	after, afterErr := s.store.root.Stat(stateFile)
+	if afterErr != nil {
+		return true
+	}
+	return !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) || before.Size() != after.Size()
 }
 
 func supportedProtocol(version string) bool {
@@ -474,7 +494,7 @@ func rpcResult(w http.ResponseWriter, id json.RawMessage, result any) {
 	}{"2.0", id, result})
 }
 
-func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call rpcMessage) {
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call rpcMessage, principal string) {
 	switch call.Method {
 	case "initialize":
 		var params struct {
@@ -501,7 +521,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call rpcMessag
 			Tools []toolInfo `json:"tools"`
 		}{s.toolList})
 	case "tools/call":
-		s.callTool(w, r, call)
+		s.callTool(w, r, call, principal)
 	case "resources/list":
 		rpcResult(w, call.ID, struct {
 			Resources []Resource `json:"resources"`
@@ -509,7 +529,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call rpcMessag
 	case "resources/templates/list":
 		rpcResult(w, call.ID, map[string][]any{"resourceTemplates": {}})
 	case "resources/read":
-		s.readResource(w, r, call)
+		s.readResource(w, r, call, principal)
 	default:
 		rpcError(w, http.StatusOK, call.ID, -32601, "Method not found")
 	}
@@ -520,7 +540,7 @@ type textContent struct {
 	Text string `json:"text"`
 }
 
-func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessage) {
+func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessage, principal string) {
 	// The two wrapper objects leave up to 32 levels in an inner tool payload.
 	value, err := DecodeJSON(bytes.NewReader(call.Params), 34)
 	if err != nil {
@@ -548,10 +568,6 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessag
 	}
 	if s.cfg.Call == nil {
 		rpcError(w, http.StatusOK, call.ID, -32603, "Tool handler is unavailable")
-		return
-	}
-	principal, ok := s.mcpPrincipal(w, r)
-	if !ok {
 		return
 	}
 	ctx := context.WithValue(r.Context(), principalKey{}, principal)
@@ -627,7 +643,7 @@ func validateArguments(spec Tool, args map[string]any) error {
 	return nil
 }
 
-func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call rpcMessage) {
+func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call rpcMessage, principal string) {
 	var params struct {
 		URI string `json:"uri"`
 	}
@@ -642,10 +658,6 @@ func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call rpcMe
 	}
 	if s.cfg.ReadResource == nil {
 		rpcError(w, http.StatusOK, call.ID, -32603, "Resource handler is unavailable")
-		return
-	}
-	principal, ok := s.mcpPrincipal(w, r)
-	if !ok {
 		return
 	}
 	ctx := context.WithValue(r.Context(), principalKey{}, principal)

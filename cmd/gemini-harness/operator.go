@@ -483,6 +483,45 @@ func (app *application) dashboardActions() *dashboardActions {
 		projectRefresh: func(ctx context.Context, projectID string) (any, error) {
 			return app.callWorkflow(ctx, "project_manage", map[string]any{"action": "refresh", "project_id": projectID})
 		},
+		lightState: app.dashboardLightState,
+	}
+}
+
+func (app *application) dashboardLightState() map[string]any {
+	cfg := app.currentConfig()
+	mode := cfg.ExecutionMode
+	if mode == "" {
+		mode = "sandbox"
+	}
+	ptyCount := 0
+	if app.pty != nil {
+		ptyCount = len(app.pty.Snapshot())
+	}
+	swarmRunning := 0
+	if app.swarm != nil {
+		for _, a := range app.swarm.Snapshot("") {
+			if a.Status == "running" || a.Status == "queued" {
+				swarmRunning++
+			}
+		}
+	}
+	jobsRunning := 0
+	if app.jobs != nil {
+		if jobList, err := app.jobs.Call(context.Background(), "job_inspect", map[string]any{"tail_lines": 0}); err == nil {
+			for _, row := range firstRows(jobList, "jobs", 30) {
+				if row["status"] == "running" {
+					jobsRunning++
+				}
+			}
+		}
+	}
+	return map[string]any{
+		"execution_mode": mode,
+		"uptime_sec":     int(time.Since(app.started).Seconds()),
+		"pty_count":      ptyCount,
+		"swarm_running":  swarmRunning,
+		"jobs_running":   jobsRunning,
+		"stopped":        app.dispatch != nil && app.dispatch.latch.Err() != nil,
 	}
 }
 

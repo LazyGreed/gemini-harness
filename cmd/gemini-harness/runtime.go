@@ -128,6 +128,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	}
 	app.pty.SetHostMode(isHostMode)
 	app.lsp.SetHostMode(isHostMode)
+	app.cdp.SetHostMode(isHostMode)
 	app.swarm.SetHostMode(isHostMode)
 	app.swarm.SetWorktreeCreator(func(ctx context.Context, repoPath, taskID, streamID string) (string, error) {
 		res, err := app.workflow.Call(ctx, "worktree_manage", map[string]any{
@@ -161,11 +162,13 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 			op.Arguments["allow_gpu"] = defaulted("allow_gpu", cfg.AllowGPU).argument
 		}
 	}
-	cua, err := desktopCatalog(desktop.Names())
-	if err != nil {
-		return nil, err
+	if !cfg.DisableDesktop {
+		cua, err := desktopCatalog(desktop.Names())
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, cua...)
 	}
-	ops = append(ops, cua...)
 	if cfg.ToolMode == "antigravity" {
 		ops = append(ops, readFileSignature())
 	}
@@ -207,6 +210,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 			return app.dispatch.call(context.Background(), "describe", map[string]any{"name": name})
 		},
 	)
+	app.codemode.SetHostMode(isHostMode)
 	app.dispatch = newDispatcher(ops, published, map[string]callBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
@@ -664,6 +668,9 @@ func serve(ctx context.Context, cfg config, configPath string, noDesktop, resetJ
 		return fmt.Errorf("listen for loopback dashboard: %w", err)
 	}
 	defer dashboardListener.Close()
+	if noDesktop {
+		cfg.DisableDesktop = true
+	}
 	app, err := newApplication(cfg, noDesktop)
 	if err != nil {
 		return err

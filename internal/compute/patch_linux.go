@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
@@ -43,12 +45,17 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 	defer e.writeMu.Unlock()
 
 	type pendingWrite struct {
-		rel     string
-		abs     string
-		content []byte
-		deleted bool
-		created bool
-		hunks   int
+		rel         string
+		abs         string
+		content     []byte
+		mode        os.FileMode
+		origContent []byte
+		origMode    os.FileMode
+		origExisted bool
+		tmpPath     string
+		deleted     bool
+		created     bool
+		hunks       int
 	}
 	pending := make([]pendingWrite, 0, len(patches))
 
@@ -75,46 +82,166 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 					return nil, fmt.Errorf("patch cannot modify protected path %q", rel)
 				}
 			}
-			abs = filepath.Join(e.cfg.Root, rel)
+			if !e.isHostMode() {
+				resolved, err := hostpath.Resolve(e.cfg.Root, rel, false)
+				if err != nil {
+					return nil, fmt.Errorf("patch path %q: %w", target, err)
+				}
+				abs = resolved
+			} else {
+				resolved, err := e.resolveHostPath(rel)
+				if err != nil {
+					return nil, fmt.Errorf("patch path %q: %w", target, err)
+				}
+				abs = resolved
+			}
 		}
 		if fp.NewPath == "/dev/null" {
-			pending = append(pending, pendingWrite{rel: rel, abs: abs, deleted: true, hunks: len(fp.Hunks)})
+			pw := pendingWrite{rel: rel, abs: abs, deleted: true, hunks: len(fp.Hunks)}
+			if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
+				if data, err := os.ReadFile(abs); err == nil {
+					pw.origExisted = true
+					pw.origContent = data
+					pw.origMode = info.Mode().Perm()
+				}
+			}
+			pending = append(pending, pw)
 			continue
 		}
 		var orig string
+		mode := os.FileMode(0o644)
+		var origContent []byte
+		var origMode os.FileMode
+		origExisted := false
 		created := fp.OldPath == "/dev/null"
 		if !created {
+			info, err := os.Stat(abs)
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", rel, err)
+			}
+			mode = info.Mode().Perm()
 			data, err := os.ReadFile(abs)
 			if err != nil {
 				return nil, fmt.Errorf("read %s: %w", rel, err)
 			}
 			orig = string(data)
+			origContent = data
+			origMode = mode
+			origExisted = true
+		} else if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
+			if data, err := os.ReadFile(abs); err == nil {
+				origContent = data
+				origMode = info.Mode().Perm()
+				origExisted = true
+			}
 		}
 		updated, err := applyHunks(orig, fp.Hunks)
 		if err != nil {
 			return nil, fmt.Errorf("patch %s: %w", rel, err)
 		}
 		pending = append(pending, pendingWrite{
-			rel: rel, abs: abs, content: []byte(updated), created: created, hunks: len(fp.Hunks),
+			rel:         rel,
+			abs:         abs,
+			content:     []byte(updated),
+			mode:        mode,
+			origContent: origContent,
+			origMode:    origMode,
+			origExisted: origExisted,
+			created:     created,
+			hunks:       len(fp.Hunks),
 		})
+	}
+
+	if !dryRun {
+		cleanupTemps := func() {
+			for i := range pending {
+				if pending[i].tmpPath != "" {
+					_ = os.Remove(pending[i].tmpPath)
+					pending[i].tmpPath = ""
+				}
+			}
+		}
+		// Stage all writes into temp files in each target's parent directory first.
+		for i := range pending {
+			if pending[i].deleted {
+				continue
+			}
+			parentDir := filepath.Dir(pending[i].abs)
+			if err := os.MkdirAll(parentDir, 0o755); err != nil {
+				cleanupTemps()
+				return nil, err
+			}
+			tmp, err := os.CreateTemp(parentDir, ".gemini-harness-patch-*")
+			if err != nil {
+				cleanupTemps()
+				return nil, err
+			}
+			tmpName := tmp.Name()
+			if _, err := tmp.Write(pending[i].content); err != nil {
+				tmp.Close()
+				_ = os.Remove(tmpName)
+				cleanupTemps()
+				return nil, err
+			}
+			if err := tmp.Chmod(pending[i].mode); err != nil {
+				tmp.Close()
+				_ = os.Remove(tmpName)
+				cleanupTemps()
+				return nil, err
+			}
+			if err := tmp.Close(); err != nil {
+				_ = os.Remove(tmpName)
+				cleanupTemps()
+				return nil, err
+			}
+			pending[i].tmpPath = tmpName
+		}
+
+		rollback := func(committed []pendingWrite) {
+			for i := len(committed) - 1; i >= 0; i-- {
+				pw := committed[i]
+				if pw.origExisted {
+					parentDir := filepath.Dir(pw.abs)
+					if tmp, err := os.CreateTemp(parentDir, ".gemini-harness-rollback-*"); err == nil {
+						tmpName := tmp.Name()
+						_, wErr := tmp.Write(pw.origContent)
+						chErr := tmp.Chmod(pw.origMode)
+						cErr := tmp.Close()
+						if wErr == nil && chErr == nil && cErr == nil && os.Rename(tmpName, pw.abs) == nil {
+							continue
+						}
+						_ = os.Remove(tmpName)
+					}
+					_ = os.WriteFile(pw.abs, pw.origContent, pw.origMode)
+				} else {
+					_ = os.Remove(pw.abs)
+				}
+			}
+		}
+
+		committed := make([]pendingWrite, 0, len(pending))
+		for i := range pending {
+			pw := &pending[i]
+			if pw.deleted {
+				if err := os.Remove(pw.abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+					cleanupTemps()
+					rollback(committed)
+					return nil, err
+				}
+			} else {
+				if err := os.Rename(pw.tmpPath, pw.abs); err != nil {
+					cleanupTemps()
+					rollback(committed)
+					return nil, err
+				}
+				pw.tmpPath = ""
+			}
+			committed = append(committed, *pw)
+		}
 	}
 
 	results := make([]map[string]any, 0, len(pending))
 	for _, pw := range pending {
-		if !dryRun {
-			if pw.deleted {
-				if err := os.Remove(pw.abs); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return nil, err
-				}
-			} else {
-				if err := os.MkdirAll(filepath.Dir(pw.abs), 0o755); err != nil {
-					return nil, err
-				}
-				if err := os.WriteFile(pw.abs, pw.content, 0o644); err != nil {
-					return nil, err
-				}
-			}
-		}
 		results = append(results, map[string]any{
 			"path":    pw.rel,
 			"hunks":   pw.hunks,
@@ -131,13 +258,12 @@ func parseUnifiedDiff(raw string) ([]filePatch, error) {
 	var cur *filePatch
 	var curHunk *patchHunk
 
-	cleanHeader := func(s string) string {
+	cleanHeader := func(s, prefix string) string {
 		s = strings.TrimSpace(s)
 		if tab := strings.IndexByte(s, '\t'); tab >= 0 {
 			s = s[:tab]
 		}
-		s = strings.TrimPrefix(s, "a/")
-		s = strings.TrimPrefix(s, "b/")
+		s = strings.TrimPrefix(s, prefix)
 		return s
 	}
 
@@ -159,9 +285,9 @@ func parseUnifiedDiff(raw string) ([]filePatch, error) {
 		switch {
 		case strings.HasPrefix(line, "--- "):
 			flushFile()
-			cur = &filePatch{OldPath: cleanHeader(line[4:])}
+			cur = &filePatch{OldPath: cleanHeader(line[4:], "a/")}
 		case strings.HasPrefix(line, "+++ ") && cur != nil:
-			cur.NewPath = cleanHeader(line[4:])
+			cur.NewPath = cleanHeader(line[4:], "b/")
 		case strings.HasPrefix(line, "@@ ") && cur != nil:
 			flushHunk()
 			m := hunkHeaderRe.FindStringSubmatch(line)

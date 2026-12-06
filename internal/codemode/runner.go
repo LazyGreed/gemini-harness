@@ -15,8 +15,11 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
 const (
@@ -42,10 +45,19 @@ type InvokeFunc func(ctx context.Context, name string, args map[string]any) (any
 // Runner executes Pi-style Codemode scripts (JavaScript via Node or Python via python3)
 // with a loopback RPC bridge exposing all harness tools on `tools.<name>(args)`.
 type Runner struct {
-	root   string
-	invoke InvokeFunc
-	list   func() []ToolSpec
-	desc   func(name string) (any, error)
+	root     string
+	invoke   InvokeFunc
+	list     func() []ToolSpec
+	desc     func(name string) (any, error)
+	mu       sync.RWMutex
+	hostMode func() bool
+}
+
+// SetHostMode registers a dynamic check for execution_mode == "host".
+func (r *Runner) SetHostMode(fn func() bool) {
+	r.mu.Lock()
+	r.hostMode = fn
+	r.mu.Unlock()
 }
 
 // New creates a Codemode runner bound to workspaceRoot and the harness dispatcher.
@@ -58,14 +70,20 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	if name != "codemode" {
 		return nil, fmt.Errorf("unknown codemode tool %q", name)
 	}
-	code := strArg(args, "code", "")
+	r.mu.RLock()
+	hostMode := r.hostMode
+	r.mu.RUnlock()
+	if hostMode != nil && !hostMode() {
+		return nil, errors.New(`codemode executes host node/python3 directly and requires execution_mode = "host"`)
+	}
+	code := argutil.Str(args, "code", "")
 	if strings.TrimSpace(code) == "" {
 		return nil, errors.New("code is required for codemode")
 	}
-	lang := strings.ToLower(strings.TrimSpace(strArg(args, "language", "js")))
-	timeoutSec := intArg(args, "timeout_sec", defaultTimeoutSec, 1, maxTimeoutSec)
-	maxCalls := intArg(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls)
-	maxOut := intArg(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput)
+	lang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "js")))
+	timeoutSec := argutil.Int(args, "timeout_sec", defaultTimeoutSec, 1, maxTimeoutSec)
+	maxCalls := argutil.Int(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls)
+	maxOut := argutil.Int(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput)
 
 	if lang == "js" || lang == "javascript" || lang == "node" {
 		if _, err := exec.LookPath("node"); err != nil {
@@ -165,10 +183,10 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		cmd = exec.CommandContext(runCtx, "python3", "-c", pyHarness)
 	}
 	cmd.Dir = r.root
+	cmd.Stdin = strings.NewReader(code)
 	cmd.Env = append(os.Environ(),
 		"CODEMODE_RPC_URL="+rpcURL,
 		"CODEMODE_RPC_TOKEN="+token,
-		"CODEMODE_USER_CODE="+code,
 	)
 
 	var stdout, stderr bytes.Buffer
@@ -220,9 +238,10 @@ func writeRPC(w http.ResponseWriter, ok bool, result any, errMsg string) {
 }
 
 const jsHarness = `
+const fs = require("fs");
 const RPC_URL = process.env.CODEMODE_RPC_URL;
 const RPC_TOKEN = process.env.CODEMODE_RPC_TOKEN;
-const USER_CODE = process.env.CODEMODE_USER_CODE;
+const USER_CODE = fs.readFileSync(0, "utf8");
 
 async function rpc(payload) {
   const res = await fetch(RPC_URL, {
@@ -286,7 +305,7 @@ import json, os, sys, urllib.request
 
 RPC_URL = os.environ["CODEMODE_RPC_URL"]
 RPC_TOKEN = os.environ["CODEMODE_RPC_TOKEN"]
-USER_CODE = os.environ["CODEMODE_USER_CODE"]
+USER_CODE = sys.stdin.read()
 
 def _rpc(payload):
     req = urllib.request.Request(
@@ -319,36 +338,45 @@ class _Tools:
 tools = _Tools()
 def search_tools(query=""): return _rpc({"action": "search", "query": query})
 def describe_tool(name): return _rpc({"action": "describe", "name": name})
+def agent(spec=None, **kwargs):
+    merged = dict(spec) if isinstance(spec, dict) else {}
+    merged.update(kwargs)
+    payload = {"action": "spawn", "wait": True}
+    payload.update(merged)
+    return tools.swarm_manage(payload)
+
+def parallel(specs, group_id=""):
+    return tools.swarm_manage({"action": "swarm", "wait": True, "group_id": group_id, "agents": list(specs or [])})
+
+def pipeline(steps):
+    results = []
+    prev = ""
+    for step in (steps or []):
+        step_copy = dict(step)
+        p = step_copy.get("prompt", "")
+        if callable(p):
+            prompt = p(prev, results)
+        else:
+            prompt = f"{p}\n\nPrevious step output:\n{prev}" if prev else p
+        step_copy["prompt"] = prompt
+        res = agent(step_copy)
+        results.append(res)
+        prev = res.get("output", "") if isinstance(res, dict) and res.get("output") else ""
+    return results
+
 ALL_TOOLS = _rpc({"action": "list"})
 
-ns = {"tools": tools, "text": text, "search_tools": search_tools, "describe_tool": describe_tool, "ALL_TOOLS": ALL_TOOLS}
+ns = {
+    "tools": tools,
+    "text": text,
+    "search_tools": search_tools,
+    "describe_tool": describe_tool,
+    "ALL_TOOLS": ALL_TOOLS,
+    "agent": agent,
+    "parallel": parallel,
+    "pipeline": pipeline,
+}
 exec(compile(USER_CODE, "<codemode>", "exec"), ns)
 if _outputs:
     sys.stdout.write("\n".join(_outputs))
 `
-
-func strArg(args map[string]any, key, def string) string {
-	if v, ok := args[key].(string); ok {
-		return v
-	}
-	return def
-}
-
-func intArg(args map[string]any, key string, def, lo, hi int) int {
-	v := def
-	switch n := args[key].(type) {
-	case int:
-		v = n
-	case int64:
-		v = int(n)
-	case float64:
-		v = int(n)
-	}
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}

@@ -176,7 +176,7 @@ func harnessCatalog(defaultTimeout int) []operation {
 			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), csvArray("write_globs", 0), csvArray("read_globs", 0), csvArray("depends", 0), csvArray("read_depends", 0), d("status", "planned").choices("define_stream", "planned").withBlankDefault(), s("repo_path"), s("integration_worktree"), s("integration_ref")),
 			"list", "define_stream preflight ready invalidate join_check"),
 		signature("workflow", "v2_verify_stream", "Verify Git stream ownership and run bounded Bubblewrap checks (supports Quintet v2 single-stream fast-path landing gate).", false,
-			r("stream_id"), r("worktree_path"), r("base_ref"), csvArray("write_globs", 1), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("landing", false), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
+			r("stream_id"), s("worktree_path"), s("base_ref"), csvArray("write_globs", 0), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("landing", false), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
 		signature("workflow", "v2_verify_integration", "Verify a bound integration checkout using read-only Bubblewrap checks.", false,
 			r("task_id"), r("integration_ref"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
 		signature("workflow", "v2_record_verdict", "Record a V2 verdict bound to revisions and evidence.", false,
@@ -205,7 +205,7 @@ func harnessCatalog(defaultTimeout int) []operation {
 			optional("read_only", "boolean"), d("isolate_worktree", false), d("wait", false), i("wait_sec"), i("timeout_sec"),
 			array("agents", "object", 0, 16).withAlias("agents_json", true),
 			s("from"), s("to"), s("subject"), s("body"), d("limit", 50)),
-			"roles fleet status read_mailbox", "spawn swarm wait steer resume send_message stop"),
+			"roles fleet status read_mailbox", "spawn swarm wait steer resume send_message stop prune"),
 	}
 }
 

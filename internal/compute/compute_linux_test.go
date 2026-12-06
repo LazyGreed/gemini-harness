@@ -541,6 +541,35 @@ func TestHostExecutionMode(t *testing.T) {
 	if extCWD["exit_code"] != 0 || strings.TrimSpace(extCWD["stdout"].(string)) != outsideDir {
 		t.Fatalf("unexpected outside shell_exec cwd result: %v", extCWD)
 	}
+	if extCWD["cwd"] != outsideDir {
+		t.Fatalf("expected outside shell_exec cwd field %q, got %q", outsideDir, extCWD["cwd"])
+	}
+	// Absolute path inside workspace is NOT treated as outside-workspace.
+	if e.isOutsideWorkspace(filepath.Join(e.cfg.Root, "sub")) {
+		t.Fatalf("expected absolute path inside workspace to be in-workspace")
+	}
+	// Symlink pointing to .harness must be blocked even for non-existent new files.
+	harnessLink := filepath.Join(outsideDir, "harness_link")
+	if err := os.Symlink(filepath.Join(e.cfg.Root, ".harness"), harnessLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Call(context.Background(), "file_write", map[string]any{
+		"path":    filepath.Join(harnessLink, "new_evil.txt"),
+		"content": "nope",
+	}); err == nil {
+		t.Fatal("expected file_write through symlink to .harness for new file to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(e.cfg.Root, ".harness", "new_evil.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .harness/new_evil.txt not to be created, err=%v", err)
+	}
+	// Non-regular host file (FIFO) is rejected before os.Open so it never hangs.
+	hostFIFO := filepath.Join(outsideDir, "host_fifo")
+	if err := syscall.Mkfifo(hostFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": hostFIFO}); err == nil {
+		t.Fatal("expected host file_read on FIFO to fail")
+	}
 	// .harness remains strictly protected even in host mode.
 	for _, bad := range []string{".harness", filepath.Join(e.cfg.Root, ".harness")} {
 		if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "pwd", "cwd": bad}); err == nil {
