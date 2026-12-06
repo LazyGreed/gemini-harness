@@ -226,6 +226,63 @@ func TestMCPToolResults(t *testing.T) {
 	}
 }
 
+func TestMCPStructuredResultsWithOutputSchema(t *testing.T) {
+	var result any
+	var callErr error
+	s := testServer(t, Config{
+		Tools: []Tool{{Name: "fixture", OutputSchema: json.RawMessage(`{"type":"object"}`)}},
+		Call: func(context.Context, string, map[string]any) (any, error) {
+			return result, callErr
+		},
+	})
+	creds, _ := s.Credentials()
+	bearer := creds["operator_bearer_token"]
+	list := mcpTestRequest(s, bearer, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, localHeaders)
+	if !strings.Contains(list.Body.String(), `"outputSchema":{"type":"object"}`) || strings.Contains(list.Body.String(), `"title"`) {
+		t.Fatalf("unexpected tool listing: %s", list.Body.String())
+	}
+	image := []map[string]string{{"type": "image", "mimeType": "image/jpeg", "data": "/9j/2Q=="}}
+	for _, test := range []struct {
+		name       string
+		result     any
+		err        error
+		structured string
+		content    string
+		isError    bool
+	}{
+		{"object", map[string]any{"n": 42}, nil, `{"n":42}`, `{"n":42}`, false},
+		{"string", "message", nil, `{"result":"message"}`, "message", false},
+		{"array", []int{1, 2}, nil, `{"result":[1,2]}`, `[1,2]`, false},
+		{"image only", mcpToolResponseFixture{Content: image}, nil, `{}`, "", false},
+		{"image with object", mcpToolResponseFixture{Content: image, StructuredContent: map[string]int{"width": 4}}, nil, `{"width":4}`, "", false},
+		{"application error", mcpToolStatusFixture{Error: "failure"}, nil, `{"ok":false,"error":"failure"}`, `{"ok":false,"error":"failure"}`, true},
+		{"Go error", nil, errors.New("failure"), `{"error":"failure","ok":false}`, `{"error":"failure","ok":false}`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result, callErr = test.result, test.err
+			const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fixture"}}`
+			w := mcpTestRequest(s, bearer, call, localHeaders)
+			got := response[struct {
+				Result struct {
+					Content           []map[string]string
+					StructuredContent json.RawMessage
+					IsError           bool
+				}
+			}](t, w, http.StatusOK).Result
+			if string(got.StructuredContent) != test.structured || got.IsError != test.isError || len(got.Content) != 1 {
+				t.Fatalf("unexpected tool result: %s", w.Body.String())
+			}
+			if test.content == "" {
+				if got.Content[0]["type"] != "image" || got.Content[0]["data"] != image[0]["data"] {
+					t.Fatalf("image content changed: %v", got.Content)
+				}
+			} else if got.Content[0]["text"] != test.content {
+				t.Fatalf("text content changed: %v", got.Content)
+			}
+		})
+	}
+}
+
 func TestMCPOperatorOnAlternateLoopback(t *testing.T) {
 	s := testServer(t, Config{Hosts: []string{"127.0.0.2:8765"}})
 	creds, _ := s.Credentials()

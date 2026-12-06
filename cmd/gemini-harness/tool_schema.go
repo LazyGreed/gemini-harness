@@ -9,6 +9,18 @@ import (
 
 type schemaFields = map[string]any
 
+func (op operation) MarshalJSON() ([]byte, error) {
+	type wireOperation operation
+	wire := struct {
+		wireOperation
+		Arguments *map[string]argument `json:"arguments,omitempty"`
+	}{wireOperation: wireOperation(op)}
+	if op.Arguments != nil {
+		wire.Arguments = &op.Arguments
+	}
+	return json.Marshal(wire)
+}
+
 func (op operation) description(includeSchema bool) operation {
 	if includeSchema {
 		op.InputSchema = op.schema()
@@ -36,6 +48,12 @@ func (op operation) schema() json.RawMessage {
 			continue
 		}
 		field := schemaFields{"type": arg.Type}
+		if len(arg.Enum) > 0 {
+			field["enum"] = arg.Enum
+		}
+		if arg.Description != "" {
+			field["description"] = arg.Description
+		}
 		if arg.Default != nil {
 			field["default"] = arg.Default
 		}
@@ -53,9 +71,6 @@ func (op operation) schema() json.RawMessage {
 		}
 		properties[name] = field
 	}
-	if op.Actions != nil {
-		properties["action"]["enum"] = slices.Sorted(maps.Keys(op.Actions))
-	}
 	if calls := properties["calls"]; op.backend == "gateway" && calls != nil {
 		calls["items"] = schemaFields{
 			"type": "object", "additionalProperties": false, "required": []string{"name"},
@@ -71,7 +86,8 @@ func (op operation) schema() json.RawMessage {
 	}
 	switch op.Name {
 	case "task_manage":
-		root["oneOf"] = taskActionSchemas(op)
+		delete(properties, "action")
+		root = schemaFields{"type": "object", "$defs": properties, "oneOf": taskActionSchemas(op)}
 	case "project_manage":
 		root["if"] = schemaFields{
 			"properties": schemaFields{"action": schemaFields{"const": "delete"}},
@@ -79,11 +95,7 @@ func (op operation) schema() json.RawMessage {
 		}
 		root["then"] = schemaFields{"required": []string{"project_id"}}
 	}
-	encoded, err := json.Marshal(root)
-	if err != nil {
-		panic(err)
-	}
-	return encoded
+	return encodeSchema(root)
 }
 
 func taskActionSchemas(op operation) []schemaFields {
@@ -104,20 +116,96 @@ func taskActionSchemas(op operation) []schemaFields {
 	branches := make([]schemaFields, 0, len(op.Actions))
 	for _, action := range slices.Sorted(maps.Keys(op.Actions)) {
 		allowed := fields[action]
-		properties := schemaFields{"action": schemaFields{"const": action}}
+		actionField := schemaFields{"type": "string", "const": action}
+		properties := schemaFields{"action": actionField}
 		for _, key := range strings.Fields(allowed.required + " " + allowed.optional) {
-			properties[key] = schemaFields{}
+			properties[key] = schemaFields{"$ref": "#/$defs/" + key}
 		}
 		branch := schemaFields{"properties": properties, "additionalProperties": false}
-		if action != op.Arguments["action"].Default {
+		if action == op.Arguments["action"].Default {
+			actionField["default"] = action
+		} else {
 			branch["required"] = append([]string{"action"}, strings.Fields(allowed.required)...)
 		}
 		if action == "complete_handoff" {
-			properties["result"] = schemaFields{"enum": []string{"reported_complete", "reported_failed"}}
 			branch["if"] = schemaFields{"properties": schemaFields{"result": schemaFields{"const": "reported_complete"}}}
 			branch["then"] = schemaFields{"required": []string{"expected_ref"}}
 		}
 		branches = append(branches, branch)
 	}
 	return branches
+}
+
+func (op operation) outputSchema() json.RawMessage {
+	root := schemaFields{"type": "object"}
+	var variants []schemaFields
+	switch op.Name {
+	case "describe":
+		operationFields := schemaFields{
+			"name": schemaFields{"type": "string"}, "description": schemaFields{"type": "string"},
+			"read_only": schemaFields{"type": "boolean"}, "input_schema": schemaFields{"type": "object"},
+			"arguments":         schemaFields{"type": "object"},
+			"actions_read_only": schemaFields{"type": "object", "additionalProperties": schemaFields{"type": "boolean"}},
+		}
+		operationSchema := func(required ...string) schemaFields {
+			return schemaFields{
+				"type": "object", "properties": operationFields, "additionalProperties": false,
+				"required": append([]string{"name", "description", "read_only"}, required...),
+			}
+		}
+		listed := func(field, absent string) schemaFields {
+			item := operationSchema(field)
+			item["not"] = schemaFields{"required": []string{absent}}
+			return outputObject(schemaFields{
+				"ok":         schemaFields{"const": true},
+				"operations": schemaFields{"type": "array", "items": item},
+			})
+		}
+		variants = []schemaFields{listed("arguments", "input_schema"), listed("input_schema", "arguments"), operationSchema("input_schema", "arguments")}
+	case "batch", "batch_read":
+		item := schemaFields{
+			"type": "object", "required": []string{"name", "ok"}, "additionalProperties": false,
+			"properties": schemaFields{
+				"name": schemaFields{"type": "string"}, "ok": schemaFields{"type": "boolean"},
+				"result": schemaFields{}, "error": schemaFields{"type": "string"}, "skipped": schemaFields{"type": "boolean"},
+			},
+		}
+		variants = []schemaFields{outputObject(schemaFields{
+			"ok":      schemaFields{"type": "boolean"},
+			"results": schemaFields{"type": "array", "items": item, "minItems": 1, "maxItems": maxBatchCalls},
+		})}
+	case "code_run":
+		fields := schemaFields{
+			"exit_code": schemaFields{"type": "integer"}, "duration_sec": schemaFields{"type": "number"},
+			"spill_path": schemaFields{"type": "null"},
+		}
+		for _, name := range []string{"cwd", "stdout", "stderr", "output"} {
+			fields[name] = schemaFields{"type": "string"}
+		}
+		for _, name := range []string{"ok", "timed_out", "canceled", "truncated", "read_only", "allow_network", "allow_gpu", "used_systemd_scope"} {
+			fields[name] = schemaFields{"type": "boolean"}
+		}
+		variants = []schemaFields{outputObject(fields)}
+	}
+	if len(variants) != 0 {
+		root["anyOf"] = append(variants, outputObject(schemaFields{
+			"ok": schemaFields{"const": false}, "error": schemaFields{"type": "string"},
+		}))
+	}
+	return encodeSchema(root)
+}
+
+func outputObject(properties schemaFields) schemaFields {
+	return schemaFields{
+		"type": "object", "properties": properties, "required": slices.Sorted(maps.Keys(properties)),
+		"additionalProperties": false,
+	}
+}
+
+func encodeSchema(root schemaFields) json.RawMessage {
+	encoded, err := json.Marshal(root)
+	if err != nil {
+		panic(err)
+	}
+	return encoded
 }

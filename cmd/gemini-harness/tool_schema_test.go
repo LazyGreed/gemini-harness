@@ -16,13 +16,24 @@ func listedSchemas(t *testing.T, app *application) map[string]json.RawMessage {
 	t.Helper()
 	var listing struct {
 		Tools []struct {
-			Name        string
-			InputSchema json.RawMessage
+			Name         string
+			InputSchema  json.RawMessage
+			OutputSchema json.RawMessage
+			Annotations  map[string]any
 		}
 	}
 	appRPC(t, app, "tools/list", map[string]any{}, &listing)
 	schemas := make(map[string]json.RawMessage, len(listing.Tools))
 	for _, tool := range listing.Tools {
+		if _, exists := schemas[tool.Name]; exists {
+			t.Fatalf("duplicate tool %s", tool.Name)
+		}
+		if _, exists := tool.Annotations["title"]; exists {
+			t.Fatalf("unexpected annotation title for %s", tool.Name)
+		}
+		if output := decodeTestSchema(t, tool.OutputSchema); output["type"] != "object" {
+			t.Fatalf("tool %s does not advertise an object output: %v", tool.Name, output)
+		}
 		schemas[tool.Name] = tool.InputSchema
 	}
 	return schemas
@@ -31,14 +42,18 @@ func listedSchemas(t *testing.T, app *application) map[string]json.RawMessage {
 func schemaCall(t *testing.T, app *application, name string, args map[string]any, out any) (string, bool) {
 	t.Helper()
 	var response struct {
-		Content []struct{ Text string }
-		IsError bool
+		Content           []struct{ Text string }
+		StructuredContent json.RawMessage
+		IsError           bool
 	}
 	appRPC(t, app, "tools/call", map[string]any{"name": name, "arguments": args}, &response)
 	if len(response.Content) != 1 {
 		t.Fatalf("%s response had %d content blocks", name, len(response.Content))
 	}
 	text := response.Content[0].Text
+	if string(response.StructuredContent) != text {
+		t.Fatalf("%s structured content %s differs from JSON text %s", name, response.StructuredContent, text)
+	}
 	if out != nil && (response.IsError || json.Unmarshal([]byte(text), out) != nil) {
 		t.Fatalf("unexpected %s response: %s", name, text)
 	}
@@ -50,7 +65,18 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 	legacyConfig := defaultConfig()
 	legacyConfig.ToolMode = "legacy"
 	legacy := runtimeFixture(t, legacyConfig)
+	antigravityConfig := defaultConfig()
+	antigravityConfig.ToolMode = "antigravity"
+	antigravity := runtimeFixture(t, antigravityConfig)
 	compactTools, directTools := listedSchemas(t, compact), listedSchemas(t, legacy)
+	if tools := listedSchemas(t, antigravity); len(tools) != 7 || tools["read_file"] == nil || tools["code_run"] == nil {
+		t.Fatalf("unexpected Antigravity catalog: %v", slices.Sorted(maps.Keys(tools)))
+	}
+	for _, app := range []*application{compact, legacy, antigravity} {
+		if _, internal := app.dispatch.catalog["code_run"]; internal {
+			t.Fatal("code_run was duplicated in the operation catalog")
+		}
+	}
 	if len(compactTools) != 6 || compactTools["code_run"] == nil || directTools["code_run"] == nil || directTools["cua_page"] != nil {
 		t.Fatalf("unexpected catalog surfaces: compact %v, cua_page advertised %t", slices.Sorted(maps.Keys(compactTools)), directTools["cua_page"] != nil)
 	}
@@ -81,18 +107,18 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 		t.Fatal("describe catalog changed when schemas were requested")
 	}
 	for i, op := range full.Operations {
-		if op.Name == "code_run" || op.Name == "cua_page" || op.Arguments == nil || brief.Operations[i].Arguments == nil || brief.Operations[i].InputSchema != nil {
+		if op.Name == "code_run" || op.Name == "cua_page" || op.Arguments != nil || brief.Operations[i].Arguments == nil || brief.Operations[i].InputSchema != nil {
 			t.Fatalf("invalid compact description for %s: %+v", op.Name, brief.Operations[i])
 		}
 		if string(op.InputSchema) != string(directTools[op.Name]) {
 			t.Fatalf("%s describe and tools/list disagree", op.Name)
 		}
-		if len(op.Actions) != 0 {
+		if len(op.Actions) != 0 && op.Name != "task_manage" {
 			schema := decodeTestSchema(t, op.InputSchema)
 			action := schema["properties"].(map[string]any)["action"].(map[string]any)
 			want := slices.Sorted(maps.Keys(op.Actions))
 			got := action["enum"].([]any)
-			if len(want) != len(got) || action["default"] != op.Arguments["action"].Default {
+			if len(want) != len(got) || action["default"] != brief.Operations[i].Arguments["action"].Default {
 				t.Fatalf("%s action schema did not match catalog: %v", op.Name, action)
 			}
 			for i, value := range want {
@@ -105,7 +131,7 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 	for _, name := range []string{"task_manage", "cua_click", "cua_page", "code_run", "cua_get_browser_state"} {
 		var op operation
 		schemaCall(t, compact, "describe", map[string]any{"name": name}, &op)
-		if op.Name != name || op.InputSchema == nil || (directTools[name] != nil && string(op.InputSchema) != string(directTools[name])) {
+		if op.Name != name || op.InputSchema == nil || op.Arguments == nil || (directTools[name] != nil && string(op.InputSchema) != string(directTools[name])) {
 			t.Fatalf("missing named schema for %s", name)
 		}
 	}
@@ -120,6 +146,63 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 	checks := verify["check_commands"].(map[string]any)
 	if verify["check_commands_json"] != nil || checks["items"].(map[string]any)["type"] != "string" {
 		t.Fatalf("unexpected check_commands schema: %v", verify)
+	}
+}
+
+func TestRuntimeWorkflowArgumentMetadata(t *testing.T) {
+	catalog := make(map[string]operation)
+	for _, op := range harnessCatalog(60) {
+		catalog[op.Name] = op
+	}
+	for _, test := range []struct {
+		name, field string
+		want        []string
+	}{
+		{"v2_record_verdict", "verdict", []string{"PASS", "FAIL", "NOT RUN", "BLOCKED"}},
+		{"v2_record_verdict", "reviewer_kind", []string{"self_review", "mechanical_only"}},
+		{"worktree_manage", "kind", []string{"stream", "integration", "review"}},
+		{"recovery_ledger", "kind", []string{"edit", "recheck"}},
+		{"recovery_ledger", "result", []string{"pass", "fail", "abandoned"}},
+	} {
+		op := catalog[test.name]
+		schema := decodeTestSchema(t, op.schema())
+		var field argument
+		encoded, err := json.Marshal(schema["properties"].(map[string]any)[test.field])
+		if err != nil || json.Unmarshal(encoded, &field) != nil || !slices.Equal(field.Enum, test.want) ||
+			!slices.Equal(op.description(false).Arguments[test.field].Enum, test.want) {
+			t.Fatalf("unexpected vocabulary for %s.%s: %s", test.name, test.field, encoded)
+		}
+	}
+	for name, fields := range map[string][]string{
+		"shell_exec": {"credential_profile"}, "job_start": {"credential_profile", "env_profile"}, "recovery_ledger": {"scope"},
+	} {
+		op := catalog[name]
+		properties := decodeTestSchema(t, op.schema())["properties"].(map[string]any)
+		for _, field := range fields {
+			schema := properties[field].(map[string]any)
+			arg := op.description(false).Arguments[field]
+			if schema["enum"] != nil || len(arg.Enum) != 0 || schema["description"] != arg.Description || arg.Description == "" {
+				t.Fatalf("unexpected discovery for %s.%s: %v", name, field, schema)
+			}
+		}
+	}
+	for _, test := range []struct {
+		name, field string
+		args        map[string]any
+		want        string
+	}{
+		{"v2_record_verdict", "reviewer_kind", map[string]any{"task_id": "task", "stream_id": "app", "verdict": "NOT RUN", "reviewer_kind": ""}, "self_review"},
+		{"v2_record_verdict", "reviewer_kind", map[string]any{"task_id": "task", "stream_id": "app", "verdict": "PASS", "reviewer_kind": "external_human"}, ""},
+		{"worktree_manage", "kind", map[string]any{"action": "create", "kind": ""}, "stream"},
+		{"worktree_manage", "kind", map[string]any{"action": "create", "kind": "unknown"}, ""},
+		{"recovery_ledger", "kind", map[string]any{"task_id": "task", "action": "begin", "kind": "unknown"}, ""},
+		{"recovery_ledger", "kind", map[string]any{"task_id": "task", "kind": "unused"}, "unused"},
+	} {
+		bound, _, err := catalog[test.name].bind(test.args)
+		if (test.want == "" && (err == nil || !strings.Contains(err.Error(), test.field))) ||
+			(test.want != "" && (err != nil || bound[test.field] != test.want)) {
+			t.Fatalf("unexpected %s binding for %v: %v, %v", test.name, test.args, bound, err)
+		}
 	}
 }
 
@@ -141,9 +224,9 @@ func TestRuntimeTaskActionSchemas(t *testing.T) {
 		}
 	}
 	schema := decodeTestSchema(t, op.schema())
-	properties := schema["properties"].(map[string]any)
-	if properties["state_json"] != nil || properties["state"].(map[string]any)["type"] != "object" {
-		t.Fatalf("unusable task state schema: %v", properties)
+	defs := schema["$defs"].(map[string]any)
+	if schema["properties"] != nil || defs["state_json"] != nil || defs["state"].(map[string]any)["type"] != "object" || defs["timeout_sec"].(map[string]any)["type"] != "integer" {
+		t.Fatalf("unusable task definitions: %v", schema)
 	}
 	want := map[string][]any{
 		"list": nil, "get": {"action", "task_id"}, "list_checkpoints": {"action", "task_id"},
@@ -161,7 +244,12 @@ func TestRuntimeTaskActionSchemas(t *testing.T) {
 			t.Fatalf("unexpected %s branch: %v", action, branch)
 		}
 		delete(want, action)
-		if action == "list" && (len(properties) != 3 || properties["project_id"] == nil || properties["status"] == nil) {
+		for name, field := range properties {
+			if name != "action" && (defs[name] == nil || field.(map[string]any)["$ref"] != "#/$defs/"+name) {
+				t.Fatalf("%s.%s is missing its shared definition", action, name)
+			}
+		}
+		if action == "list" && (len(properties) != 3 || properties["action"].(map[string]any)["default"] != "list" || properties["project_id"] == nil || properties["status"] == nil) {
 			t.Fatalf("unexpected list filters: %v", properties)
 		}
 		if action == "complete_handoff" && !reflect.DeepEqual(branch["then"].(map[string]any)["required"], []any{"expected_ref"}) {
@@ -202,9 +290,13 @@ func TestRuntimeDesktopCompatibility(t *testing.T) {
 			if page["session"] != "old" || page["action"] != "get_text" {
 				t.Fatalf("old browser page route changed: %v", page)
 			}
-			click := call("act", "cua_click", map[string]any{"target": map[string]any{"kind": "window", "pid": 12}, "pid": 12, "window_id": 7, "session_id": "new"})
-			if click["session"] != "new" || click["session_id"] != nil || click["pid"] != float64(12) || click["window_id"] != float64(7) || click["target"].(map[string]any)["kind"] != "window" {
-				t.Fatalf("selector or session changed before desktop routing: %v", click)
+			click := call("act", "cua_click", map[string]any{"target": map[string]any{"kind": "window", "pid": 12, "window_id": 7}, "x": 5, "y": 10, "session_id": "new"})
+			if click["session"] != "new" || click["session_id"] != nil || click["target"].(map[string]any)["window_id"] != float64(7) {
+				t.Fatalf("nested selector or session changed before desktop routing: %v", click)
+			}
+			click = call("act", "cua_click", map[string]any{"pid": 12, "window_id": 7, "x": 5, "y": 10, "session": "old"})
+			if click["session"] != "old" || click["pid"] != float64(12) || click["window_id"] != float64(7) || click["target"] != nil {
+				t.Fatalf("flat selectors changed before desktop routing: %v", click)
 			}
 			for _, sessionKey := range []string{"session_id", "session"} {
 				pointer := call("act", "cua_browser_pointer", map[string]any{"target_id": "browser", "tab_id": "tab", "action": "hover", sessionKey: "required"})
@@ -213,6 +305,16 @@ func TestRuntimeDesktopCompatibility(t *testing.T) {
 				}
 			}
 			var op operation
+			for _, name := range []string{"cua_click", "cua_drag", "cua_hotkey", "cua_press_key", "cua_scroll", "cua_type_text"} {
+				var described operation
+				schemaCall(t, app, "describe", map[string]any{"name": name}, &described)
+				properties := decodeTestSchema(t, described.InputSchema)["properties"].(map[string]any)
+				for _, key := range flatDesktopTarget {
+					if _, exists := described.Arguments[key]; exists || properties[key] != nil || properties["target"] == nil {
+						t.Fatalf("%s targets are not nested in discovery: %v", name, properties)
+					}
+				}
+			}
 			schemaCall(t, app, "describe", map[string]any{"name": "cua_click"}, &op)
 			props := decodeTestSchema(t, op.InputSchema)["properties"].(map[string]any)
 			target := props["target"].(map[string]any)

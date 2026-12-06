@@ -20,7 +20,6 @@ import (
 func testDispatcher(t *testing.T, backend callBackend) *dispatcher {
 	t.Helper()
 	ops := harnessCatalog(60)
-	ops = append(ops, codeSignature())
 	return newDispatcher(ops, toolSignatures("compact", nil), map[string]callBackend{
 		"compute": backend, "workflow": backend, "code": backend,
 	}, nil, nil)
@@ -133,7 +132,7 @@ func TestBatchPrevalidatesTaskStateAndDesktopShapes(t *testing.T) {
 		return nil, nil
 	}
 	d := newDispatcher(ops, toolSignatures("compact", nil), map[string]callBackend{
-		"compute": backend, "workflow": backend, "desktop": backend,
+		"compute": backend, "workflow": backend, "desktop": backend, "code": backend,
 	}, nil, nil)
 	first := map[string]any{"name": "file_write", "args": map[string]any{"path": "first", "content": "ok"}}
 	for _, test := range []struct {
@@ -146,7 +145,20 @@ func TestBatchPrevalidatesTaskStateAndDesktopShapes(t *testing.T) {
 		{"oversized packed checkpoint", "task_manage", "state_json", map[string]any{"action": "checkpoint", "task_id": "fixture", "label": "Fixture", "state_json": "{" + strings.Repeat(" ", 64<<10) + "}"}},
 		{"invalid target pid", "cua_click", "target.pid", map[string]any{"target": map[string]any{"kind": "window", "pid": "123"}}},
 		{"missing target kind", "cua_click", "target.kind", map[string]any{"target": map[string]any{"pid": 123}}},
+		{"bad schedule timeout", "task_manage", "timeout_sec", map[string]any{"action": "schedule", "timeout_sec": "120"}},
+		{"null schedule timeout", "task_manage", "timeout_sec", map[string]any{"action": "schedule", "timeout_sec": nil}},
+		{"completed handoff without ref", "task_manage", "expected_ref", map[string]any{"action": "complete_handoff", "result": "reported_complete"}},
+		{"click without input", "cua_click", "click requires", map[string]any{}},
+		{"partial click", "cua_click", "both x and y", map[string]any{"x": 3, "element_token": "s0000002a:11"}},
+		{"click with invalid token", "cua_click", "snapshot token", map[string]any{"element_token": "unbound"}},
+		{"click with no destination", "cua_click", "require a desktop target or a window_id", map[string]any{"x": 3, "y": 4}},
 		{"invalid hotkey entry", "cua_hotkey", "keys[1]", map[string]any{"keys": []any{"Ctrl", 2}}},
+		{"mixed click target", "cua_click", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "scope": "desktop", "x": 3, "y": 4}},
+		{"mixed drag target", "cua_drag", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "pid": 1, "from_x": 3, "from_y": 4, "to_x": 5, "to_y": 6}},
+		{"mixed hotkey target", "cua_hotkey", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "window_id": 7, "keys": []any{"Ctrl", "C"}}},
+		{"mixed key target", "cua_press_key", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "scope": "desktop", "key": "Enter"}},
+		{"mixed scroll target", "cua_scroll", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "pid": 1, "direction": "down"}},
+		{"mixed text target", "cua_type_text", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "window_id": 7, "text": "fixture"}},
 	} {
 		t.Run(test.label, func(t *testing.T) {
 			called = 0
@@ -162,7 +174,10 @@ func TestBatchPrevalidatesTaskStateAndDesktopShapes(t *testing.T) {
 		args       map[string]any
 	}{
 		{"inspect", "task_manage", map[string]any{"action": "list", "state_json": "ignored"}},
-		{"act", "cua_click", map[string]any{"target": map[string]any{"kind": "window", "future": true}, "session": "legacy", "pid": 1}},
+		{"act", "cua_click", map[string]any{"target": map[string]any{"kind": "window", "window_id": 7, "future": true}, "session": "legacy", "x": 3, "y": 4}},
+		{"act", "cua_click", map[string]any{"element_token": "s0000002a:11"}},
+		{"act", "cua_click", map[string]any{"scope": "desktop", "x": 3, "y": 4}},
+		{"act", "code_run", map[string]any{"code": "true"}},
 	} {
 		if _, err := d.call(context.Background(), call.tool, map[string]any{"name": call.name, "args": call.args}); err != nil {
 			t.Fatalf("compatibility call %s: %v", call.name, err)

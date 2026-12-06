@@ -27,7 +27,7 @@ The gateway handles the MCP connection, tool requests, and OAuth (the approval a
 
 ## Tool dispatch
 
-The harness checks each request against its tool schema before it runs the tool. Results normally carry JSON as MCP text. Desktop calls can also return a typed `image/jpeg` in multimodal mode.
+The harness validates arguments before dispatch. `tools/list` advertises input and output schemas. Results include object-shaped `structuredContent` alongside the existing text or image content. Scalar and array payloads appear under `result`, and image-only replies carry an empty structured object. For `cua_click`, `cua_drag`, `cua_hotkey`, `cua_press_key`, `cua_scroll`, and `cua_type_text`, use `target` to name a destination. Legacy flat selectors still work when supplied separately.
 
 | Catalog mode | Advertised tools |
 | --- | --- |
@@ -35,8 +35,8 @@ The harness checks each request against its tool schema before it runs the tool.
 | `legacy` | Direct operation names |
 | `antigravity` | Compact catalog plus `read_file` |
 
-- On v0.1.3 or later, `describe` without a name lists argument summaries. Set `include_schemas: true` for full schemas. `inspect` and `act` take `{name, args}`, with `args` as an object. `batch_read` and `batch` take `{calls}`, an array of `{name, args}` entries. The packed `args_json` and `calls_json` forms still work.
-- `inspect` and `batch_read` run read-only operations. `act` and `batch` can change state. `code_run` is a standalone tool.
+- On v0.1.3 or later, `describe` without a name lists argument summaries. Set `include_schemas: true` to get full schemas in their place. Named descriptions include both. `inspect` and `act` take `{name, args}`, with `args` as an object. `batch_read` and `batch` take `{calls}`, an array of `{name, args}` entries. The packed `args_json` and `calls_json` forms still work.
+- `inspect` and `batch_read` run read-only operations. `act` and `batch` can change state. `code_run` is advertised once as a standalone tool. Existing inner `code_run` calls still work.
 - `workspace_bootstrap` reads a bounded summary of workspace and project context. Resources at `harness://workspace/` expose `IDENTITY.md`, `PERSONALITY.md`, `AGENTS.md`, and `MEMORY.md`. `harness://tasks` provides a bounded snapshot of project, task, and job records.
 
 ## Execution boundaries

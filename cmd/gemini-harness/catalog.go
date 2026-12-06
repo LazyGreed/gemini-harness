@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -11,23 +13,27 @@ import (
 )
 
 type argument struct {
-	Type     string `json:"type"`
-	Required bool   `json:"required,omitempty"`
-	Default  any    `json:"default,omitempty"`
-	alias    string
-	packed   bool
-	hidden   bool
-	items    string
-	minItems int
-	maxItems int
-	desktop  desktopArgumentShape
+	Type         string   `json:"type"`
+	Required     bool     `json:"required,omitempty"`
+	Default      any      `json:"default,omitempty"`
+	Enum         []string `json:"enum,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	enumAction   string
+	blankDefault bool
+	alias        string
+	packed       bool
+	hidden       bool
+	items        string
+	minItems     int
+	maxItems     int
+	desktop      desktopArgumentShape
 }
 
 type operation struct {
 	Name             string              `json:"name"`
 	Description      string              `json:"description"`
 	ReadOnly         bool                `json:"read_only"`
-	Arguments        map[string]argument `json:"arguments"`
+	Arguments        map[string]argument `json:"arguments,omitempty"`
 	Actions          map[string]bool     `json:"actions_read_only,omitempty"`
 	InputSchema      json.RawMessage     `json:"input_schema,omitempty"`
 	backend          string
@@ -56,6 +62,23 @@ func (a arg) withAlias(name string, packed bool) arg {
 	a.alias, a.packed = name, packed
 	return a
 }
+
+func (a arg) described(description string) arg {
+	a.Description = description
+	return a
+}
+
+func (a arg) choices(action string, values ...string) arg {
+	a.enumAction, a.Enum = action, values
+	return a
+}
+
+func (a arg) withBlankDefault() arg {
+	a.blankDefault = true
+	return a
+}
+
+const profileDescription = "Operator-configured profile name. The client must know the name configured for this workspace."
 
 func (a argument) aliasType() string {
 	if a.packed {
@@ -95,6 +118,9 @@ func actions(op operation, reads, writes string) operation {
 	for _, name := range strings.Fields(writes) {
 		op.Actions[name] = false
 	}
+	action := op.Arguments["action"]
+	action.Enum = slices.Sorted(maps.Keys(op.Actions))
+	op.Arguments["action"] = action
 	return op
 }
 
@@ -120,22 +146,22 @@ func harnessCatalog(defaultTimeout int) []operation {
 		signature("compute", "file_edit", "Replace exact text in a workspace file with an optional expected SHA-256.", false,
 			r("path"), r("old_text"), r("new_text"), d("replace_all", false), s("expected_sha256")),
 		signature("compute", "shell_exec", "Run a foreground shell command in the Bubblewrap sandbox.", false,
-			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile")),
+			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile").described(profileDescription)),
 		signature("jobs", "job_start", "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. A timeout of zero leaves the job without a deadline. Remote task associations are unavailable because workspace tasks have no principal ownership.", false,
-			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile"), s("env_profile"), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path")),
+			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path")),
 		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
 			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
 		actions(signature("workflow", "project_manage", "List, get, add, or delete workspace project registrations. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url and omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name. Delete requires project_id and preserves checkout files and task history.", false,
 			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert delete"),
 		actions(signature("workflow", "task_manage", "Manage workspace tasks, checkpoints, and worker sessions.", false,
 			d("action", "list"), s("task_id"), s("project_id"), s("title"), s("status"), s("goal"), s("label"), s("git_ref"), optional("state", "object").withAlias("state_json", true), s("root_path"),
-			s("stream_id"), s("session_id"), s("expected_ref"), s("command"), s("handoff"), i("timeout_sec"), i("cursor"), i("limit"), s("result"), s("summary")),
+			s("stream_id"), s("session_id"), s("expected_ref"), s("command"), s("handoff"), i("timeout_sec"), i("cursor"), i("limit"), s("result").choices("complete_handoff", "reported_complete", "reported_failed"), s("summary")),
 			"list get list_checkpoints poll session", "create update checkpoint schedule handoff cancel complete_handoff"),
 		actions(signature("workflow", "recovery_ledger", "Inspect or transition a task's V2 recovery ledger.", false,
-			r("task_id"), d("action", "status"), s("scope"), s("evidence"), i("limit"), i("attempt"), s("kind"), s("result"), s("failures_csv"), s("check_set"), d("incomparable", false), s("progress_key"), s("progress_evidence"), d("assumption", false), i("block_sequence")),
+			r("task_id"), d("action", "status"), s("scope").described("Task-specific scope name. Ledger writes other than init require 1 to 80 bytes after trimming surrounding whitespace."), s("evidence"), i("limit"), i("attempt"), s("kind").choices("begin", "edit", "recheck"), s("result").choices("finish", "pass", "fail", "abandoned"), s("failures_csv"), s("check_set"), d("incomparable", false), s("progress_key"), s("progress_evidence"), d("assumption", false), i("block_sequence")),
 			"status", "init baseline begin finish reopen strategy assumption replan block unblock"),
 		actions(signature("workflow", "worktree_manage", "List, verify, create or remove V2 linked Git worktrees.", false,
-			d("action", "list"), d("repo_path", "."), s("task_id"), d("kind", "stream"), s("stream_id"), i("attempt"), s("commit"), s("branch"), s("path"), d("force", false), d("include_ignored", false), d("recover", false)),
+			d("action", "list"), d("repo_path", "."), s("task_id"), d("kind", "stream").choices("create", "stream", "integration", "review").withBlankDefault(), s("stream_id"), i("attempt"), s("commit"), s("branch"), s("path"), d("force", false), d("include_ignored", false), d("recover", false)),
 			"list verify", "create remove"),
 		actions(signature("workflow", "v2_stream_plan", "List, define or gate a V2 stream plan.", false,
 			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), s("write_globs_csv"), s("read_globs_csv"), s("depends_csv"), s("read_depends_csv"), d("status", "planned"), s("repo_path"), s("integration_worktree"), s("integration_ref")),
@@ -145,7 +171,7 @@ func harnessCatalog(defaultTimeout int) []operation {
 		signature("workflow", "v2_verify_integration", "Verify a bound integration checkout using read-only Bubblewrap checks.", false,
 			r("task_id"), r("integration_ref"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
 		signature("workflow", "v2_record_verdict", "Record a V2 verdict bound to revisions and evidence.", false,
-			r("stream_id"), r("verdict"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), s("gui_evidence_ids_csv"), d("reviewer_kind", "self_review"), s("verified_against"), s("summary")),
+			r("stream_id"), r("verdict").choices("", "PASS", "FAIL", "NOT RUN", "BLOCKED"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), s("gui_evidence_ids_csv"), d("reviewer_kind", "self_review").choices("", "self_review", "mechanical_only").withBlankDefault(), s("verified_against"), s("summary")),
 		actions(signature("desktop", "desktop_manage", "Inspect desktop status or evidence, or manage the isolated desktop.", false,
 			d("action", "status"), s("url"), s("task_id"), d("limit", 20)), "status list_evidence", "start stop restart launch_browser"),
 	}
@@ -163,7 +189,7 @@ func toolSignatures(mode string, catalog map[string]operation) []operation {
 	}
 	switch mode {
 	case "legacy":
-		return append([]operation{compact[2]}, sortedOperations(catalog)...)
+		return append(append([]operation{compact[2]}, sortedOperations(catalog)...), compact[5])
 	case "antigravity":
 		return append(compact, catalog["read_file"])
 	default:
@@ -177,10 +203,8 @@ func readFileSignature() operation {
 }
 
 func codeSignature() operation {
-	op := signature("code", "code_run", "Run code in Bubblewrap without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
+	return signature("code", "code_run", "Run code in Bubblewrap without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
 		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"))
-	op.hideFromDescribe = true
-	return op
 }
 
 func sortedOperations(catalog map[string]operation) []operation {
@@ -202,7 +226,7 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 		if _, present := raw[key]; legacy && present {
 			return nil, false, fmt.Errorf("%s: supply only one of %s and %s", op.Name, key, name)
 		}
-		if value == nil && !spec.Required && spec.Default == nil && (!spec.packed || legacy) {
+		if value == nil && op.Name != "task_manage" && !spec.Required && spec.Default == nil && (!spec.packed || legacy) {
 			continue
 		}
 		if legacy && spec.packed {
@@ -247,6 +271,9 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 				}
 			}
 		}
+		if spec.blankDefault && checked == "" {
+			checked = spec.Default
+		}
 		args[key] = checked
 	}
 	for name, arg := range op.Arguments {
@@ -266,15 +293,36 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 			delete(args, "session_id")
 		}
 	}
-	if op.Actions == nil {
-		return args, op.ReadOnly, nil
+	if op.nestedDesktopTarget() {
+		if err := op.validateDesktopTarget(args); err != nil {
+			return nil, false, fmt.Errorf("%s: %w", op.Name, err)
+		}
 	}
-	action := strings.ToLower(strings.TrimSpace(args["action"].(string)))
-	readOnly, known := op.Actions[action]
-	if !known {
-		return nil, false, fmt.Errorf("%s: unknown action %q", op.Name, action)
+	action := ""
+	readOnly := op.ReadOnly
+	if op.Actions != nil {
+		var known bool
+		action = strings.ToLower(strings.TrimSpace(args["action"].(string)))
+		readOnly, known = op.Actions[action]
+		if !known {
+			return nil, false, fmt.Errorf("%s: unknown action %q", op.Name, action)
+		}
+		args["action"] = action
+	}
+	for name, spec := range op.Arguments {
+		if name == "action" || len(spec.Enum) == 0 || (spec.enumAction != "" && spec.enumAction != action) {
+			continue
+		}
+		if value, present := args[name].(string); present && !slices.Contains(spec.Enum, value) {
+			return nil, false, fmt.Errorf("%s: %s must be one of %s", op.Name, name, strings.Join(spec.Enum, ", "))
+		}
 	}
 	if op.Name == "task_manage" {
+		if action == "complete_handoff" && args["result"] == "reported_complete" {
+			if ref, _ := args["expected_ref"].(string); ref == "" {
+				return nil, false, fmt.Errorf("%s: expected_ref required for reported_complete", op.Name)
+			}
+		}
 		if err := workflow.ValidateTaskState(action, args); err != nil {
 			return nil, false, fmt.Errorf("%s: %w", op.Name, err)
 		}
@@ -284,7 +332,6 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 			return nil, false, fmt.Errorf("%s: project_id required for delete", op.Name)
 		}
 	}
-	args["action"] = action
 	return args, readOnly, nil
 }
 

@@ -100,10 +100,16 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 			return nil, fmt.Errorf("unknown operation %q", name)
 		}
 		items := make([]operation, 0, len(d.catalog))
+		includeSchemas := args["include_schemas"] == true
 		for _, item := range sortedOperations(d.catalog) {
-			if !item.hideFromDescribe {
-				items = append(items, item.description(args["include_schemas"] == true))
+			if item.hideFromDescribe {
+				continue
 			}
+			item = item.description(includeSchemas)
+			if includeSchemas {
+				item.Arguments = nil
+			}
+			items = append(items, item)
 		}
 		return map[string]any{"ok": true, "operations": items}, nil
 	case "inspect", "act":
@@ -146,6 +152,9 @@ type preparedCall struct {
 
 func (d *dispatcher) prepare(name string, args map[string]any) (preparedCall, error) {
 	op, known := d.catalog[name]
+	if name == "code_run" {
+		op, known = d.published[name]
+	}
 	if !known {
 		return preparedCall{}, fmt.Errorf("unknown operation %q", name)
 	}

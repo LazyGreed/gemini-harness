@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -86,14 +87,21 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 			properties["session_id"] = properties["session"]
 			delete(properties, "session")
 		}
-		if name == "cua_click" {
-			for _, key := range []string{"pid", "window_id"} {
-				if field := op.Arguments[key]; !field.Required {
+		if op.nestedDesktopTarget() {
+			for _, key := range flatDesktopTarget {
+				if field, exists := op.Arguments[key]; exists {
+					if field.Required {
+						return nil, fmt.Errorf("required flat CUA target %s for %s", key, name)
+					}
 					field.hidden = true
 					op.Arguments[key] = field
 					delete(properties, key)
 				}
 			}
+		}
+		if name == "cua_click" {
+			op.Description = "Click an element token from the current window snapshot or provide both coordinates and an explicit target. Coordinates are window-local unless coordinate_frame is desktop."
+			addClickSchema(entry.Schema, properties)
 		}
 		if name == "cua_page" {
 			op.hideFromDescribe, op.hideFromTools = true, true
@@ -105,6 +113,74 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 		return nil, fmt.Errorf("CUA whitelist and schema snapshot differ")
 	}
 	return ops, nil
+}
+
+var flatDesktopTarget = [...]string{"pid", "window_id", "scope"}
+
+var clickToken = regexp.MustCompile(`^s[0-9a-f]{8}:[0-9]+$`)
+
+func (op operation) nestedDesktopTarget() bool {
+	switch op.Name {
+	case "cua_click", "cua_drag", "cua_hotkey", "cua_press_key", "cua_scroll", "cua_type_text":
+		return true
+	default:
+		return false
+	}
+}
+
+func addClickSchema(schema, properties schemaFields) {
+	properties["element_token"].(map[string]any)["pattern"] = clickToken.String()
+	schema["dependentRequired"] = schemaFields{"x": []string{"y"}, "y": []string{"x"}}
+	schema["anyOf"] = []schemaFields{
+		{"required": []string{"element_token"}},
+		{
+			"required": []string{"target", "x", "y"},
+			"properties": schemaFields{"target": schemaFields{
+				"if":   schemaFields{"properties": schemaFields{"kind": schemaFields{"const": "window"}}},
+				"then": schemaFields{"required": []string{"window_id"}},
+			}},
+		},
+	}
+}
+
+func (op operation) validateDesktopTarget(args map[string]any) error {
+	target, nested := args["target"].(map[string]any)
+	if nested {
+		for _, key := range flatDesktopTarget {
+			if _, present := args[key]; present {
+				return fmt.Errorf("supply target or flat selectors, not both (found %s)", key)
+			}
+		}
+	}
+	if op.Name != "cua_click" {
+		return nil
+	}
+	_, hasX := args["x"]
+	_, hasY := args["y"]
+	if hasX != hasY {
+		return fmt.Errorf("click coordinates require both x and y")
+	}
+	if token, present := args["element_token"].(string); present {
+		if !clickToken.MatchString(token) {
+			return fmt.Errorf("element_token must be a snapshot token such as s0000002a:11")
+		}
+		return nil
+	}
+	if !hasX {
+		return fmt.Errorf("click requires element_token or both x and y with a target")
+	}
+	if nested {
+		_, window := target["window_id"]
+		if target["kind"] == "desktop" || (target["kind"] == "window" && window) {
+			return nil
+		}
+	} else {
+		_, window := args["window_id"]
+		if window || args["scope"] == "desktop" || args["coordinate_frame"] == "desktop" {
+			return nil
+		}
+	}
+	return fmt.Errorf("click coordinates require a desktop target or a window_id")
 }
 
 // desktopArgumentShape checks nested types and required keys from the pinned schema.

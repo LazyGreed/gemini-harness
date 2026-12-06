@@ -24,11 +24,13 @@ const (
 // Tool describes the arguments and side effects of a callable MCP tool.
 // Properties and Required validate the callable surface, including compatibility arguments.
 // InputSchema optionally supplies the public schema instead of the flat fallback.
+// OutputSchema opts into object-shaped structured results alongside content.
 type Tool struct {
 	Name, Description string
 	ReadOnly          bool
 	Hidden            bool
 	InputSchema       json.RawMessage
+	OutputSchema      json.RawMessage
 	Properties        map[string]string
 	Required          []string
 	RequiredAliases   map[string]string
@@ -60,10 +62,11 @@ type inputSchema struct {
 }
 
 type toolInfo struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"inputSchema"`
-	Annotations map[string]bool `json:"annotations"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"inputSchema"`
+	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+	Annotations  map[string]bool `json:"annotations"`
 }
 
 func (s *Server) configureCatalog(tools []Tool, resources []Resource) error {
@@ -108,11 +111,18 @@ func (s *Server) configureCatalog(tools []Tool, resources []Resource) error {
 				return fmt.Errorf("invalid public input schema for tool %q", spec.Name)
 			}
 		}
+		if len(spec.OutputSchema) != 0 {
+			var root struct{ Type string }
+			if json.Unmarshal(spec.OutputSchema, &root) != nil || root.Type != "object" {
+				return fmt.Errorf("invalid public output schema for tool %q", spec.Name)
+			}
+			registered.OutputSchema = bytes.Clone(spec.OutputSchema)
+		}
 		s.tools[spec.Name] = registered
 		if spec.Hidden {
 			continue
 		}
-		s.toolList = append(s.toolList, toolInfo{Name: spec.Name, Description: spec.Description, InputSchema: public,
+		s.toolList = append(s.toolList, toolInfo{Name: spec.Name, Description: spec.Description, InputSchema: public, OutputSchema: registered.OutputSchema,
 			Annotations: map[string]bool{
 				"readOnlyHint": spec.ReadOnly, "destructiveHint": !spec.ReadOnly,
 				"idempotentHint": spec.ReadOnly, "openWorldHint": !spec.ReadOnly,
@@ -535,21 +545,47 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessag
 		result = map[string]any{"ok": false, "error": callErr.Error()}
 		isError = true
 	} else if response, ok := result.(interface{ MCPToolResponse() ToolResponse }); ok {
-		rpcResult(w, call.ID, response.MCPToolResponse())
+		reply := response.MCPToolResponse()
+		if len(spec.OutputSchema) != 0 {
+			encoded, err := json.Marshal(reply.StructuredContent)
+			if err != nil {
+				rpcError(w, http.StatusOK, call.ID, -32603, "Tool response could not be encoded")
+				return
+			}
+			reply.StructuredContent = structuredObject(encoded)
+		}
+		rpcResult(w, call.ID, reply)
 		return
 	} else if status, ok := result.(interface{ ToolFailed() bool }); ok {
 		isError = status.ToolFailed()
 	}
-	text, ok := result.(string)
-	if !ok {
+	text, isString := result.(string)
+	var structured any
+	if !isString || len(spec.OutputSchema) != 0 {
 		encoded, err := json.Marshal(result)
 		if err != nil {
 			rpcError(w, http.StatusOK, call.ID, -32603, "Tool response could not be encoded")
 			return
 		}
-		text = string(encoded)
+		if !isString {
+			text = string(encoded)
+		}
+		if len(spec.OutputSchema) != 0 {
+			structured = structuredObject(encoded)
+		}
 	}
-	rpcResult(w, call.ID, ToolResponse{Content: []textContent{{"text", text}}, IsError: isError})
+	rpcResult(w, call.ID, ToolResponse{Content: []textContent{{"text", text}}, StructuredContent: structured, IsError: isError})
+}
+
+func structuredObject(encoded json.RawMessage) any {
+	switch encoded[0] {
+	case '{':
+		return encoded
+	case 'n': // A missing payload, including image-only results.
+		return struct{}{}
+	default:
+		return map[string]json.RawMessage{"result": encoded}
+	}
 }
 
 func validateArguments(spec Tool, args map[string]any) error {

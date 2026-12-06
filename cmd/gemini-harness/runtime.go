@@ -101,7 +101,6 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		return nil, err
 	}
 	ops = append(ops, cua...)
-	ops = append(ops, codeSignature())
 	if cfg.ToolMode == "antigravity" {
 		ops = append(ops, readFileSignature())
 	}
@@ -133,7 +132,7 @@ func gatewayTools(ops []operation) []gateway.Tool {
 	for _, op := range ops {
 		tool := gateway.Tool{
 			Name: op.Name, Description: op.Description, ReadOnly: op.ReadOnly, Hidden: op.hideFromTools,
-			InputSchema: op.schema(), Properties: map[string]string{}, RequiredAliases: map[string]string{},
+			InputSchema: op.schema(), OutputSchema: op.outputSchema(), Properties: map[string]string{}, RequiredAliases: map[string]string{},
 		}
 		for name, a := range op.Arguments {
 			tool.Properties[name] = a.Type
