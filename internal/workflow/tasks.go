@@ -124,9 +124,24 @@ func (m *Manager) projectRoot(id string) (string, error) {
 	return "", errors.New("unknown project")
 }
 
+// ValidateTaskState checks task metadata before a batch executes any calls.
+func ValidateTaskState(action string, args map[string]any) error {
+	switch action {
+	case "create", "update", "checkpoint":
+		_, err := stateArg(args)
+		return err
+	default:
+		return nil
+	}
+}
+
 func stateArg(args record) (record, error) {
 	field := "state_json"
-	body := []byte(str(args, field))
+	packed := str(args, field)
+	if len(packed) > maxText || strings.ContainsRune(packed, 0) {
+		return nil, errors.New("invalid or oversized argument state_json")
+	}
+	body := []byte(packed)
 	if native, present := args["state"]; present {
 		if _, legacy := args[field]; legacy {
 			return nil, errors.New("supply only one of state and state_json")

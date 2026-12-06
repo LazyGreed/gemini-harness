@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -16,10 +17,12 @@ var cuaCatalog []byte
 
 func desktopCatalog(names map[string]bool) ([]operation, error) {
 	var snapshot map[string]struct {
-		Description string          `json:"description"`
-		Schema      json.RawMessage `json:"schema"`
+		Description string         `json:"description"`
+		Schema      map[string]any `json:"schema"`
 	}
-	if err := json.Unmarshal(cuaCatalog, &snapshot); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(cuaCatalog))
+	decoder.UseNumber()
+	if err := decoder.Decode(&snapshot); err != nil {
 		return nil, err
 	}
 	ops := make([]operation, 0, len(snapshot))
@@ -31,15 +34,6 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 		if !present || !strings.HasPrefix(name, "cua_") {
 			return nil, fmt.Errorf("missing CUA signature for %s", name)
 		}
-		var schema struct {
-			Properties map[string]struct {
-				Type string `json:"type"`
-			} `json:"properties"`
-			Required []string `json:"required"`
-		}
-		if err := json.Unmarshal(entry.Schema, &schema); err != nil {
-			return nil, fmt.Errorf("invalid CUA schema for %s: %w", name, err)
-		}
 		description := entry.Description
 		switch name {
 		case "cua_browser_download", "cua_browser_set_input_files":
@@ -50,26 +44,40 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 			description = "List installed and running Linux applications with their current state."
 		}
 		op := signature("desktop", name, description, readOnly)
-		var publicSchema map[string]json.RawMessage
-		if err := json.Unmarshal(entry.Schema, &publicSchema); err != nil {
-			return nil, err
+		properties, ok := entry.Schema["properties"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("missing CUA properties for %s", name)
 		}
-		var properties map[string]json.RawMessage
-		if err := json.Unmarshal(publicSchema["properties"], &properties); err != nil {
-			return nil, err
-		}
-		properties["task_id"] = json.RawMessage(`{"type":"string","description":"Optional harness task association for desktop evidence."}`)
-		for key, field := range schema.Properties {
-			op.Arguments[key] = argument{Type: field.Type}
-		}
-		op.Arguments["task_id"] = argument{Type: "string"}
-		for _, key := range schema.Required {
-			field, exists := op.Arguments[key]
-			if !exists {
-				return nil, fmt.Errorf("unknown required argument %s for %s", key, name)
+		properties["task_id"] = map[string]any{"type": "string", "description": "Optional harness task association for desktop evidence."}
+		for key, raw := range properties {
+			shape, _ := raw.(map[string]any)
+			kind, ok := shape["type"].(string)
+			if !ok {
+				return nil, fmt.Errorf("missing CUA type for %s argument %s", name, key)
 			}
-			field.Required = true
+			field := argument{Type: kind}
+			if kind == "object" || kind == "array" {
+				field.desktop = desktopArgumentShape(shape)
+			}
 			op.Arguments[key] = field
+		}
+		if required, present := entry.Schema["required"]; present {
+			keys, ok := required.([]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid required CUA arguments for %s", name)
+			}
+			for i, raw := range keys {
+				key, _ := raw.(string)
+				field, exists := op.Arguments[key]
+				if !exists {
+					return nil, fmt.Errorf("unknown required argument %q for %s", key, name)
+				}
+				field.Required = true
+				op.Arguments[key] = field
+				if key == "session" {
+					keys[i] = "session_id"
+				}
+			}
 		}
 		if field, exists := op.Arguments["session"]; exists {
 			field.alias = "session"
@@ -77,14 +85,6 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 			delete(op.Arguments, "session")
 			properties["session_id"] = properties["session"]
 			delete(properties, "session")
-			if field.Required {
-				for i, key := range schema.Required {
-					if key == "session" {
-						schema.Required[i] = "session_id"
-					}
-				}
-				publicSchema["required"], _ = json.Marshal(schema.Required)
-			}
 		}
 		if name == "cua_click" {
 			for _, key := range []string{"pid", "window_id"} {
@@ -98,12 +98,50 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 		if name == "cua_page" {
 			op.hideFromDescribe, op.hideFromTools = true, true
 		}
-		publicSchema["properties"], _ = json.Marshal(properties)
-		op.InputSchema, _ = json.Marshal(publicSchema)
+		op.InputSchema, _ = json.Marshal(entry.Schema)
 		ops = append(ops, op)
 	}
 	if len(ops) != len(snapshot) {
 		return nil, fmt.Errorf("CUA whitelist and schema snapshot differ")
 	}
 	return ops, nil
+}
+
+// desktopArgumentShape checks nested types and required keys from the pinned schema.
+// The driver still interprets selectors, value constraints, and additional keys.
+type desktopArgumentShape map[string]any
+
+func (shape desktopArgumentShape) check(path string, value any) error {
+	if kind, ok := shape["type"].(string); ok {
+		if _, valid := checkedArgument(kind, value); !valid {
+			return fmt.Errorf("%s must be %s", path, kind)
+		}
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		required, _ := shape["required"].([]any)
+		for _, raw := range required {
+			key, _ := raw.(string)
+			if _, present := value[key]; !present {
+				return fmt.Errorf("%s.%s is required", path, key)
+			}
+		}
+		properties, _ := shape["properties"].(map[string]any)
+		for key, field := range value {
+			if child, ok := properties[key].(map[string]any); ok {
+				if err := desktopArgumentShape(child).check(path+"."+key, field); err != nil {
+					return err
+				}
+			}
+		}
+	case []any:
+		if child, ok := shape["items"].(map[string]any); ok {
+			for i, item := range value {
+				if err := desktopArgumentShape(child).check(fmt.Sprintf("%s[%d]", path, i), item); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

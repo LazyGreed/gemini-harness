@@ -6,6 +6,8 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
 type argument struct {
@@ -18,6 +20,7 @@ type argument struct {
 	items    string
 	minItems int
 	maxItems int
+	desktop  desktopArgumentShape
 }
 
 type operation struct {
@@ -222,6 +225,11 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 		if !valid {
 			return nil, false, fmt.Errorf("%s: %s must be %s", op.Name, name, spec.Type)
 		}
+		if spec.desktop != nil {
+			if err := spec.desktop.check(name, checked); err != nil {
+				return nil, false, fmt.Errorf("%s: %w", op.Name, err)
+			}
+		}
 		if !legacy && spec.packed {
 			if err := checkNativeArgument(checked); err != nil {
 				return nil, false, fmt.Errorf("%s: %s: %w", op.Name, name, err)
@@ -265,6 +273,11 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 	readOnly, known := op.Actions[action]
 	if !known {
 		return nil, false, fmt.Errorf("%s: unknown action %q", op.Name, action)
+	}
+	if op.Name == "task_manage" {
+		if err := workflow.ValidateTaskState(action, args); err != nil {
+			return nil, false, fmt.Errorf("%s: %w", op.Name, err)
+		}
 	}
 	if op.Name == "project_manage" && action == "delete" {
 		if id, _ := args["project_id"].(string); strings.TrimSpace(id) == "" {

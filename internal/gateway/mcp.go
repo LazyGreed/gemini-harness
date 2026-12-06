@@ -309,7 +309,7 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var message rpcMessage
-	if err := json.Unmarshal(body, &message); err != nil || !message.valid() {
+	if !hasUniqueRPCKeys(body) || json.Unmarshal(body, &message) != nil || !message.valid() {
 		rpcError(w, http.StatusBadRequest, nil, -32600, "Invalid JSON-RPC request")
 		return
 	}
@@ -365,6 +365,34 @@ func acceptsMedia(values []string, want string) bool {
 		}
 	}
 	return quality > 0
+}
+
+func hasUniqueRPCKeys(body []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool)
+	var raw json.RawMessage
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return false
+		}
+		// encoding/json matches these struct keys case-insensitively.
+		for _, field := range [...]string{"jsonrpc", "id", "method", "params", "result", "error"} {
+			if strings.EqualFold(key, field) {
+				key = field
+				break
+			}
+		}
+		if seen[key] || decoder.Decode(&raw) != nil {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
 }
 
 type rpcMessage struct {

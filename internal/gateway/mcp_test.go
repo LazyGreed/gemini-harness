@@ -126,6 +126,35 @@ func TestMCPStrictNativeArguments(t *testing.T) {
 	}
 }
 
+func TestMCPRejectsDuplicateEnvelopeKeys(t *testing.T) {
+	calls := 0
+	s := testServer(t, Config{
+		Tools: []Tool{{Name: "look"}},
+		Call: func(context.Context, string, map[string]any) (any, error) {
+			calls++
+			return "ok", nil
+		},
+	})
+	creds, _ := s.Credentials()
+	for _, fields := range []string{
+		`"params":{"name":"unregistered"},"params":{"name":"look"}`,
+		`"pa\u0072ams":{"name":"unregistered"},"params":{"name":"look"}`,
+		`"Params":{"name":"unregistered"},"params":{"name":"look"}`,
+		`"params":{"name":"look"},"unknown":1,"unknown":2`,
+	} {
+		w := mcpTestRequest(s, creds["operator_bearer_token"],
+			`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call",`+fields+`}`, localHeaders)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":-32600`) || calls != 0 {
+			t.Fatalf("duplicate envelope key dispatched (%d calls), HTTP %d: %s", calls, w.Code, w.Body.String())
+		}
+	}
+	w := mcpTestRequest(s, creds["operator_bearer_token"],
+		`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"look"}}`, localHeaders)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"id":9007199254740993`) || calls != 1 {
+		t.Fatalf("valid envelope or exact request ID lost: %s", w.Body.String())
+	}
+}
+
 type mcpToolResponseFixture ToolResponse
 
 func (r mcpToolResponseFixture) MCPToolResponse() ToolResponse { return ToolResponse(r) }
