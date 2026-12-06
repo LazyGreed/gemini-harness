@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -377,6 +378,23 @@ func (r desktopResult) MCPToolResponse() gateway.ToolResponse {
 	result := gateway.ToolResponse{Content: content, IsError: r.IsError}
 	if r.StructuredContent != nil {
 		result.StructuredContent = r.StructuredContent
+		return result
+	}
+	var text []string
+	for _, block := range content {
+		if block.Type == "text" && block.Text != "" {
+			text = append(text, block.Text)
+		}
+	}
+	if len(text) == 1 {
+		jsonText := json.RawMessage(text[0])
+		if strings.HasPrefix(strings.TrimSpace(text[0]), "{") && json.Valid(jsonText) {
+			result.StructuredContent = jsonText
+			return result
+		}
+	}
+	if len(text) != 0 {
+		result.StructuredContent = map[string]string{"result": strings.Join(text, "\n")}
 	}
 	return result
 }

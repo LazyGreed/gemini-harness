@@ -75,6 +75,7 @@ func (a arg) choices(action string, values ...string) arg {
 
 func (a arg) withBlankDefault() arg {
 	a.blankDefault = true
+	a.Description = strings.TrimSpace(a.Description + " An empty string selects the default.")
 	return a
 }
 
@@ -226,7 +227,10 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 		if _, present := raw[key]; legacy && present {
 			return nil, false, fmt.Errorf("%s: supply only one of %s and %s", op.Name, key, name)
 		}
-		if value == nil && op.Name != "task_manage" && !spec.Required && spec.Default == nil && (!spec.packed || legacy) {
+		if value == nil && !spec.Required && spec.Default == nil && (!spec.packed || legacy) {
+			if key == "target" && op.nestedDesktopTarget() {
+				return nil, false, fmt.Errorf("%s: target must be object", op.Name)
+			}
 			continue
 		}
 		if legacy && spec.packed {
@@ -310,8 +314,14 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 		args["action"] = action
 	}
 	for name, spec := range op.Arguments {
-		if name == "action" || len(spec.Enum) == 0 || (spec.enumAction != "" && spec.enumAction != action) {
+		if name == "action" || len(spec.Enum) == 0 {
 			continue
+		}
+		if spec.enumAction != "" && spec.enumAction != action {
+			path, _ := args["path"].(string)
+			if !(op.Name == "worktree_manage" && name == "kind" && path == "" && slices.Contains(worktreeDerivedPathActions, action)) {
+				continue
+			}
 		}
 		if value, present := args[name].(string); present && !slices.Contains(spec.Enum, value) {
 			return nil, false, fmt.Errorf("%s: %s must be one of %s", op.Name, name, strings.Join(spec.Enum, ", "))

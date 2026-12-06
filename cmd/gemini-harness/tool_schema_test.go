@@ -155,22 +155,57 @@ func TestRuntimeWorkflowArgumentMetadata(t *testing.T) {
 		catalog[op.Name] = op
 	}
 	for _, test := range []struct {
-		name, field string
-		want        []string
+		name, field, action string
+		want                []string
+		blank               bool
 	}{
-		{"v2_record_verdict", "verdict", []string{"PASS", "FAIL", "NOT RUN", "BLOCKED"}},
-		{"v2_record_verdict", "reviewer_kind", []string{"self_review", "mechanical_only"}},
-		{"worktree_manage", "kind", []string{"stream", "integration", "review"}},
-		{"recovery_ledger", "kind", []string{"edit", "recheck"}},
-		{"recovery_ledger", "result", []string{"pass", "fail", "abandoned"}},
+		{"v2_record_verdict", "verdict", "", []string{"PASS", "FAIL", "NOT RUN", "BLOCKED"}, false},
+		{"v2_record_verdict", "reviewer_kind", "", []string{"self_review", "mechanical_only"}, true},
+		{"worktree_manage", "kind", "create", []string{"stream", "integration", "review"}, true},
+		{"recovery_ledger", "kind", "begin", []string{"edit", "recheck"}, false},
+		{"recovery_ledger", "result", "finish", []string{"pass", "fail", "abandoned"}, false},
 	} {
 		op := catalog[test.name]
 		schema := decodeTestSchema(t, op.schema())
-		var field argument
-		encoded, err := json.Marshal(schema["properties"].(map[string]any)[test.field])
-		if err != nil || json.Unmarshal(encoded, &field) != nil || !slices.Equal(field.Enum, test.want) ||
-			!slices.Equal(op.description(false).Arguments[test.field].Enum, test.want) {
-			t.Fatalf("unexpected vocabulary for %s.%s: %s", test.name, test.field, encoded)
+		field := schema["properties"].(map[string]any)[test.field].(map[string]any)
+		if test.action != "" {
+			if field["enum"] != nil || field["type"] != "string" {
+				t.Fatalf("%s.%s must allow unused strings: %v", test.name, test.field, field)
+			}
+			field = nil
+			for _, raw := range schema["allOf"].([]any) {
+				constraint := raw.(map[string]any)
+				condition := constraint["if"].(map[string]any)
+				if test.name == "worktree_manage" {
+					alternatives := condition["anyOf"].([]any)
+					derived := alternatives[1].(map[string]any)
+					if !reflect.DeepEqual(derived, map[string]any{
+						"required": []any{"action"}, "properties": map[string]any{
+							"action": map[string]any{"enum": []any{"verify", "remove"}},
+							"path":   map[string]any{"const": ""},
+						},
+					}) {
+						t.Fatalf("unexpected derived worktree condition: %v", derived)
+					}
+					condition = alternatives[0].(map[string]any)
+				}
+				action := condition["properties"].(map[string]any)["action"].(map[string]any)
+				if action["const"] == test.action && reflect.DeepEqual(condition["required"], []any{"action"}) {
+					field, _ = constraint["then"].(map[string]any)["properties"].(map[string]any)[test.field].(map[string]any)
+					break
+				}
+			}
+		}
+		want := make([]any, 0, len(test.want)+1)
+		for _, value := range test.want {
+			want = append(want, value)
+		}
+		if test.blank {
+			want = append(want, "")
+		}
+		summary := op.description(false).Arguments[test.field]
+		if !reflect.DeepEqual(field["enum"], want) || !slices.Equal(summary.Enum, test.want) || (test.blank && !strings.Contains(summary.Description, "empty string")) {
+			t.Fatalf("unexpected vocabulary for %s.%s: %v", test.name, test.field, field)
 		}
 	}
 	for name, fields := range map[string][]string{
@@ -195,8 +230,15 @@ func TestRuntimeWorkflowArgumentMetadata(t *testing.T) {
 		{"v2_record_verdict", "reviewer_kind", map[string]any{"task_id": "task", "stream_id": "app", "verdict": "PASS", "reviewer_kind": "external_human"}, ""},
 		{"worktree_manage", "kind", map[string]any{"action": "create", "kind": ""}, "stream"},
 		{"worktree_manage", "kind", map[string]any{"action": "create", "kind": "unknown"}, ""},
+		{"worktree_manage", "kind", map[string]any{"kind": "unused"}, "unused"},
+		{"worktree_manage", "kind", map[string]any{"action": "verify", "kind": "unknown"}, ""},
+		{"worktree_manage", "kind", map[string]any{"action": "remove", "kind": "unknown", "path": ""}, ""},
+		{"worktree_manage", "kind", map[string]any{"action": "remove", "kind": "", "path": ""}, "stream"},
+		{"worktree_manage", "kind", map[string]any{"action": "verify", "kind": "unused", "path": "checkout"}, "unused"},
 		{"recovery_ledger", "kind", map[string]any{"task_id": "task", "action": "begin", "kind": "unknown"}, ""},
 		{"recovery_ledger", "kind", map[string]any{"task_id": "task", "kind": "unused"}, "unused"},
+		{"recovery_ledger", "result", map[string]any{"task_id": "task", "action": "finish", "result": "unknown"}, ""},
+		{"recovery_ledger", "result", map[string]any{"task_id": "task", "action": "status", "result": "unused"}, "unused"},
 	} {
 		bound, _, err := catalog[test.name].bind(test.args)
 		if (test.want == "" && (err == nil || !strings.Contains(err.Error(), test.field))) ||
@@ -309,6 +351,17 @@ func TestRuntimeDesktopCompatibility(t *testing.T) {
 				var described operation
 				schemaCall(t, app, "describe", map[string]any{"name": name}, &described)
 				properties := decodeTestSchema(t, described.InputSchema)["properties"].(map[string]any)
+				target := properties["target"].(map[string]any)
+				if !reflect.DeepEqual(target["oneOf"], []any{
+					map[string]any{"required": []any{"kind", "pid", "window_id"}, "properties": map[string]any{
+						"kind": map[string]any{"const": "window"}, "pid": map[string]any{"minimum": float64(1), "maximum": float64(2147483647)}, "window_id": map[string]any{"minimum": float64(1)},
+					}},
+					map[string]any{"required": []any{"kind", "display_id"}, "properties": map[string]any{
+						"kind": map[string]any{"const": "desktop"}, "display_id": map[string]any{"minLength": float64(1)},
+					}},
+				}) {
+					t.Fatalf("unexpected %s target variants: %v", name, target)
+				}
 				for _, key := range flatDesktopTarget {
 					if _, exists := described.Arguments[key]; exists || properties[key] != nil || properties["target"] == nil {
 						t.Fatalf("%s targets are not nested in discovery: %v", name, properties)
@@ -355,6 +408,13 @@ func TestRuntimeWorkflowNativeAndPackedArguments(t *testing.T) {
 			}
 			// A label was historically ignored on update.
 			call("task_manage", map[string]any{"action": "update", "task_id": "fixture", "label": "Unused", "title": "Updated"}, &result)
+			if mode == "compact" {
+				schemaCall(t, app, "act", map[string]any{"name": "task_manage", "args_json": `{"action":"update","task_id":"fixture","goal":null,"state_json":null}`}, &result)
+				text, failed := schemaCall(t, app, "act", map[string]any{"name": "task_manage", "args_json": `{"action":"update","task_id":"fixture","state":null}`}, nil)
+				if !failed || !strings.Contains(text, "state must be object") {
+					t.Fatalf("native null state accepted: %s", text)
+				}
+			}
 			for key, checks := range map[string]any{"check_commands": []string{"true"}, "check_commands_json": `["true"]`} {
 				text, failed := call("v2_verify_integration", map[string]any{"task_id": "missing", "integration_ref": "fixture", key: checks}, nil)
 				if !failed || !strings.Contains(text, "verification requires a registered task") {

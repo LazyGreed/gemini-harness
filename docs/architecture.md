@@ -27,7 +27,7 @@ The gateway handles the MCP connection, tool requests, and OAuth (the approval a
 
 ## Tool dispatch
 
-The harness validates arguments before dispatch. `tools/list` advertises input and output schemas. Results include object-shaped `structuredContent` alongside the existing text or image content. Scalar and array payloads appear under `result`, and image-only replies carry an empty structured object. For `cua_click`, `cua_drag`, `cua_hotkey`, `cua_press_key`, `cua_scroll`, and `cua_type_text`, use `target` to name a destination. Legacy flat selectors still work when supplied separately.
+The harness validates arguments before dispatch. `tools/list` advertises input and output schemas. Results include object-shaped `structuredContent` alongside the existing text or image content. Scalar and array payloads appear under `result`. When the desktop driver supplies only content, a single JSON object in a text block becomes the structured payload. Other text appears under `result`, and image-only replies carry an empty structured object. For `cua_click`, `cua_drag`, `cua_hotkey`, `cua_press_key`, `cua_scroll`, and `cua_type_text`, use `target` to name a destination. A window target requires `pid` and `window_id`. A desktop target requires `display_id`. Legacy flat selectors still work when supplied separately.
 
 | Catalog mode | Advertised tools |
 | --- | --- |

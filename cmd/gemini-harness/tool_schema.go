@@ -9,6 +9,8 @@ import (
 
 type schemaFields = map[string]any
 
+var worktreeDerivedPathActions = []string{"verify", "remove"}
+
 func (op operation) MarshalJSON() ([]byte, error) {
 	type wireOperation operation
 	wire := struct {
@@ -42,6 +44,7 @@ func (op operation) schema() json.RawMessage {
 	}
 	properties := make(map[string]schemaFields, len(op.Arguments))
 	required := []string{}
+	var scopedEnums []schemaFields
 	for _, name := range slices.Sorted(maps.Keys(op.Arguments)) {
 		arg := op.Arguments[name]
 		if arg.hidden {
@@ -49,7 +52,30 @@ func (op operation) schema() json.RawMessage {
 		}
 		field := schemaFields{"type": arg.Type}
 		if len(arg.Enum) > 0 {
-			field["enum"] = arg.Enum
+			values := slices.Clone(arg.Enum)
+			if arg.blankDefault {
+				values = append(values, "")
+			}
+			if arg.enumAction == "" || op.Name == "task_manage" {
+				field["enum"] = values
+			} else {
+				condition := schemaFields{"properties": schemaFields{"action": schemaFields{"const": arg.enumAction}}}
+				if arg.enumAction != op.Arguments["action"].Default {
+					condition["required"] = []string{"action"}
+				}
+				if op.Name == "worktree_manage" && name == "kind" {
+					condition = schemaFields{"anyOf": []schemaFields{condition, {
+						"required": []string{"action"},
+						"properties": schemaFields{
+							"action": schemaFields{"enum": worktreeDerivedPathActions},
+							"path":   schemaFields{"const": ""},
+						},
+					}}}
+				}
+				scopedEnums = append(scopedEnums, schemaFields{
+					"if": condition, "then": schemaFields{"properties": schemaFields{name: schemaFields{"enum": values}}},
+				})
+			}
 		}
 		if arg.Description != "" {
 			field["description"] = arg.Description
@@ -83,6 +109,9 @@ func (op operation) schema() json.RawMessage {
 	root := schemaFields{"type": "object", "properties": properties, "additionalProperties": false}
 	if len(required) > 0 {
 		root["required"] = required
+	}
+	if len(scopedEnums) > 0 {
+		root["allOf"] = scopedEnums
 	}
 	switch op.Name {
 	case "task_manage":

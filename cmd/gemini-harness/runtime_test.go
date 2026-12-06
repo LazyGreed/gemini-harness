@@ -97,8 +97,34 @@ func TestRuntimeCompactDesktopResponse(t *testing.T) {
 	}
 	result = desktop.Result{}
 	appRPC(t, app, "tools/call", map[string]any{"name": "inspect", "arguments": map[string]any{"name": "cua_get_screen_size"}}, &result)
-	if !result.IsError || !slices.Equal(result.Content, []desktop.Content{{Type: "text", Text: "fixture failure"}}) {
+	if !result.IsError || !slices.Equal(result.Content, []desktop.Content{{Type: "text", Text: "fixture failure"}}) || result.StructuredContent["result"] != "fixture failure" {
 		t.Fatalf("failed desktop result lost in compact response: %+v", result)
+	}
+	for _, test := range []struct {
+		name, want string
+		content    []desktop.Content
+	}{
+		{"object text", `{"title":"Fixture"}`, []desktop.Content{{Type: "text", Text: ` {"title":"Fixture"} `}}},
+		{"plain text", `{"result":"Fixture\nTitle"}`, []desktop.Content{{Type: "text", Text: "Fixture\nTitle"}}},
+		{"multiple text blocks", `{"result":"Fixture\nTitle"}`, []desktop.Content{{Type: "text", Text: "Fixture"}, capture, {Type: "text", Text: "Title"}}},
+		{"image only", `{}`, []desktop.Content{capture}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			app.dispatch.routes["desktop"] = func(context.Context, string, map[string]any) (any, error) {
+				return desktopResult{desktop.Result{Content: test.content}}, nil
+			}
+			var reply struct {
+				Content           []desktop.Content
+				StructuredContent json.RawMessage
+				IsError           bool
+			}
+			appRPC(t, app, "tools/call", map[string]any{"name": "inspect", "arguments": map[string]any{
+				"name": "cua_page", "args": map[string]any{"action": "get_text", "session_id": "fixture"},
+			}}, &reply)
+			if reply.IsError || !slices.Equal(reply.Content, test.content) || string(reply.StructuredContent) != test.want {
+				t.Fatalf("unexpected fallback response: %d content blocks, structured %s, isError %t", len(reply.Content), reply.StructuredContent, reply.IsError)
+			}
+		})
 	}
 }
 
