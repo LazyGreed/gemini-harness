@@ -27,7 +27,9 @@ The gateway handles the MCP connection, tool requests, and OAuth (the approval a
 
 ## Tool dispatch
 
-The harness validates arguments before dispatch. `tools/list` advertises input and output schemas. Results include object-shaped `structuredContent` alongside the existing text or image content. Scalar and array payloads appear under `result`. When the desktop driver supplies only content, a single JSON object in a text block becomes the structured payload. Other text appears under `result`, and image-only replies carry an empty structured object. For `cua_click`, `cua_drag`, `cua_hotkey`, `cua_press_key`, `cua_scroll`, and `cua_type_text`, use `target` to name a destination. A window target requires `pid` and `window_id`. A desktop target requires `display_id`. Legacy flat selectors still work when supplied separately.
+The harness validates arguments before dispatch. `tools/list` advertises input and output schemas. Results include object-shaped `structuredContent` alongside the existing text or image content. Scalar and array payloads appear under `result`. When the desktop driver supplies only content, a single JSON object in a text block becomes the structured payload. Other text appears under `result`, and image-only replies carry an empty structured object.
+
+`cua_click`, `cua_drag`, `cua_hotkey`, `cua_press_key`, `cua_scroll`, and `cua_type_text` accept `target` with `kind: "window"`, `pid`, and `window_id`, or `kind: "desktop"` and `display_id`. `cua_double_click`, `cua_right_click`, and `cua_set_value` support window targets. A coordinate click requires a target and both `x` and `y`. A drag requires a target and all four endpoints. `cua_set_value` requires a snapshot element token and a value, with an optional window target. The other actions can use a snapshot element token in place of a target. Legacy callers can still supply the flat selectors supported by the operation.
 
 | Catalog mode | Advertised tools |
 | --- | --- |
@@ -35,7 +37,7 @@ The harness validates arguments before dispatch. `tools/list` advertises input a
 | `legacy` | Direct operation names |
 | `antigravity` | Compact catalog plus `read_file` |
 
-- On v0.1.3 or later, `describe` without a name lists argument summaries. Set `include_schemas: true` to get full schemas in their place. Named descriptions include both. `inspect` and `act` take `{name, args}`, with `args` as an object. `batch_read` and `batch` take `{calls}`, an array of `{name, args}` entries. The packed `args_json` and `calls_json` forms still work.
+- On v0.1.3 or later, `describe` without a name lists argument summaries. Set `include_schemas: true` to get full schemas in their place. Pass `name` to get one operation's input schema. `inspect` and `act` take `{name, args}`, with `args` as an object. `batch_read` and `batch` take `{calls}`, an array of `{name, args}` entries. The packed `args_json` and `calls_json` forms still work.
 - `inspect` and `batch_read` run read-only operations. `act` and `batch` can change state. `code_run` is advertised once as a standalone tool. Existing inner `code_run` calls still work.
 - `workspace_bootstrap` reads a bounded summary of workspace and project context. Resources at `harness://workspace/` expose `IDENTITY.md`, `PERSONALITY.md`, `AGENTS.md`, and `MEMORY.md`. `harness://tasks` provides a bounded snapshot of project, task, and job records.
 

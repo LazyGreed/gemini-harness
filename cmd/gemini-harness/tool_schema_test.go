@@ -20,6 +20,7 @@ func listedSchemas(t *testing.T, app *application) map[string]json.RawMessage {
 			InputSchema  json.RawMessage
 			OutputSchema json.RawMessage
 			Annotations  map[string]any
+			Title        json.RawMessage
 		}
 	}
 	appRPC(t, app, "tools/list", map[string]any{}, &listing)
@@ -28,11 +29,20 @@ func listedSchemas(t *testing.T, app *application) map[string]json.RawMessage {
 		if _, exists := schemas[tool.Name]; exists {
 			t.Fatalf("duplicate tool %s", tool.Name)
 		}
-		if _, exists := tool.Annotations["title"]; exists {
-			t.Fatalf("unexpected annotation title for %s", tool.Name)
+		if _, exists := tool.Annotations["title"]; exists || tool.Title != nil {
+			t.Fatalf("unexpected title for %s", tool.Name)
 		}
-		if output := decodeTestSchema(t, tool.OutputSchema); output["type"] != "object" {
+		output := decodeTestSchema(t, tool.OutputSchema)
+		if output["type"] != "object" {
 			t.Fatalf("tool %s does not advertise an object output: %v", tool.Name, output)
+		}
+		if tool.Name == "describe" {
+			named := output["anyOf"].([]any)[2].(map[string]any)
+			required := named["required"].([]any)
+			if !slices.Contains(required, "input_schema") || slices.Contains(required, "arguments") ||
+				!reflect.DeepEqual(named["not"], map[string]any{"required": []any{"arguments"}}) {
+				t.Fatalf("unexpected named describe output variant: %v", named)
+			}
 		}
 		schemas[tool.Name] = tool.InputSchema
 	}
@@ -128,11 +138,12 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"task_manage", "cua_click", "cua_page", "code_run", "cua_get_browser_state"} {
-		var op operation
-		schemaCall(t, compact, "describe", map[string]any{"name": name}, &op)
-		if op.Name != name || op.InputSchema == nil || op.Arguments == nil || (directTools[name] != nil && string(op.InputSchema) != string(directTools[name])) {
-			t.Fatalf("missing named schema for %s", name)
+	for _, name := range []string{"task_manage", "cua_click", "cua_page", "code_run", "cua_get_browser_state", "describe"} {
+		var item map[string]json.RawMessage
+		schemaCall(t, compact, "describe", map[string]any{"name": name}, &item)
+		if string(item["name"]) != `"`+name+`"` || item["input_schema"] == nil || item["arguments"] != nil ||
+			(directTools[name] != nil && string(item["input_schema"]) != string(directTools[name])) {
+			t.Fatalf("invalid named schema for %s: %v", name, item)
 		}
 	}
 	for _, name := range []string{"cua_hotkey", "cua_list_apps"} {
@@ -164,6 +175,7 @@ func TestRuntimeWorkflowArgumentMetadata(t *testing.T) {
 		{"worktree_manage", "kind", "create", []string{"stream", "integration", "review"}, true},
 		{"recovery_ledger", "kind", "begin", []string{"edit", "recheck"}, false},
 		{"recovery_ledger", "result", "finish", []string{"pass", "fail", "abandoned"}, false},
+		{"v2_stream_plan", "status", "define_stream", []string{"planned"}, true},
 	} {
 		op := catalog[test.name]
 		schema := decodeTestSchema(t, op.schema())
@@ -239,6 +251,10 @@ func TestRuntimeWorkflowArgumentMetadata(t *testing.T) {
 		{"recovery_ledger", "kind", map[string]any{"task_id": "task", "kind": "unused"}, "unused"},
 		{"recovery_ledger", "result", map[string]any{"task_id": "task", "action": "finish", "result": "unknown"}, ""},
 		{"recovery_ledger", "result", map[string]any{"task_id": "task", "action": "status", "result": "unused"}, "unused"},
+		{"v2_stream_plan", "status", map[string]any{"action": "define_stream"}, "planned"},
+		{"v2_stream_plan", "status", map[string]any{"action": "define_stream", "status": ""}, "planned"},
+		{"v2_stream_plan", "status", map[string]any{"action": "define_stream", "status": "running"}, ""},
+		{"v2_stream_plan", "status", map[string]any{"action": "list", "status": "unused"}, "unused"},
 	} {
 		bound, _, err := catalog[test.name].bind(test.args)
 		if (test.want == "" && (err == nil || !strings.Contains(err.Error(), test.field))) ||
@@ -303,6 +319,74 @@ func TestRuntimeTaskActionSchemas(t *testing.T) {
 	}
 }
 
+func TestRuntimeDesktopSelectorSchemas(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ToolMode = "legacy"
+	listing := listedSchemas(t, runtimeFixture(t, cfg))
+	window := map[string]any{
+		"type": "object", "additionalProperties": false, "required": []any{"kind", "pid", "window_id"},
+		"properties": map[string]any{
+			"kind":      map[string]any{"type": "string", "const": "window"},
+			"pid":       map[string]any{"type": "integer", "minimum": float64(1), "maximum": float64(2147483647)},
+			"window_id": map[string]any{"type": "integer", "minimum": float64(1)},
+		},
+	}
+	desktop := map[string]any{
+		"type": "object", "additionalProperties": false, "required": []any{"kind", "display_id"},
+		"properties": map[string]any{
+			"kind":       map[string]any{"type": "string", "const": "desktop"},
+			"display_id": map[string]any{"type": "string", "minLength": float64(1)},
+		},
+	}
+	for _, test := range []struct {
+		name          string
+		windowOnly    bool
+		required      []any
+		tokenFallback []any
+	}{
+		{"cua_click", false, nil, []any{"target", "x", "y"}},
+		{"cua_double_click", true, nil, []any{"target", "x", "y"}},
+		{"cua_right_click", true, nil, []any{"target", "x", "y"}},
+		{"cua_drag", false, []any{"from_x", "from_y", "to_x", "to_y", "target"}, nil},
+		{"cua_hotkey", false, []any{"keys"}, []any{"target"}},
+		{"cua_press_key", false, []any{"key"}, []any{"target"}},
+		{"cua_scroll", false, []any{"direction"}, []any{"target"}},
+		{"cua_type_text", false, []any{"text"}, []any{"target"}},
+		{"cua_set_value", true, []any{"value", "element_token"}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			schema := decodeTestSchema(t, listing[test.name])
+			props := schema["properties"].(map[string]any)
+			variants := []any{window}
+			if !test.windowOnly {
+				variants = append(variants, desktop)
+			}
+			want := map[string]any{"type": "object", "oneOf": variants}
+			if !reflect.DeepEqual(props["target"], want) || schema["additionalProperties"] != false || props["session_id"] == nil {
+				t.Fatalf("invalid target or session discovery: %v", schema)
+			}
+			for _, key := range []string{"pid", "window_id", "scope", "session"} {
+				if props[key] != nil {
+					t.Errorf("public selector exposes legacy field %s", key)
+				}
+			}
+			required, _ := schema["required"].([]any)
+			if !slices.Equal(required, test.required) {
+				t.Errorf("required fields %v, want %v", required, test.required)
+			}
+			if test.tokenFallback != nil {
+				want := []any{map[string]any{"required": []any{"element_token"}}, map[string]any{"required": test.tokenFallback}}
+				if !reflect.DeepEqual(schema["anyOf"], want) || props["element_token"].(map[string]any)["pattern"] == nil {
+					t.Errorf("missing token or target condition: %v", schema)
+				}
+			}
+			if len(test.tokenFallback) == 3 && !reflect.DeepEqual(schema["dependentRequired"], map[string]any{"x": []any{"y"}, "y": []any{"x"}}) {
+				t.Errorf("click coordinates lack paired dependency: %v", schema)
+			}
+		})
+	}
+}
+
 func TestRuntimeDesktopCompatibility(t *testing.T) {
 	for _, mode := range []string{"compact", "legacy"} {
 		t.Run(mode, func(t *testing.T) {
@@ -354,37 +438,28 @@ func TestRuntimeDesktopCompatibility(t *testing.T) {
 					t.Fatalf("required session alias changed: %v", pointer)
 				}
 			}
+			for _, test := range []struct {
+				name string
+				args map[string]any
+			}{
+				{"cua_double_click", map[string]any{"x": 5, "y": 10, "from_zoom": true, "cursor_id": "cursor", "coordinate_frame": "desktop"}},
+				{"cua_right_click", map[string]any{"x": 5, "y": 10, "modifier": []any{"shift"}, "delivery_mode": "foreground"}},
+				{"cua_set_value", map[string]any{"element_token": "s0000002a:11", "value": ""}},
+			} {
+				test.args["session"] = "old"
+				test.args["pid"], test.args["window_id"] = 12, 7
+				flat := call("act", test.name, test.args)
+				delete(test.args, "pid")
+				delete(test.args, "window_id")
+				test.args["target"] = map[string]any{"kind": "window", "pid": 12, "window_id": 7}
+				nested := call("act", test.name, test.args)
+				if flat["pid"] != float64(12) || flat["window_id"] != float64(7) || nested["target"] != nil || !reflect.DeepEqual(flat, nested) {
+					t.Fatalf("%s routed nested %v and flat %v", test.name, nested, flat)
+				}
+			}
 			var op operation
-			for _, name := range []string{"cua_click", "cua_drag", "cua_hotkey", "cua_press_key", "cua_scroll", "cua_type_text"} {
-				var described operation
-				schemaCall(t, app, "describe", map[string]any{"name": name}, &described)
-				properties := decodeTestSchema(t, described.InputSchema)["properties"].(map[string]any)
-				target := properties["target"].(map[string]any)
-				if !reflect.DeepEqual(target["oneOf"], []any{
-					map[string]any{"required": []any{"kind", "pid", "window_id"}, "properties": map[string]any{
-						"kind": map[string]any{"const": "window"}, "pid": map[string]any{"minimum": float64(1), "maximum": float64(2147483647)}, "window_id": map[string]any{"minimum": float64(1)},
-					}},
-					map[string]any{"required": []any{"kind", "display_id"}, "properties": map[string]any{
-						"kind": map[string]any{"const": "desktop"}, "display_id": map[string]any{"minLength": float64(1)},
-					}},
-				}) {
-					t.Fatalf("unexpected %s target variants: %v", name, target)
-				}
-				for _, key := range flatDesktopTarget {
-					if _, exists := described.Arguments[key]; exists || properties[key] != nil || properties["target"] == nil {
-						t.Fatalf("%s targets are not nested in discovery: %v", name, properties)
-					}
-				}
-			}
-			schemaCall(t, app, "describe", map[string]any{"name": "cua_click"}, &op)
-			props := decodeTestSchema(t, op.InputSchema)["properties"].(map[string]any)
-			target := props["target"].(map[string]any)
-			if props["session_id"] == nil || props["session"] != nil || props["pid"] != nil || props["window_id"] != nil ||
-				!reflect.DeepEqual(target["required"], []any{"kind"}) || props["element_token"].(map[string]any)["pattern"] == nil {
-				t.Fatalf("pinned selector schema changed: %v", props)
-			}
 			schemaCall(t, app, "describe", map[string]any{"name": "cua_browser_pointer"}, &op)
-			if !op.Arguments["session_id"].Required || !slices.Contains(decodeTestSchema(t, op.InputSchema)["required"].([]any), "session_id") {
+			if !slices.Contains(decodeTestSchema(t, op.InputSchema)["required"].([]any), "session_id") {
 				t.Fatal("required desktop session_id disappeared from discovery")
 			}
 		})

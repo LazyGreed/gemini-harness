@@ -26,9 +26,10 @@ func (op operation) MarshalJSON() ([]byte, error) {
 func (op operation) description(includeSchema bool) operation {
 	if includeSchema {
 		op.InputSchema = op.schema()
-	} else {
-		op.InputSchema = nil
+		op.Arguments = nil
+		return op
 	}
+	op.InputSchema = nil
 	op.Arguments = maps.Clone(op.Arguments)
 	for name, arg := range op.Arguments {
 		if arg.hidden {
@@ -176,21 +177,21 @@ func (op operation) outputSchema() json.RawMessage {
 			"arguments":         schemaFields{"type": "object"},
 			"actions_read_only": schemaFields{"type": "object", "additionalProperties": schemaFields{"type": "boolean"}},
 		}
-		operationSchema := func(required ...string) schemaFields {
+		operationSchema := func(field, absent string) schemaFields {
 			return schemaFields{
 				"type": "object", "properties": operationFields, "additionalProperties": false,
-				"required": append([]string{"name", "description", "read_only"}, required...),
+				"required": []string{"name", "description", "read_only", field},
+				"not":      schemaFields{"required": []string{absent}},
 			}
 		}
-		listed := func(field, absent string) schemaFields {
-			item := operationSchema(field)
-			item["not"] = schemaFields{"required": []string{absent}}
+		listed := func(item schemaFields) schemaFields {
 			return outputObject(schemaFields{
 				"ok":         schemaFields{"const": true},
 				"operations": schemaFields{"type": "array", "items": item},
 			})
 		}
-		variants = []schemaFields{listed("arguments", "input_schema"), listed("input_schema", "arguments"), operationSchema("input_schema", "arguments")}
+		full := operationSchema("input_schema", "arguments")
+		variants = []schemaFields{listed(operationSchema("arguments", "input_schema")), listed(full), full}
 	case "batch", "batch_read":
 		item := schemaFields{
 			"type": "object", "required": []string{"name", "ok"}, "additionalProperties": false,

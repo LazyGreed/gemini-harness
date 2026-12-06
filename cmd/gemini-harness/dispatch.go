@@ -105,11 +105,7 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 			if item.hideFromDescribe {
 				continue
 			}
-			item = item.description(includeSchemas)
-			if includeSchemas {
-				item.Arguments = nil
-			}
-			items = append(items, item)
+			items = append(items, item.description(includeSchemas))
 		}
 		return map[string]any{"ok": true, "operations": items}, nil
 	case "inspect", "act":

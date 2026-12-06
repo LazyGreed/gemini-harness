@@ -165,7 +165,7 @@ func harnessCatalog(defaultTimeout int) []operation {
 			d("action", "list"), d("repo_path", "."), s("task_id"), d("kind", "stream").choices("create", "stream", "integration", "review").withBlankDefault(), s("stream_id"), i("attempt"), s("commit"), s("branch"), s("path"), d("force", false), d("include_ignored", false), d("recover", false)),
 			"list verify", "create remove"),
 		actions(signature("workflow", "v2_stream_plan", "List, define or gate a V2 stream plan.", false,
-			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), s("write_globs_csv"), s("read_globs_csv"), s("depends_csv"), s("read_depends_csv"), d("status", "planned"), s("repo_path"), s("integration_worktree"), s("integration_ref")),
+			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), s("write_globs_csv"), s("read_globs_csv"), s("depends_csv"), s("read_depends_csv"), d("status", "planned").choices("define_stream", "planned").withBlankDefault(), s("repo_path"), s("integration_worktree"), s("integration_ref")),
 			"list", "define_stream preflight ready invalidate join_check"),
 		signature("workflow", "v2_verify_stream", "Verify Git stream ownership and run bounded Bubblewrap checks.", false,
 			r("stream_id"), r("worktree_path"), r("base_ref"), r("write_globs_csv"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),

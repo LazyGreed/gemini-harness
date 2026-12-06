@@ -163,7 +163,11 @@ func TestRuntimeProjectRegistration(t *testing.T) {
 	}
 	var described operation
 	toolCall("describe", map[string]any{"name": "project_manage"}, &described)
-	if repoURL := described.Arguments["repo_url"]; repoURL.Type != "string" || repoURL.Required || !strings.Contains(described.Description, "without shell access or an existing folder") {
+	projectSchema := decodeTestSchema(t, described.InputSchema)
+	properties := projectSchema["properties"].(map[string]any)
+	repoURL, _ := properties["repo_url"].(map[string]any)
+	required, _ := projectSchema["required"].([]any)
+	if repoURL["type"] != "string" || slices.Contains(required, "repo_url") || !strings.Contains(described.Description, "without shell access or an existing folder") {
 		t.Fatalf("missing URL upsert schema: %+v", described)
 	}
 	var registered struct {
