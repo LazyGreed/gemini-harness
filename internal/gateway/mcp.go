@@ -203,6 +203,14 @@ func decodeJSONValue(decoder *json.Decoder, depth, maxDepth int) (any, error) {
 }
 
 func validSchemaType(value string) bool {
+	if kinds := strings.Split(value, "|"); len(kinds) > 1 {
+		for _, kind := range kinds {
+			if !validSchemaType(kind) {
+				return false
+			}
+		}
+		return true
+	}
 	switch value {
 	case "string", "integer", "number", "boolean", "array", "object", "null":
 		return true
@@ -212,6 +220,14 @@ func validSchemaType(value string) bool {
 }
 
 func argumentMatches(typ string, value any) bool {
+	if kinds := strings.Split(typ, "|"); len(kinds) > 1 {
+		for _, kind := range kinds {
+			if argumentMatches(kind, value) {
+				return true
+			}
+		}
+		return false
+	}
 	switch value := value.(type) {
 	case string:
 		return typ == "string"

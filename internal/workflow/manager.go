@@ -499,12 +499,29 @@ func action(args record, fallback string) string {
 }
 
 func listArg(args record, key string) ([]string, error) {
+	csvKey := key + "_csv"
+	value, native := args[key]
+	csvValue, legacy := args[csvKey]
+	if native && legacy {
+		return nil, fmt.Errorf("supply only one of %s and %s", key, csvKey)
+	}
 	var items []string
 	var err error
-	switch v := args[key].(type) {
+	field := key
+	switch v := value.(type) {
 	case nil:
-		if csv := str(args, key+"_csv"); csv != "" {
-			items = strings.Split(csv, ",")
+		if legacy && csvValue != nil {
+			csv, ok := csvValue.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s must be a string", csvKey)
+			}
+			if csv != "" {
+				if strings.Count(csv, ",") >= maxStreams {
+					return nil, fmt.Errorf("too many entries for %s", csvKey)
+				}
+				items = strings.Split(csv, ",")
+				field = csvKey
+			}
 		}
 		if raw := str(args, key+"_json"); raw != "" {
 			err = json.Unmarshal([]byte(raw), &items)
@@ -531,7 +548,7 @@ func listArg(args record, key string) ([]string, error) {
 	for i, s := range items {
 		items[i] = strings.TrimSpace(s)
 		if items[i] == "" || len(items[i]) > maxText || strings.ContainsRune(s, 0) {
-			return nil, fmt.Errorf("invalid item in %s", key)
+			return nil, fmt.Errorf("invalid item in %s", field)
 		}
 	}
 	return items, nil

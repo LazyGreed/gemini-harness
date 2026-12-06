@@ -357,11 +357,10 @@ func TestRuntimeDesktopSelectorSchemas(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			schema := decodeTestSchema(t, listing[test.name])
 			props := schema["properties"].(map[string]any)
-			variants := []any{window}
+			want := window
 			if !test.windowOnly {
-				variants = append(variants, desktop)
+				want = map[string]any{"type": "object", "oneOf": []any{window, desktop}}
 			}
-			want := map[string]any{"type": "object", "oneOf": variants}
 			if !reflect.DeepEqual(props["target"], want) || schema["additionalProperties"] != false || props["session_id"] == nil {
 				t.Fatalf("invalid target or session discovery: %v", schema)
 			}
@@ -505,6 +504,79 @@ func TestRuntimeWorkflowNativeAndPackedArguments(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRuntimeRunStepsValidation(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ToolMode = "compact"
+	app := runtimeFixture(t, cfg)
+	calls := 0
+	app.dispatch.routes["desktop"] = func(_ context.Context, name string, args map[string]any) (any, error) {
+		calls++
+		steps, _ := args["steps"].([]any)
+		if name != "cua_run_steps" || len(steps) == 0 {
+			t.Fatalf("unexpected desktop route %s %v", name, args)
+		}
+		return map[string]any{"steps": len(steps), "ok": true}, nil
+	}
+	call := func(args map[string]any) (string, bool) {
+		t.Helper()
+		return schemaCall(t, app, "act", map[string]any{"name": "cua_run_steps", "args": args}, nil)
+	}
+	batch := func(steps ...any) map[string]any { return map[string]any{"steps": steps} }
+	click := map[string]any{"role": "button", "name": "Submit"}
+	withObserve := func(args map[string]any, observe any) map[string]any { args["observe"] = observe; return args }
+	valid := []map[string]any{
+		withObserve(batch(map[string]any{"wait_for": map[string]any{"role": "button", "name": "Submit"}, "click": click}), map[string]any{}),
+		withObserve(batch(map[string]any{"click": click, "expect": []any{map[string]any{"text": "Saved"}}}), map[string]any{"include_screenshot": true, "since": nil}),
+		batch(map[string]any{"tool": "click", "args": map[string]any{"element_token": "s0000002a:11"}, "expect": map[string]any{"name": "Thanks"}}),
+		withObserve(batch(map[string]any{"wait_for": map[string]any{"text": "Loading", "gone": true}}), true),
+		withObserve(batch(map[string]any{"tool": "hotkey", "args": map[string]any{"keys": "Control+k"}}), map[string]any{"pid": 12, "window_id": 7}),
+		batch(map[string]any{"double_click": map[string]any{"target": map[string]any{"kind": "window", "pid": 12, "window_id": 7}, "x": 1, "y": 2, "coordinate_frame": "desktop"}}),
+	}
+	valid[4]["delivery_mode"] = "foreground"
+	for i, args := range valid {
+		before := calls
+		text, failed := call(args)
+		if failed || calls != before+1 {
+			t.Fatalf("valid run_steps %d refused before routing: %s", i, text)
+		}
+	}
+	invalid := map[string]map[string]any{
+		"unknown step field":    batch(map[string]any{"clik": map[string]any{"role": "button"}}),
+		"unknown check field":   batch(map[string]any{"wait_for": map[string]any{"role": "button", "nmae": "x"}}),
+		"empty expect":          batch(map[string]any{"click": click, "expect": []any{}}),
+		"two actions":           batch(map[string]any{"click": click, "scroll": map[string]any{"direction": "down"}}),
+		"args and flat fields":  batch(map[string]any{"tool": "click", "args": map[string]any{"role": "button"}, "role": "button"}),
+		"drag selector":         batch(map[string]any{"drag": map[string]any{"role": "button", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4}}),
+		"negative window":       batch(map[string]any{"tool": "click", "args": map[string]any{"x": 1, "y": 2, "window_id": -1}}),
+		"fractional window":     batch(map[string]any{"tool": "click", "args": map[string]any{"x": 1, "y": 2, "window_id": 1.5}}),
+		"unlisted tool":         batch(map[string]any{"tool": "move_cursor", "args": map[string]any{}}),
+		"double desktop target": batch(map[string]any{"double_click": map[string]any{"target": map[string]any{"kind": "desktop", "display_id": "primary"}, "x": 1, "y": 2}}),
+		"wait and state field":  batch(map[string]any{"wait_for": map[string]any{"text": "x", "value": "y"}}),
+	}
+	invalid["string observe"] = withObserve(batch(map[string]any{"click": click}), "true")
+	invalid["array observe"] = withObserve(batch(map[string]any{"click": click}), []any{})
+	invalid["expect over four"] = batch(map[string]any{"click": click, "expect": []any{map[string]any{"text": "a"}, map[string]any{"text": "b"}, map[string]any{"text": "c"}, map[string]any{"text": "d"}, map[string]any{"text": "e"}}})
+	schema := decodeTestSchema(t, app.dispatch.catalog["cua_run_steps"].InputSchema)
+	defs := schema["$defs"].(map[string]any)
+	observe := schema["properties"].(map[string]any)["observe"].(map[string]any)
+	if !reflect.DeepEqual(observe["anyOf"], []any{map[string]any{"type": "boolean", "const": true}, map[string]any{"$ref": "#/$defs/observation"}}) {
+		t.Fatalf("unexpected observe schema: %v", observe)
+	}
+	for _, action := range []string{"double_click", "right_click"} {
+		target := defs[action].(map[string]any)["properties"].(map[string]any)["target"].(map[string]any)
+		if target["oneOf"] != nil || target["type"] != "object" || target["additionalProperties"] != false {
+			t.Fatalf("unexpected %s target: %v", action, target)
+		}
+	}
+	for name, args := range invalid {
+		before := calls
+		text, failed := call(args)
+		if !failed || calls != before || !strings.Contains(strings.ToLower(text), "run_steps") {
+			t.Fatalf("%s not refused before routing: %s", name, text)
+		}
 	}
 }
 

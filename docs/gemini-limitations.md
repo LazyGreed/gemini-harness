@@ -38,5 +38,5 @@ The isolated browser opens test pages you supply. Place them in `.harness/privat
 ### How to record a check
 
 1. On v0.1.3 or later, prefer `cua_get_browser_state` for browser reads. Read the current accessibility snapshot and use a token from that snapshot to act. Take a fresh snapshot to confirm what changed.
-2. For a screenshot tied to a task, pass an existing harness `task_id`. Save the returned `screenshot_evidence_id`, path, and digest. Use `gui_evidence_ids_csv` in `v2_record_verdict` to attach it to that same task.
+2. For a screenshot tied to a task, pass an existing harness `task_id`. Save the returned `screenshot_evidence_id`, path, and digest. Use the `gui_evidence_ids` array in `v2_record_verdict` (the `gui_evidence_ids_csv` alias remains accepted) to attach it to that same task.
 3. Record whether the file was archived and whether the client displayed it. `cua_image_mode = "text_only"` keeps the archived image and returns text to the client. Native Gemini image handling is **NOT RUN**. [Desktop evidence skill](../skills/computer-use/SKILL.md)

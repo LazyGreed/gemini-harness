@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -27,6 +28,12 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 	decoder.UseNumber()
 	if err := decoder.Decode(&snapshot); err != nil {
 		return nil, err
+	}
+	driverSchemas := make(map[string]schemaFields, len(snapshot))
+	for name, entry := range snapshot {
+		schema := maps.Clone(entry.Schema)
+		schema["properties"] = maps.Clone(entry.Schema["properties"].(schemaFields))
+		driverSchemas[name] = schema
 	}
 	ops := make([]operation, 0, len(snapshot))
 	for name, readOnly := range names {
@@ -101,11 +108,22 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 				}
 			}
 			op.Arguments["target"] = argument{Type: "object"}
-			properties["target"] = schemaFields{"type": "object", "oneOf": op.desktopTargetSchemas()}
+			properties["target"] = windowTargetSchema
+			if !op.flatDriverTarget() {
+				properties["target"] = schemaFields{"type": "object", "oneOf": op.desktopTargetSchemas()}
+			}
 			op.addDesktopSelectorSchema(entry.Schema)
 		}
 		if name == "cua_click" {
 			op.Description = "Click an element token from the current window snapshot or provide both coordinates and an explicit target. Coordinates are window-local unless coordinate_frame is desktop."
+		}
+		switch name {
+		case "cua_double_click", "cua_right_click":
+			op.Description += " Use a window target and both x and y for coordinate input. Set coordinate_frame to desktop for absolute desktop coordinates within the selected window."
+			properties["coordinate_frame"].(schemaFields)["description"] = "Window-local screenshot coordinates by default. Use desktop for absolute desktop coordinates within the selected window."
+		case "cua_run_steps":
+			op.configureRunSteps(entry.Schema, driverSchemas)
+			op.Arguments["observe"] = argument{Type: "boolean|object"}
 		}
 		if name == "cua_page" {
 			op.hideFromDescribe, op.hideFromTools = true, true

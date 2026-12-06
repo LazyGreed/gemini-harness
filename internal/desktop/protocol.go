@@ -242,6 +242,11 @@ func validateArgs(name string, args map[string]any) error {
 	}
 	switch name {
 	case "run_steps":
+		if observe, ok := args["observe"].(map[string]any); ok {
+			if _, present := observe["screenshot_out_file"]; present {
+				return errors.New("screenshots are saved automatically as desktop evidence")
+			}
+		}
 		return validateSteps(args["steps"])
 	case "browser_set_input_files", "browser_download":
 		return errors.New(browserFileError)
@@ -281,11 +286,13 @@ func validateSteps(value any) error {
 	return nil
 }
 
+var runStepActions = [...]string{"click", "double_click", "right_click", "set_value", "type_text", "press_key", "hotkey", "scroll", "drag"}
+
+// RunStepActions returns the harness's allowed subset of native batch actions.
+func RunStepActions() []string {
+	return slices.Clone(runStepActions[:])
+}
+
 func stepAction(name string) bool {
-	switch name {
-	case "click", "double_click", "right_click", "set_value", "type_text", "press_key", "hotkey", "scroll", "drag":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(runStepActions[:], name)
 }

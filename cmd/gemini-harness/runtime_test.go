@@ -670,7 +670,7 @@ func TestRuntimeV2TaskArgument(t *testing.T) {
 			}
 			args["task_id"] = "fixture"
 			bound, err := app.dispatch.prepare(name, args)
-			if err != nil || bound.args["gui_evidence_ids_csv"] != args["gui_evidence_ids_csv"] {
+			if err != nil || (name == "v2_record_verdict" && !slices.Equal(bound.args["gui_evidence_ids"].([]any), []any{"gui-fixture"})) {
 				t.Fatalf("valid arguments or GUI evidence IDs lost: %+v, %v", bound.args, err)
 			}
 		})

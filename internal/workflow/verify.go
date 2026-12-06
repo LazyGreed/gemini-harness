@@ -76,7 +76,10 @@ func (m *Manager) verificationTarget(ctx context.Context, name string, args reco
 	}
 	if args["write_globs"] != nil || args["write_globs_csv"] != nil {
 		writes, err := globArgs(args, "write_globs")
-		if err != nil || !slices.Equal(writes, s.Writes) {
+		if err != nil {
+			return result, err
+		}
+		if !slices.Equal(writes, s.Writes) {
 			return result, errors.New("write ownership disagrees with the plan")
 		}
 	}
@@ -239,29 +242,21 @@ func verificationReservation(ev *evidence, cmds []string) (int, error) {
 	return len(initial) + len(commands) + len(cmds)*(maxRunnerResult+6*maxReason+128) + 6*maxReason + 128, nil
 }
 
-const maxGUIEvidenceIDs = 64
-
 func guiEvidenceIDs(args record) ([]string, error) {
-	const key = "gui_evidence_ids_csv"
-	if args[key] == nil {
-		return nil, nil
-	}
-	csv, ok := args[key].(string)
-	if !ok {
-		return nil, fmt.Errorf("%s must be a string", key)
-	}
-	if csv == "" {
-		return nil, nil
-	}
-	if strings.Count(csv, ",") >= maxGUIEvidenceIDs {
-		return nil, fmt.Errorf("%s accepts up to %d entries", key, maxGUIEvidenceIDs)
+	const key = "gui_evidence_ids"
+	items, err := listArg(args, key)
+	if err != nil {
+		return nil, err
 	}
 	var ids []string
-	seen := map[string]bool{}
-	for item := range strings.SplitSeq(csv, ",") {
-		id := strings.TrimSpace(item)
+	seen := make(map[string]bool, len(items))
+	for _, id := range items {
 		if !validID(id) {
-			return nil, fmt.Errorf("invalid ID in %s", key)
+			field := key
+			if _, legacy := args[key+"_csv"]; legacy {
+				field += "_csv"
+			}
+			return nil, fmt.Errorf("invalid ID in %s", field)
 		}
 		if !seen[id] {
 			ids = append(ids, id)

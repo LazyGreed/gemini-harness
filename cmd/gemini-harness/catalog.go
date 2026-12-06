@@ -22,6 +22,7 @@ type argument struct {
 	blankDefault bool
 	alias        string
 	packed       bool
+	csv          bool
 	hidden       bool
 	items        string
 	minItems     int
@@ -36,6 +37,7 @@ type operation struct {
 	Arguments        map[string]argument `json:"arguments,omitempty"`
 	Actions          map[string]bool     `json:"actions_read_only,omitempty"`
 	InputSchema      json.RawMessage     `json:"input_schema,omitempty"`
+	runStepsSchema   schemaFields
 	backend          string
 	hideFromDescribe bool
 	hideFromTools    bool
@@ -63,6 +65,12 @@ func (a arg) withAlias(name string, packed bool) arg {
 	return a
 }
 
+func csvArray(name string, minItems int) arg {
+	a := array(name, "string", minItems, 64)
+	a.alias, a.csv = name+"_csv", true
+	return a
+}
+
 func (a arg) described(description string) arg {
 	a.Description = description
 	return a
@@ -82,7 +90,7 @@ func (a arg) withBlankDefault() arg {
 const profileDescription = "Operator-configured profile name. The client must know the name configured for this workspace."
 
 func (a argument) aliasType() string {
-	if a.packed {
+	if a.packed || a.csv {
 		return "string"
 	}
 	return a.Type
@@ -159,20 +167,20 @@ func harnessCatalog(defaultTimeout int) []operation {
 			s("stream_id"), s("session_id"), s("expected_ref"), s("command"), s("handoff"), i("timeout_sec"), i("cursor"), i("limit"), s("result").choices("complete_handoff", "reported_complete", "reported_failed"), s("summary")),
 			"list get list_checkpoints poll session", "create update checkpoint schedule handoff cancel complete_handoff"),
 		actions(signature("workflow", "recovery_ledger", "Inspect or transition a task's V2 recovery ledger.", false,
-			r("task_id"), d("action", "status"), s("scope").described("Task-specific scope name. Ledger writes other than init require 1 to 80 bytes after trimming surrounding whitespace."), s("evidence"), i("limit"), i("attempt"), s("kind").choices("begin", "edit", "recheck"), s("result").choices("finish", "pass", "fail", "abandoned"), s("failures_csv"), s("check_set"), d("incomparable", false), s("progress_key"), s("progress_evidence"), d("assumption", false), i("block_sequence")),
+			r("task_id"), d("action", "status"), s("scope").described("Task-specific scope name. Ledger writes other than init require 1 to 80 bytes after trimming surrounding whitespace."), s("evidence"), i("limit"), i("attempt"), s("kind").choices("begin", "edit", "recheck"), s("result").choices("finish", "pass", "fail", "abandoned"), csvArray("failures", 0), s("check_set"), d("incomparable", false), s("progress_key"), s("progress_evidence"), d("assumption", false), i("block_sequence")),
 			"status", "init baseline begin finish reopen strategy assumption replan block unblock"),
 		actions(signature("workflow", "worktree_manage", "List, verify, create or remove V2 linked Git worktrees.", false,
 			d("action", "list"), d("repo_path", "."), s("task_id"), d("kind", "stream").choices("create", "stream", "integration", "review").withBlankDefault(), s("stream_id"), i("attempt"), s("commit"), s("branch"), s("path"), d("force", false), d("include_ignored", false), d("recover", false)),
 			"list verify", "create remove"),
 		actions(signature("workflow", "v2_stream_plan", "List, define or gate a V2 stream plan.", false,
-			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), s("write_globs_csv"), s("read_globs_csv"), s("depends_csv"), s("read_depends_csv"), d("status", "planned").choices("define_stream", "planned").withBlankDefault(), s("repo_path"), s("integration_worktree"), s("integration_ref")),
+			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), csvArray("write_globs", 0), csvArray("read_globs", 0), csvArray("depends", 0), csvArray("read_depends", 0), d("status", "planned").choices("define_stream", "planned").withBlankDefault(), s("repo_path"), s("integration_worktree"), s("integration_ref")),
 			"list", "define_stream preflight ready invalidate join_check"),
 		signature("workflow", "v2_verify_stream", "Verify Git stream ownership and run bounded Bubblewrap checks.", false,
-			r("stream_id"), r("worktree_path"), r("base_ref"), r("write_globs_csv"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
+			r("stream_id"), r("worktree_path"), r("base_ref"), csvArray("write_globs", 1), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
 		signature("workflow", "v2_verify_integration", "Verify a bound integration checkout using read-only Bubblewrap checks.", false,
 			r("task_id"), r("integration_ref"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
 		signature("workflow", "v2_record_verdict", "Record a V2 verdict bound to revisions and evidence.", false,
-			r("stream_id"), r("verdict").choices("", "PASS", "FAIL", "NOT RUN", "BLOCKED"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), s("gui_evidence_ids_csv"), d("reviewer_kind", "self_review").choices("", "self_review", "mechanical_only").withBlankDefault(), s("verified_against"), s("summary")),
+			r("stream_id"), r("verdict").choices("", "PASS", "FAIL", "NOT RUN", "BLOCKED"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), csvArray("gui_evidence_ids", 0), d("reviewer_kind", "self_review").choices("", "self_review", "mechanical_only").withBlankDefault(), s("verified_against"), s("summary")),
 		actions(signature("desktop", "desktop_manage", "Inspect desktop status or evidence, or manage the isolated desktop.", false,
 			d("action", "status"), s("url"), s("task_id"), d("limit", 20)), "status list_evidence", "start stop restart launch_browser"),
 	}
@@ -227,11 +235,27 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 		if _, present := raw[key]; legacy && present {
 			return nil, false, fmt.Errorf("%s: supply only one of %s and %s", op.Name, key, name)
 		}
-		if value == nil && !spec.Required && spec.Default == nil && (!spec.packed || legacy) {
+		if value == nil && !spec.Required && spec.Default == nil && (!spec.packed || legacy) && !spec.csv {
 			if key == "target" && op.nestedDesktopTarget() {
 				return nil, false, fmt.Errorf("%s: target must be object", op.Name)
 			}
 			continue
+		}
+		if legacy && spec.csv {
+			input, ok := value.(string)
+			if !ok {
+				return nil, false, fmt.Errorf("%s: %s must be string", op.Name, name)
+			}
+			if input == "" && !spec.Required {
+				continue
+			}
+			items := []any{}
+			if input != "" {
+				for part := range strings.SplitSeq(input, ",") {
+					items = append(items, part)
+				}
+			}
+			value = items
 		}
 		if legacy && spec.packed {
 			input, ok := value.(string)
@@ -289,6 +313,11 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 		}
 		if arg.Default != nil {
 			args[name] = arg.Default
+		}
+	}
+	if op.runStepsSchema != nil {
+		if err := checkRunSteps(op.runStepsSchema, args); err != nil {
+			return nil, false, fmt.Errorf("%s: %w", op.Name, err)
 		}
 	}
 	if op.backend == "desktop" && op.Arguments["session_id"].alias == "session" {
@@ -358,6 +387,14 @@ func (op operation) argument(name string) (string, argument, bool) {
 }
 
 func checkedArgument(kind string, value any) (any, bool) {
+	if kinds := strings.Split(kind, "|"); len(kinds) > 1 {
+		for _, option := range kinds {
+			if checked, ok := checkedArgument(option, value); ok {
+				return checked, true
+			}
+		}
+		return nil, false
+	}
 	switch kind {
 	case "string":
 		_, ok := value.(string)
