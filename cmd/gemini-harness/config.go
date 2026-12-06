@@ -29,6 +29,8 @@ type config struct {
 	DefaultTimeoutSec      int      `toml:"default_timeout_sec"`
 	MaxTimeoutSec          int      `toml:"max_timeout_sec"`
 	MemoryMax              string   `toml:"memory_max"`
+	TmpSize                string   `toml:"tmp_size,omitempty"`
+	TmpHostPath            string   `toml:"tmp_host_path,omitempty"`
 	CPUQuota               string   `toml:"cpu_quota"`
 	TasksMax               int      `toml:"tasks_max"`
 	RequireAggregateLimits bool     `toml:"require_aggregate_limits"`
@@ -36,6 +38,7 @@ type config struct {
 	MaxOutputChars         int      `toml:"max_output_chars"`
 	AllowGPU               bool     `toml:"allow_gpu"`
 	AllowNetwork           bool     `toml:"allow_network"`
+	AllowGit               bool     `toml:"allow_git"`
 	DesktopDisplay         string   `toml:"desktop_display"`
 	DesktopResolution      string   `toml:"desktop_resolution"`
 	CuaImageMode           string   `toml:"cua_image_mode"`
@@ -49,7 +52,7 @@ func defaultConfig() config {
 	return config{
 		Host: "127.0.0.1", Port: 8765, PublicURL: "https://mcp.example.com", TunnelName: "gemini-mcp",
 		DashboardPort: 8766, ToolMode: "compact", DefaultTimeoutSec: 60, MaxTimeoutSec: 1800,
-		MemoryMax: "8G", CPUQuota: "800%", TasksMax: 512, MaxOutputChars: 12000, AllowGPU: true,
+		MemoryMax: "8G", TmpSize: "1G", CPUQuota: "800%", TasksMax: 512, MaxOutputChars: 12000, AllowGPU: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, AuditMaxBytes: 10 << 20,
 	}
@@ -173,6 +176,9 @@ func (cfg config) validate() error {
 		if !filepath.IsLocal(root) {
 			return fmt.Errorf("repository_roots entry %q must be workspace-relative", root)
 		}
+	}
+	if cfg.TmpHostPath != "" && !filepath.IsAbs(cfg.TmpHostPath) {
+		return errors.New("tmp_host_path must be an absolute path")
 	}
 	if cfg.CuaImageMode != "multimodal" && cfg.CuaImageMode != "text_only" {
 		return errors.New("cua_image_mode must be multimodal or text_only")

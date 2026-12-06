@@ -22,11 +22,14 @@ type Config struct {
 	Root              string
 	AllowGPU          bool
 	AllowNetwork      bool
+	AllowGit          bool
 	DefaultTimeoutSec int
 	MaxTimeoutSec     int
 	MaxOutputChars    int
 	TasksMax          int
 	MemoryMax         string
+	TmpSize           string
+	TmpHostPath       string
 	CPUQuota          string
 	// RepositoryRoots lists trusted nested primary repositories, relative to Root.
 	// Managed worktrees may be created only under the startup-reserved .wt
@@ -60,6 +63,8 @@ type Engine struct {
 	systemd         string
 	prlimit         string
 	memory          uint64
+	tmpSize         uint64
+	tmpHost         *os.File
 	hostEnv         []string
 	socketFilter    *os.File
 	scoped          bool
@@ -83,6 +88,7 @@ func New(cfg Config) (*Engine, error) {
 // The caller must validate the checkout against its workspace and plan first.
 func NewScoped(cfg Config) (*Engine, error) {
 	cfg.AllowGPU = false
+	cfg.AllowGit = false
 	return newEngine(cfg, true)
 }
 
@@ -125,6 +131,9 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 	if cfg.MemoryMax == "" {
 		cfg.MemoryMax = "8G"
 	}
+	if cfg.TmpSize == "" {
+		cfg.TmpSize = "1G"
+	}
 	if cfg.CPUQuota == "" {
 		cfg.CPUQuota = "800%"
 	}
@@ -135,18 +144,35 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	tmpSize, err := memoryBytes(cfg.TmpSize)
+	if err != nil {
+		return nil, fmt.Errorf("invalid tmp_size: %w", err)
+	}
+	var tmpHost *os.File
+	if cfg.TmpHostPath != "" {
+		tmpHost, cfg.TmpHostPath, err = openTmpHost(cfg.TmpHostPath, cfg.Root, accountHomeDir())
+		if err != nil {
+			return nil, err
+		}
+	}
 	fd, err := syscall.Open(cfg.Root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
+		if tmpHost != nil {
+			tmpHost.Close()
+		}
 		return nil, fmt.Errorf("open workspace directory: %w", err)
 	}
 	root := os.NewFile(uintptr(fd), cfg.Root)
 	mount, err := mountID(root)
 	if err != nil {
 		root.Close()
+		if tmpHost != nil {
+			tmpHost.Close()
+		}
 		return nil, err
 	}
 	e := &Engine{
-		cfg: cfg, root: root, mount: mount, memory: memory, scoped: scoped,
+		cfg: cfg, root: root, mount: mount, memory: memory, tmpSize: tmpSize, tmpHost: tmpHost, scoped: scoped,
 		bwrap: trustedTool("bwrap"), prlimit: trustedTool("prlimit"),
 		hostEnv: []string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Getuid())},
 		active:  make(map[*context.CancelFunc]struct{}),
@@ -177,12 +203,18 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 	}
 	if err != nil {
 		root.Close()
+		if tmpHost != nil {
+			tmpHost.Close()
+		}
 		return nil, fmt.Errorf("prepare workspace: %w", err)
 	}
 	if e.bwrap != "" {
 		e.socketFilter, err = newSocketFilter(cfg.AllowNetwork)
 		if err != nil {
 			root.Close()
+			if tmpHost != nil {
+				tmpHost.Close()
+			}
 			return nil, fmt.Errorf("prepare socket isolation: %w", err)
 		}
 		e.systemd = e.probeSystemd()
@@ -195,11 +227,48 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.closeErr = e.root.Close()
+		if e.tmpHost != nil {
+			e.closeErr = errors.Join(e.closeErr, e.tmpHost.Close())
+		}
 		if e.socketFilter != nil {
 			e.closeErr = errors.Join(e.closeErr, e.socketFilter.Close())
 		}
 	})
 	return e.closeErr
+}
+
+func openTmpHost(raw, workspaceRoot, accountHome string) (*os.File, string, error) {
+	if !filepath.IsAbs(raw) || strings.ContainsRune(raw, 0) {
+		return nil, "", errors.New("tmp_host_path must be an absolute path")
+	}
+	clean := filepath.Clean(raw)
+	if err := os.MkdirAll(clean, 0o700); err != nil {
+		return nil, "", fmt.Errorf("prepare tmp_host_path: %w", err)
+	}
+	canonical, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve tmp_host_path: %w", err)
+	}
+	if canonical == "/" || canonical == workspaceRoot || strings.HasPrefix(canonical, workspaceRoot+"/") || strings.HasPrefix(workspaceRoot, canonical+"/") {
+		return nil, "", errors.New("tmp_host_path must not overlap the filesystem root or workspace")
+	}
+	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/dev", "/proc", "/sys", "/run"} {
+		if canonical == dir || strings.HasPrefix(canonical, dir+"/") {
+			return nil, "", errors.New("tmp_host_path overlaps a sandbox system directory")
+		}
+	}
+	accountHome = canonicalHomeDir(accountHome)
+	envHome, _ := os.UserHomeDir()
+	for _, home := range []string{accountHome, canonicalHomeDir(envHome)} {
+		if home != "" && (canonical == home || strings.HasPrefix(home, canonical+"/")) {
+			return nil, "", errors.New("tmp_host_path would expose the host home directory")
+		}
+	}
+	fd, err := syscall.Open(canonical, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, "", fmt.Errorf("open tmp_host_path: %w", err)
+	}
+	return os.NewFile(uintptr(fd), canonical), canonical, nil
 }
 
 func validateRoot(root string, scoped bool, accountHome string) error {

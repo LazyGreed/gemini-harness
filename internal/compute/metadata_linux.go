@@ -406,7 +406,8 @@ func (e *Engine) appendMetadataMounts(ctx context.Context, args []string, files 
 	if err != nil {
 		return nil, files, err
 	}
-	if !slices.ContainsFunc(masks, func(mask metadataMask) bool { return mask.path == ".git" }) {
+	allowGit := e.cfg.AllowGit && !e.scoped
+	if !allowGit && !slices.ContainsFunc(masks, func(mask metadataMask) bool { return mask.path == ".git" }) {
 		return nil, files, errors.New("root .git is unavailable for masking")
 	}
 	parents := make(map[string]bool)
@@ -416,6 +417,9 @@ func (e *Engine) appendMetadataMounts(ctx context.Context, args []string, files 
 		}
 	}
 	for _, mask := range masks {
+		if allowGit && filepath.Base(mask.path) == ".git" {
+			continue
+		}
 		for parent := filepath.Dir(mask.path); parent != "."; parent = filepath.Dir(parent) {
 			parents[parent] = true
 		}
@@ -446,6 +450,9 @@ func (e *Engine) appendMetadataMounts(ctx context.Context, args []string, files 
 	for _, mask := range masks {
 		if !e.scoped && mask.path == ".harness" {
 			continue // This mountpoint is always masked, even if the scan raced.
+		}
+		if allowGit && filepath.Base(mask.path) == ".git" {
+			continue
 		}
 		path := filepath.Join(e.cfg.Root, mask.path)
 		if mask.dir {

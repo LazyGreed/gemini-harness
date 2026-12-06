@@ -269,7 +269,7 @@ func TestCodeAndScopedEnvironment(t *testing.T) {
 func TestBoundedOutputTimeoutAndStop(t *testing.T) {
 	e := engine(t, nil)
 	r := call(t, e, "shell_exec", map[string]any{"command": `printf '\033[31mred\033[0m\n'; printf 'tick\ntick\ntick\n'; head -c 5000000 /dev/zero | tr '\000' x; head -c 5000000 /dev/zero | tr '\000' y >&2`})
-	if r["exit_code"] != 0 || r["truncated"] != true || len(r["output"].(string)) > 256 || len(r["stderr"].(string)) > 256 || !strings.HasPrefix(r["stdout"].(string), "red\ntick\n[repeated x2]\n") {
+	if r["exit_code"] != 0 || r["truncated"] != true || r["output"] != nil || len(r["stdout"].(string)) > 256 || len(r["stderr"].(string)) > 256 || !strings.HasPrefix(r["stdout"].(string), "red\ntick\n[repeated x2]\n") {
 		t.Fatal(r)
 	}
 	r = call(t, e, "code_run", map[string]any{"code": "sleep 30", "timeout_sec": 1})
@@ -420,5 +420,59 @@ func TestCommandAndResourceLimits(t *testing.T) {
 	r := call(t, e, "shell_exec", map[string]any{"command": "ulimit -v; exit 23"})
 	if r["exit_code"] != 23 || r["used_systemd_scope"] != false || r["stdout"] != "262144\n" {
 		t.Fatal(r)
+	}
+}
+
+func TestTmpConfigurationAndCompactPayloads(t *testing.T) {
+	root := t.TempDir()
+	if _, err := New(Config{Root: root, TmpSize: "invalid"}); err == nil {
+		t.Fatal("expected invalid tmp_size to fail")
+	}
+	if _, err := New(Config{Root: root, TmpHostPath: "relative/tmp"}); err == nil {
+		t.Fatal("expected relative tmp_host_path to fail")
+	}
+	if _, err := New(Config{Root: root, TmpHostPath: "/etc"}); err == nil {
+		t.Fatal("expected system tmp_host_path to fail")
+	}
+	if _, err := New(Config{Root: root, TmpHostPath: filepath.Join(root, "sub")}); err == nil {
+		t.Fatal("expected workspace-overlapping tmp_host_path to fail")
+	}
+
+	hostTmp := t.TempDir()
+	e, err := New(Config{Root: root, TmpSize: "512M", TmpHostPath: hostTmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if e.tmpSize != 512<<20 || e.tmpHost == nil {
+		t.Fatalf("unexpected tmp configuration: size=%d host=%v", e.tmpSize, e.tmpHost)
+	}
+	writeFixture(t, filepath.Join(root, "hello.txt"), "one\ntwo\n")
+	read := call(t, e, "file_read", map[string]any{"path": "hello.txt"})
+	if read["lines"] != nil || read["content"] != "1: one\n2: two" {
+		t.Fatalf("unexpected file_read payload: %v", read)
+	}
+
+	// AllowGit leaves .git unmasked in bwrap args while keeping .harness masked.
+	gitRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(gitRoot, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ge, err := New(Config{Root: gitRoot, AllowGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ge.Close()
+	cmd, err := ge.Command(context.Background(), Request{Command: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ReleaseCommandFiles(cmd)
+	joined := strings.Join(cmd.Args, " ")
+	if strings.Contains(joined, filepath.Join(gitRoot, ".git")) {
+		t.Fatalf("expected .git to be unmasked when AllowGit=true: %s", joined)
+	}
+	if !strings.Contains(joined, filepath.Join(gitRoot, ".harness")) {
+		t.Fatalf("expected .harness to remain masked when AllowGit=true: %s", joined)
 	}
 }

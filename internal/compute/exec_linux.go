@@ -160,10 +160,8 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 		"--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib",
 		"--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/opt/cuda", "/opt/cuda",
 		"--proc", "/proc", "--dev", "/dev",
-		"--size", "268435456", "--tmpfs", "/tmp",
 		"--size", "67108864", "--tmpfs", "/var/tmp",
 		"--size", "67108864", "--tmpfs", "/dev/shm",
-		"--dir", "/tmp/compute-home",
 	}
 	if !request.Detached {
 		args = append(args, "--die-with-parent")
@@ -190,10 +188,19 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	defer func() {
 		if !built {
 			for _, file := range files[1:] {
-				file.Close()
+				if file != e.tmpHost {
+					file.Close()
+				}
 			}
 		}
 	}()
+	if e.tmpHost != nil {
+		tmpFD := strconv.Itoa(3 + len(files))
+		files = append(files, e.tmpHost)
+		args = append(args, "--bind-fd", tmpFD, "/tmp", "--dir", "/tmp/compute-home")
+	} else {
+		args = append(args, "--size", strconv.FormatUint(e.tmpSize, 10), "--tmpfs", "/tmp", "--dir", "/tmp/compute-home")
+	}
 	root := e.cfg.Root
 	args = append(args, bind, "3", root, "--seccomp", "4")
 	if !e.scoped {
@@ -416,14 +423,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		}
 	}
 	out, errOut := cleanOutput(stdout.String()), cleanOutput(stderr.String())
-	combined := out
-	if errOut != "" {
-		if combined != "" && !strings.HasSuffix(combined, "\n") {
-			combined += "\n"
-		}
-		combined += errOut
-	}
-	truncated := stdout.truncated || stderr.truncated || len(combined) > limit
+	truncated := stdout.truncated || stderr.truncated
 	cwd := "."
 	if request.CWD != "" {
 		cwd, _ = e.relative(request.CWD)
@@ -431,7 +431,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	return map[string]any{
 		"ok": exitCode == 0, "exit_code": exitCode, "timed_out": timedOut, "canceled": canceled,
 		"duration_sec": time.Since(started).Seconds(), "stdout": clip(out, limit), "stderr": clip(errOut, limit),
-		"output": clip(combined, limit), "truncated": truncated, "spill_path": nil, "cwd": cwd,
+		"truncated": truncated, "spill_path": nil, "cwd": cwd,
 		"read_only": request.ReadOnly, "allow_network": e.cfg.AllowNetwork, "allow_gpu": e.cfg.AllowGPU && request.AllowGPU,
 		"used_systemd_scope": e.systemd != "",
 	}, nil

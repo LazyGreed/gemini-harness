@@ -31,6 +31,10 @@ tool_mode = "compact"
 default_timeout_sec = 60
 max_timeout_sec = 1800
 memory_max = "8G"
+# Size of the private /tmp tmpfs inside Bubblewrap (e.g. "256M", "1G", "4G").
+tmp_size = "1G"
+# Optional host directory bind-mounted at /tmp inside Bubblewrap instead of tmpfs.
+# tmp_host_path = "/tmp/gemini-harness-tmp"
 cpu_quota = "800%"
 tasks_max = 512
 # Require systemd user scopes for compute and refuse execution without them.
@@ -40,6 +44,9 @@ allow_gpu = true
 # Workspace networking for all compute commands. Includes host localhost and LAN.
 # Changes take effect on server restart.
 allow_network = false
+# Expose .git metadata inside full-workspace compute sandboxes (shell_exec, code_run, jobs).
+# Scoped V2 workflow sandboxes always keep .git masked. Changes take effect on restart.
+allow_git = false
 
 # Xvfb and Cua Driver. text_only archives JPEG evidence without image data
 # in the desktop result. multimodal enables image data in the backend.

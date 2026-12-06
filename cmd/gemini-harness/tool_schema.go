@@ -120,7 +120,7 @@ func (op operation) schema() json.RawMessage {
 		root = schemaFields{"type": "object", "$defs": properties, "oneOf": taskActionSchemas(op)}
 	case "project_manage":
 		root["if"] = schemaFields{
-			"properties": schemaFields{"action": schemaFields{"const": "delete"}},
+			"properties": schemaFields{"action": schemaFields{"enum": []string{"delete", "refresh"}}},
 			"required":   []string{"action"},
 		}
 		root["then"] = schemaFields{"required": []string{"project_id"}}
@@ -209,7 +209,7 @@ func (op operation) outputSchema() json.RawMessage {
 			"exit_code": schemaFields{"type": "integer"}, "duration_sec": schemaFields{"type": "number"},
 			"spill_path": schemaFields{"type": "null"},
 		}
-		for _, name := range []string{"cwd", "stdout", "stderr", "output"} {
+		for _, name := range []string{"cwd", "stdout", "stderr"} {
 			fields[name] = schemaFields{"type": "string"}
 		}
 		for _, name := range []string{"ok", "timed_out", "canceled", "truncated", "read_only", "allow_network", "allow_gpu", "used_systemd_scope"} {

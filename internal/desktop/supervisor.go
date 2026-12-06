@@ -313,9 +313,41 @@ func (s *supervisor) doctor(ctx context.Context) (map[string]any, error) {
 	}
 	healthy := code == 0
 	if fields, ok := report.(map[string]any); ok {
+		s.normalizeDoctorReport(fields)
 		healthy = healthy && fields["ok"] != false
 	}
 	return map[string]any{"ok": true, "healthy": healthy, "returncode": code, "report": report, "stderr": strings.TrimSpace(stderr.String())}, nil
+}
+
+func (s *supervisor) normalizeDoctorReport(fields map[string]any) {
+	probes, ok := fields["probes"].([]any)
+	if !ok {
+		return
+	}
+	xvfbRunning := s.services["xvfb"] != nil && s.services["xvfb"].running()
+	for _, raw := range probes {
+		probe, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		label, _ := probe["label"].(string)
+		switch label {
+		case "X11 connection":
+			status, _ := probe["status"].(string)
+			msg, _ := probe["message"].(string)
+			if xvfbRunning && status == "warn" && strings.Contains(msg, "no top-level windows returned") {
+				probe["status"] = "ok"
+				probe["message"] = "X11 display active (no top-level windows open)"
+			}
+		case "install dir":
+			if msg, ok := probe["message"].(string); ok {
+				probe["message"] = strings.TrimSuffix(msg, " (deleted)")
+			}
+			if detail, ok := probe["detail"].(string); ok {
+				probe["detail"] = strings.TrimSuffix(detail, " (deleted)")
+			}
+		}
+	}
 }
 
 func (s *supervisor) browser(ctx context.Context, target string) (map[string]any, error) {

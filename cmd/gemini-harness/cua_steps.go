@@ -73,6 +73,7 @@ func (op *operation) configureRunSteps(root schemaFields, driver map[string]sche
 	waitOnly := stepObject(common)
 	waitOnly["anyOf"] = []schemaFields{stepPresent("wait_for"), stepPresent("expect")}
 	alternatives := []schemaFields{waitOnly}
+	publicAlternatives := []schemaFields{waitOnly}
 	for _, action := range desktop.RunStepActions() {
 		args := runStepActionSchema(action, driver[action], selector, element)
 		def[action] = args
@@ -90,14 +91,20 @@ func (op *operation) configureRunSteps(root schemaFields, driver map[string]sche
 		if flatStep["allOf"] == nil {
 			delete(flatStep, "allOf")
 		}
-		alternatives = append(alternatives, stepObject(wrapped, "tool", "args"), stepObject(shorthand, action), flatStep)
+		wrappedObj, shorthandObj := stepObject(wrapped, "tool", "args"), stepObject(shorthand, action)
+		alternatives = append(alternatives, wrappedObj, shorthandObj, flatStep)
+		publicAlternatives = append(publicAlternatives, wrappedObj, shorthandObj)
 	}
-	def["step"] = schemaFields{"anyOf": alternatives}
+	validatorDefs := maps.Clone(def)
+	validatorDefs["step"] = schemaFields{"anyOf": alternatives}
+	validatorRoot := maps.Clone(root)
+	validatorRoot["$defs"] = validatorDefs
+	def["step"] = schemaFields{"anyOf": publicAlternatives}
 	steps := props["steps"].(schemaFields)
 	steps["items"] = stepRef("step")
 	steps["description"] = "Ordered actions and conditions. Each step may use {tool, args}, {tool, ...arguments}, or {action_name: arguments}, with optional wait_for, expect and timeout_ms. A step can also contain only conditions."
 	op.Description = "Run up to 64 desktop steps in order, stopping at the first failure. Steps can inherit the window, session and delivery mode. Use wait_for before an action and expect afterward. Set observe to read the final window."
-	op.runStepsSchema = root
+	op.runStepsSchema = validatorRoot
 }
 
 func runStepActionSchema(action string, driver, selector, element schemaFields) schemaFields {

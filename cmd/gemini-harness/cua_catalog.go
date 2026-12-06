@@ -125,7 +125,7 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 			op.configureRunSteps(entry.Schema, driverSchemas)
 			op.Arguments["observe"] = argument{Type: "boolean|object"}
 		}
-		if name == "cua_page" {
+		if name == "cua_page" || name == "cua_browser_download" || name == "cua_browser_set_input_files" {
 			op.hideFromDescribe, op.hideFromTools = true, true
 		}
 		op.InputSchema, _ = json.Marshal(entry.Schema)

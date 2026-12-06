@@ -137,7 +137,7 @@ func (e *Engine) fileRead(rel string, start, limit int) (any, error) {
 	}
 	return map[string]any{"path": rel, "type": "file", "is_binary": false, "sha256": sum, "size_bytes": len(data),
 		"start_line": start, "end_line": end, "total_lines": total, "next_start_line": next,
-		"lines": lines, "content": strings.Join(lines, "\n"), "truncated": truncated}, nil
+		"content": strings.Join(lines, "\n"), "truncated": truncated}, nil
 }
 
 func directoryEntries(dir *os.File, rel string, tree bool) ([]os.DirEntry, bool, error) {

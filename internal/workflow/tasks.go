@@ -46,6 +46,8 @@ func (m *Manager) projects(ctx context.Context, args record) (any, error) {
 		}
 		m.state = next
 		return record{"ok": true, "project_id": id}, nil
+	case "refresh":
+		return m.refreshProject(ctx, id)
 	case "upsert":
 		if args["repo_url"] != nil {
 			return m.importProject(ctx, args)

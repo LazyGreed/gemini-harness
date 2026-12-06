@@ -365,3 +365,75 @@ while [ ! -e %q ]; do sleep 0.02; done`, ready, release))
 		})
 	}
 }
+
+func TestProjectRefreshFastForwardAndGuards(t *testing.T) {
+	root, source, _ := fixture(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+for arg do
+    if [ "$arg" = clone ]; then
+        GIT_ALLOW_PROTOCOL=file %q clone --quiet --no-local --template= -- %q checkout
+        unset GIT_DIR
+        %q -C checkout config remote.origin.url %q
+        exit 0
+    fi
+    if [ "$arg" = fetch ]; then
+        repo=""
+        branch=""
+        prev=""
+        for a do
+            if [ "$prev" = -C ]; then repo="$a"; fi
+            prev="$a"
+            branch="$a"
+        done
+        exec env GIT_ALLOW_PROTOCOL=file %q -C "$repo" fetch --quiet --no-tags --no-recurse-submodules -- %q "$branch"
+    fi
+done
+exec %q "$@"
+`, realGit, source, realGit, projectTestURL+".git", realGit, source, realGit)
+	shim := filepath.Join(bin, "git")
+	writeFile(t, shim, script)
+	if err := os.Chmod(shim, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	m := start(t, root, nil)
+	p := getRow(call(t, m, "project_manage", record{"action": "upsert", "repo_url": projectTestURL}), "project")
+	id := p["project_id"].(string)
+	checkout := filepath.Join(root, "gemini-harness")
+
+	// Already up-to-date refresh reports updated=false.
+	same := call(t, m, "project_manage", record{"action": "refresh", "project_id": id})
+	if same["updated"] != false || same["previous_commit"] != same["commit"] {
+		t.Fatalf("expected no-op refresh, got %v", same)
+	}
+
+	// Advance upstream and refresh fast-forwards cleanly.
+	writeFile(t, filepath.Join(source, "seed"), "upstream v2\n")
+	command(t, source, "add", "seed")
+	command(t, source, "commit", "-m", "upstream v2")
+	upstreamHead := command(t, source, "rev-parse", "HEAD")
+
+	refreshed := call(t, m, "project_manage", record{"action": "refresh", "project_id": id})
+	if refreshed["updated"] != true || refreshed["commit"] != upstreamHead {
+		t.Fatalf("expected fast-forward to %s, got %v", upstreamHead, refreshed)
+	}
+	if body, err := os.ReadFile(filepath.Join(checkout, "seed")); err != nil || string(body) != "upstream v2\n" {
+		t.Fatalf("refreshed checkout missing upstream v2: %q, %v", body, err)
+	}
+
+	// Dirty tracked file blocks refresh.
+	writeFile(t, filepath.Join(checkout, "seed"), "dirty local\n")
+	rejected(t, m, "project_manage", record{"action": "refresh", "project_id": id}, "uncommitted local changes")
+	writeFile(t, filepath.Join(checkout, "seed"), "upstream v2\n")
+
+	// Local non-GitHub project cannot be refreshed.
+	local := getRow(call(t, m, "project_manage", record{"action": "upsert", "root_path": "p", "name": "Local"}), "project")
+	rejected(t, m, "project_manage", record{"action": "refresh", "project_id": local["project_id"]}, "repo_url")
+}

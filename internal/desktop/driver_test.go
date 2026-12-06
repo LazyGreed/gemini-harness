@@ -183,3 +183,39 @@ func linkTestDriver(t *testing.T, target, path string) {
 		t.Fatal(err)
 	}
 }
+
+func TestNormalizeDoctorReport(t *testing.T) {
+	running := &desktopProcess{done: make(chan struct{})}
+	stopped := &desktopProcess{done: make(chan struct{})}
+	close(stopped.done)
+
+	report := func() map[string]any {
+		return map[string]any{
+			"ok": true,
+			"probes": []any{
+				map[string]any{"label": "install dir", "status": "ok", "message": "/cua-driver (deleted)", "detail": "path: /cua-driver (deleted)"},
+				map[string]any{"label": "X11 connection", "status": "warn", "message": "no top-level windows returned (possible disconnected or inaccessible X11 display)"},
+			},
+		}
+	}
+
+	s := &supervisor{services: map[string]*desktopProcess{"xvfb": running}}
+	got := report()
+	s.normalizeDoctorReport(got)
+	probes := got["probes"].([]any)
+	install := probes[0].(map[string]any)
+	x11 := probes[1].(map[string]any)
+	if install["message"] != "/cua-driver" || install["detail"] != "path: /cua-driver" {
+		t.Fatalf("install dir not normalized: %v", install)
+	}
+	if x11["status"] != "ok" || !strings.Contains(x11["message"].(string), "active") {
+		t.Fatalf("idle X11 probe not normalized: %v", x11)
+	}
+
+	sStopped := &supervisor{services: map[string]*desktopProcess{"xvfb": stopped}}
+	gotStopped := report()
+	sStopped.normalizeDoctorReport(gotStopped)
+	if gotStopped["probes"].([]any)[1].(map[string]any)["status"] != "warn" {
+		t.Fatal("X11 warn should remain when xvfb is not running")
+	}
+}

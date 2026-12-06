@@ -87,7 +87,7 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 			t.Fatal("code_run was duplicated in the operation catalog")
 		}
 	}
-	if len(compactTools) != 6 || compactTools["code_run"] == nil || directTools["code_run"] == nil || directTools["cua_page"] != nil {
+	if len(compactTools) != 6 || compactTools["code_run"] == nil || directTools["code_run"] == nil || directTools["cua_page"] != nil || directTools["cua_browser_download"] != nil || directTools["cua_browser_set_input_files"] != nil {
 		t.Fatalf("unexpected catalog surfaces: compact %v, cua_page advertised %t", slices.Sorted(maps.Keys(compactTools)), directTools["cua_page"] != nil)
 	}
 	for _, name := range []string{"inspect", "act", "batch", "batch_read"} {

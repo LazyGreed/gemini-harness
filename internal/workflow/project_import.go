@@ -259,3 +259,119 @@ func (m *Manager) publishProject(ctx context.Context, stage, slug string) error 
 	}
 	return nil
 }
+
+// refreshProject enters and returns with m.mu held, releasing it while Git
+// fetches from origin and fast-forwards the clean branch checkout.
+func (m *Manager) refreshProject(ctx context.Context, id string) (record, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, errors.New("project_id required for refresh")
+	}
+	p := m.state.Projects[id]
+	if p == nil {
+		return nil, errors.New("unknown project")
+	}
+	if p.RepoURL == "" {
+		return nil, errors.New("refresh requires a GitHub-imported project with repo_url")
+	}
+	url, _, err := githubProject(p.RepoURL)
+	if err != nil {
+		return nil, err
+	}
+	if m.importingProject {
+		return nil, errors.New("another project clone or refresh is running; retry when it finishes")
+	}
+	if err := m.projectImportStatus(ctx); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, projectCloneTimeout)
+	defer cancel()
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer stop()
+
+	repo, err := m.repo(ctx, p.Root)
+	if err != nil {
+		return nil, err
+	}
+	if err := matchProjectOrigin(ctx, repo, url); err != nil {
+		return nil, err
+	}
+	dirty, err := git(ctx, repo, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(dirty) != "" {
+		return nil, errors.New("project working tree has uncommitted local changes; commit or discard before refresh")
+	}
+	branch, err := gitLine(ctx, repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil || strings.TrimSpace(branch) == "" {
+		return nil, errors.New("project checkout must be on a branch to refresh")
+	}
+	if err := checkBranch(ctx, repo, branch); err != nil {
+		return nil, err
+	}
+	before, err := commitOID(ctx, repo, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	m.importingProject = true
+	m.wg.Add(1)
+	defer func() {
+		m.importingProject = false
+		m.wg.Done()
+	}()
+	m.mu.Unlock()
+	refreshErr := fetchProject(ctx, repo, url, branch)
+	if refreshErr == nil {
+		if _, err := git(ctx, repo, "merge", "--ff-only", "--quiet", "FETCH_HEAD"); err != nil {
+			refreshErr = errors.New("cannot fast-forward project checkout; local history diverged from origin")
+		}
+	}
+	m.mu.Lock()
+	if err := m.projectImportStatus(ctx); err != nil {
+		return nil, err
+	}
+	if refreshErr != nil {
+		return nil, refreshErr
+	}
+	after, err := commitOID(ctx, repo, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	return record{
+		"ok":              true,
+		"project":         p,
+		"branch":          branch,
+		"previous_commit": before,
+		"commit":          after,
+		"updated":         before != after,
+	}, nil
+}
+
+func fetchProject(ctx context.Context, repo, url, branch string) error {
+	cmd := exec.CommandContext(ctx, "git",
+		"-C", repo,
+		"-c", "http.followRedirects=false", "-c", "http.proxy=", "-c", "http.sslVerify=true",
+		"-c", "credential.helper=", "-c", "credential.interactive=false",
+		"-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "submodule.recurse=false",
+		"fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", "origin", branch)
+	cmd.Env = workflowGitEnv("https")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return os.ErrProcessDone
+	}
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case errors.As(err, &exit):
+			return fmt.Errorf("fetch %s failed (Git exit %d). Check that the repository exists, is public, and is reachable", url, exit.ExitCode())
+		default:
+			return errors.New("could not start Git for project refresh. Check that Git is installed and executable")
+		}
+	}
+	return nil
+}

@@ -39,14 +39,13 @@ func (m *Manager) bootstrap(args record) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, overrides, effective := record{}, record{}, record{}
+	effective := record{}
 	for _, name := range []string{"IDENTITY.md", "PERSONALITY.md", "AGENTS.md", "MEMORY.md", "GEMINI.md"} {
 		s, exists, err := m.contextFile(name)
 		if err != nil {
 			return nil, err
 		}
 		if exists {
-			base[name] = s
 			effective[name] = record{"source": "root", "content": s}
 		}
 		if root == "." {
@@ -57,7 +56,6 @@ func (m *Manager) bootstrap(args record) (any, error) {
 			return nil, err
 		}
 		if exists {
-			overrides[name] = s
 			effective[name] = record{"source": "project", "content": s}
 		}
 	}
@@ -79,7 +77,7 @@ func (m *Manager) bootstrap(args record) (any, error) {
 	if len(projectRows) > 20 {
 		projectRows = projectRows[:20]
 	}
-	return record{"ok": true, "workspace_root": m.root, "project_id": pid, "project_dir": root, "root_context": base, "project_overrides": overrides, "effective_context": effective,
+	return record{"ok": true, "workspace_root": m.root, "project_id": pid, "project_dir": root, "effective_context": effective,
 		"state": record{"projects": projectRows, "active_tasks": items, "cursor": m.state.Cursor}, "legacy_quarantined": m.legacy}, nil
 }
 

@@ -44,8 +44,8 @@ var errProjectImportBusy = errors.New("workspace is importing a GitHub project; 
 
 func computeConfig(cfg config, root string) compute.Config {
 	return compute.Config{
-		Root: root, AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec,
-		MaxOutputChars: cfg.MaxOutputChars, TasksMax: cfg.TasksMax, MemoryMax: cfg.MemoryMax, CPUQuota: cfg.CPUQuota,
+		Root: root, AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, AllowGit: cfg.AllowGit, DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec,
+		MaxOutputChars: cfg.MaxOutputChars, TasksMax: cfg.TasksMax, MemoryMax: cfg.MemoryMax, TmpSize: cfg.TmpSize, TmpHostPath: cfg.TmpHostPath, CPUQuota: cfg.CPUQuota,
 		RequireAggregateLimits: cfg.RequireAggregateLimits,
 	}
 }
@@ -252,6 +252,7 @@ func (app *application) runWorkflow(ctx context.Context, worktree, command strin
 	}
 	cfg := computeConfig(app.cfg, path)
 	cfg.AllowGPU = false
+	cfg.AllowGit = false
 	engine, err := compute.NewScoped(cfg)
 	if err != nil {
 		return nil, err
@@ -286,7 +287,7 @@ func workflowTimeoutSeconds(remaining time.Duration, maximum int) int {
 }
 
 func (app *application) callWorkflow(ctx context.Context, name string, args map[string]any) (any, error) {
-	if name == "project_manage" && args["action"] == "upsert" && args["repo_url"] != nil {
+	if name == "project_manage" && ((args["action"] == "upsert" && args["repo_url"] != nil) || args["action"] == "refresh") {
 		if !app.projectImport.TryLock() {
 			return nil, errors.New("workspace shell, code or job admission is active, or another GitHub project import is in progress; retry when it finishes")
 		}
