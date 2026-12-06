@@ -13,7 +13,7 @@ Submit work with `job_start`, save the returned ID, and poll it through `job_ins
 
 ### Submit a job
 
-`job_start` requires `command`. You can set `cwd` to a workspace-relative path or an absolute path under the workspace. Optional arguments include `name`, `task_id`, `allow_gpu`, `allow_network`, `env_profile` (also `credential_profile`), `timeout_sec`, `metric_regex`, `artifact_paths`, `checkpoint_paths`, and `checkpoint_path`. A timeout of zero leaves the job without a deadline. A positive timeout starts when the payload is released.
+`job_start` requires `command`. You can set `cwd` to a workspace-relative path or an absolute path under the workspace. Optional arguments include `name`, `task_id`, `allow_gpu`, `env_profile` (also `credential_profile`), `timeout_sec`, `metric_regex`, `artifact_paths`, `checkpoint_paths`, and `checkpoint_path`. Jobs use the server’s workspace networking setting. They default to offline. With `allow_network = true` in the workspace config, they use host IPv4 and IPv6 routing, including localhost and LAN addresses. After a server restart, queued jobs use the current setting and running jobs retain their launch namespace. A timeout of zero leaves the job without a deadline. A positive timeout starts when the payload is released.
 
 ### Inspect or control a job
 
@@ -23,7 +23,7 @@ Submit work with `job_start`, save the returned ID, and poll it through `job_ins
 
 ## Service integration
 
-`jobs.New(root, build)` accepts CPU jobs and uses a local GPU query when the trusted executable exists. Use `NewWithOptions` to pass the service's GPU permission. `Options` also sets `MaxRunning`, `MaxQueued` and `MaxGPU`, which default to 4, 32 and 1 per workspace. `NvidiaSMI` defaults to `/usr/bin/nvidia-smi`. An override must be the canonical absolute path to a root-owned `nvidia-smi` with protected parent directories. `DisableGPUTelemetry` turns off that query. `AllowNetwork` defaults to false and a builder must independently support and authorize any network options enabled by the service.
+`jobs.New(root, build)` accepts CPU jobs and uses a local GPU query when the trusted executable exists. Use `NewWithOptions` to pass the service's GPU permission. `Options` also sets `MaxRunning`, `MaxQueued` and `MaxGPU`, which default to 4, 32 and 1 per workspace. `NvidiaSMI` defaults to `/usr/bin/nvidia-smi`. An override must be the canonical absolute path to a root-owned `nvidia-smi` with protected parent directories. `DisableGPUTelemetry` turns off that query. `AllowNetwork` defaults to false for library callers and enables per-job requests. The harness sets `ManageNetwork` to apply its workspace setting to all new and restored queued jobs.
 
 ### Job ownership
 

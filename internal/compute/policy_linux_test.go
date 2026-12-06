@@ -202,13 +202,7 @@ func TestReleaseCommandFilesKeepsCallerAndEngineFiles(t *testing.T) {
 }
 
 func TestSocketPolicy(t *testing.T) {
-	e := engine(t, nil)
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(e.cfg.Root, "host.sock"), Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	r := call(t, e, "code_run", map[string]any{"language": "python", "code": `
+	const probe = `
 import errno
 import os
 import socket
@@ -232,9 +226,38 @@ for sock_type in (socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
 a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
 a.close()
 b.close()
-`})
-	if r["exit_code"] != 0 {
-		t.Fatal(r)
+if allow_network:
+    for family in (socket.AF_NETLINK, socket.AF_PACKET):
+        try:
+            socket.socket(family, socket.SOCK_RAW)
+        except OSError as err:
+            assert err.errno == errno.EPERM
+        else:
+            raise AssertionError(f'{family.name} socket was allowed')
+    for family in (socket.AF_INET, socket.AF_INET6):
+        for sock_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            try:
+                socket.socket(family, sock_type).close()
+            except OSError as err:
+                assert family == socket.AF_INET6 and err.errno == errno.EAFNOSUPPORT
+`
+	for _, allowNetwork := range []bool{false, true} {
+		e := engine(t, func(cfg *Config) { cfg.AllowNetwork = allowNetwork })
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(e.cfg.Root, "host.sock"), Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { listener.Close() })
+		want := "False"
+		if allowNetwork {
+			want = "True"
+		}
+		r := call(t, e, "code_run", map[string]any{
+			"language": "python", "code": "allow_network = " + want + "\n" + probe,
+		})
+		if r["exit_code"] != 0 || r["allow_network"] != allowNetwork {
+			t.Fatalf("allow_network=%t: %v", allowNetwork, r)
+		}
 	}
 }
 

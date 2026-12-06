@@ -9,11 +9,10 @@ import (
 	"syscall"
 )
 
-// An offline network namespace still permits connections to pathname AF_UNIX
-// sockets on shared volumes. Permit connected stream socket pairs, which
-// cannot address other sockets. Block io_uring as well so that
-// operations cannot run through an alternate syscall interface.
-func newSocketFilter() (*os.File, error) {
+// Block AF_UNIX socket creation even in an offline namespace, where pathname
+// sockets on shared volumes are reachable. Keep connected stream socket pairs
+// and block new io_uring instances in both modes.
+func newSocketFilter(allowNetwork bool) (*os.File, error) {
 	const (
 		auditAMD64    = 0xc000003e
 		auditARM64    = 0xc00000b7
@@ -36,6 +35,7 @@ func newSocketFilter() (*os.File, error) {
 	default:
 		return nil, errors.New("compute socket isolation requires Linux amd64 or arm64")
 	}
+	const socketJump = 7
 	filter := []syscall.SockFilter{
 		{Code: load, K: 4}, // seccomp_data.arch
 		{Code: equal, Jt: 1, K: arch},
@@ -53,6 +53,17 @@ func newSocketFilter() (*os.File, error) {
 		{Code: equal, Jf: 1, K: syscall.AF_UNIX},
 		{Code: ret, K: deny},
 		{Code: ret, K: allow},
+	}
+	if allowNetwork {
+		// With the host network namespace, accept only IP socket families.
+		filter[socketJump].Jt = uint8(len(filter) - socketJump - 1)
+		filter = append(filter,
+			syscall.SockFilter{Code: load, K: 16}, // seccomp_data.args[0], low word
+			syscall.SockFilter{Code: equal, Jt: 2, K: syscall.AF_INET},
+			syscall.SockFilter{Code: equal, Jt: 1, K: syscall.AF_INET6},
+			syscall.SockFilter{Code: ret, K: deny},
+			syscall.SockFilter{Code: ret, K: allow},
+		)
 	}
 	file, err := os.CreateTemp("", "compute-seccomp-*")
 	if err != nil {

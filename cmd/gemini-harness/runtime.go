@@ -44,7 +44,7 @@ var errProjectImportBusy = errors.New("workspace is importing a GitHub project; 
 
 func computeConfig(cfg config, root string) compute.Config {
 	return compute.Config{
-		Root: root, AllowGPU: cfg.AllowGPU, DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec,
+		Root: root, AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec,
 		MaxOutputChars: cfg.MaxOutputChars, TasksMax: cfg.TasksMax, MemoryMax: cfg.MemoryMax, CPUQuota: cfg.CPUQuota,
 		RequireAggregateLimits: cfg.RequireAggregateLimits,
 	}
@@ -76,7 +76,8 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		}
 	}
 	app.jobs, err = jobs.NewWithOptions(cfg.WorkspaceRoot, app.jobCommand, jobs.Options{
-		AllowGPU: cfg.AllowGPU, ReleaseCommandFiles: compute.ReleaseCommandFiles,
+		AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, ManageNetwork: true,
+		ReleaseCommandFiles: compute.ReleaseCommandFiles,
 	})
 	if err != nil {
 		return nil, err
@@ -222,9 +223,8 @@ func (app *application) jobCommand(ctx context.Context, args map[string]any) (*e
 		profile, _ = args["credential_profile"].(string)
 	}
 	gpu, _ := args["allow_gpu"].(bool)
-	network, _ := args["allow_network"].(bool)
 	return app.compute.Command(ctx, compute.Request{
-		Command: command, CWD: cwd, EnvProfile: profile, AllowGPU: gpu, AllowNetwork: network, Detached: true,
+		Command: command, CWD: cwd, EnvProfile: profile, AllowGPU: gpu, Detached: true,
 	})
 }
 
@@ -253,7 +253,7 @@ func (app *application) runWorkflow(ctx context.Context, worktree, command strin
 		return nil, err
 	}
 	args := map[string]any{
-		"command": command, "cwd": ".", "read_only": readOnly, "allow_gpu": false, "allow_network": false,
+		"command": command, "cwd": ".", "read_only": readOnly, "allow_gpu": false,
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		args["timeout_sec"] = workflowTimeoutSeconds(time.Until(deadline), cfg.MaxTimeoutSec)

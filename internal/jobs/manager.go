@@ -36,6 +36,8 @@ type Options struct {
 	AllowNetwork        bool
 	NvidiaSMI           string
 	DisableGPUTelemetry bool
+	// ManageNetwork applies AllowNetwork to every new and restored queued job.
+	ManageNetwork bool
 	// AuthorizeTask checks a remote principal’s access to the supplied task ID.
 	AuthorizeTask func(ctx context.Context, owner, taskID string) error
 	// ReleaseCommandFiles releases builder-owned files after Start or abandonment.
@@ -283,6 +285,9 @@ func NewWithOptions(root string, build Builder, options Options) (*Manager, erro
 			err = s.save(&j.record)
 		} else if j.monitoring() {
 			_, err = m.refresh(j, time.Now().UTC())
+		} else if j.Status == queued && options.ManageNetwork && j.AllowNetwork != options.AllowNetwork {
+			j.AllowNetwork = options.AllowNetwork
+			err = s.save(&j.record)
 		}
 		if err != nil {
 			cancel()

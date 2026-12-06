@@ -21,6 +21,7 @@ import (
 type Config struct {
 	Root              string
 	AllowGPU          bool
+	AllowNetwork      bool
 	DefaultTimeoutSec int
 	MaxTimeoutSec     int
 	MaxOutputChars    int
@@ -38,13 +39,12 @@ type Config struct {
 // Request describes a shell command. A zero TimeoutSec leaves Command's
 // lifetime to the caller. Engine.Call supplies a finite default timeout.
 type Request struct {
-	Command      string
-	CWD          string
-	EnvProfile   string
-	ReadOnly     bool
-	AllowGPU     bool
-	AllowNetwork bool
-	LoginShell   bool
+	Command    string
+	CWD        string
+	EnvProfile string
+	ReadOnly   bool
+	AllowGPU   bool
+	LoginShell bool
 	// Detached is for trusted job managers that supervise the sandbox lifetime.
 	Detached   bool
 	TimeoutSec int
@@ -180,7 +180,7 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 		return nil, fmt.Errorf("prepare workspace: %w", err)
 	}
 	if e.bwrap != "" {
-		e.socketFilter, err = newSocketFilter()
+		e.socketFilter, err = newSocketFilter(cfg.AllowNetwork)
 		if err != nil {
 			root.Close()
 			return nil, fmt.Errorf("prepare socket isolation: %w", err)

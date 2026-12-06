@@ -169,11 +169,15 @@ func (m *Manager) startRequest(args map[string]any) (*record, error) {
 	if r.AllowGPU && !m.options.AllowGPU {
 		return nil, fmt.Errorf("GPU jobs are disabled by configuration")
 	}
-	if r.AllowNetwork, err = boolArg(args, "allow_network"); err != nil {
-		return nil, err
-	}
-	if r.AllowNetwork && !m.options.AllowNetwork {
-		return nil, fmt.Errorf("network access for jobs is disabled by configuration")
+	if m.options.ManageNetwork {
+		r.AllowNetwork = m.options.AllowNetwork
+	} else {
+		if r.AllowNetwork, err = boolArg(args, "allow_network"); err != nil {
+			return nil, err
+		}
+		if r.AllowNetwork && !m.options.AllowNetwork {
+			return nil, fmt.Errorf("network access for jobs is disabled by configuration")
+		}
 	}
 	seconds, err := numberArg(args, "timeout_sec", 0, 30*24*60*60, true)
 	if err != nil {

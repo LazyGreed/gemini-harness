@@ -216,7 +216,19 @@ printf 'isolated\n'`, outside, hostHome, os.Getuid(), hostNetwork)})
 	if data, err := os.ReadFile(filepath.Join(e.cfg.Root, "normal.txt")); err != nil || string(data) != "sandbox" {
 		t.Fatalf("workspace file = %q, %v", data, err)
 	}
-	failCall(t, e, "shell_exec", map[string]any{"command": ":", "allow_network": true})
+	online, err := New(Config{Root: e.cfg.Root, AllowNetwork: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { online.Close() })
+	r = call(t, online, "shell_exec", map[string]any{"read_only": true, "command": fmt.Sprintf(`set -eu
+[ "$(readlink /proc/self/ns/net)" = %q ]
+[ "${HOST_ONLY_SECRET-}" = "" ] && [ ! -e alias ] && [ ! -e %q ]
+! touch normal.txt 2>/dev/null
+`, hostNetwork, outside)})
+	if r["exit_code"] != 0 || r["allow_network"] != true {
+		t.Fatal(r)
+	}
 }
 
 func TestCodeAndScopedEnvironment(t *testing.T) {

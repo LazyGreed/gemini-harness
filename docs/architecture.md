@@ -32,7 +32,7 @@ Use the running build's schemas. `inspect` and `batch_read` accept read-only ope
 
 ### Files and compute
 
-Structured file tools stay within the workspace, exclude `.harness` and `.git`, and check symlinks and mount boundaries. Bubblewrap masks harness state, reserved `.wt` paths, and Git metadata. Compute uses an isolated network namespace and a cleared environment with selected host runtime paths mounted read-only. Shell calls and jobs can modify the mounted workspace. `code_run` disables GPU and credential profiles. The command fails if the required sandbox cannot start. [Security policy](../SECURITY.md)
+Structured file tools stay within the workspace, exclude `.harness` and `.git`, and check symlinks and mount boundaries. Bubblewrap masks harness state, reserved `.wt` paths, and Git metadata. Compute clears the environment and mounts selected host runtime paths read-only. Commands use an isolated network namespace by default. The workspace setting `allow_network = true` gives shell, code, job, and workflow commands the host IP network, including localhost and LAN services. Shell calls and jobs can modify the mounted workspace. `code_run` disables GPU and credential profiles. The command fails if the required sandbox cannot start. [Security policy](../SECURITY.md)
 
 ### Worktrees and verification
 

@@ -64,6 +64,8 @@ In each terminal, make `gemini-harness` available on `PATH` and set `workspace="
 > [!IMPORTANT]
 > For local use, keep `host = "127.0.0.1"`, `trust_cloudflare = false`, and `public_url` set to the matching loopback origin in `.harness/config.toml`. Inspect inherited `GEMINI_HARNESS_*` overrides. `--local-only` controls tunnel launch. The configured host controls the listener. Edit the existing config directly to change the issuer or ports. [Configuration reference](../config.example.toml)
 
+Workspace networking is off by default. To enable host IP networking for shell commands, code runs, detached jobs, and workflow commands, set `allow_network = true` in `.harness/config.toml` or use `GEMINI_HARNESS_ALLOW_NETWORK=true` in the server environment. Restart the server to apply the setting. It includes localhost and LAN addresses. Queued jobs use the setting in effect when they launch. Running detached jobs keep their original network namespace until they exit.
+
 ### Without the desktop
 
 Use `--no-desktop` if you want to disable desktop tools and skip driver discovery. Start the installed app in one terminal. In another terminal, run the check against the running gateway.

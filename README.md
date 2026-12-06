@@ -32,6 +32,8 @@ Keep the executable current with `gemini-harness update`, which verifies the lat
 
 Call `inspect` with `name = "workspace_bootstrap"` to read workspace context. Use `describe` for an operation's current arguments. Keep the ID returned by `job_start` and check that same ID with `job_inspect` after a reconnect or stop request.
 
+Workspace networking is off by default. Set `allow_network = true` in `.harness/config.toml` and restart the server to give all compute commands host IP access, including localhost and LAN addresses. [Security policy](SECURITY.md#workspace-and-compute)
+
 ## Connect Gemini
 
 Expose the MCP endpoint over HTTPS with a named Cloudflare Tunnel, then link it in Gemini Web Developer Mode. An eligible personal Gemini account supplies inference without a separate Gemini API key or model API bill. Hosting and optional compute costs depend on your setup. [Connect Gemini](docs/gemini-setup.md#connect-gemini) · [Client limitations](docs/gemini-limitations.md) · [Acceptance checklist](docs/go-migration.md#native-gemini-acceptance-prompt)

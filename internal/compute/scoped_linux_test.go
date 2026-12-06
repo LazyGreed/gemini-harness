@@ -27,7 +27,7 @@ func TestScopedCheckout(t *testing.T) {
 	if _, err := New(Config{Root: root}); err == nil {
 		t.Fatal("ordinary constructor accepted a nested checkout")
 	}
-	e, err := NewScoped(Config{Root: root, AllowGPU: true})
+	e, err := NewScoped(Config{Root: root, AllowGPU: true, AllowNetwork: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,6 @@ printf verified
 	for _, args := range []map[string]any{
 		{"command": ":", "env_profile": "local"},
 		{"command": ":", "credential_profile": "workspace"},
-		{"command": ":", "allow_network": true},
 		{"command": ":", "cwd": ".."},
 	} {
 		failCall(t, e, "shell_exec", args)

@@ -106,9 +106,6 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	if e.bwrap == "" {
 		return nil, errors.New("Bubblewrap is required for compute execution")
 	}
-	if request.AllowNetwork {
-		return nil, errors.New("network access requires an isolated network provider")
-	}
 	if e.scoped && request.EnvProfile != "" {
 		return nil, errors.New("scoped checkouts cannot use credential profiles")
 	}
@@ -173,6 +170,12 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	}
 	for _, public := range []string{"/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/passwd", "/etc/group", "/etc/localtime"} {
 		args = append(args, "--ro-bind-try", public, public)
+	}
+	if e.cfg.AllowNetwork {
+		args = append(args, "--share-net")
+		for _, path := range []string{"/etc/resolv.conf", "/etc/hosts"} {
+			args = append(args, "--ro-bind-try", path, path)
+		}
 	}
 	bind := "--bind-fd"
 	if request.ReadOnly {
@@ -332,7 +335,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	request := Request{
 		CWD: a.str("cwd", "."), EnvProfile: a.str("env_profile", a.str("credential_profile", "")),
 		ReadOnly: a.boolean("read_only", false), AllowGPU: a.boolean("allow_gpu", name == "shell_exec" && e.cfg.AllowGPU),
-		AllowNetwork: a.boolean("allow_network", false), LoginShell: a.boolean("login_shell", false),
+		LoginShell: a.boolean("login_shell", false),
 	}
 	seconds := a.integer("timeout_sec", e.cfg.DefaultTimeoutSec, 1, e.cfg.MaxTimeoutSec)
 	limit := a.integer("max_output_chars", e.cfg.MaxOutputChars, 1, e.cfg.MaxOutputChars)
@@ -429,7 +432,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		"ok": exitCode == 0, "exit_code": exitCode, "timed_out": timedOut, "canceled": canceled,
 		"duration_sec": time.Since(started).Seconds(), "stdout": clip(out, limit), "stderr": clip(errOut, limit),
 		"output": clip(combined, limit), "truncated": truncated, "spill_path": nil, "cwd": cwd,
-		"read_only": request.ReadOnly, "allow_network": false, "allow_gpu": e.cfg.AllowGPU && request.AllowGPU,
+		"read_only": request.ReadOnly, "allow_network": e.cfg.AllowNetwork, "allow_gpu": e.cfg.AllowGPU && request.AllowGPU,
 		"used_systemd_scope": e.systemd != "",
 	}, nil
 }

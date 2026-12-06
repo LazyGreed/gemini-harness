@@ -35,6 +35,7 @@ type config struct {
 	RepositoryRoots        []string `toml:"repository_roots,omitempty"`
 	MaxOutputChars         int      `toml:"max_output_chars"`
 	AllowGPU               bool     `toml:"allow_gpu"`
+	AllowNetwork           bool     `toml:"allow_network"`
 	DesktopDisplay         string   `toml:"desktop_display"`
 	DesktopResolution      string   `toml:"desktop_resolution"`
 	CuaImageMode           string   `toml:"cua_image_mode"`

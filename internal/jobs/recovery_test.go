@@ -87,6 +87,47 @@ func TestOwnerIsolationAndTaskAssociationAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestWorkspaceNetworkModeForRestoredJobs(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow_network=%t", enabled), func(t *testing.T) {
+			root := t.TempDir()
+			options := Options{MaxRunning: 1, AllowNetwork: !enabled, ManageNetwork: true}
+			m := manager(t, root, mockBuilder(root), options)
+			active := enqueue(t, m, "while [ ! -f release ]; do sleep .05; done")
+			if view := waitFor(t, m, active, running); view["allow_network"] != !enabled {
+				t.Fatalf("running job lost its launch setting: %v", view)
+			}
+			pending := enqueue(t, m, "true")
+			if view := waitFor(t, m, pending, queued); view["allow_network"] != !enabled {
+				t.Fatalf("queued job lost its submission setting: %v", view)
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			options.AllowNetwork = enabled
+			build := mockBuilder(root)
+			m = manager(t, root, func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
+				if args["allow_network"] != enabled {
+					return nil, fmt.Errorf("builder received allow_network=%v, want %t", args["allow_network"], enabled)
+				}
+				return build(ctx, args)
+			}, options)
+			if view := waitFor(t, m, active, running); view["allow_network"] != !enabled {
+				t.Fatalf("restored running job was assigned a new setting: %v", view)
+			}
+			if view := waitFor(t, m, pending, queued); view["allow_network"] != enabled {
+				t.Fatalf("restored queued job kept a stale setting: %v", view)
+			}
+			if err := os.WriteFile(filepath.Join(root, "release"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if view := waitFor(t, m, pending, completed); view["allow_network"] != enabled {
+				t.Fatalf("completed job has a stale setting: %v", view)
+			}
+		})
+	}
+}
+
 func TestEmergencyStopSurvivesRestart(t *testing.T) {
 	root := t.TempDir()
 	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1})

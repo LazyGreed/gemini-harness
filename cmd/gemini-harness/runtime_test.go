@@ -739,6 +739,190 @@ func TestRuntimeWorktreeAdmission(t *testing.T) {
 	}
 }
 
+func TestWorkspaceNetworkConfig(t *testing.T) {
+	workspace := t.TempDir()
+	read := func(env string, want bool) {
+		t.Helper()
+		cfg, _, err := loadConfig(workspace, "", func(key string) string {
+			if key == "GEMINI_HARNESS_ALLOW_NETWORK" {
+				return env
+			}
+			return ""
+		})
+		if err != nil || cfg.AllowNetwork != want {
+			t.Fatalf("override %q: allow_network=%t, want %t, error %v", env, cfg.AllowNetwork, want, err)
+		}
+	}
+	read("", false)
+	read("true", true)
+	path := filepath.Join(workspace, ".harness", "config.toml")
+	cfg := defaultConfig()
+	cfg.WorkspaceRoot, cfg.AllowNetwork = workspace, true
+	if err := writeConfig(cfg, path, false); err != nil {
+		t.Fatal(err)
+	}
+	read("", true)
+	read("false", false)
+}
+
+func TestRuntimeCommandNetworking(t *testing.T) {
+	if out, err := exec.Command("bwrap", "--unshare-user", "--ro-bind", "/", "/", "--", "true").CombinedOutput(); err != nil {
+		t.Skipf("Bubblewrap namespace unavailable: %v %s", err, out)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "network fixture")
+	}))
+	server.Listener.Close()
+	server.Listener = listener
+	server.Start()
+	defer server.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	script := fmt.Sprintf(`exec /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/%d || exit 23
+printf "GET / HTTP/1.0\r\n\r\n" >&3
+/usr/bin/grep -q "network fixture" <&3'`, port)
+
+	workspace := t.TempDir()
+	initRuntimeRepo(t, workspace)
+	baseBranch, err := exec.Command("git", "-C", workspace, "branch", "--show-current").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var app *application
+	call := func(t *testing.T, route, name string, args map[string]any) map[string]any {
+		t.Helper()
+		if route != "" {
+			raw, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, args = route, map[string]any{"name": name, "args_json": string(raw)}
+		}
+		var response struct {
+			Content []struct{ Text string }
+			IsError bool
+		}
+		appRPC(t, app, "tools/call", map[string]any{"name": name, "arguments": args}, &response)
+		if response.IsError || len(response.Content) != 1 {
+			t.Fatalf("%s: %+v", name, response)
+		}
+		var result map[string]any
+		if err := json.Unmarshal([]byte(response.Content[0].Text), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	configPath := filepath.Join(workspace, ".harness", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	checks, err := json.Marshal([]string{script})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const task = "net-fixture"
+	var streamArgs, integrationArgs map[string]any
+	for _, allowed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow_network=%t", allowed), func(t *testing.T) {
+			if err := os.WriteFile(configPath, fmt.Appendf(nil, "allow_network = %t\n", allowed), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, err := loadConfig(workspace, "", func(string) string { return "" })
+			if err != nil || cfg.AllowNetwork != allowed {
+				t.Fatalf("load allow_network=%t: %v, %v", allowed, cfg.AllowNetwork, err)
+			}
+			app = runtimeFixture(t, cfg)
+			if streamArgs == nil {
+				call(t, "act", "task_manage", map[string]any{"action": "create", "task_id": task, "title": "Networking fixture"})
+				stream := call(t, "act", "worktree_manage", map[string]any{"action": "create", "task_id": task, "stream_id": "command"})
+				worktree := stream["worktree"].(string)
+				base := strings.TrimSpace(string(baseBranch)) + "@" + stream["head"].(string)
+				call(t, "act", "v2_stream_plan", map[string]any{"action": "define_stream", "task_id": task, "stream_id": "command", "base_ref": base, "write_globs_csv": "fixture"})
+				if err := os.WriteFile(filepath.Join(worktree, "fixture"), []byte("tracked"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				gitRuntimeFixture(t, worktree, "add", "fixture")
+				gitRuntimeFixture(t, worktree, "-c", "user.name=Harness Test", "-c", "user.email=harness@example.invalid", "commit", "-qm", "network fixture")
+				stream = call(t, "inspect", "worktree_manage", map[string]any{"action": "verify", "path": worktree})
+				streamArgs = map[string]any{
+					"task_id": task, "stream_id": "command", "worktree_path": worktree, "base_ref": base,
+					"expected_ref": stream["ref"], "write_globs_csv": "fixture", "check_commands_json": `["true"]`,
+				}
+				verified := call(t, "act", "v2_verify_stream", streamArgs)
+				verdict := call(t, "act", "v2_record_verdict", map[string]any{
+					"task_id": task, "stream_id": "command", "verdict": "PASS", "ref": stream["ref"], "base_ref": base,
+					"reviewer_kind": "mechanical_only", "mechanical_evidence_id": verified["mechanical_evidence_id"],
+				})
+				if verdict["verdict"] != "PASS" {
+					t.Fatalf("setup verdict: %v", verdict)
+				}
+				streamArgs["check_commands_json"] = string(checks)
+				integration := call(t, "act", "worktree_manage", map[string]any{"action": "create", "task_id": task, "kind": "integration"})
+				path := integration["worktree"].(string)
+				gitRuntimeFixture(t, path, "merge", "--ff-only", stream["branch"].(string))
+				integration = call(t, "inspect", "worktree_manage", map[string]any{"action": "verify", "path": path})
+				integrationArgs = map[string]any{"task_id": task, "integration_ref": integration["ref"], "check_commands_json": string(checks)}
+			}
+			for _, name := range []string{"shell_exec", "code_run", "job_start", "task_manage", "v2_verify_stream", "v2_verify_integration"} {
+				_, err := app.dispatch.prepare(name, map[string]any{"allow_network": !allowed})
+				if err == nil || !strings.Contains(err.Error(), "unknown argument") {
+					t.Fatalf("%s accepted a network override: %v", name, err)
+				}
+			}
+			wantExit := float64(23)
+			if allowed {
+				wantExit = 0
+			}
+			foreground := []struct {
+				route string
+				name  string
+				args  map[string]any
+			}{
+				{"act", "shell_exec", map[string]any{"command": script}},
+				{"", "code_run", map[string]any{"code": script, "language": "shell"}},
+			}
+			for _, tool := range foreground {
+				out := call(t, tool.route, tool.name, tool.args)
+				if out["exit_code"] != wantExit || out["allow_network"] != allowed {
+					t.Fatalf("%s: %v", tool.name, out)
+				}
+			}
+			job := call(t, "act", "job_start", map[string]any{"command": script, "timeout_sec": 5})
+			out := call(t, "inspect", "job_control", map[string]any{"job_id": job["id"], "action": "wait"})
+			if out["exit_code"] != wantExit || out["allow_network"] != allowed {
+				t.Fatalf("job: %v", out)
+			}
+
+			worker := call(t, "act", "task_manage", map[string]any{
+				"action": "schedule", "task_id": task, "stream_id": "command", "expected_ref": streamArgs["expected_ref"], "command": script,
+			})["session"].(map[string]any)
+			for deadline := time.Now().Add(5 * time.Second); worker["status"] == "running" || worker["status"] == "queued"; {
+				if time.Now().After(deadline) {
+					t.Fatalf("worker did not finish: %v", worker)
+				}
+				time.Sleep(10 * time.Millisecond)
+				worker = call(t, "inspect", "task_manage", map[string]any{"action": "session", "session_id": worker["session_id"]})["session"].(map[string]any)
+			}
+			result, ok := worker["result"].(map[string]any)
+			if !ok || result["exit_code"] != wantExit || result["allow_network"] != allowed {
+				t.Fatalf("worker: %v", worker)
+			}
+			for name, args := range map[string]map[string]any{"v2_verify_stream": streamArgs, "v2_verify_integration": integrationArgs} {
+				verified := call(t, "act", name, args)
+				evidence := verified["evidence"].(map[string]any)
+				checks := evidence["checks"].([]any)
+				check := checks[0].(map[string]any)["result"].(map[string]any)
+				if verified["ok"] != allowed || check["allow_network"] != allowed || check["exit_code"] != wantExit {
+					t.Fatalf("%s: %v", name, verified)
+				}
+			}
+		})
+	}
+}
+
 func TestRuntimeWorkflowDeadlines(t *testing.T) {
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		t.Skip("Bubblewrap is unavailable")

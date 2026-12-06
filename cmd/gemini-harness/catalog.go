@@ -93,9 +93,9 @@ func harnessCatalog(defaultTimeout int) []operation {
 		signature("compute", "file_edit", "Replace exact text in a workspace file with an optional expected SHA-256.", false,
 			r("path"), r("old_text"), r("new_text"), d("replace_all", false), s("expected_sha256")),
 		signature("compute", "shell_exec", "Run a foreground shell command in the Bubblewrap sandbox.", false,
-			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_network", false), d("allow_gpu", true), s("memory_max"), s("credential_profile")),
+			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile")),
 		signature("jobs", "job_start", "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. A timeout of zero leaves the job without a deadline. Remote task associations are unavailable because workspace tasks have no principal ownership.", false,
-			r("command"), d("cwd", "."), s("name"), d("allow_network", false), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile"), s("env_profile"), optional("artifact_paths", "array"), optional("checkpoint_paths", "array"), s("checkpoint_path")),
+			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile"), s("env_profile"), optional("artifact_paths", "array"), optional("checkpoint_paths", "array"), s("checkpoint_path")),
 		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
 			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
 		actions(signature("workflow", "project_manage", "List or get workspace projects. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url. Omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name.", false,
@@ -150,7 +150,7 @@ func readFileSignature() operation {
 }
 
 func codeSignature() operation {
-	return signature("code", "code_run", "Run code in Bubblewrap without network, GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
+	return signature("code", "code_run", "Run code in Bubblewrap without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
 		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"))
 }
 

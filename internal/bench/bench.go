@@ -981,7 +981,7 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 	}
 	if cfg.shell {
 		shell := makeCall("shell_exec", "act", map[string]any{
-			"command": command, "read_only": true, "allow_network": false, "allow_gpu": false, "timeout_sec": 2,
+			"command": command, "read_only": true, "allow_gpu": false, "timeout_sec": 2,
 		})
 		shellAlias := alias && tools.hasStringProperty("run_command", "CommandLine")
 		if shellAlias {
@@ -997,7 +997,7 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 	}
 	if cfg.jobs {
 		start := makeCall("job_start", "act", map[string]any{
-			"command": jobCommand, "name": "harness-bench", "allow_network": false, "allow_gpu": false, "timeout_sec": 2,
+			"command": jobCommand, "name": "harness-bench", "allow_gpu": false, "timeout_sec": 2,
 		})
 		inspect := makeCall("job_inspect", "inspect", nil)
 		if (!tools.has(start.name) && start.via == "") || (!tools.has(inspect.name) && inspect.via == "") {
