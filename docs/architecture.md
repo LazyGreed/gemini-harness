@@ -1,6 +1,8 @@
 # Gemini Harness architecture
 
-The gateway serves stateless MCP Streamable HTTP and OAuth for a single Linux workspace. The operator dashboard has its own loopback listener. The optional named Cloudflare Tunnel forwards HTTPS to the MCP origin. [Operator setup](gemini-setup.md)
+A request from Gemini travels through an optional HTTPS tunnel to the harness on your Linux computer. The harness checks who is asking, runs the requested tool in the shared folder, and returns a result. The operator dashboard listens locally on its own address. [Setup guide](gemini-setup.md)
+
+[Follow a request](#gateway-and-supervisor) · [See what a command can access](#execution-boundaries) · [Find settings and records](#persistent-state)
 
 ```mermaid
 flowchart TD
@@ -12,13 +14,20 @@ flowchart TD
 
 ## Gateway and supervisor
 
-- `cmd/gemini-harness` serves `POST /mcp` over the configured host and port (default `127.0.0.1:8765`) and exposes `/healthz`. It negotiates MCP `2025-11-25`. Clients poll for background work.
-- `cmd/gemini-harness` is the single executable. It serves the gateway, installs and supervises the app, runs the benchmark driver, and updates itself: `start`, `install`, `serve`, `doctor`, `auth`, `init`, `desktop`, `bench`, `update`, and `version`. `install` publishes the executable into the workspace; `start` runs the foreground app, and `--local-only` skips the tunnel. The dashboard defaults to `127.0.0.1:8766`.
-- `internal/gateway` handles MCP initialization, discovery, resources, and tool calls. OAuth uses authorization code grants with PKCE S256. Access tokens expire after one hour. A successful refresh issues a new access token, returns the same refresh token, and extends its server-side expiry. Live Gemini refresh remains an acceptance check.
+The gateway handles the MCP connection, tool requests, and OAuth (the approval and sign-in flow). A local client can reach it directly. Gemini Web reaches it through the tunnel. The supervisor can start both the gateway and a locally managed tunnel.
+
+<details>
+<summary>Endpoints, command entry points, and token behavior</summary>
+
+- `cmd/gemini-harness` serves stateless Streamable HTTP at `POST /mcp` (default `127.0.0.1:8765`), negotiates MCP `2025-11-25`, and exposes `/healthz`. Clients poll for background work. The dashboard defaults to `127.0.0.1:8766`.
+- `install` puts the executable in the workspace. `start` runs a foreground supervisor. `--local-only` skips the tunnel. `serve` runs the gateway directly. Other commands include `doctor`, `auth`, `init`, `desktop`, `bench`, `update`, and `version`.
+- `internal/gateway` handles MCP initialization, discovery, resources, and calls. OAuth uses authorization code grants with PKCE S256. Access tokens expire after one hour. Refresh issues a new access token, returns the same refresh token, and extends its server-side expiry. Native Gemini refresh remains an acceptance check. [Acceptance checklist](go-migration.md#native-gemini-acceptance-prompt)
+
+</details>
 
 ## Tool dispatch
 
-The app validates arguments before dispatch. Tool results normally carry JSON as MCP text. Multimodal Cua results can also include typed `image/jpeg` content.
+The harness checks each request against its tool schema before it runs the tool. Results normally carry JSON as MCP text. Desktop calls can also return a typed `image/jpeg` in multimodal mode.
 
 | Catalog mode | Advertised tools |
 | --- | --- |
@@ -26,21 +35,27 @@ The app validates arguments before dispatch. Tool results normally carry JSON as
 | `legacy` | Direct operation names |
 | `antigravity` | Compact catalog plus `read_file` |
 
-Use the running build's schemas. `inspect` and `batch_read` accept read-only operations. `act` invokes a mutating operation. `workspace_bootstrap` reads bounded workspace and project context. The `harness://workspace/` resources expose `IDENTITY.md`, `PERSONALITY.md`, `AGENTS.md`, and `MEMORY.md`. `harness://tasks` provides a bounded project, task, and job snapshot.
+- On v0.1.3 or later, `describe` without a name lists argument summaries. Set `include_schemas: true` for full schemas. `inspect` and `act` take `{name, args}`, with `args` as an object. `batch_read` and `batch` take `{calls}`, an array of `{name, args}` entries. The packed `args_json` and `calls_json` forms still work.
+- `inspect` and `batch_read` run read-only operations. `act` and `batch` can change state. `code_run` is a standalone tool.
+- `workspace_bootstrap` reads a bounded summary of workspace and project context. Resources at `harness://workspace/` expose `IDENTITY.md`, `PERSONALITY.md`, `AGENTS.md`, and `MEMORY.md`. `harness://tasks` provides a bounded snapshot of project, task, and job records.
 
 ## Execution boundaries
 
 ### Files and compute
 
-Structured file tools stay within the workspace, exclude `.harness` and `.git`, and check symlinks and mount boundaries. Bubblewrap masks harness state, reserved `.wt` paths, and Git metadata. Compute clears the environment and mounts selected host runtime paths read-only. Commands use an isolated network namespace by default. The workspace setting `allow_network = true` gives shell, code, job, and workflow commands the host IP network, including localhost and LAN services. Shell calls and jobs can modify the mounted workspace. `code_run` disables GPU and credential profiles. The command fails if the required sandbox cannot start. [Security policy](../SECURITY.md)
+File tools stay in the workspace, skip `.harness` and `.git`, and check symlinks and mount boundaries. Shell calls and jobs can change the files they see in the workspace. The harness refuses commands if Bubblewrap cannot start.
+
+Bubblewrap clears the command environment, mounts selected host runtime paths read-only, and hides harness state, reserved `.wt` paths, and Git metadata. `code_run` disables GPU and credential profiles. On v0.1.3 or later, `allow_network = true` gives shell, code, job, and workflow commands host IP access, including localhost and the local network. With the default setting, compute uses an isolated network namespace. [Security policy](../SECURITY.md#workspace-and-compute)
 
 ### Worktrees and verification
 
-Scheduled commands write inside the selected linked checkout with Git metadata masked. Write globs audit observable changes on return and validate commits at verification. A trusted operator inspects and commits worker changes on the host. Verification mounts the workspace read-only, then binds evidence to revisions, checkouts, and dependency observations. Public verdicts are self-review or mechanical only. Task sessions can track operator-provided chat handoffs. The operator controls landing. [Workflow behavior](../internal/workflow/README.md)
+A linked checkout gives a scheduled task its own copy of the files to edit. Commands run there with Git metadata hidden. Write globs audit changes after the command returns and validate commits at verification. The operator reviews and commits the patch on the host.
+
+Checks run against a read-only workspace and record which revisions, checkouts, and dependency results they saw. Public verdicts report self-review or mechanical checks. The task record can track a handoff to another chat opened by the operator. The operator controls merging and publishing. [Workflow behavior](../internal/workflow/README.md)
 
 ### Desktop
 
-A separate Bubblewrap session runs Xvfb, a Go window manager, private D-Bus and AT-SPI2, Cua Driver, and Chromium or Chrome. It has dedicated state, a Unix driver socket, and a separate network namespace without external egress. The fixture listener at `http://127.0.0.1:8766/` inside that namespace serves operator-staged files read-only. [Desktop setup](gemini-setup.md#desktop-dependencies)
+The optional desktop opens a separate browser for operator-supplied test pages. Inside that browser, `http://127.0.0.1:8766/` serves the test files read-only. A separate Bubblewrap session runs Xvfb, a Go window manager, private D-Bus and AT-SPI2, Cua Driver, and Chromium or Chrome. It uses dedicated state, a Unix driver socket, and a network namespace with no external access. [Desktop setup](gemini-setup.md#desktop-dependencies)
 
 ## Persistent state
 

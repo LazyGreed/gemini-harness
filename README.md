@@ -1,57 +1,62 @@
 # Gemini Harness
 
-A Go MCP server for an operator-owned Linux workspace. Connect a local client or a personal Gemini custom app to read and edit files, run sandboxed commands, monitor detached jobs, and verify work in isolated Git checkouts.
+Gemini Harness lets you share a folder on your Linux computer with Gemini. You can ask Gemini to read a file, edit a project, or run a command and check its output. The folder you share is called the **workspace**. Use a dedicated folder with files you intend to share. A linked app can read and change those files and run commands there. [What sharing allows](SECURITY.md#workspace-and-compute)
 
-**[Latest release](https://github.com/LazyGreed/gemini-harness/releases/latest)** · **[Setup guide](docs/gemini-setup.md)** · **[Connect Gemini](docs/gemini-setup.md#connect-gemini)**
+- **First time?** Follow the [first-time setup checklist](docs/gemini-setup.md#first-time-setup-checklist) or try the local quick start below.
+- **Already connected?** Follow the [update checklist](docs/gemini-setup.md#update-checklist) and keep your current Gemini app.
+- **Ready to use Gemini?** [Connect Gemini](docs/gemini-setup.md#connect-gemini), then [try a read-only prompt](docs/gemini-setup.md#try-your-first-prompt).
 
 ## Quick start
 
-On Linux amd64 or arm64, install Git, curl, and Bubblewrap, and enable unprivileged user namespaces. The installer verifies the release checksum and puts `gemini-harness` in `$HOME/.local/bin` by default. Add the export to your shell profile to keep the directory on `PATH` in new terminals. [Installation options](docs/gemini-setup.md#install-the-release)
+Run these commands in a terminal on the Linux computer that will hold your workspace. The release supports Linux x86-64 (`amd64`) and ARM64 (`arm64`). Install Git, curl, and Bubblewrap first. [Install those tools](docs/gemini-setup.md#before-you-install)
 
-```sh
-curl -fsSL https://github.com/LazyGreed/gemini-harness/releases/latest/download/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-```
+1. Install the latest published release and make it available in this terminal.
 
-Create a dedicated workspace, initialize its local configuration and credentials, and start the server in the foreground. Press Ctrl+C to stop it.
+   ```sh
+   curl -fsSL https://github.com/LazyGreed/gemini-harness/releases/latest/download/install.sh | sh
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
 
-```sh
-mkdir -p -m 700 "$HOME/gemini-workspace" &&
-  cd "$HOME/gemini-workspace" &&
-  { [ -e .git ] || git init; } &&
-  GEMINI_HARNESS_HOST=127.0.0.1 GEMINI_HARNESS_PUBLIC_URL=http://127.0.0.1:8765 \
-    gemini-harness --workspace-root "$PWD" init &&
-  GEMINI_HARNESS_HOST=127.0.0.1 gemini-harness --workspace-root "$PWD" serve --no-desktop
-```
+2. Create a folder in your home directory. Initialize it for local use and start the harness. Leave this terminal open.
 
-- **MCP** uses Streamable HTTP at `http://127.0.0.1:8765/mcp`. [Local client credentials](docs/gemini-setup.md#use-a-local-mcp-client)
-- **Dashboard** opens at [http://127.0.0.1:8766/](http://127.0.0.1:8766/).
-- **Isolated desktop** uses Cua Driver and additional Linux dependencies. [Desktop setup](docs/gemini-setup.md#with-the-isolated-desktop)
+   ```sh
+   mkdir -p -m 700 "$HOME/gemini-workspace" &&
+     cd "$HOME/gemini-workspace" &&
+     GEMINI_HARNESS_PUBLIC_URL=http://127.0.0.1:8765 gemini-harness --workspace-root "$PWD" init &&
+     gemini-harness serve --no-desktop
+   ```
 
-Keep the executable current with `gemini-harness update`, which verifies the latest `SHA256SUMS` and atomically replaces the running executable.
+3. On that same computer, open [http://127.0.0.1:8766/](http://127.0.0.1:8766/) in your browser. When the dashboard opens, the harness is running. For a terminal check, run the command below in a second terminal. It uses the default install path and should print `"ok": true`. [Launch and check](docs/gemini-setup.md#launch-and-check)
 
-Call `inspect` with `name = "workspace_bootstrap"` to read workspace context. Use `describe` for an operation's current arguments. Keep the ID returned by `job_start` and check that same ID with `job_inspect` after a reconnect or stop request.
+   ```sh
+   cd "$HOME/gemini-workspace" && "$HOME/.local/bin/gemini-harness" doctor --no-desktop
+   ```
 
-Workspace networking is off by default. Set `allow_network = true` in `.harness/config.toml` and restart the server to give all compute commands host IP access, including localhost and LAN addresses. [Security policy](SECURITY.md#workspace-and-compute)
+Press **Ctrl+C** in the terminal running the harness to stop it. If you started background jobs, check them by ID after shutdown. [Stop access and active work](SECURITY.md#stop-access-and-active-work)
 
 ## Connect Gemini
 
-Expose the MCP endpoint over HTTPS with a named Cloudflare Tunnel, then link it in Gemini Web Developer Mode. An eligible personal Gemini account supplies inference without a separate Gemini API key or model API bill. Hosting and optional compute costs depend on your setup. [Connect Gemini](docs/gemini-setup.md#connect-gemini) · [Client limitations](docs/gemini-limitations.md) · [Acceptance checklist](docs/go-migration.md#native-gemini-acceptance-prompt)
-
-> [!IMPORTANT]
-> Google documents custom apps for US users aged 18 or older with a personal Google account, English, and Gemini History enabled. Native Web and Mobile tool calls and OAuth refresh for this Go build are **NOT RUN**. Local MCP clients can connect over loopback. [Google account requirements](https://support.google.com/gemini/answer/17209137)
+MCP is the interface a connected app uses to ask the harness to use its tools. A local MCP client connects to `http://127.0.0.1:8765/mcp`. Gemini Web needs an address it can reach over HTTPS. A Cloudflare Tunnel gives your harness that address while the dashboard stays on your Linux computer. Check your Google account eligibility before setting up the tunnel. [Local client setup](docs/gemini-setup.md#use-a-local-mcp-client) · [Connect Gemini](docs/gemini-setup.md#connect-gemini)
 
 ## Operator dashboard
 
+<details>
+<summary>See the dashboard</summary>
+
 ![Local Gemini Harness dashboard showing the emergency stop control, a pending demo task, and a completed fixture job](docs/assets/dashboard.png)
 
-[Open the local dashboard](docs/gemini-setup.md#launch-and-check)
+</details>
+
+The dashboard lets you inspect jobs and request an emergency stop. Browser automation uses a separate, optional isolated desktop. [Desktop setup](docs/gemini-setup.md#with-the-isolated-desktop)
 
 ## Guides
 
-- Follow a request from the gateway to file tools, Bubblewrap compute, detached jobs, V2 verification, or the isolated desktop. [Architecture](docs/architecture.md)
-- Check workspace permissions, credentials, and tunnel exposure before authorizing a client. [Security policy](SECURITY.md) · [Configuration reference](config.example.toml)
-- Compile the CLI locally with Go 1.25 or later. [Build from source](docs/gemini-setup.md#build-from-source)
-- Rehearse a Python-to-Go cutover and review the historical benchmark and acceptance evidence. [Migration checklist](docs/go-migration.md) · [Benchmark driver](docs/bench.md)
+| I want to… | Guide |
+| --- | --- |
+| Download, update, or build the app | [Latest release](https://github.com/LazyGreed/gemini-harness/releases/latest) · [Update checklist](docs/gemini-setup.md#update-checklist) · [Build from source](docs/gemini-setup.md#build-from-source) |
+| Share a public GitHub project or enable internet access for commands | [Register a public GitHub project](docs/gemini-setup.md#register-a-public-github-project) · [Workspace network setting](docs/gemini-setup.md#workspace-network-access) |
+| Understand who can access my files | [Security policy](SECURITY.md) · [Configuration reference](config.example.toml) |
+| See how clients, jobs, and worktrees fit together | [Client limitations](docs/gemini-limitations.md) · [Architecture](docs/architecture.md) |
+| Check a release or move from the old Python harness | [Native Gemini checklist](docs/go-migration.md#native-gemini-acceptance-prompt) · [Migration and historical results](docs/go-migration.md) · [Benchmark driver](docs/bench.md) |
 
 [License](LICENSE)
