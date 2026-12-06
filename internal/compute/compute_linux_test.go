@@ -765,3 +765,99 @@ func TestSandboxExecutionMode(t *testing.T) {
 		t.Fatalf("expected .harness masked when AllowGit=true: %s", hJoined)
 	}
 }
+
+func TestFileReadEndLine(t *testing.T) {
+	var tenLines strings.Builder
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&tenLines, "line%d\n", i)
+	}
+	var manyLines strings.Builder
+	for i := 1; i <= 260; i++ {
+		fmt.Fprintf(&manyLines, "row%d\n", i)
+	}
+
+	t.Run("SandboxMode", func(t *testing.T) {
+		e := engine(t, nil)
+		writeFixture(t, filepath.Join(e.cfg.Root, "ten.txt"), tenLines.String())
+		writeFixture(t, filepath.Join(e.cfg.Root, "many.txt"), manyLines.String())
+
+		// start_line + end_line range
+		r := call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "end_line": 4})
+		if r["content"] != "2: line2\n3: line3\n4: line4" || r["start_line"] != 2 || r["end_line"] != 4 || r["total_lines"] != 10 || r["next_start_line"] != 5 {
+			t.Fatalf("unexpected start_line+end_line result: %v", r)
+		}
+
+		// end_line only (start_line defaults to 1)
+		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "end_line": 3})
+		if r["content"] != "1: line1\n2: line2\n3: line3" || r["start_line"] != 1 || r["end_line"] != 3 || r["next_start_line"] != 4 {
+			t.Fatalf("unexpected end_line-only result: %v", r)
+		}
+
+		// single-line range (start_line == end_line)
+		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 5, "end_line": 5})
+		if r["content"] != "5: line5" || r["start_line"] != 5 || r["end_line"] != 5 || r["next_start_line"] != 6 {
+			t.Fatalf("unexpected single-line result: %v", r)
+		}
+
+		// both end_line and max_lines provided -> takes smaller window
+		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "end_line": 8, "max_lines": 3})
+		if r["content"] != "2: line2\n3: line3\n4: line4" || r["end_line"] != 4 || r["next_start_line"] != 5 {
+			t.Fatalf("unexpected max_lines-smaller result: %v", r)
+		}
+		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "end_line": 4, "max_lines": 10})
+		if r["content"] != "2: line2\n3: line3\n4: line4" || r["end_line"] != 4 || r["next_start_line"] != 5 {
+			t.Fatalf("unexpected end_line-smaller result: %v", r)
+		}
+
+		// end_line > default 200 without max_lines honors end_line up to maxListEntries
+		r = call(t, e, "file_read", map[string]any{"path": "many.txt", "start_line": 1, "end_line": 250})
+		if r["start_line"] != 1 || r["end_line"] != 250 || r["total_lines"] != 260 || r["next_start_line"] != 251 {
+			t.Fatalf("unexpected >200 end_line result: start=%v end=%v total=%v next=%v", r["start_line"], r["end_line"], r["total_lines"], r["next_start_line"])
+		}
+
+		// end_line omitted preserves existing max_lines behavior
+		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "max_lines": 2})
+		if r["content"] != "2: line2\n3: line3" || r["end_line"] != 3 || r["next_start_line"] != 4 {
+			t.Fatalf("unexpected max_lines-only result: %v", r)
+		}
+
+		// end_line < start_line returns clear error
+		if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": "ten.txt", "start_line": 5, "end_line": 3}); err == nil || !strings.Contains(err.Error(), "end_line must be >= start_line") {
+			t.Fatalf("expected end_line < start_line error, got: %v", err)
+		}
+		failCall(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 1, "end_line": 0})
+		failCall(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 1, "end_line": "bad"})
+	})
+
+	t.Run("HostMode", func(t *testing.T) {
+		e := engine(t, func(cfg *Config) {
+			cfg.ExecutionMode = "host"
+		})
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "ten.txt")
+		writeFixture(t, outsideFile, tenLines.String())
+
+		// start_line + end_line range on outside-workspace host file
+		r := call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 3, "end_line": 6})
+		if r["content"] != "3: line3\n4: line4\n5: line5\n6: line6" || r["start_line"] != 3 || r["end_line"] != 6 || r["total_lines"] != 10 || r["next_start_line"] != 7 {
+			t.Fatalf("unexpected host start_line+end_line result: %v", r)
+		}
+
+		// both end_line and max_lines provided -> takes smaller window
+		r = call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 2, "end_line": 8, "max_lines": 2})
+		if r["content"] != "2: line2\n3: line3" || r["end_line"] != 3 || r["next_start_line"] != 4 {
+			t.Fatalf("unexpected host combined window result: %v", r)
+		}
+
+		// end_line omitted preserves existing max_lines behavior
+		r = call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 8, "max_lines": 2})
+		if r["content"] != "8: line8\n9: line9" || r["end_line"] != 9 || r["next_start_line"] != 10 {
+			t.Fatalf("unexpected host max_lines-only result: %v", r)
+		}
+
+		// end_line < start_line returns clear error in host mode
+		if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": outsideFile, "start_line": 5, "end_line": 4}); err == nil || !strings.Contains(err.Error(), "end_line must be >= start_line") {
+			t.Fatalf("expected host end_line < start_line error, got: %v", err)
+		}
+	})
+}

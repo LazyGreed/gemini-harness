@@ -603,3 +603,49 @@ func TestRuntimeProjectDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestV019ErrorHintsAndCatalog(t *testing.T) {
+	app := runtimeFixture(t, defaultConfig())
+
+	// 1. job_stop registered in catalog, plus v0.1.9 optional args on file_read, job_inspect, job_start
+	jobStop, ok := app.dispatch.catalog["job_stop"]
+	if !ok {
+		t.Fatal("job_stop is not registered in catalog")
+	}
+	if jobStop.ReadOnly || !jobStop.Arguments["job_id"].Required || jobStop.backend != "jobs" {
+		t.Fatalf("unexpected job_stop registration: %+v", jobStop)
+	}
+	if _, ok := app.dispatch.catalog["file_read"].Arguments["end_line"]; !ok {
+		t.Fatal("file_read missing end_line argument")
+	}
+	if _, ok := app.dispatch.catalog["job_inspect"].Arguments["include_command"]; !ok {
+		t.Fatal("job_inspect missing include_command argument")
+	}
+	jobStart := app.dispatch.catalog["job_start"]
+	if _, ok := jobStart.Arguments["cancel_active"]; !ok {
+		t.Fatal("job_start missing cancel_active argument")
+	}
+	if _, ok := jobStart.Arguments["allow_gpu"]; !ok {
+		t.Fatal("job_start missing allow_gpu argument")
+	}
+
+	// 2. unknown argument error includes (valid: ...) and (takes no arguments)
+	_, err := app.dispatch.prepare("file_read", map[string]any{"path": "a.txt", "bogus": 1})
+	if err == nil || !strings.Contains(err.Error(), `unknown argument "bogus"`) || !strings.Contains(err.Error(), "(valid: end_line, max_lines, path, start_line)") {
+		t.Fatalf("expected valid args hint for file_read, got: %v", err)
+	}
+	_, err = app.dispatch.prepare("gpu_status", map[string]any{"bogus": 1})
+	if err == nil || !strings.Contains(err.Error(), `unknown argument "bogus" (takes no arguments)`) {
+		t.Fatalf("expected takes-no-arguments hint for gpu_status, got: %v", err)
+	}
+
+	// 3. unknown operation error includes (did you mean: ...)
+	_, err = app.dispatch.prepare("job_cancel", nil)
+	if err == nil || !strings.Contains(err.Error(), `unknown operation "job_cancel"`) || !strings.Contains(err.Error(), "(did you mean:") || !strings.Contains(err.Error(), "job_stop") || !strings.Contains(err.Error(), "job_control") {
+		t.Fatalf("expected did-you-mean hint from prepare, got: %v", err)
+	}
+	_, err = app.dispatch.call(context.Background(), "describe", map[string]any{"name": "job_cancel"})
+	if err == nil || !strings.Contains(err.Error(), `unknown operation "job_cancel"`) || !strings.Contains(err.Error(), "(did you mean:") {
+		t.Fatalf("expected did-you-mean hint from describe, got: %v", err)
+	}
+}

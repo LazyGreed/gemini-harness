@@ -140,11 +140,11 @@ func harnessCatalog(defaultTimeout int) []operation {
 	d := defaulted
 	return []operation{
 		signature("workflow", "workspace_bootstrap", "Read workspace identity, memory, active tasks, GPU telemetry and desktop status.", true, s("project_id")),
-		signature("compute", "file_read", "Read numbered lines from a workspace file or list a directory.", true, r("path"), d("start_line", 1), d("max_lines", 200)),
+		signature("compute", "file_read", "Read numbered lines from a workspace file or list a directory.", true, r("path"), d("start_line", 1), i("end_line"), i("max_lines")),
 		signature("compute", "file_search", "Find matching lines in workspace files.", true, r("pattern"), d("path", "."), d("regex", false), s("glob"), d("max_results", 50)),
 		signature("compute", "file_tree", "List files and directories in a bounded workspace tree.", true, d("path", "."), d("max_depth", 3), d("max_entries", 200)),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
-		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number")),
+		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean")),
 		signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")),
 		actions(signature("workflow", "memory_manage", "Read, search, append to or replace a section in workspace or project memory.", false,
 			d("action", "read"), s("content"), s("section"), s("query"), s("project_id"), s("expected_sha256")), "read search", "append replace_section"),
@@ -157,9 +157,10 @@ func harnessCatalog(defaultTimeout int) []operation {
 		signature("compute", "shell_exec", "Run a foreground shell command in the Bubblewrap sandbox.", false,
 			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile").described(profileDescription)),
 		signature("jobs", "job_start", "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. A timeout of zero leaves the job without a deadline. Remote task associations are unavailable because workspace tasks have no principal ownership.", false,
-			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path")),
+			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean")),
 		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
 			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
+		signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")),
 		actions(signature("workflow", "project_manage", "List, get, add, refresh, or delete workspace project registrations. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url and omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name. Refresh requires project_id on a GitHub-imported project and fast-forwards a clean checkout from origin. Delete requires project_id and preserves checkout files and task history.", false,
 			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert delete refresh"),
 		actions(signature("workflow", "task_manage", "Manage workspace tasks, checkpoints, and worker sessions.", false,
@@ -248,12 +249,28 @@ func sortedOperations(catalog map[string]operation) []operation {
 	return ops
 }
 
+func (op operation) validArguments() []string {
+	valid := make([]string, 0, len(op.Arguments))
+	for k, spec := range op.Arguments {
+		if spec.hidden {
+			continue
+		}
+		valid = append(valid, k)
+	}
+	sort.Strings(valid)
+	return valid
+}
+
 func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 	args := make(map[string]any, len(raw))
 	for name, value := range raw {
 		key, spec, legacy := op.argument(name)
 		if key == "" {
-			return nil, false, fmt.Errorf("%s: unknown argument %q", op.Name, name)
+			valid := op.validArguments()
+			if len(valid) == 0 {
+				return nil, false, fmt.Errorf("%s: unknown argument %q (takes no arguments)", op.Name, name)
+			}
+			return nil, false, fmt.Errorf("%s: unknown argument %q (valid: %s)", op.Name, name, strings.Join(valid, ", "))
 		}
 		if _, present := raw[key]; legacy && present {
 			return nil, false, fmt.Errorf("%s: supply only one of %s and %s", op.Name, key, name)

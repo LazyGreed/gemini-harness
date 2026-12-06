@@ -231,6 +231,13 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 	if cursor == nil && seconds > 0 {
 		return nil, errors.New("job_inspect wait_sec requires a cursor")
 	}
+	includeCommand := cursor == nil
+	if args["include_command"] != nil {
+		includeCommand, err = boolArg(args, "include_command")
+		if err != nil {
+			return nil, err
+		}
+	}
 	deadline := time.Now().Add(time.Duration(seconds * float64(time.Second)))
 	for {
 		m.mu.Lock()
@@ -252,8 +259,19 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 		}
 		if cursor == nil || log.nextCursor > *cursor || !r.active() || !time.Now().Before(deadline) {
 			view := r.view()
+			if !includeCommand {
+				delete(view, "command")
+			}
+			if r.Status == queued {
+				if blocker := m.blockingJobID(owner, &r); blocker != "" {
+					view["blocked_by"] = blocker
+				}
+			}
 			view["proc_stats"] = procView(stats)
-			view["tail"], view["tail_lines"], view["total_lines"] = strings.Join(log.lines, "\n"), log.lines, log.total
+			view["tail"], view["total_lines"] = strings.Join(log.lines, "\n"), log.total
+			if cursor == nil {
+				view["tail_lines"] = log.lines
+			}
 			view["metrics"], view["metric_history"] = log.metrics, log.history
 			view["cursor"], view["next_cursor"], view["log_size"], view["log_truncated"] = log.cursor, log.nextCursor, log.size, log.truncated
 			view["artifacts"], view["checkpoints"] = m.pathStatus(r.ArtifactPaths), m.pathStatus(r.CheckpointPaths)
@@ -301,6 +319,11 @@ func (m *Manager) list(owner string) (any, error) {
 		}
 		stats, err := m.refresh(j, time.Now().UTC())
 		view := j.view()
+		if j.Status == queued {
+			if blocker := m.blockingJobID(owner, &j.record); blocker != "" {
+				view["blocked_by"] = blocker
+			}
+		}
 		if err != nil {
 			if owner != "" {
 				return nil, err

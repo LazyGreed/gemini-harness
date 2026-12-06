@@ -362,16 +362,24 @@ func (m *Manager) requestStop(j *entry, sig syscall.Signal, reason string, grace
 }
 
 func (m *Manager) control(ctx context.Context, owner string, args map[string]any) (any, error) {
-	id, err := stringArg(args, "job_id", "", 64)
-	if err != nil {
-		return nil, err
-	}
 	action, err := stringArg(args, "action", "stop", 16)
 	if err != nil {
 		return nil, err
 	}
 	if action != "stop" && action != "kill" && action != "wait" {
 		return nil, fmt.Errorf("unsupported job action %q", action)
+	}
+	return m.controlAction(ctx, owner, args, action)
+}
+
+func (m *Manager) stopJob(ctx context.Context, owner string, args map[string]any) (any, error) {
+	return m.controlAction(ctx, owner, args, "stop")
+}
+
+func (m *Manager) controlAction(ctx context.Context, owner string, args map[string]any, action string) (any, error) {
+	id, err := stringArg(args, "job_id", "", 64)
+	if err != nil {
+		return nil, err
 	}
 	seconds, err := numberArg(args, "wait_sec", 5, maxWait.Seconds(), false)
 	if err != nil {
@@ -451,6 +459,8 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 		return m.inspect(ctx, owner, args)
 	case "job_control":
 		return m.control(ctx, owner, args)
+	case "job_stop":
+		return m.stopJob(ctx, owner, args)
 	case "gpu_status":
 		return m.gpuStatus(ctx)
 	default:

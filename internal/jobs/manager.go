@@ -369,19 +369,20 @@ func (m *Manager) schedule() *entry {
 	if m.stopped {
 		m.stopErr = m.enforceStop()
 	}
-	var active, gpu int
+	var cpuActive, gpuActive int
 	for _, j := range m.order {
 		if j.monitoring() {
 			m.refresh(j, now)
 		}
 		if j.Status == running || j.Status == starting {
-			active++
 			if j.AllowGPU {
-				gpu++
+				gpuActive++
+			} else {
+				cpuActive++
 			}
 		}
 	}
-	if m.stopped || m.unclean || active >= m.options.MaxRunning {
+	if m.stopped || m.unclean {
 		return nil
 	}
 	for _, j := range m.order {
@@ -394,7 +395,11 @@ func (m *Manager) schedule() *entry {
 			m.persist(j, next)
 			continue
 		}
-		if j.AllowGPU && gpu >= m.options.MaxGPU {
+		if j.AllowGPU {
+			if gpuActive >= m.options.MaxGPU {
+				continue
+			}
+		} else if cpuActive >= m.options.MaxRunning {
 			continue
 		}
 		next.Status, next.LaunchPhase = starting, launchPreparing
@@ -406,8 +411,43 @@ func (m *Manager) schedule() *entry {
 	return nil
 }
 
+func (m *Manager) laneLimit(allowGPU bool) int {
+	if allowGPU {
+		return m.options.MaxGPU
+	}
+	return m.options.MaxRunning
+}
+
+func (m *Manager) blockingJobID(owner string, target *record) string {
+	if target.Status != queued {
+		return ""
+	}
+	limit := m.laneLimit(target.AllowGPU)
+	active := 0
+	var blocker string
+	for _, j := range m.order {
+		if j.ID == target.ID || j.AllowGPU != target.AllowGPU {
+			continue
+		}
+		if j.Status == running || j.Status == starting {
+			active++
+			if blocker == "" && j.visibleTo(owner) {
+				blocker = j.ID
+			}
+		}
+	}
+	if active < limit {
+		return ""
+	}
+	return blocker
+}
+
 func (m *Manager) start(ctx context.Context, owner string, args map[string]any) (any, error) {
 	r, err := m.startRequest(args)
+	if err != nil {
+		return nil, err
+	}
+	cancelActive, err := boolArg(args, "cancel_active")
 	if err != nil {
 		return nil, err
 	}
@@ -444,6 +484,33 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 			return nil, err
 		}
 	}
+	now := time.Now().UTC()
+	var laneJobs []*entry
+	for _, j := range m.order {
+		if j.AllowGPU != r.AllowGPU {
+			continue
+		}
+		if j.monitoring() {
+			m.refresh(j, now)
+		}
+		if j.Status == running || j.Status == starting {
+			laneJobs = append(laneJobs, j)
+		}
+	}
+	if cancelActive && len(laneJobs) >= m.laneLimit(r.AllowGPU) {
+		var cancelErrs []error
+		for _, j := range laneJobs {
+			if !j.visibleTo(owner) {
+				continue
+			}
+			if err := m.requestStop(j, syscall.SIGTERM, "cancel_active", 5*time.Second); err != nil {
+				cancelErrs = append(cancelErrs, fmt.Errorf("%s: %w", j.ID, err))
+			}
+		}
+		if err := errors.Join(cancelErrs...); err != nil {
+			return nil, err
+		}
+	}
 	r.CreatedAt = time.Now().UTC()
 	j := &entry{}
 	if err := m.persist(j, *r); err != nil {
@@ -451,7 +518,11 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 	}
 	m.jobs[r.ID], m.order = j, append(m.order, j)
 	m.notify()
-	return j.view(), nil
+	view := j.view()
+	if blocker := m.blockingJobID(owner, &j.record); blocker != "" {
+		view["blocked_by"] = blocker
+	}
+	return view, nil
 }
 
 // Close stops scheduling and monitoring. Active sandbox jobs and queued jobs

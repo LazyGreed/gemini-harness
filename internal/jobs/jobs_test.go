@@ -405,3 +405,189 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 		}
 	})
 }
+
+func TestJobStopRunningQueuedAndOwnerIsolation(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1})
+	alice := WithOwner(context.Background(), "issuer:alice")
+	bob := WithOwner(context.Background(), "issuer:bob")
+
+	res, err := m.Call(alice, "job_start", map[string]any{"command": "sleep 30"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeID := res.(map[string]any)["id"].(string)
+	waitFor(t, m, activeID, running)
+
+	res, err = m.Call(alice, "job_start", map[string]any{"command": "touch should-not-run-stop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedID := res.(map[string]any)["id"].(string)
+
+	for _, id := range []string{activeID, queuedID} {
+		if _, err := m.Call(bob, "job_stop", map[string]any{"job_id": id}); err == nil || err.Error() != fmt.Sprintf("unknown job_id %q", id) {
+			t.Fatalf("bob stopped alice's job %s: %v", id, err)
+		}
+	}
+
+	canceledView, err := m.Call(alice, "job_stop", map[string]any{"job_id": queuedID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canceledView.(map[string]any)["status"] != canceled {
+		t.Fatalf("expected queued job canceled via job_stop: %+v", canceledView)
+	}
+
+	stoppedView, err := m.Call(alice, "job_stop", map[string]any{"job_id": activeID, "wait_sec": 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stoppedView.(map[string]any)["status"] != killed {
+		t.Fatalf("expected running job killed via job_stop: %+v", stoppedView)
+	}
+	if _, err := os.Stat(filepath.Join(root, "should-not-run-stop")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled job executed: %v", err)
+	}
+}
+
+func TestQueuedBlockedByAndCancelActive(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1, AllowGPU: true, MaxGPU: 1})
+	alice := WithOwner(context.Background(), "issuer:alice")
+	bob := WithOwner(context.Background(), "issuer:bob")
+
+	res, err := m.Call(alice, "job_start", map[string]any{"command": "sleep 30", "allow_gpu": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpu1 := res.(map[string]any)["id"].(string)
+	waitFor(t, m, gpu1, running)
+
+	res, err = m.Call(alice, "job_start", map[string]any{"command": "echo queued-gpu", "allow_gpu": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpu2View := res.(map[string]any)
+	gpu2 := gpu2View["id"].(string)
+	if gpu2View["status"] != queued || gpu2View["blocked_by"] != gpu1 {
+		t.Fatalf("job_start missing blocked_by: %+v", gpu2View)
+	}
+	inspected, err := m.Call(alice, "job_inspect", map[string]any{"job_id": gpu2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspected.(map[string]any)["blocked_by"] != gpu1 {
+		t.Fatalf("job_inspect missing blocked_by: %+v", inspected)
+	}
+	if _, err := m.Call(alice, "job_stop", map[string]any{"job_id": gpu2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-owner cancel_active must not cancel Alice's active job or leak Alice's job ID.
+	bobRes, err := m.Call(bob, "job_start", map[string]any{"command": "echo bob", "allow_gpu": true, "cancel_active": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobView := bobRes.(map[string]any)
+	bobID := bobView["id"].(string)
+	if _, leaked := bobView["blocked_by"]; leaked {
+		t.Fatalf("cross-owner blocked_by leaked: %+v", bobView)
+	}
+	if aliceNow := call(t, m, "job_inspect", map[string]any{"job_id": gpu1}); aliceNow["status"] != running {
+		t.Fatalf("bob's cancel_active stopped alice's job: %+v", aliceNow)
+	}
+	if _, err := m.Call(bob, "job_stop", map[string]any{"job_id": bobID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-owner cancel_active cancels Alice's blocking GPU job and lets the replacement run.
+	replRes, err := m.Call(alice, "job_start", map[string]any{"command": "echo replaced", "allow_gpu": true, "cancel_active": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replID := replRes.(map[string]any)["id"].(string)
+	oldDone := waitFor(t, m, gpu1, killed)
+	if oldDone["stop_reason"] != "cancel_active" {
+		t.Fatalf("unexpected stop_reason on replaced job: %+v", oldDone)
+	}
+	newDone := waitFor(t, m, replID, completed)
+	if newDone["tail"] != "replaced" {
+		t.Fatalf("replacement job did not complete cleanly: %+v", newDone)
+	}
+}
+
+func TestNonGPUAsyncLaneConcurrentWithGPU(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
+
+	gpu1 := call(t, m, "job_start", map[string]any{"command": "while [ ! -f release-gpu ]; do sleep .05; done; echo gpu1", "allow_gpu": true})["id"].(string)
+	waitFor(t, m, gpu1, running)
+
+	gpu2View := call(t, m, "job_start", map[string]any{"command": "echo gpu2", "allow_gpu": true})
+	gpu2 := gpu2View["id"].(string)
+	if gpu2View["blocked_by"] != gpu1 {
+		t.Fatalf("second GPU job should be blocked by first GPU job: %+v", gpu2View)
+	}
+
+	cpu1 := call(t, m, "job_start", map[string]any{"command": "while [ ! -f release-cpu ]; do sleep .05; done; echo cpu1", "allow_gpu": false})["id"].(string)
+	cpu2 := call(t, m, "job_start", map[string]any{"command": "while [ ! -f release-cpu ]; do sleep .05; done; echo cpu2", "allow_gpu": false})["id"].(string)
+	waitFor(t, m, cpu1, running)
+	waitFor(t, m, cpu2, running)
+
+	// GPU job 2 must still be queued behind GPU job 1 while both CPU jobs run concurrently.
+	if view := call(t, m, "job_inspect", map[string]any{"job_id": gpu2}); view["status"] != queued || view["blocked_by"] != gpu1 {
+		t.Fatalf("second GPU job did not stay serialized behind gpu1: %+v", view)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "release-cpu"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, cpu1, completed)
+	waitFor(t, m, cpu2, completed)
+
+	if err := os.WriteFile(filepath.Join(root, "release-gpu"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, m, gpu1, completed)
+	waitFor(t, m, gpu2, completed)
+}
+
+func TestInspectPollingTrimsCommandAndTailLines(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), Options{})
+	id := enqueue(t, m, `printf 'alpha\nbeta\n'`)
+	waitFor(t, m, id, completed)
+
+	initial := call(t, m, "job_inspect", map[string]any{"job_id": id})
+	if initial["command"] != `printf 'alpha\nbeta\n'` {
+		t.Fatalf("initial inspect missing command: %+v", initial)
+	}
+	if _, ok := initial["tail_lines"]; !ok {
+		t.Fatalf("initial inspect missing tail_lines: %+v", initial)
+	}
+
+	initialNoCmd := call(t, m, "job_inspect", map[string]any{"job_id": id, "include_command": false})
+	if _, ok := initialNoCmd["command"]; ok {
+		t.Fatalf("initial inspect with include_command=false kept command: %+v", initialNoCmd)
+	}
+
+	poll := call(t, m, "job_inspect", map[string]any{"job_id": id, "cursor": 0})
+	if _, ok := poll["command"]; ok {
+		t.Fatalf("cursor poll unexpectedly included command: %+v", poll)
+	}
+	if _, ok := poll["tail_lines"]; ok {
+		t.Fatalf("cursor poll unexpectedly included redundant tail_lines: %+v", poll)
+	}
+	if poll["tail"] != "alpha\nbeta" {
+		t.Fatalf("cursor poll lost tail output: %+v", poll)
+	}
+
+	pollWithCmd := call(t, m, "job_inspect", map[string]any{"job_id": id, "cursor": 0, "include_command": true})
+	if pollWithCmd["command"] != `printf 'alpha\nbeta\n'` {
+		t.Fatalf("cursor poll with include_command=true omitted command: %+v", pollWithCmd)
+	}
+	if _, ok := pollWithCmd["tail_lines"]; ok {
+		t.Fatalf("cursor poll with include_command=true included redundant tail_lines: %+v", pollWithCmd)
+	}
+}

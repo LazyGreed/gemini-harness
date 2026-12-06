@@ -185,7 +185,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		func(ctx context.Context, name string, args map[string]any) (any, error) {
 			op, exists := app.dispatch.catalog[name]
 			if !exists {
-				return nil, fmt.Errorf("unknown operation %q", name)
+				return nil, app.dispatch.unknownOperationError(name)
 			}
 			call, err := app.dispatch.prepare(name, args)
 			if err != nil {

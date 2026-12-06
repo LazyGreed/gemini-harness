@@ -41,10 +41,9 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 		}
 		switch name {
 		case "file_read":
-			start := a.integer("start_line", 1, 1, 1<<30)
-			limit := a.integer("max_lines", 200, 1, maxListEntries)
-			if a.err != nil {
-				return nil, a.err
+			start, limit, err := fileReadRange(a)
+			if err != nil {
+				return nil, err
 			}
 			return e.hostFileRead(abs, start, limit)
 		case "file_tree":
@@ -66,10 +65,9 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 	}
 	switch name {
 	case "file_read":
-		start := a.integer("start_line", 1, 1, 1<<30)
-		limit := a.integer("max_lines", 200, 1, maxListEntries)
-		if a.err != nil {
-			return nil, a.err
+		start, limit, err := fileReadRange(a)
+		if err != nil {
+			return nil, err
 		}
 		return e.fileRead(rel, start, limit)
 	case "file_tree":
@@ -84,6 +82,32 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 	default:
 		return e.fileChange(ctx, name, rel, a)
 	}
+}
+
+func fileReadRange(a *arguments) (int, int, error) {
+	start := a.integer("start_line", 1, 1, 1<<30)
+	limit := a.integer("max_lines", 200, 1, maxListEntries)
+	hasMaxLines := a.values["max_lines"] != nil
+	hasEndLine := a.values["end_line"] != nil
+	var endLine int
+	if hasEndLine {
+		endLine = a.integer("end_line", start, 1, 1<<30)
+	}
+	if a.err != nil {
+		return 0, 0, a.err
+	}
+	if hasEndLine {
+		if endLine < start {
+			return 0, 0, errors.New("end_line must be >= start_line")
+		}
+		endLimit := min(endLine-start+1, maxListEntries)
+		if hasMaxLines {
+			limit = min(limit, endLimit)
+		} else {
+			limit = endLimit
+		}
+	}
+	return start, limit, nil
 }
 
 func digest(data []byte) string {

@@ -634,7 +634,15 @@ func validateArguments(spec Tool, args map[string]any) error {
 	for name, value := range args {
 		typ, ok := spec.Properties[name]
 		if !ok {
-			return fmt.Errorf("unknown argument %q", name)
+			if len(spec.Properties) == 0 {
+				return fmt.Errorf("unknown argument %q (takes no arguments)", name)
+			}
+			valid := make([]string, 0, len(spec.Properties))
+			for k := range spec.Properties {
+				valid = append(valid, k)
+			}
+			slices.Sort(valid)
+			return fmt.Errorf("unknown argument %q (valid: %s)", name, strings.Join(valid, ", "))
 		}
 		if !argumentMatches(typ, value) {
 			return fmt.Errorf("argument %q must be of type %s", name, typ)

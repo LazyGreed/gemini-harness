@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -97,7 +98,7 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 			if described, known := d.published[name]; known {
 				return described.description(true), nil
 			}
-			return nil, fmt.Errorf("unknown operation %q", name)
+			return nil, d.unknownOperationError(name)
 		}
 		items := make([]operation, 0, len(d.catalog))
 		includeSchemas := args["include_schemas"] == true
@@ -152,10 +153,141 @@ func (d *dispatcher) prepare(name string, args map[string]any) (preparedCall, er
 		op, known = d.published[name]
 	}
 	if !known {
-		return preparedCall{}, fmt.Errorf("unknown operation %q", name)
+		return preparedCall{}, d.unknownOperationError(name)
 	}
 	bound, readOnly, err := op.bind(args)
 	return preparedCall{op, bound, readOnly}, err
+}
+
+func (d *dispatcher) unknownOperationError(name string) error {
+	suggestions := d.suggestOperations(name, 4)
+	if len(suggestions) == 0 {
+		return fmt.Errorf("unknown operation %q", name)
+	}
+	return fmt.Errorf("unknown operation %q (did you mean: %s)", name, strings.Join(suggestions, ", "))
+}
+
+func (d *dispatcher) suggestOperations(query string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(d.catalog)+1)
+	names := make([]string, 0, len(d.catalog)+1)
+	for opName, op := range d.catalog {
+		if op.hideFromDescribe {
+			continue
+		}
+		seen[opName] = struct{}{}
+		names = append(names, opName)
+	}
+	if _, ok := d.published["code_run"]; ok {
+		if _, exists := seen["code_run"]; !exists {
+			names = append(names, "code_run")
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	qTokens := splitOpTokens(q)
+	type candidate struct {
+		name   string
+		tier   int
+		shared int
+		dist   int
+	}
+	ranked := make([]candidate, 0, len(names))
+	for _, n := range names {
+		c := strings.ToLower(n)
+		dist := editDistance(q, c)
+		shared := countSharedTokens(qTokens, splitOpTokens(c))
+		tier := 3
+		switch {
+		case q != "" && (strings.HasPrefix(c, q) || strings.HasPrefix(q, c)):
+			tier = 0
+		case q != "" && (strings.Contains(c, q) || strings.Contains(q, c)):
+			tier = 1
+		case shared > 0:
+			tier = 2
+		}
+		ranked = append(ranked, candidate{name: n, tier: tier, shared: shared, dist: dist})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].tier != ranked[j].tier {
+			return ranked[i].tier < ranked[j].tier
+		}
+		if ranked[i].tier == 2 && ranked[i].shared != ranked[j].shared {
+			return ranked[i].shared > ranked[j].shared
+		}
+		if ranked[i].dist != ranked[j].dist {
+			return ranked[i].dist < ranked[j].dist
+		}
+		return ranked[i].name < ranked[j].name
+	})
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	out := make([]string, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.name
+	}
+	return out
+}
+
+func splitOpTokens(s string) []string {
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == '_' || r == '-' || r == '.' || r == ' '
+	})
+	return parts
+}
+
+func countSharedTokens(a, b []string) int {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	set := make(map[string]struct{}, len(b))
+	for _, tok := range b {
+		set[tok] = struct{}{}
+	}
+	count := 0
+	counted := make(map[string]struct{}, len(a))
+	for _, tok := range a {
+		if _, dup := counted[tok]; dup {
+			continue
+		}
+		if _, ok := set[tok]; ok {
+			counted[tok] = struct{}{}
+			count++
+		}
+	}
+	return count
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }
 
 func (d *dispatcher) execute(ctx context.Context, call preparedCall, audit bool) (value any, err error) {
