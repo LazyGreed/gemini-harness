@@ -69,13 +69,21 @@ type session struct {
 	notify   chan struct{}
 }
 
-// Manager manages interactive Linux PTY sessions confined to a workspace root.
+// Manager manages interactive Linux PTY sessions confined to a workspace root (or host paths in host mode).
 type Manager struct {
 	root        string
 	maxSessions int
+	hostMode    func() bool
 	mu          sync.Mutex
 	sessions    map[string]*session
 	closed      bool
+}
+
+// SetHostMode registers a dynamic check for execution_mode == "host".
+func (m *Manager) SetHostMode(fn func() bool) {
+	m.mu.Lock()
+	m.hostMode = fn
+	m.mu.Unlock()
 }
 
 // New creates a PTY manager rooted at workspaceRoot.
@@ -193,6 +201,34 @@ func (m *Manager) Close() error {
 func (m *Manager) resolveCWD(raw string) (string, string, error) {
 	if strings.TrimSpace(raw) == "" {
 		raw = "."
+	}
+	m.mu.Lock()
+	isHost := m.hostMode != nil && m.hostMode()
+	m.mu.Unlock()
+	if isHost {
+		p := raw
+		if p == "~" || strings.HasPrefix(p, "~/") {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				if p == "~" {
+					p = home
+				} else {
+					p = filepath.Join(home, p[2:])
+				}
+			}
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(m.root, p)
+		}
+		p = filepath.Clean(p)
+		harnessDir := filepath.Join(m.root, ".harness")
+		if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
+			return "", "", errors.New("cwd cannot enter .harness")
+		}
+		info, err := os.Stat(p)
+		if err != nil || !info.IsDir() {
+			return "", "", errors.New("cwd must be an existing directory")
+		}
+		return p, p, nil
 	}
 	if filepath.IsAbs(raw) {
 		return "", "", errors.New("cwd must be relative to the workspace root")

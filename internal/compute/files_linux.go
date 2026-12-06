@@ -34,6 +34,32 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 	if a.err != nil {
 		return nil, a.err
 	}
+	if e.isHostMode() && e.isOutsideWorkspace(path) {
+		abs, err := e.resolveHostPath(path)
+		if err != nil {
+			return nil, err
+		}
+		switch name {
+		case "file_read":
+			start := a.integer("start_line", 1, 1, 1<<30)
+			limit := a.integer("max_lines", 200, 1, maxListEntries)
+			if a.err != nil {
+				return nil, a.err
+			}
+			return e.hostFileRead(abs, start, limit)
+		case "file_tree":
+			depth := a.integer("max_depth", 3, 0, 64)
+			limit := a.integer("max_entries", 200, 1, maxListEntries)
+			if a.err != nil {
+				return nil, a.err
+			}
+			return e.hostFileTree(ctx, abs, depth, limit)
+		case "file_search":
+			return e.hostFileSearch(ctx, abs, a)
+		default:
+			return e.hostFileChange(ctx, name, abs, a)
+		}
+	}
 	rel, err := e.relative(path)
 	if err != nil {
 		return nil, err

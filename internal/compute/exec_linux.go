@@ -294,15 +294,29 @@ func (e *Engine) hostCommand(ctx context.Context, request Request, program []str
 	if cwd == "" {
 		cwd = "."
 	}
-	rel, err := e.relative(cwd)
-	if err != nil {
-		return nil, err
+	var cmdDir string
+	if e.isOutsideWorkspace(cwd) {
+		absDir, err := e.resolveHostPath(cwd)
+		if err != nil {
+			return nil, err
+		}
+		info, err := os.Stat(absDir)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("invalid working directory: %q", cwd)
+		}
+		cmdDir = absDir
+	} else {
+		rel, err := e.relative(cwd)
+		if err != nil {
+			return nil, err
+		}
+		dir, err := e.openDir(rel, false)
+		if err != nil {
+			return nil, fmt.Errorf("invalid working directory: %w", err)
+		}
+		dir.Close()
+		cmdDir = filepath.Join(e.cfg.Root, rel)
 	}
-	dir, err := e.openDir(rel, false)
-	if err != nil {
-		return nil, fmt.Errorf("invalid working directory: %w", err)
-	}
-	dir.Close()
 
 	argv := program
 	if request.TimeoutSec > 0 {
@@ -314,7 +328,7 @@ func (e *Engine) hostCommand(ctx context.Context, request Request, program []str
 		argv = append([]string{timeout, "--foreground", "--signal=KILL", strconv.Itoa(seconds)}, program...)
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = filepath.Join(e.cfg.Root, rel)
+	cmd.Dir = cmdDir
 	env := os.Environ()
 	if request.EnvProfile != "" {
 		profile, err := e.loadProfile(request.EnvProfile)

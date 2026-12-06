@@ -86,11 +86,19 @@ type Manager struct {
 	maxConcurrency  int
 	sem             chan struct{}
 	worktreeCreator WorktreeCreator
+	hostMode        func() bool
 
 	mu      sync.Mutex
 	agents  map[string]*agentRun
 	mailbox []MailMessage
 	closed  bool
+}
+
+// SetHostMode registers a dynamic check for execution_mode == "host".
+func (m *Manager) SetHostMode(fn func() bool) {
+	m.mu.Lock()
+	m.hostMode = fn
+	m.mu.Unlock()
 }
 
 // SetWorktreeCreator wires V2 worktree_manage into swarm_manage when task_id is supplied.
@@ -812,6 +820,34 @@ func (m *Manager) get(id string) (*agentRun, error) {
 func (m *Manager) resolveCWD(raw string) (string, string, error) {
 	if strings.TrimSpace(raw) == "" {
 		raw = "."
+	}
+	m.mu.Lock()
+	isHost := m.hostMode != nil && m.hostMode()
+	m.mu.Unlock()
+	if isHost {
+		p := raw
+		if p == "~" || strings.HasPrefix(p, "~/") {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				if p == "~" {
+					p = home
+				} else {
+					p = filepath.Join(home, p[2:])
+				}
+			}
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(m.root, p)
+		}
+		p = filepath.Clean(p)
+		harnessDir := filepath.Join(m.root, ".harness")
+		if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
+			return "", "", errors.New("cwd cannot enter .harness")
+		}
+		info, err := os.Stat(p)
+		if err != nil || !info.IsDir() {
+			return "", "", fmt.Errorf("invalid cwd %q", raw)
+		}
+		return p, p, nil
 	}
 	if filepath.IsAbs(raw) {
 		return "", "", errors.New("cwd must be relative to workspace")

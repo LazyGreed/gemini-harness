@@ -122,6 +122,13 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
+	isHostMode := func() bool {
+		mode, _, _, _ := app.compute.Policy()
+		return mode == "host"
+	}
+	app.pty.SetHostMode(isHostMode)
+	app.lsp.SetHostMode(isHostMode)
+	app.swarm.SetHostMode(isHostMode)
 	app.swarm.SetWorktreeCreator(func(ctx context.Context, repoPath, taskID, streamID string) (string, error) {
 		res, err := app.workflow.Call(ctx, "worktree_manage", map[string]any{
 			"action":    "create",

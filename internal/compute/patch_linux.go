@@ -57,16 +57,26 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 		if target == "/dev/null" {
 			target = fp.OldPath
 		}
-		rel, err := e.relative(target)
-		if err != nil {
-			return nil, fmt.Errorf("patch path %q: %w", target, err)
-		}
-		for _, part := range strings.Split(rel, string(filepath.Separator)) {
-			if part == ".harness" || part == ".git" {
-				return nil, fmt.Errorf("patch cannot modify protected path %q", rel)
+		var rel, abs string
+		if e.isHostMode() && e.isOutsideWorkspace(target) {
+			resolved, err := e.resolveHostPath(target)
+			if err != nil {
+				return nil, fmt.Errorf("patch path %q: %w", target, err)
 			}
+			rel, abs = resolved, resolved
+		} else {
+			var err error
+			rel, err = e.relative(target)
+			if err != nil {
+				return nil, fmt.Errorf("patch path %q: %w", target, err)
+			}
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				if part == ".harness" || part == ".git" {
+					return nil, fmt.Errorf("patch cannot modify protected path %q", rel)
+				}
+			}
+			abs = filepath.Join(e.cfg.Root, rel)
 		}
-		abs := filepath.Join(e.cfg.Root, rel)
 		if fp.NewPath == "/dev/null" {
 			pending = append(pending, pendingWrite{rel: rel, abs: abs, deleted: true, hunks: len(fp.Hunks)})
 			continue

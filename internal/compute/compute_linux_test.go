@@ -510,15 +510,55 @@ func TestHostExecutionMode(t *testing.T) {
 		t.Fatalf("unexpected host shell_exec result: %v", r)
 	}
 
-	// 2. Subdirectory cwd works; traversal and .harness are rejected.
+	// 2. Subdirectory cwd and outside-workspace absolute host paths work in host mode; .harness remains blocked.
 	subRes := call(t, e, "shell_exec", map[string]any{"command": "pwd", "cwd": "sub"})
 	if subRes["exit_code"] != 0 || strings.TrimSpace(subRes["stdout"].(string)) != filepath.Join(e.cfg.Root, "sub") {
 		t.Fatalf("unexpected host cwd result: %v", subRes)
 	}
-	for _, badCWD := range []string{"..", "../outside", ".harness"} {
-		if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "pwd", "cwd": badCWD}); err == nil {
-			t.Fatalf("expected cwd %q to be rejected in host mode", badCWD)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "note.txt")
+	wRes := call(t, e, "file_write", map[string]any{"path": outsideFile, "content": "hello host\n"})
+	if wRes["created"] != true {
+		t.Fatalf("expected outside file_write to succeed in host mode: %v", wRes)
+	}
+	rRes := call(t, e, "file_read", map[string]any{"path": outsideFile})
+	if rRes["content"] != "1: hello host" {
+		t.Fatalf("unexpected outside file_read result: %v", rRes)
+	}
+	eRes := call(t, e, "file_edit", map[string]any{"path": outsideFile, "old_text": "hello", "new_text": "hi"})
+	if eRes["replacements"] != 1 {
+		t.Fatalf("unexpected outside file_edit result: %v", eRes)
+	}
+	sRes := call(t, e, "file_search", map[string]any{"path": outsideDir, "pattern": "hi host"})
+	if sRes["count"] != 1 {
+		t.Fatalf("unexpected outside file_search result: %v", sRes)
+	}
+	tRes := call(t, e, "file_tree", map[string]any{"path": outsideDir})
+	if tRes["count"] != 1 {
+		t.Fatalf("unexpected outside file_tree result: %v", tRes)
+	}
+	extCWD := call(t, e, "shell_exec", map[string]any{"command": "pwd", "cwd": outsideDir})
+	if extCWD["exit_code"] != 0 || strings.TrimSpace(extCWD["stdout"].(string)) != outsideDir {
+		t.Fatalf("unexpected outside shell_exec cwd result: %v", extCWD)
+	}
+	// .harness remains strictly protected even in host mode.
+	for _, bad := range []string{".harness", filepath.Join(e.cfg.Root, ".harness")} {
+		if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "pwd", "cwd": bad}); err == nil {
+			t.Fatalf("expected %q to be rejected in host mode", bad)
 		}
+		if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": bad}); err == nil {
+			t.Fatalf("expected file_read %q to be rejected in host mode", bad)
+		}
+	}
+	// Flipping live back to sandbox immediately re-jails outside paths.
+	if err := e.SetPolicy("sandbox", false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": outsideFile}); err == nil {
+		t.Fatal("expected outside file_read to be rejected after live flip to sandbox")
+	}
+	if err := e.SetPolicy("host", true, true, true); err != nil {
+		t.Fatal(err)
 	}
 
 	// 3. code_run works without bwrap and still enforces clean-env/login_shell guards.

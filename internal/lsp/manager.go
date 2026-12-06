@@ -48,10 +48,18 @@ type ServerStatus struct {
 
 // Manager lazily spawns and reuses local LSP servers over JSON-RPC stdio.
 type Manager struct {
-	root    string
-	mu      sync.Mutex
-	clients map[string]*client // key: language + ":" + root
-	closed  bool
+	root     string
+	hostMode func() bool
+	mu       sync.Mutex
+	clients  map[string]*client // key: language + ":" + root
+	closed   bool
+}
+
+// SetHostMode registers a dynamic check for execution_mode == "host".
+func (m *Manager) SetHostMode(fn func() bool) {
+	m.mu.Lock()
+	m.hostMode = fn
+	m.mu.Unlock()
 }
 
 // New creates an LSP manager confined to workspaceRoot.
@@ -387,6 +395,34 @@ func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
 func (m *Manager) resolveFile(rel string) (string, string, error) {
 	if rel == "" {
 		return "", "", errors.New("path is required")
+	}
+	m.mu.Lock()
+	isHost := m.hostMode != nil && m.hostMode()
+	m.mu.Unlock()
+	if isHost {
+		p := rel
+		if p == "~" || strings.HasPrefix(p, "~/") {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				if p == "~" {
+					p = home
+				} else {
+					p = filepath.Join(home, p[2:])
+				}
+			}
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(m.root, p)
+		}
+		p = filepath.Clean(p)
+		harnessDir := filepath.Join(m.root, ".harness")
+		if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
+			return "", "", errors.New("path cannot access protected .harness directory")
+		}
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return "", "", err
+		}
+		return resolved, resolved, nil
 	}
 	if filepath.IsAbs(rel) {
 		return "", "", errors.New("path must be relative to the workspace root")
