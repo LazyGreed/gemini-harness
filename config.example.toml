@@ -52,6 +52,8 @@ allow_network = false
 # Scoped V2 workflow sandboxes always keep .git masked. Changes take effect on restart.
 allow_git = false
 
+# Disable Xvfb and Cua Driver when using host Chrome CDP (browser_cdp) exclusively.
+disable_desktop = false
 # Xvfb and Cua Driver. text_only archives JPEG evidence without image data
 # in the desktop result. multimodal enables image data in the backend.
 desktop_display = ":99"

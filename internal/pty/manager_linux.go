@@ -344,9 +344,23 @@ func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
 	cursor := int64(intArg(args, "cursor", 0, 0, 1<<30))
 	maxBytes := intArg(args, "max_bytes", defaultReadBytes, 256, maxReadBytes)
 	stripANSI := boolArg(args, "strip_ansi", true)
-	waitMS := intArg(args, "wait_ms", 200, 0, 5000)
+	waitMS := intArg(args, "wait_ms", 200, 0, 10000)
+	settleMS := intArg(args, "settle_ms", 0, 0, 2000)
+	expectRaw := strings.TrimSpace(strArg(args, "expect_regex", ""))
+	var expectRe *regexp.Regexp
+	if expectRaw != "" {
+		var rErr error
+		expectRe, rErr = regexp.Compile(expectRaw)
+		if rErr != nil {
+			return nil, fmt.Errorf("invalid expect_regex: %w", rErr)
+		}
+	}
 
-	if waitMS > 0 {
+	if expectRe != nil {
+		s.waitForPattern(ctx, cursor, expectRe, stripANSI, time.Duration(waitMS)*time.Millisecond)
+	} else if settleMS > 0 {
+		s.waitForSettle(ctx, cursor, time.Duration(waitMS)*time.Millisecond, time.Duration(settleMS)*time.Millisecond)
+	} else if waitMS > 0 {
 		s.waitForData(ctx, cursor, time.Duration(waitMS)*time.Millisecond)
 	}
 	chunk, nextCursor, dropped, info := s.readFrom(cursor, maxBytes)
@@ -354,6 +368,7 @@ func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
 	if stripANSI {
 		text = ansiPattern.ReplaceAllString(text, "")
 	}
+	matched := expectRe == nil || expectRe.MatchString(text)
 	return map[string]any{
 		"ok":          true,
 		"session_id":  s.id,
@@ -361,6 +376,7 @@ func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
 		"cursor":      cursor,
 		"next_cursor": nextCursor,
 		"dropped":     dropped,
+		"matched":     matched,
 		"running":     info.Running,
 		"exit_code":   info.ExitCode,
 	}, nil
@@ -474,6 +490,84 @@ func (s *session) waitForData(ctx context.Context, cursor int64, timeout time.Du
 		select {
 		case <-ch:
 		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *session) waitForPattern(ctx context.Context, cursor int64, re *regexp.Regexp, stripANSI bool, timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		chunk, _, _, info := s.readFrom(cursor, maxReadBytes)
+		text := string(chunk)
+		if stripANSI {
+			text = ansiPattern.ReplaceAllString(text, "")
+		}
+		if re.MatchString(text) || !info.Running {
+			return
+		}
+		s.mu.Lock()
+		ch := s.notify
+		s.mu.Unlock()
+		select {
+		case <-ch:
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *session) waitForSettle(ctx context.Context, cursor int64, maxWait, settle time.Duration) {
+	if maxWait <= 0 {
+		maxWait = 2 * time.Second
+	}
+	deadline := time.NewTimer(maxWait)
+	defer deadline.Stop()
+	lastTotal := cursor
+	var quiet *time.Timer
+	var quietC <-chan time.Time
+	defer func() {
+		if quiet != nil {
+			quiet.Stop()
+		}
+	}()
+	for {
+		s.mu.Lock()
+		total := s.total
+		running := s.running
+		ch := s.notify
+		s.mu.Unlock()
+		if !running {
+			return
+		}
+		if total > lastTotal {
+			lastTotal = total
+			if quiet == nil {
+				quiet = time.NewTimer(settle)
+				quietC = quiet.C
+			} else {
+				if !quiet.Stop() {
+					select {
+					case <-quiet.C:
+					default:
+					}
+				}
+				quiet.Reset(settle)
+			}
+		}
+		select {
+		case <-ch:
+		case <-quietC:
+			return
+		case <-deadline.C:
 			return
 		case <-ctx.Done():
 			return

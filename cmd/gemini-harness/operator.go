@@ -20,6 +20,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/release"
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
 var workspaceResources = []gateway.Resource{
@@ -27,10 +28,14 @@ var workspaceResources = []gateway.Resource{
 	{URI: "harness://workspace/personality", Name: "Workspace personality", MIMEType: "text/markdown"},
 	{URI: "harness://workspace/agents", Name: "Workspace instructions", MIMEType: "text/markdown"},
 	{URI: "harness://workspace/memory", Name: "Workspace memory", MIMEType: "text/markdown"},
+	{URI: "harness://workflow/v2", Name: "Quintet Workflow v2 contract (adaptive low-ceremony)", MIMEType: "text/markdown"},
 	{URI: "harness://tasks", Name: "Workspace projects, tasks and jobs", MIMEType: "application/json"},
 }
 
 func (app *application) readResource(ctx context.Context, uri string) (string, error) {
+	if uri == "harness://workflow/v2" {
+		return workflow.QuintetV2Workflow, nil
+	}
 	if uri == "harness://tasks" {
 		projects, projectErr := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
 		tasks, taskErr := app.workflow.Call(ctx, "task_manage", map[string]any{"action": "list"})
@@ -157,10 +162,11 @@ func doctor(ctx context.Context, cfg config, public, noDesktop bool, out io.Writ
 		checks, publicOK = probeHTTP(ctx, cfg.PublicURL, "")
 		publicHTTP = map[string]any{"base_url": cfg.PublicURL, "checks": checks}
 	}
-	desktopOK := noDesktop
+	skipDesktop := noDesktop || cfg.DisableDesktop
+	desktopOK := skipDesktop
 	driver := map[string]any{"ok": false, "path": "", "skipped": true}
 	var desk any = map[string]any{"skipped": true}
-	if !noDesktop {
+	if !skipDesktop {
 		manager, err := newDesktop(cfg)
 		var path string
 		if err == nil {
@@ -329,6 +335,15 @@ func (app *application) dashboardData(ctx context.Context) dashboardData {
 		data.CDP = app.cdp.Snapshot(cdpCtx)
 		cancel()
 	}
+	if app.checkpoint != nil {
+		if cps, err := app.checkpoint.List(); err == nil {
+			data.Checkpoints = cps
+		}
+	}
+	if app.swarm != nil {
+		data.SwarmAgents = app.swarm.Snapshot("")
+		data.SwarmMailbox = app.swarm.ReadMailbox("", "", 15)
+	}
 	projRes, _ := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
 	for _, row := range firstRows(projRes, "projects", 30) {
 		data.Projects = append(data.Projects, dashboardProject{
@@ -442,6 +457,28 @@ func (app *application) dashboardActions() *dashboardActions {
 		},
 		jobControl: func(ctx context.Context, jobID, action string) (any, error) {
 			return app.jobs.Call(ctx, "job_control", map[string]any{"job_id": jobID, "action": action})
+		},
+		jobLog: func(ctx context.Context, jobID string) (any, error) {
+			return app.jobs.Call(ctx, "job_inspect", map[string]any{"job_id": jobID, "tail_lines": 120})
+		},
+		checkpointRestore: func(ctx context.Context, id string) (any, error) {
+			return app.checkpoint.Call(ctx, "checkpoint_manage", map[string]any{"action": "restore", "checkpoint_id": id})
+		},
+		checkpointDelete: func(ctx context.Context, id string) (any, error) {
+			return app.checkpoint.Call(ctx, "checkpoint_manage", map[string]any{"action": "delete", "checkpoint_id": id})
+		},
+		swarmSpawn: func(ctx context.Context, role, prompt, cwd string) (any, error) {
+			return app.swarm.Call(ctx, "swarm_manage", map[string]any{"action": "spawn", "role": role, "prompt": prompt, "cwd": cwd})
+		},
+		swarmOutput: func(id string) (any, error) {
+			out, errOut, info, err := app.swarm.OutputOf(id)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "agent": info, "output": out, "stderr": errOut}, nil
+		},
+		swarmStop: func(ctx context.Context, id string) (any, error) {
+			return app.swarm.Call(ctx, "swarm_manage", map[string]any{"action": "stop", "agent_id": id})
 		},
 		projectRefresh: func(ctx context.Context, projectID string) (any, error) {
 			return app.callWorkflow(ctx, "project_manage", map[string]any{"action": "refresh", "project_id": projectID})

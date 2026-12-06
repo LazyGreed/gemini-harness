@@ -21,12 +21,15 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/internal/checkpoint"
+	"github.com/LazyGreed/gemini-harness/internal/codemode"
 	"github.com/LazyGreed/gemini-harness/internal/compute"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
+	"github.com/LazyGreed/gemini-harness/internal/swarm"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
@@ -41,6 +44,9 @@ type application struct {
 	pty            *pty.Manager
 	lsp            *lsp.Manager
 	cdp            *cdp.Client
+	checkpoint     *checkpoint.Manager
+	codemode       *codemode.Runner
+	swarm          *swarm.Manager
 	dispatch       *dispatcher
 	gateway        *gateway.Server
 	started        time.Time
@@ -79,7 +85,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	if cfg.TrustCloudflare && !isLoopback(cfg.Host) {
 		return nil, errors.New("trust_cloudflare requires a loopback MCP listener")
 	}
-	if !noDesktop {
+	if !noDesktop && !cfg.DisableDesktop {
 		app.desktop, err = newDesktop(cfg)
 		if err != nil {
 			return nil, err
@@ -108,6 +114,35 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
+	app.checkpoint, err = checkpoint.New(cfg.WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	app.swarm, err = swarm.New(cfg.WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	app.swarm.SetWorktreeCreator(func(ctx context.Context, repoPath, taskID, streamID string) (string, error) {
+		res, err := app.workflow.Call(ctx, "worktree_manage", map[string]any{
+			"action":    "create",
+			"repo_path": repoPath,
+			"task_id":   taskID,
+			"stream_id": streamID,
+			"kind":      "stream",
+		})
+		if err != nil {
+			return "", err
+		}
+		if m, ok := res.(map[string]any); ok {
+			if wt, ok := m["worktree_path"].(string); ok && wt != "" {
+				return wt, nil
+			}
+			if wt, ok := m["path"].(string); ok && wt != "" {
+				return wt, nil
+			}
+		}
+		return "", errors.New("worktree_manage did not return a worktree path")
+	})
 	app.workflow.SetWorktreeRootValidator(app.compute.CheckWorktreeRoot)
 	app.workflow.SetProjectMetadataEnroller(app.compute.EnrollProjectMetadata)
 	if app.desktop != nil {
@@ -135,10 +170,41 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		catalog[op.Name] = op
 	}
 	published := toolSignatures(cfg.ToolMode, catalog)
+	app.codemode = codemode.New(
+		cfg.WorkspaceRoot,
+		func(ctx context.Context, name string, args map[string]any) (any, error) {
+			op, exists := app.dispatch.catalog[name]
+			if !exists {
+				return nil, fmt.Errorf("unknown operation %q", name)
+			}
+			call, err := app.dispatch.prepare(name, args)
+			if err != nil {
+				return nil, err
+			}
+			started := time.Now()
+			val, callErr := app.dispatch.execute(ctx, call, op.ReadOnly)
+			app.dispatch.record("operation", name, callSucceeded(val, callErr), started)
+			return val, callErr
+		},
+		func() []codemode.ToolSpec {
+			specs := make([]codemode.ToolSpec, 0, len(catalog))
+			for _, op := range sortedOperations(catalog) {
+				if op.hideFromDescribe || op.Name == "codemode" {
+					continue
+				}
+				specs = append(specs, codemode.ToolSpec{Name: op.Name, Description: op.Description, ReadOnly: op.ReadOnly})
+			}
+			return specs
+		},
+		func(name string) (any, error) {
+			return app.dispatch.call(context.Background(), "describe", map[string]any{"name": name})
+		},
+	)
 	app.dispatch = newDispatcher(ops, published, map[string]callBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
+		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call, "swarm": app.swarm.Call,
 	}, newAuditLog(cfg), app.stop)
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
@@ -189,6 +255,12 @@ func (app *application) close() error {
 	if app.lsp != nil {
 		errs = append(errs, app.lsp.Close())
 	}
+	if app.cdp != nil {
+		errs = append(errs, app.cdp.Close())
+	}
+	if app.swarm != nil {
+		errs = append(errs, app.swarm.Close())
+	}
 	if app.workflow != nil {
 		errs = append(errs, app.workflow.Close())
 	}
@@ -208,6 +280,9 @@ func (app *application) stop() {
 	app.compute.Stop()
 	if app.pty != nil {
 		app.pty.Stop()
+	}
+	if app.swarm != nil {
+		app.swarm.Stop()
 	}
 	var stopping sync.WaitGroup
 	stopping.Go(func() {
@@ -483,7 +558,7 @@ func (app *application) currentConfig() config {
 	return app.cfg
 }
 
-func (app *application) updatePolicy(executionMode string, allowNetwork, allowGPU, allowGit bool, cdpURL string) error {
+func (app *application) updatePolicy(executionMode string, allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error {
 	if executionMode == "" {
 		executionMode = "sandbox"
 	}
@@ -503,7 +578,14 @@ func (app *application) updatePolicy(executionMode string, allowNetwork, allowGP
 	if strings.TrimSpace(cdpURL) != "" {
 		app.cfg.CDPURL = strings.TrimRight(strings.TrimSpace(cdpURL), "/")
 	}
+	cfgSnapshot := app.cfg
+	cfgPath := app.configPath
 	app.cfgMu.Unlock()
+	if persist && cfgPath != "" {
+		if err := writeConfig(cfgSnapshot, cfgPath, true); err != nil {
+			return fmt.Errorf("save config.toml: %w", err)
+		}
+	}
 	if app.dispatch != nil {
 		app.dispatch.record("policy_update", "", true, time.Now())
 	}
@@ -519,7 +601,7 @@ func (app *application) reloadConfig() error {
 		}
 		return err
 	}
-	if err := app.updatePolicy(next.ExecutionMode, next.AllowNetwork, next.AllowGPU, next.AllowGit, next.CDPURL); err != nil {
+	if err := app.updatePolicy(next.ExecutionMode, next.AllowNetwork, next.AllowGPU, next.AllowGit, next.CDPURL, false); err != nil {
 		return err
 	}
 	if app.dispatch != nil {

@@ -372,7 +372,15 @@ func (m *Manager) plans(ctx context.Context, args record) (any, error) {
 		observed = append(observed, record{"stream_id": id, "worktree": c.Path, "branch": c.Branch, "head": c.Head, "ref": c.Ref})
 	}
 	_, base, _ := refParts(t.Streams[order[0]].BaseRef)
-	out := record{"ok": len(issues) == 0, "action": act, "order": order, "errors": issues, "base": base, "streams": observed}
+	out := record{
+		"ok":            len(issues) == 0,
+		"action":        act,
+		"adaptive_path": adaptivePath(t, order),
+		"order":         order,
+		"errors":        issues,
+		"base":          base,
+		"streams":       observed,
+	}
 	if act == "ready" {
 		out["ready_streams"] = selected
 	}
@@ -380,6 +388,18 @@ func (m *Manager) plans(ctx context.Context, args record) (any, error) {
 		out["valid_streams"] = selected
 	}
 	return out, nil
+}
+
+func adaptivePath(t *task, order []string) string {
+	for _, id := range order {
+		if s := t.Streams[id]; s != nil && (len(s.Depends) > 0 || len(s.ReadDepends) > 0) {
+			return "promoted_dag"
+		}
+	}
+	if len(order) <= 1 {
+		return "single_stream_fast"
+	}
+	return "independent_parallel"
 }
 
 func (m *Manager) dependencies(ctx context.Context, t *task, s *stream) (map[string]string, error) {

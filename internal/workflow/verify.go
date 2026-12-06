@@ -90,6 +90,17 @@ func (m *Manager) verificationTarget(ctx context.Context, name string, args reco
 	if expected := str(args, "expected_ref"); expected != "" && expected != c.Ref {
 		return result, errors.New("stale expected ref")
 	}
+	if flag(args, "landing") {
+		if str(args, "expected_ref") == "" {
+			return result, errors.New("landing verification requires expected_ref")
+		}
+		if len(s.Depends) > 0 || len(s.ReadDepends) > 0 {
+			return result, errors.New("single-stream landing gate requires a stream without dependencies; use join_check for DAG plans")
+		}
+		if s.Verdict == nil || s.Verdict.Verdict != "PASS" || s.Verdict.Ref != c.Ref || s.Verdict.BaseRef != s.BaseRef || len(s.Verdict.Dependencies) != 0 {
+			return result, errors.New("landing requires a current PASS verdict matching ref, base_ref, and empty verified_against")
+		}
+	}
 	if err := m.clean(ctx, c, false); err != nil {
 		return result, err
 	}

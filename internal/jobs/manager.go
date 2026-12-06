@@ -195,9 +195,14 @@ type Manager struct {
 	cancel  context.CancelFunc
 	wake    chan struct{}
 	done    chan struct{}
-	gpuSlot chan struct{}
+	gpuSlot      chan struct{}
+	gpuMu        sync.Mutex
+	gpuInflight  *gpuCall
+	gpuCacheAt   time.Time
+	gpuCacheData []map[string]any
+	gpuCacheErr  error
 
-	mu          sync.Mutex
+	mu sync.Mutex
 	closed      bool
 	stopped     bool
 	stopDurable bool

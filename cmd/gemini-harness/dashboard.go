@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/internal/checkpoint"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
+	"github.com/LazyGreed/gemini-harness/internal/swarm"
 )
 
 type dashboardRow struct {
@@ -65,6 +67,9 @@ type dashboardData struct {
 	PTYSessions    []pty.SessionInfo
 	LSPServers     []lsp.ServerStatus
 	CDP            cdp.Snapshot
+	Checkpoints    []checkpoint.Manifest
+	SwarmAgents    []swarm.AgentInfo
+	SwarmMailbox   []swarm.MailMessage
 	Projects       []dashboardProject
 	Jobs           []dashboardJob
 	Sections       []dashboardSection
@@ -80,16 +85,22 @@ type dashboardData struct {
 }
 
 type dashboardActions struct {
-	updatePolicy   func(executionMode string, allowNetwork, allowGPU, allowGit bool, cdpURL string) error
-	reloadConfig   func() error
-	ptyOpen        func(ctx context.Context, command, cwd, name string) (any, error)
-	ptyWrite       func(ctx context.Context, id, input, signal string, newline bool) (any, error)
-	ptyTail        func(id string) (string, any, error)
-	ptyClose       func(ctx context.Context, id string) (any, error)
-	lspStop        func(lang string) int
-	cdpNavigate    func(ctx context.Context, targetID, targetURL string) (any, error)
-	jobControl     func(ctx context.Context, jobID, action string) (any, error)
-	projectRefresh func(ctx context.Context, projectID string) (any, error)
+	updatePolicy      func(executionMode string, allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error
+	reloadConfig      func() error
+	ptyOpen           func(ctx context.Context, command, cwd, name string) (any, error)
+	ptyWrite          func(ctx context.Context, id, input, signal string, newline bool) (any, error)
+	ptyTail           func(id string) (string, any, error)
+	ptyClose          func(ctx context.Context, id string) (any, error)
+	lspStop           func(lang string) int
+	cdpNavigate       func(ctx context.Context, targetID, targetURL string) (any, error)
+	jobControl        func(ctx context.Context, jobID, action string) (any, error)
+	jobLog            func(ctx context.Context, jobID string) (any, error)
+	checkpointRestore func(ctx context.Context, id string) (any, error)
+	checkpointDelete  func(ctx context.Context, id string) (any, error)
+	swarmSpawn        func(ctx context.Context, role, prompt, cwd string) (any, error)
+	swarmOutput       func(id string) (any, error)
+	swarmStop         func(ctx context.Context, id string) (any, error)
+	projectRefresh    func(ctx context.Context, projectID string) (any, error)
 }
 
 func newDashboard(host string, dispatch *dispatcher, snapshot func(context.Context) dashboardData) (http.Handler, error) {
@@ -180,8 +191,50 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeDashJSON(w, http.StatusOK, map[string]any{"ok": true, "output": text, "session": info})
+	case "/api/job/log":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if d.actions == nil || d.actions.jobLog == nil {
+			writeDashJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "jobs unavailable"})
+			return
+		}
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		res, err := d.actions.jobLog(r.Context(), id)
+		if err != nil {
+			writeDashJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeDashJSON(w, http.StatusOK, res)
+	case "/api/swarm/output":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if d.actions == nil || d.actions.swarmOutput == nil {
+			writeDashJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "swarm unavailable"})
+			return
+		}
+		res, err := d.actions.swarmOutput(strings.TrimSpace(r.URL.Query().Get("id")))
+		if err != nil {
+			writeDashJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeDashJSON(w, http.StatusOK, res)
+	case "/api/events":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		d.streamEvents(w, r)
 	case "/action/policy", "/action/reload", "/action/pty/open", "/action/pty/write", "/action/pty/close",
-		"/action/lsp/stop", "/action/cdp/navigate", "/action/job/control", "/action/project/refresh":
+		"/action/lsp/stop", "/action/cdp/navigate", "/action/job/control", "/action/project/refresh",
+		"/action/checkpoint/restore", "/action/checkpoint/delete",
+		"/action/swarm/spawn", "/action/swarm/stop":
 		d.handleAction(w, r, sameOrigin)
 	default:
 		http.NotFound(w, r)
@@ -220,9 +273,18 @@ func (d *dashboard) handleAction(w http.ResponseWriter, r *http.Request, sameOri
 		allowNet := r.PostForm.Get("allow_network") == "1" || r.PostForm.Get("allow_network") == "on"
 		allowGPU := r.PostForm.Get("allow_gpu") == "1" || r.PostForm.Get("allow_gpu") == "on"
 		allowGit := r.PostForm.Get("allow_git") == "1" || r.PostForm.Get("allow_git") == "on"
+		persist := r.PostForm.Get("persist") == "1" || r.PostForm.Get("persist") == "on"
 		cdpURL := strings.TrimSpace(r.PostForm.Get("cdp_url"))
-		err = d.actions.updatePolicy(mode, allowNet, allowGPU, allowGit, cdpURL)
-		res = map[string]any{"ok": err == nil, "execution_mode": mode}
+		err = d.actions.updatePolicy(mode, allowNet, allowGPU, allowGit, cdpURL, persist)
+		res = map[string]any{"ok": err == nil, "execution_mode": mode, "persisted": persist}
+	case "/action/checkpoint/restore":
+		res, err = d.actions.checkpointRestore(ctx, r.PostForm.Get("checkpoint_id"))
+	case "/action/checkpoint/delete":
+		res, err = d.actions.checkpointDelete(ctx, r.PostForm.Get("checkpoint_id"))
+	case "/action/swarm/spawn":
+		res, err = d.actions.swarmSpawn(ctx, r.PostForm.Get("role"), r.PostForm.Get("prompt"), r.PostForm.Get("cwd"))
+	case "/action/swarm/stop":
+		res, err = d.actions.swarmStop(ctx, r.PostForm.Get("agent_id"))
 	case "/action/reload":
 		err = d.actions.reloadConfig()
 		res = map[string]any{"ok": err == nil}
@@ -257,6 +319,57 @@ func (d *dashboard) handleAction(w http.ResponseWriter, r *http.Request, sameOri
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (d *dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Connection", "keep-alive")
+	send := func() {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		snap := d.snapshot(ctx)
+		cancel()
+		runningJobs := 0
+		for _, j := range snap.Jobs {
+			if j.Status == "running" {
+				runningJobs++
+			}
+		}
+		runningSwarm := 0
+		for _, a := range snap.SwarmAgents {
+			if a.Status == "running" || a.Status == "queued" {
+				runningSwarm++
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"execution_mode": snap.ExecutionMode,
+			"uptime_sec":     snap.UptimeSec,
+			"pty_count":      len(snap.PTYSessions),
+			"cdp_connected":  snap.CDP.Connected,
+			"cdp_tabs":       len(snap.CDP.Targets),
+			"jobs_running":   runningJobs,
+			"swarm_running":  runningSwarm,
+			"audit_count":    len(snap.Audit),
+			"stopped":        d.dispatch.latch.Err() != nil,
+		})
+		_, _ = fmt.Fprintf(w, "event: state\ndata: %s\n\n", payload)
+		flusher.Flush()
+	}
+	send()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			send()
+		}
+	}
 }
 
 func writeDashJSON(w http.ResponseWriter, status int, payload any) {
@@ -489,7 +602,8 @@ tbody th { font-weight: 620; }
       {{if eq .ExecutionMode "host"}}<span class="pill warn">MODE: HOST CLI</span>{{else}}<span class="pill ok">MODE: SANDBOX</span>{{end}}
       {{if .AllowGit}}<span class="pill ok">GIT: ON</span>{{end}}
       {{if .CDP.Connected}}<span class="pill ok">CDP: LIVE ({{len .CDP.Targets}} tabs)</span>{{else if .CDPURL}}<span class="pill">CDP: OFFLINE</span>{{end}}
-      {{if .UptimeSec}}<span class="pill">UP: {{uptime .UptimeSec}}</span>{{end}}
+      {{if .UptimeSec}}<span class="pill" id="pill-uptime">UP: {{uptime .UptimeSec}}</span>{{end}}
+      <span class="pill" id="sse-pill">SSE: connecting</span>
       {{if .Stopped}}<span class="pill danger">STOPPED</span>{{end}}
     </div>
   </div>
@@ -550,6 +664,7 @@ tbody th { font-weight: 620; }
           <label><input type="checkbox" name="allow_git" value="1"{{if .AllowGit}} checked{{end}}> Allow Git</label>
           <label><input type="checkbox" name="allow_network" value="1"{{if .AllowNetwork}} checked{{end}}> Allow Network</label>
           <label><input type="checkbox" name="allow_gpu" value="1"{{if .AllowGPU}} checked{{end}}> Allow GPU</label>
+          <label><input type="checkbox" name="persist" value="1"> Save to config.toml</label>
         </div>
         <button class="control primary" type="submit">Apply Live</button>
       </form>
@@ -715,6 +830,7 @@ tbody th { font-weight: 620; }
           </div>
           <div class="item-status">
             <span class="pill{{if eq .Status "running"}} ok{{end}}">{{.Status}}</span>
+            {{if $.HasActions}}<button class="control sm js-job-log" type="button" data-id="{{.ID}}">Log</button>{{end}}
             {{if and $.HasActions (eq .Status "running")}}
             <form method="post" action="/action/job/control" style="display:inline;">
               <input type="hidden" name="token" value="{{$.Token}}">
@@ -727,11 +843,124 @@ tbody th { font-weight: 620; }
         </li>
         {{end}}
       </ul>
+      {{if .HasActions}}
+      <div class="panel-body" id="job-log-drawer" style="display:none;border-block-start:1px solid var(--rule);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-block-end:.4rem;">
+          <strong id="job-log-title" style="font-size:.82rem;">Job Log</strong>
+          <button class="control sm" id="job-log-close" type="button">Close</button>
+        </div>
+        <pre id="job-log-output" class="term-box"></pre>
+      </div>
+      {{end}}
       {{else}}
       <p class="panel-note">No background jobs yet.</p>
       {{end}}
     </section>
   </div>
+  {{end}}
+
+  {{if .HasActions}}
+  <section class="panel" style="margin-block-start: var(--gap);">
+    <div class="panel-head">
+      <h2>Subagent Fleet &amp; /swarm ({{len .SwarmAgents}})</h2>
+      <span class="pill">Quintet · Pi Runner</span>
+    </div>
+    <div class="panel-body">
+      <form class="inline-form" style="margin-block-start:0;" method="post" action="/action/swarm/spawn">
+        <input type="hidden" name="token" value="{{.Token}}">
+        <select name="role" style="padding:.4rem .6rem;border:1px solid var(--control-rule);border-radius:.35rem;background:var(--canvas);color:var(--ink);">
+          <option value="felix">felix (impl)</option>
+          <option value="vera">vera (review · RO)</option>
+          <option value="nora">nora (research · RO)</option>
+          <option value="iris">iris (acceptance · RO)</option>
+        </select>
+        <input type="text" name="prompt" placeholder="Subagent task prompt..." required>
+        <input type="text" name="cwd" value="." style="flex:0 1 7rem;" placeholder="cwd">
+        <button class="control primary sm" type="submit">Spawn Agent</button>
+      </form>
+    </div>
+    {{if .SwarmAgents}}
+    <ul class="rows" role="list">
+      {{range .SwarmAgents}}
+      <li class="item-row">
+        <div>
+          <span class="item-name"><span class="pill{{if not .ReadOnly}} warn{{else}} ok{{end}}">{{.Role}}</span> <code>{{.ID}}</code>{{if .GroupID}} · <code>{{.GroupID}}</code>{{end}}</span>
+          <span class="item-sub"><code>{{.Runner}}</code> in <code>{{.CWD}}</code>{{if .Model}} · {{.Model}}{{end}}</span>
+        </div>
+        <div class="item-status">
+          <span class="pill{{if eq .Status "running"}} ok{{else if eq .Status "failed"}} danger{{end}}">{{.Status}}</span>
+          <button class="control sm js-swarm-out" type="button" data-id="{{.ID}}">Output</button>
+          {{if or (eq .Status "running") (eq .Status "queued")}}
+          <form method="post" action="/action/swarm/stop" style="display:inline;">
+            <input type="hidden" name="token" value="{{$.Token}}">
+            <input type="hidden" name="agent_id" value="{{.ID}}">
+            <button class="control sm danger" type="submit">Stop</button>
+          </form>
+          {{end}}
+        </div>
+      </li>
+      {{end}}
+    </ul>
+    <div class="panel-body" id="swarm-out-drawer" style="display:none;border-block-start:1px solid var(--rule);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-block-end:.4rem;">
+        <strong id="swarm-out-title" style="font-size:.82rem;">Subagent Output</strong>
+        <button class="control sm" id="swarm-out-close" type="button">Close</button>
+      </div>
+      <pre id="swarm-out-pre" class="term-box"></pre>
+    </div>
+    {{else}}
+    <p class="panel-note">No subagents spawned yet. Launch a Quintet worker above or via <code>swarm_manage</code> / <code>codemode</code> <code>parallel()</code>.</p>
+    {{end}}
+    {{if .SwarmMailbox}}
+    <div class="panel-head" style="border-block-start:1px solid var(--rule);">
+      <h3>Peer Mailbox ({{len .SwarmMailbox}})</h3>
+    </div>
+    <ul class="rows" role="list">
+      {{range .SwarmMailbox}}
+      <li class="item-row">
+        <div>
+          <span class="item-name">{{.From}} &rarr; {{.To}}{{if .Subject}} · {{.Subject}}{{end}}</span>
+          <span class="item-sub">{{.Body}}</span>
+        </div>
+        <time>{{clock .CreatedAt}}</time>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+  </section>
+  {{end}}
+
+  {{if .Checkpoints}}
+  <section class="panel" style="margin-block-start: var(--gap);">
+    <div class="panel-head">
+      <h2>Workspace Checkpoints ({{len .Checkpoints}})</h2>
+      <span class="pill">Safe Rollback</span>
+    </div>
+    <ul class="rows" role="list">
+      {{range .Checkpoints}}
+      <li class="item-row">
+        <div>
+          <span class="item-name"><code>{{.ID}}</code> {{if .Label}}· {{.Label}}{{end}}</span>
+          <span class="item-sub">{{len .Files}} file(s) · {{clock .CreatedAt}}</span>
+        </div>
+        <div class="item-status">
+          {{if $.HasActions}}
+          <form method="post" action="/action/checkpoint/restore" style="display:inline;">
+            <input type="hidden" name="token" value="{{$.Token}}">
+            <input type="hidden" name="checkpoint_id" value="{{.ID}}">
+            <button class="control sm primary" type="submit">Restore</button>
+          </form>
+          <form method="post" action="/action/checkpoint/delete" style="display:inline;">
+            <input type="hidden" name="token" value="{{$.Token}}">
+            <input type="hidden" name="checkpoint_id" value="{{.ID}}">
+            <button class="control sm danger" type="submit">Delete</button>
+          </form>
+          {{end}}
+        </div>
+      </li>
+      {{end}}
+    </ul>
+  </section>
   {{end}}
 
   <div class="status-grid">
@@ -901,6 +1130,81 @@ const dashboardJS = `(function() {
         tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? "" : "none";
       });
     });
+  }
+
+  // Job log drawer
+  const jobDrawer = document.getElementById("job-log-drawer");
+  const jobTitle = document.getElementById("job-log-title");
+  const jobOut = document.getElementById("job-log-output");
+  const jobClose = document.getElementById("job-log-close");
+  if (jobClose && jobDrawer) {
+    jobClose.addEventListener("click", () => { jobDrawer.style.display = "none"; });
+  }
+  document.querySelectorAll(".js-job-log").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (!jobDrawer || !jobOut) return;
+      const id = btn.dataset.id;
+      jobDrawer.style.display = "";
+      if (jobTitle) jobTitle.textContent = "Job Log · " + id;
+      jobOut.textContent = "Loading...";
+      try {
+        const res = await fetch("/api/job/log?id=" + encodeURIComponent(id), { credentials: "same-origin" });
+        const data = await res.json();
+        const tail = data.log_tail || data.output || JSON.stringify(data, null, 2);
+        jobOut.textContent = typeof tail === "string" ? tail : JSON.stringify(tail, null, 2);
+        jobOut.scrollTop = jobOut.scrollHeight;
+      } catch (err) {
+        jobOut.textContent = "Failed to load log: " + err;
+      }
+    });
+  });
+
+  // Swarm output drawer
+  const swarmDrawer = document.getElementById("swarm-out-drawer");
+  const swarmTitle = document.getElementById("swarm-out-title");
+  const swarmPre = document.getElementById("swarm-out-pre");
+  const swarmClose = document.getElementById("swarm-out-close");
+  if (swarmClose && swarmDrawer) {
+    swarmClose.addEventListener("click", () => { swarmDrawer.style.display = "none"; });
+  }
+  document.querySelectorAll(".js-swarm-out").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (!swarmDrawer || !swarmPre) return;
+      const id = btn.dataset.id;
+      swarmDrawer.style.display = "";
+      if (swarmTitle) swarmTitle.textContent = "Subagent Output · " + id;
+      swarmPre.textContent = "Loading...";
+      try {
+        const res = await fetch("/api/swarm/output?id=" + encodeURIComponent(id), { credentials: "same-origin" });
+        const data = await res.json();
+        swarmPre.textContent = (data.output || "") + (data.stderr ? "\n[stderr]\n" + data.stderr : "") || "(no output yet)";
+        swarmPre.scrollTop = swarmPre.scrollHeight;
+      } catch (err) {
+        swarmPre.textContent = "Failed to load output: " + err;
+      }
+    });
+  });
+
+  // Live SSE stream for header pills
+  const ssePill = document.getElementById("sse-pill");
+  const upPill = document.getElementById("pill-uptime");
+  if (window.EventSource && ssePill) {
+    const es = new EventSource("/api/events");
+    es.addEventListener("state", (e) => {
+      try {
+        const s = JSON.parse(e.data);
+        ssePill.textContent = "LIVE · " + s.swarm_running + " agents · " + s.jobs_running + " jobs · " + s.pty_count + " pty";
+        ssePill.className = "pill ok";
+        if (upPill && typeof s.uptime_sec === "number") {
+          const sec = s.uptime_sec;
+          upPill.textContent = sec < 60 ? "UP: " + sec + "s" : sec < 3600 ? "UP: " + Math.floor(sec/60) + "m " + (sec%60) + "s" : "UP: " + Math.floor(sec/3600) + "h " + Math.floor((sec%3600)/60) + "m";
+        }
+      } catch (_) {}
+    });
+    es.onerror = () => {
+      ssePill.textContent = "SSE: reconnecting";
+      ssePill.className = "pill warn";
+    };
   }
 })();
 `

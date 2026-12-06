@@ -111,16 +111,51 @@ func parseGPU(data []byte) ([]map[string]any, error) {
 	return gpus, nil
 }
 
+type gpuCall struct {
+	done chan struct{}
+	gpus []map[string]any
+	err  error
+}
+
 func (m *Manager) queryGPU(ctx context.Context) ([]map[string]any, error) {
 	if m.options.DisableGPUTelemetry {
 		return nil, errors.New("GPU telemetry is disabled by configuration")
 	}
-	select {
-	case m.gpuSlot <- struct{}{}:
-		defer func() { <-m.gpuSlot }()
-	default:
-		return nil, errors.New("GPU telemetry query already running")
+	m.gpuMu.Lock()
+	if !m.gpuCacheAt.IsZero() && time.Since(m.gpuCacheAt) < time.Second && m.gpuCacheErr == nil {
+		cached := m.gpuCacheData
+		m.gpuMu.Unlock()
+		return cached, nil
 	}
+	if inflight := m.gpuInflight; inflight != nil {
+		m.gpuMu.Unlock()
+		select {
+		case <-inflight.done:
+			return inflight.gpus, inflight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &gpuCall{done: make(chan struct{})}
+	m.gpuInflight = call
+	m.gpuMu.Unlock()
+
+	gpus, err := m.runNvidiaSMI(ctx)
+
+	m.gpuMu.Lock()
+	call.gpus, call.err = gpus, err
+	m.gpuInflight = nil
+	if err == nil {
+		m.gpuCacheData = gpus
+		m.gpuCacheErr = nil
+		m.gpuCacheAt = time.Now()
+	}
+	close(call.done)
+	m.gpuMu.Unlock()
+	return gpus, err
+}
+
+func (m *Manager) runNvidiaSMI(ctx context.Context) ([]map[string]any, error) {
 	path, err := trustedTelemetry(m.options.NvidiaSMI)
 	if err != nil {
 		return nil, err

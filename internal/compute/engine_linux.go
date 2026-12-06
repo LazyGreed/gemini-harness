@@ -421,6 +421,11 @@ func (e *Engine) Call(ctx context.Context, name string, args map[string]any) (an
 			return nil, errors.New("scoped checkout only supports sandboxed execution")
 		}
 		return e.fileCall(ctx, name, &input)
+	case "apply_patch":
+		if e.scoped {
+			return nil, errors.New("scoped checkout only supports sandboxed execution")
+		}
+		return e.applyPatch(&input)
 	default:
 		return nil, fmt.Errorf("unknown compute tool %q", name)
 	}

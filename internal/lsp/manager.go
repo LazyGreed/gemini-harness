@@ -28,8 +28,7 @@ type serverSpec struct {
 
 var defaultSpecs = []serverSpec{
 	{Language: "go", Binary: "gopls", Args: nil, Exts: []string{".go"}},
-	{Language: "python", Binary: "pyright-langserver", Args: []string{"--stdio"}, Exts: []string{".py"}},
-	{Language: "python", Binary: "pylsp", Args: nil, Exts: []string{".py"}},
+	{Language: "python", Binary: "ruff", Args: []string{"server"}, Exts: []string{".py", ".pyi"}},
 	{Language: "rust", Binary: "rust-analyzer", Args: nil, Exts: []string{".rs"}},
 	{Language: "typescript", Binary: "typescript-language-server", Args: []string{"--stdio"}, Exts: []string{".ts", ".tsx", ".js", ".jsx"}},
 	{Language: "cpp", Binary: "clangd", Args: nil, Exts: []string{".c", ".h", ".cc", ".cpp", ".hpp"}},
@@ -86,7 +85,7 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 		lang := strings.ToLower(strings.TrimSpace(strArg(args, "language", "")))
 		stopped := m.StopLanguage(lang)
 		return map[string]any{"ok": true, "stopped": stopped}, nil
-	case "definition", "references", "hover", "symbols", "diagnostics":
+	case "definition", "references", "hover", "symbols", "diagnostics", "rename", "format":
 		return m.query(ctx, action, args)
 	default:
 		return nil, fmt.Errorf("unsupported lsp_query action %q", action)
@@ -249,9 +248,140 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 	case "diagnostics":
 		diags := c.waitDiagnostics(ctx, uri, 600*time.Millisecond)
 		return map[string]any{"ok": true, "language": c.spec.Language, "uri": uri, "diagnostics": diags}, nil
+	case "rename":
+		newName := strings.TrimSpace(strArg(args, "new_name", ""))
+		if newName == "" {
+			return nil, errors.New("new_name is required for rename")
+		}
+		pos["newName"] = newName
+		var edit lspWorkspaceEdit
+		if err := c.call(ctx, "textDocument/rename", pos, &edit); err != nil {
+			return nil, err
+		}
+		changed, err := m.applyWorkspaceEdit(edit)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "language": c.spec.Language, "files_changed": changed}, nil
+	case "format":
+		var edits []lspTextEdit
+		if err := c.call(ctx, "textDocument/formatting", map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"options":      map[string]any{"tabSize": 4, "insertSpaces": true},
+		}, &edits); err != nil {
+			return nil, err
+		}
+		if len(edits) == 0 {
+			return map[string]any{"ok": true, "language": c.spec.Language, "edits": 0, "changed": false}, nil
+		}
+		if err := applyFileTextEdits(absFile, edits); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "language": c.spec.Language, "edits": len(edits), "changed": true}, nil
 	default:
 		return nil, fmt.Errorf("unsupported action %q", action)
 	}
+}
+
+type lspPosition struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+type lspRange struct {
+	Start lspPosition `json:"start"`
+	End   lspPosition `json:"end"`
+}
+
+type lspTextEdit struct {
+	Range   lspRange `json:"range"`
+	NewText string   `json:"newText"`
+}
+
+type lspDocumentChange struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Edits []lspTextEdit `json:"edits"`
+}
+
+type lspWorkspaceEdit struct {
+	Changes         map[string][]lspTextEdit `json:"changes"`
+	DocumentChanges []lspDocumentChange      `json:"documentChanges"`
+}
+
+func (m *Manager) applyWorkspaceEdit(edit lspWorkspaceEdit) ([]string, error) {
+	byURI := make(map[string][]lspTextEdit)
+	for u, edits := range edit.Changes {
+		byURI[u] = append(byURI[u], edits...)
+	}
+	for _, dc := range edit.DocumentChanges {
+		if dc.TextDocument.URI != "" && len(dc.Edits) > 0 {
+			byURI[dc.TextDocument.URI] = append(byURI[dc.TextDocument.URI], dc.Edits...)
+		}
+	}
+	var changed []string
+	for u, edits := range byURI {
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Scheme != "file" {
+			return nil, fmt.Errorf("unsupported edit URI %q", u)
+		}
+		abs := filepath.Clean(parsed.Path)
+		rel, err := filepath.Rel(m.root, abs)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("workspace edit escapes workspace: %s", u)
+		}
+		if err := applyFileTextEdits(abs, edits); err != nil {
+			return nil, err
+		}
+		changed = append(changed, rel)
+	}
+	sort.Strings(changed)
+	return changed, nil
+}
+
+func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
+	raw, err := os.ReadFile(absPath)
+	if err != nil {
+		return err
+	}
+	text := string(raw)
+	// Build line start byte offsets.
+	starts := []int{0}
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	offsetOf := func(p lspPosition) int {
+		if p.Line < 0 {
+			return 0
+		}
+		if p.Line >= len(starts) {
+			return len(text)
+		}
+		off := starts[p.Line] + p.Character
+		if off > len(text) {
+			return len(text)
+		}
+		return off
+	}
+	// Sort edits in reverse document order so offsets remain valid.
+	sorted := append([]lspTextEdit(nil), edits...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Range.Start.Line != sorted[j].Range.Start.Line {
+			return sorted[i].Range.Start.Line > sorted[j].Range.Start.Line
+		}
+		return sorted[i].Range.Start.Character > sorted[j].Range.Start.Character
+	})
+	for _, e := range sorted {
+		s, en := offsetOf(e.Range.Start), offsetOf(e.Range.End)
+		if s < 0 || en < s || en > len(text) {
+			return errors.New("invalid LSP text edit range")
+		}
+		text = text[:s] + e.NewText + text[en:]
+	}
+	return os.WriteFile(absPath, []byte(text), 0o644)
 }
 
 func (m *Manager) resolveFile(rel string) (string, string, error) {

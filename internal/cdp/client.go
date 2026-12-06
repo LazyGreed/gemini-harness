@@ -21,6 +21,8 @@ import (
 	"time"
 )
 
+const maxCapturedEvents = 200
+
 // Target represents an inspectable Chrome DevTools Protocol target (tab/page).
 type Target struct {
 	ID                   string `json:"id"`
@@ -28,6 +30,23 @@ type Target struct {
 	Title                string `json:"title"`
 	URL                  string `json:"url"`
 	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl,omitempty"`
+}
+
+// ConsoleEvent captures Runtime.consoleAPICalled or Runtime.exceptionThrown.
+type ConsoleEvent struct {
+	At    time.Time `json:"at"`
+	Level string    `json:"level"`
+	Text  string    `json:"text"`
+}
+
+// NetworkEvent captures Network.responseReceived / Network.loadingFailed.
+type NetworkEvent struct {
+	At     time.Time `json:"at"`
+	Status int       `json:"status"`
+	Method string    `json:"method,omitempty"`
+	URL    string    `json:"url"`
+	Type   string    `json:"type,omitempty"`
+	Error  string    `json:"error,omitempty"`
 }
 
 // Snapshot summarizes live Chrome CDP availability for the dashboard.
@@ -39,12 +58,14 @@ type Snapshot struct {
 	Error     string   `json:"error,omitempty"`
 }
 
-// Client connects to a loopback Chrome/Chromium remote debugging endpoint.
+// Client connects to a loopback Chrome/Chromium remote debugging endpoint and
+// maintains persistent per-target sessions for console/network event capture.
 type Client struct {
-	root   string
-	mu     sync.RWMutex
-	cdpURL string
-	http   *http.Client
+	root     string
+	mu       sync.RWMutex
+	cdpURL   string
+	http     *http.Client
+	sessions map[string]*targetSession
 }
 
 // New creates a CDP client targeting cdpURL (defaults to http://127.0.0.1:9222).
@@ -56,10 +77,23 @@ func New(workspaceRoot, cdpURL string) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		root:   workspaceRoot,
-		cdpURL: strings.TrimRight(cdpURL, "/"),
-		http:   &http.Client{Timeout: 4 * time.Second},
+		root:     workspaceRoot,
+		cdpURL:   strings.TrimRight(cdpURL, "/"),
+		http:     &http.Client{Timeout: 4 * time.Second},
+		sessions: make(map[string]*targetSession),
 	}, nil
+}
+
+// Close closes all persistent target WebSocket sessions.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	sessions := c.sessions
+	c.sessions = make(map[string]*targetSession)
+	c.mu.Unlock()
+	for _, s := range sessions {
+		s.close()
+	}
+	return nil
 }
 
 // SetURL updates the target CDP endpoint live (must remain loopback).
@@ -71,6 +105,12 @@ func (c *Client) SetURL(cdpURL string) error {
 		return err
 	}
 	c.mu.Lock()
+	if c.cdpURL != strings.TrimRight(cdpURL, "/") {
+		for _, s := range c.sessions {
+			s.close()
+		}
+		c.sessions = make(map[string]*targetSession)
+	}
 	c.cdpURL = strings.TrimRight(cdpURL, "/")
 	c.mu.Unlock()
 	return nil
@@ -132,17 +172,35 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 			return map[string]any{"ok": false, "url": snap.URL, "connected": false, "error": snap.Error}, nil
 		}
 		return map[string]any{"ok": true, "url": snap.URL, "connected": true, "browser": snap.Browser, "targets": snap.Targets}, nil
+	case "console":
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
+		if err != nil {
+			return nil, err
+		}
+		limit := intArg(args, "limit", 50, 1, maxCapturedEvents)
+		clear := boolArg(args, "clear", false)
+		events := sess.readConsole(limit, clear)
+		return map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, nil
+	case "network":
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
+		if err != nil {
+			return nil, err
+		}
+		limit := intArg(args, "limit", 50, 1, maxCapturedEvents)
+		clear := boolArg(args, "clear", false)
+		errorsOnly := boolArg(args, "errors_only", false)
+		events := sess.readNetwork(limit, clear, errorsOnly)
+		return map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, nil
 	case "navigate":
 		targetURL := strings.TrimSpace(strArg(args, "url", ""))
 		if targetURL == "" {
 			return nil, errors.New("url is required for navigate")
 		}
-		ws, target, err := c.dialTarget(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		defer ws.close()
-		res, err := ws.call(ctx, "Page.navigate", map[string]any{"url": targetURL})
+		res, err := sess.call(ctx, "Page.navigate", map[string]any{"url": targetURL})
 		if err != nil {
 			return nil, err
 		}
@@ -152,12 +210,11 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if strings.TrimSpace(expr) == "" {
 			return nil, errors.New("expression is required for eval")
 		}
-		ws, target, err := c.dialTarget(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		defer ws.close()
-		res, err := ws.call(ctx, "Runtime.evaluate", map[string]any{
+		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{
 			"expression":    expr,
 			"returnByValue": true,
 			"awaitPromise":  true,
@@ -168,11 +225,10 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		return map[string]any{"ok": true, "target_id": target.ID, "result": res}, nil
 	case "dom_snapshot":
 		maxChars := intArg(args, "max_chars", 8000, 500, 32000)
-		ws, target, err := c.dialTarget(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		defer ws.close()
 		script := fmt.Sprintf(`(() => {
   const clip = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const headings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 20).map(e => ({tag: e.tagName, text: clip(e.innerText, 120)}));
@@ -182,7 +238,7 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
   }));
   return {title: document.title, url: location.href, headings, links, controls, text: clip(document.body ? document.body.innerText : '', %d)};
 })()`, maxChars)
-		res, err := ws.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 		if err != nil {
 			return nil, err
 		}
@@ -192,14 +248,13 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if strings.TrimSpace(sel) == "" {
 			return nil, errors.New("selector is required for click")
 		}
-		ws, target, err := c.dialTarget(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		defer ws.close()
 		selJSON, _ := json.Marshal(sel)
 		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {clicked: false, error: 'not found'}; el.click(); return {clicked: true, tag: el.tagName}; })()`, string(selJSON))
-		res, err := ws.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 		if err != nil {
 			return nil, err
 		}
@@ -210,26 +265,24 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if strings.TrimSpace(sel) == "" {
 			return nil, errors.New("selector is required for type")
 		}
-		ws, target, err := c.dialTarget(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		defer ws.close()
 		selJSON, _ := json.Marshal(sel)
 		txtJSON, _ := json.Marshal(text)
 		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {typed: false, error: 'not found'}; el.focus(); el.value = %s; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return {typed: true}; })()`, string(selJSON), string(txtJSON))
-		res, err := ws.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		res, err := sess.call(ctx, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, nil
 	case "screenshot":
-		ws, target, err := c.dialTarget(ctx, strArg(args, "target_id", ""))
+		sess, target, err := c.sessionFor(ctx, strArg(args, "target_id", ""))
 		if err != nil {
 			return nil, err
 		}
-		defer ws.close()
-		res, err := ws.call(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})
+		res, err := sess.call(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})
 		if err != nil {
 			return nil, err
 		}
@@ -314,7 +367,7 @@ func (c *Client) listTargets(ctx context.Context, base string) ([]Target, error)
 	return pages, nil
 }
 
-func (c *Client) dialTarget(ctx context.Context, targetID string) (*wsConn, Target, error) {
+func (c *Client) sessionFor(ctx context.Context, targetID string) (*targetSession, Target, error) {
 	targets, err := c.listTargets(ctx, c.URL())
 	if err != nil {
 		return nil, Target{}, err
@@ -336,18 +389,280 @@ func (c *Client) dialTarget(ctx context.Context, targetID string) (*wsConn, Targ
 			return nil, Target{}, fmt.Errorf("target %q not found", targetID)
 		}
 	}
+
+	c.mu.RLock()
+	existing := c.sessions[chosen.ID]
+	c.mu.RUnlock()
+	if existing != nil && !existing.isClosed() {
+		return existing, chosen, nil
+	}
+
 	ws, err := dialWS(ctx, chosen.WebSocketDebuggerURL)
 	if err != nil {
 		return nil, Target{}, err
 	}
-	return ws, chosen, nil
+	sess := newTargetSession(ws)
+	c.mu.Lock()
+	if prev := c.sessions[chosen.ID]; prev != nil && !prev.isClosed() {
+		c.mu.Unlock()
+		sess.close()
+		return prev, chosen, nil
+	}
+	c.sessions[chosen.ID] = sess
+	c.mu.Unlock()
+
+	// Enable passive Runtime & Network capture (best-effort so mock/minimal targets still work).
+	enCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	_, _ = sess.call(enCtx, "Runtime.enable", nil)
+	_, _ = sess.call(enCtx, "Network.enable", nil)
+	cancel()
+	return sess, chosen, nil
+}
+
+type cdpResp struct {
+	Result map[string]any
+	Err    error
+}
+
+type targetSession struct {
+	ws      *wsConn
+	writeMu sync.Mutex
+	nextID  atomic.Int64
+
+	mu      sync.Mutex
+	pend    map[int64]chan cdpResp
+	console []ConsoleEvent
+	network []NetworkEvent
+	closed  bool
+}
+
+func newTargetSession(ws *wsConn) *targetSession {
+	s := &targetSession{
+		ws:   ws,
+		pend: make(map[int64]chan cdpResp),
+	}
+	go s.readLoop()
+	return s
+}
+
+func (s *targetSession) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *targetSession) close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	for id, ch := range s.pend {
+		ch <- cdpResp{Err: io.EOF}
+		delete(s.pend, id)
+	}
+	s.mu.Unlock()
+	s.ws.close()
+}
+
+func (s *targetSession) readLoop() {
+	for {
+		msg, err := s.ws.readText()
+		if err != nil {
+			s.close()
+			return
+		}
+		var env struct {
+			ID     *int64          `json:"id,omitempty"`
+			Method string          `json:"method,omitempty"`
+			Params json.RawMessage `json:"params,omitempty"`
+			Result map[string]any  `json:"result,omitempty"`
+			Error  *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error,omitempty"`
+		}
+		if json.Unmarshal(msg, &env) != nil {
+			continue
+		}
+		if env.ID != nil {
+			s.mu.Lock()
+			ch, ok := s.pend[*env.ID]
+			delete(s.pend, *env.ID)
+			s.mu.Unlock()
+			if ok {
+				if env.Error != nil {
+					ch <- cdpResp{Err: fmt.Errorf("cdp error %d: %s", env.Error.Code, env.Error.Message)}
+				} else {
+					ch <- cdpResp{Result: env.Result}
+				}
+			}
+			continue
+		}
+		s.handleEvent(env.Method, env.Params)
+	}
+}
+
+func (s *targetSession) handleEvent(method string, params json.RawMessage) {
+	switch method {
+	case "Runtime.consoleAPICalled":
+		var p struct {
+			Type string `json:"type"`
+			Args []struct {
+				Value       any    `json:"value"`
+				Description string `json:"description"`
+			} `json:"args"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			parts := make([]string, 0, len(p.Args))
+			for _, a := range p.Args {
+				if a.Description != "" {
+					parts = append(parts, a.Description)
+				} else if a.Value != nil {
+					parts = append(parts, fmt.Sprint(a.Value))
+				}
+			}
+			s.appendConsole(ConsoleEvent{At: time.Now().UTC(), Level: p.Type, Text: strings.Join(parts, " ")})
+		}
+	case "Runtime.exceptionThrown":
+		var p struct {
+			ExceptionDetails struct {
+				Text      string `json:"text"`
+				Exception struct {
+					Description string `json:"description"`
+				} `json:"exception"`
+			} `json:"exceptionDetails"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			msg := p.ExceptionDetails.Exception.Description
+			if msg == "" {
+				msg = p.ExceptionDetails.Text
+			}
+			s.appendConsole(ConsoleEvent{At: time.Now().UTC(), Level: "exception", Text: msg})
+		}
+	case "Network.responseReceived":
+		var p struct {
+			Type     string `json:"type"`
+			Response struct {
+				URL    string `json:"url"`
+				Status int    `json:"status"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(params, &p) == nil && p.Response.URL != "" {
+			s.appendNetwork(NetworkEvent{At: time.Now().UTC(), Status: p.Response.Status, URL: p.Response.URL, Type: p.Type})
+		}
+	case "Network.loadingFailed":
+		var p struct {
+			Type      string `json:"type"`
+			ErrorText string `json:"errorText"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			s.appendNetwork(NetworkEvent{At: time.Now().UTC(), Status: 0, Type: p.Type, Error: p.ErrorText})
+		}
+	}
+}
+
+func (s *targetSession) appendConsole(ev ConsoleEvent) {
+	s.mu.Lock()
+	s.console = append(s.console, ev)
+	if len(s.console) > maxCapturedEvents {
+		s.console = s.console[len(s.console)-maxCapturedEvents:]
+	}
+	s.mu.Unlock()
+}
+
+func (s *targetSession) appendNetwork(ev NetworkEvent) {
+	s.mu.Lock()
+	s.network = append(s.network, ev)
+	if len(s.network) > maxCapturedEvents {
+		s.network = s.network[len(s.network)-maxCapturedEvents:]
+	}
+	s.mu.Unlock()
+}
+
+func (s *targetSession) readConsole(limit int, clear bool) []ConsoleEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src := s.console
+	if len(src) > limit {
+		src = src[len(src)-limit:]
+	}
+	out := append([]ConsoleEvent(nil), src...)
+	if clear {
+		s.console = nil
+	}
+	if out == nil {
+		out = []ConsoleEvent{}
+	}
+	return out
+}
+
+func (s *targetSession) readNetwork(limit int, clear, errorsOnly bool) []NetworkEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]NetworkEvent, 0, len(s.network))
+	for _, ev := range s.network {
+		if errorsOnly && ev.Error == "" && ev.Status < 400 {
+			continue
+		}
+		out = append(out, ev)
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	if clear {
+		s.network = nil
+	}
+	return out
+}
+
+func (s *targetSession) call(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+	id := s.nextID.Add(1)
+	ch := make(chan cdpResp, 1)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errors.New("cdp session closed")
+	}
+	s.pend[id] = ch
+	s.mu.Unlock()
+
+	payload := map[string]any{"id": id, "method": method}
+	if params != nil {
+		payload["params"] = params
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		s.mu.Lock()
+		delete(s.pend, id)
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.writeMu.Lock()
+	err = s.ws.writeText(raw)
+	s.writeMu.Unlock()
+	if err != nil {
+		s.mu.Lock()
+		delete(s.pend, id)
+		s.mu.Unlock()
+		return nil, err
+	}
+	select {
+	case resp := <-ch:
+		return resp.Result, resp.Err
+	case <-ctx.Done():
+		s.mu.Lock()
+		delete(s.pend, id)
+		s.mu.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
 // Minimal RFC 6455 client WebSocket over stdlib net.Dial (zero external deps).
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	nextID atomic.Int64
+	conn net.Conn
+	br   *bufio.Reader
 }
 
 func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
@@ -393,46 +708,6 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 }
 
 func (w *wsConn) close() { _ = w.conn.Close() }
-
-func (w *wsConn) call(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
-	if dl, ok := ctx.Deadline(); ok {
-		_ = w.conn.SetDeadline(dl)
-	} else {
-		_ = w.conn.SetDeadline(time.Now().Add(8 * time.Second))
-	}
-	id := w.nextID.Add(1)
-	raw, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
-	if err != nil {
-		return nil, err
-	}
-	if err := w.writeText(raw); err != nil {
-		return nil, err
-	}
-	for {
-		msg, err := w.readText()
-		if err != nil {
-			return nil, err
-		}
-		var env struct {
-			ID     int64          `json:"id"`
-			Result map[string]any `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error,omitempty"`
-		}
-		if json.Unmarshal(msg, &env) != nil {
-			continue
-		}
-		if env.ID != id {
-			continue
-		}
-		if env.Error != nil {
-			return nil, fmt.Errorf("cdp %s error %d: %s", method, env.Error.Code, env.Error.Message)
-		}
-		return env.Result, nil
-	}
-}
 
 func (w *wsConn) writeText(payload []byte) error {
 	var header []byte
@@ -520,6 +795,13 @@ func (w *wsConn) readText() ([]byte, error) {
 
 func strArg(args map[string]any, key, def string) string {
 	if v, ok := args[key].(string); ok {
+		return v
+	}
+	return def
+}
+
+func boolArg(args map[string]any, key string, def bool) bool {
+	if v, ok := args[key].(bool); ok {
 		return v
 	}
 	return def
