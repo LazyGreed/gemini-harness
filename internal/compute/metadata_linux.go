@@ -406,7 +406,8 @@ func (e *Engine) appendMetadataMounts(ctx context.Context, args []string, files 
 	if err != nil {
 		return nil, files, err
 	}
-	allowGit := e.cfg.AllowGit && !e.scoped
+	_, _, _, allowGitCfg := e.Policy()
+	allowGit := allowGitCfg && !e.scoped
 	if !allowGit && !slices.ContainsFunc(masks, func(mask metadataMask) bool { return mask.path == ".git" }) {
 		return nil, files, errors.New("root .git is unavailable for masking")
 	}

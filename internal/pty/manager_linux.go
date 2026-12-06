@@ -1,0 +1,689 @@
+//go:build linux
+
+package pty
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	defaultMaxSessions = 8
+	defaultBufBytes    = 256 << 10
+	defaultReadBytes   = 16 << 10
+	maxReadBytes       = 64 << 10
+)
+
+var ansiPattern = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+
+// SessionInfo summarizes a PTY session for MCP responses and the dashboard.
+type SessionInfo struct {
+	ID          string    `json:"session_id"`
+	Name        string    `json:"name,omitempty"`
+	Command     string    `json:"command"`
+	CWD         string    `json:"cwd"`
+	PID         int       `json:"pid"`
+	Cols        int       `json:"cols"`
+	Rows        int       `json:"rows"`
+	Running     bool      `json:"running"`
+	ExitCode    *int      `json:"exit_code,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	OutputBytes int64     `json:"output_bytes"`
+}
+
+type session struct {
+	id        string
+	name      string
+	command   string
+	cwd       string
+	cmd       *exec.Cmd
+	master    *os.File
+	cols      int
+	rows      int
+	createdAt time.Time
+
+	mu       sync.Mutex
+	buf      []byte
+	dropped  int64
+	total    int64
+	running  bool
+	exitCode *int
+	closed   bool
+	notify   chan struct{}
+}
+
+// Manager manages interactive Linux PTY sessions confined to a workspace root.
+type Manager struct {
+	root        string
+	maxSessions int
+	mu          sync.Mutex
+	sessions    map[string]*session
+	closed      bool
+}
+
+// New creates a PTY manager rooted at workspaceRoot.
+func New(workspaceRoot string) (*Manager, error) {
+	if strings.TrimSpace(workspaceRoot) == "" {
+		return nil, errors.New("workspace root is required")
+	}
+	abs, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	return &Manager{
+		root:        abs,
+		maxSessions: defaultMaxSessions,
+		sessions:    make(map[string]*session),
+	}, nil
+}
+
+// Call dispatches pty_session tool actions.
+func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name != "pty_session" {
+		return nil, fmt.Errorf("unknown pty tool %q", name)
+	}
+	action := strArg(args, "action", "list")
+	switch action {
+	case "open":
+		return m.open(ctx, args)
+	case "write":
+		return m.write(args)
+	case "read":
+		return m.read(ctx, args)
+	case "resize":
+		return m.resize(args)
+	case "list":
+		return map[string]any{"ok": true, "sessions": m.Snapshot()}, nil
+	case "close":
+		return m.closeSession(strArg(args, "session_id", ""))
+	default:
+		return nil, fmt.Errorf("unsupported pty_session action %q", action)
+	}
+}
+
+// Snapshot returns sorted metadata for all active and recently exited sessions.
+func (m *Manager) Snapshot() []SessionInfo {
+	m.mu.Lock()
+	list := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.Unlock()
+	out := make([]SessionInfo, 0, len(list))
+	for _, s := range list {
+		out = append(out, s.info())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out
+}
+
+// ReadTail returns the latest output slice for dashboard viewing without advancing any external cursor.
+func (m *Manager) ReadTail(id string, maxBytes int, stripANSI bool) (string, SessionInfo, error) {
+	s, err := m.get(id)
+	if err != nil {
+		return "", SessionInfo{}, err
+	}
+	if maxBytes <= 0 || maxBytes > maxReadBytes {
+		maxBytes = defaultReadBytes
+	}
+	s.mu.Lock()
+	data := append([]byte(nil), s.buf...)
+	s.mu.Unlock()
+	if len(data) > maxBytes {
+		data = data[len(data)-maxBytes:]
+	}
+	text := string(data)
+	if stripANSI {
+		text = ansiPattern.ReplaceAllString(text, "")
+	}
+	return text, s.info(), nil
+}
+
+// Stop terminates all running PTY sessions (used by emergency stop).
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	list := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.Unlock()
+	for _, s := range list {
+		s.terminate()
+	}
+}
+
+// Close terminates all PTY sessions and prevents new ones from opening.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	list := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.sessions = make(map[string]*session)
+	m.mu.Unlock()
+	for _, s := range list {
+		s.terminate()
+	}
+	return nil
+}
+
+func (m *Manager) resolveCWD(raw string) (string, string, error) {
+	if strings.TrimSpace(raw) == "" {
+		raw = "."
+	}
+	if filepath.IsAbs(raw) {
+		return "", "", errors.New("cwd must be relative to the workspace root")
+	}
+	cleaned := filepath.Clean(raw)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", "", errors.New("cwd escapes workspace root")
+	}
+	for _, part := range strings.Split(cleaned, string(filepath.Separator)) {
+		if part == ".harness" {
+			return "", "", errors.New("cwd cannot enter .harness")
+		}
+	}
+	full := filepath.Join(m.root, cleaned)
+	resolved, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid cwd: %w", err)
+	}
+	rel, err := filepath.Rel(m.root, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", errors.New("cwd symlink escapes workspace root")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return "", "", errors.New("cwd must be an existing directory")
+	}
+	return resolved, cleaned, nil
+}
+
+func (m *Manager) open(_ context.Context, args map[string]any) (any, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("pty manager is closed")
+	}
+	runningCount := 0
+	for _, s := range m.sessions {
+		if s.isRunning() {
+			runningCount++
+		}
+	}
+	if runningCount >= m.maxSessions {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("maximum active PTY sessions (%d) reached; close an existing session first", m.maxSessions)
+	}
+	m.mu.Unlock()
+
+	command := strings.TrimSpace(strArg(args, "command", ""))
+	if command == "" {
+		command = "/bin/bash"
+		if _, err := os.Stat(command); err != nil {
+			command = "/bin/sh"
+		}
+	}
+	cwdFull, cwdRel, err := m.resolveCWD(strArg(args, "cwd", "."))
+	if err != nil {
+		return nil, err
+	}
+	cols := intArg(args, "cols", 120, 20, 400)
+	rows := intArg(args, "rows", 36, 5, 200)
+	name := strings.TrimSpace(strArg(args, "name", ""))
+
+	master, slave, err := openPTY(cols, rows)
+	if err != nil {
+		return nil, fmt.Errorf("allocate pty: %w", err)
+	}
+
+	var cmd *exec.Cmd
+	if strings.ContainsAny(command, " \t\n;|&><$`\"'") {
+		cmd = exec.Command("/bin/bash", "-c", command)
+	} else {
+		cmd = exec.Command(command)
+	}
+	cmd.Dir = cwdFull
+	env := os.Environ()
+	env = append(env, "TERM=xterm-256color", fmt.Sprintf("COLUMNS=%d", cols), fmt.Sprintf("LINES=%d", rows))
+	cmd.Env = env
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+		Ctty:    0,
+	}
+
+	if err := cmd.Start(); err != nil {
+		slave.Close()
+		master.Close()
+		return nil, fmt.Errorf("start pty process: %w", err)
+	}
+	slave.Close()
+
+	id := newID()
+	s := &session{
+		id:        id,
+		name:      name,
+		command:   command,
+		cwd:       cwdRel,
+		cmd:       cmd,
+		master:    master,
+		cols:      cols,
+		rows:      rows,
+		createdAt: time.Now().UTC(),
+		running:   true,
+		notify:    make(chan struct{}),
+	}
+
+	m.mu.Lock()
+	m.sessions[id] = s
+	m.mu.Unlock()
+
+	go s.readLoop()
+	go s.waitLoop()
+
+	return map[string]any{"ok": true, "session": s.info()}, nil
+}
+
+func (m *Manager) write(args map[string]any) (any, error) {
+	s, err := m.get(strArg(args, "session_id", ""))
+	if err != nil {
+		return nil, err
+	}
+	if sig := strings.ToUpper(strings.TrimSpace(strArg(args, "signal", ""))); sig != "" {
+		if err := s.sendSignal(sig); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "session_id": s.id, "signal": sig, "running": s.isRunning()}, nil
+	}
+	input := strArg(args, "input", "")
+	if boolArg(args, "append_newline", false) {
+		input += "\n"
+	}
+	if input == "" {
+		return nil, errors.New("input or signal is required")
+	}
+	n, err := s.writeInput([]byte(input))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "session_id": s.id, "bytes_written": n, "running": s.isRunning()}, nil
+}
+
+func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
+	s, err := m.get(strArg(args, "session_id", ""))
+	if err != nil {
+		return nil, err
+	}
+	cursor := int64(intArg(args, "cursor", 0, 0, 1<<30))
+	maxBytes := intArg(args, "max_bytes", defaultReadBytes, 256, maxReadBytes)
+	stripANSI := boolArg(args, "strip_ansi", true)
+	waitMS := intArg(args, "wait_ms", 200, 0, 5000)
+
+	if waitMS > 0 {
+		s.waitForData(ctx, cursor, time.Duration(waitMS)*time.Millisecond)
+	}
+	chunk, nextCursor, dropped, info := s.readFrom(cursor, maxBytes)
+	text := string(chunk)
+	if stripANSI {
+		text = ansiPattern.ReplaceAllString(text, "")
+	}
+	return map[string]any{
+		"ok":          true,
+		"session_id":  s.id,
+		"output":      text,
+		"cursor":      cursor,
+		"next_cursor": nextCursor,
+		"dropped":     dropped,
+		"running":     info.Running,
+		"exit_code":   info.ExitCode,
+	}, nil
+}
+
+func (m *Manager) resize(args map[string]any) (any, error) {
+	s, err := m.get(strArg(args, "session_id", ""))
+	if err != nil {
+		return nil, err
+	}
+	cols := intArg(args, "cols", 120, 20, 400)
+	rows := intArg(args, "rows", 36, 5, 200)
+	if err := s.resize(cols, rows); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "session_id": s.id, "cols": cols, "rows": rows}, nil
+}
+
+func (m *Manager) closeSession(id string) (any, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, errors.New("session_id is required")
+	}
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	if ok {
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown pty session %q", id)
+	}
+	s.terminate()
+	return map[string]any{"ok": true, "session_id": id, "closed": true}, nil
+}
+
+func (m *Manager) get(id string) (*session, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, errors.New("session_id is required")
+	}
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown pty session %q", id)
+	}
+	return s, nil
+}
+
+func (s *session) readLoop() {
+	tmp := make([]byte, 4096)
+	for {
+		n, err := s.master.Read(tmp)
+		if n > 0 {
+			s.appendOutput(tmp[:n])
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) && !errors.Is(err, syscall.EIO) {
+				s.appendOutput([]byte(fmt.Sprintf("\n[pty read error: %v]\n", err)))
+			}
+			return
+		}
+	}
+}
+
+func (s *session) waitLoop() {
+	err := s.cmd.Wait()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			code = -1
+		}
+	}
+	s.mu.Lock()
+	s.running = false
+	s.exitCode = &code
+	ch := s.notify
+	s.notify = make(chan struct{})
+	s.mu.Unlock()
+	close(ch)
+}
+
+func (s *session) appendOutput(data []byte) {
+	s.mu.Lock()
+	s.buf = append(s.buf, data...)
+	s.total += int64(len(data))
+	if len(s.buf) > defaultBufBytes {
+		excess := len(s.buf) - defaultBufBytes
+		s.buf = append([]byte(nil), s.buf[excess:]...)
+		s.dropped += int64(excess)
+	}
+	ch := s.notify
+	s.notify = make(chan struct{})
+	s.mu.Unlock()
+	close(ch)
+}
+
+func (s *session) waitForData(ctx context.Context, cursor int64, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		hasNew := s.total > cursor || !s.running
+		ch := s.notify
+		s.mu.Unlock()
+		if hasNew {
+			return
+		}
+		select {
+		case <-ch:
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *session) readFrom(cursor int64, maxBytes int) ([]byte, int64, bool, SessionInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dropped := false
+	start := cursor
+	if start < s.dropped {
+		start = s.dropped
+		dropped = true
+	}
+	if start >= s.total {
+		return nil, s.total, dropped, s.infoLocked()
+	}
+	offset := int(start - s.dropped)
+	if offset < 0 || offset > len(s.buf) {
+		return nil, s.total, dropped, s.infoLocked()
+	}
+	avail := s.buf[offset:]
+	if len(avail) > maxBytes {
+		avail = avail[:maxBytes]
+	}
+	out := append([]byte(nil), avail...)
+	next := start + int64(len(out))
+	return out, next, dropped, s.infoLocked()
+}
+
+func (s *session) writeInput(data []byte) (int, error) {
+	s.mu.Lock()
+	closed := s.closed || !s.running
+	master := s.master
+	s.mu.Unlock()
+	if closed {
+		return 0, errors.New("pty session is not running")
+	}
+	return master.Write(data)
+}
+
+func (s *session) sendSignal(sig string) error {
+	s.mu.Lock()
+	running := s.running
+	master := s.master
+	pid := 0
+	if s.cmd != nil && s.cmd.Process != nil {
+		pid = s.cmd.Process.Pid
+	}
+	s.mu.Unlock()
+	if !running || pid <= 0 {
+		return errors.New("pty session is not running")
+	}
+	switch sig {
+	case "SIGINT", "INT", "CTRL-C":
+		_, err := master.Write([]byte{0x03})
+		return err
+	case "EOF", "CTRL-D":
+		_, err := master.Write([]byte{0x04})
+		return err
+	case "SIGTERM", "TERM":
+		return syscall.Kill(-pid, syscall.SIGTERM)
+	case "SIGKILL", "KILL":
+		return syscall.Kill(-pid, syscall.SIGKILL)
+	default:
+		return fmt.Errorf("unsupported signal %q (use SIGINT, SIGTERM, SIGKILL, EOF)", sig)
+	}
+}
+
+func (s *session) resize(cols, rows int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("pty session is closed")
+	}
+	ws := &unix.Winsize{Col: uint16(cols), Row: uint16(rows)}
+	if err := unix.IoctlSetWinsize(int(s.master.Fd()), unix.TIOCSWINSZ, ws); err != nil {
+		return err
+	}
+	s.cols, s.rows = cols, rows
+	return nil
+}
+
+func (s *session) terminate() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	pid := 0
+	if s.cmd != nil && s.cmd.Process != nil {
+		pid = s.cmd.Process.Pid
+	}
+	master := s.master
+	s.mu.Unlock()
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		time.AfterFunc(300*time.Millisecond, func() {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		})
+	}
+	if master != nil {
+		_ = master.Close()
+	}
+}
+
+func (s *session) isRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running
+}
+
+func (s *session) info() SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.infoLocked()
+}
+
+func (s *session) infoLocked() SessionInfo {
+	pid := 0
+	if s.cmd != nil && s.cmd.Process != nil {
+		pid = s.cmd.Process.Pid
+	}
+	var code *int
+	if s.exitCode != nil {
+		v := *s.exitCode
+		code = &v
+	}
+	return SessionInfo{
+		ID:          s.id,
+		Name:        s.name,
+		Command:     s.command,
+		CWD:         s.cwd,
+		PID:         pid,
+		Cols:        s.cols,
+		Rows:        s.rows,
+		Running:     s.running,
+		ExitCode:    code,
+		CreatedAt:   s.createdAt,
+		OutputBytes: s.total,
+	}
+}
+
+func openPTY(cols, rows int) (*os.File, *os.File, error) {
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	unlock := int32(0)
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), uintptr(unix.TIOCSPTLCK), uintptr(unsafe.Pointer(&unlock))); errno != 0 {
+		master.Close()
+		return nil, nil, errno
+	}
+	var ptn uint32
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), uintptr(unix.TIOCGPTN), uintptr(unsafe.Pointer(&ptn))); errno != 0 {
+		master.Close()
+		return nil, nil, errno
+	}
+	ws := &unix.Winsize{Col: uint16(cols), Row: uint16(rows)}
+	_ = unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, ws)
+
+	slavePath := fmt.Sprintf("/dev/pts/%d", ptn)
+	slave, err := os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		master.Close()
+		return nil, nil, err
+	}
+	return master, slave, nil
+}
+
+func newID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "pty_" + hex.EncodeToString(b[:])
+}
+
+func strArg(args map[string]any, key, def string) string {
+	if v, ok := args[key].(string); ok {
+		return v
+	}
+	return def
+}
+
+func boolArg(args map[string]any, key string, def bool) bool {
+	if v, ok := args[key].(bool); ok {
+		return v
+	}
+	return def
+}
+
+func intArg(args map[string]any, key string, def, lo, hi int) int {
+	v := def
+	switch n := args[key].(type) {
+	case int:
+		v = n
+	case int64:
+		v = int(n)
+	case float64:
+		v = int(n)
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+var _ = bytes.NewBuffer

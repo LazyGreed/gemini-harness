@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -474,5 +475,224 @@ func TestTmpConfigurationAndCompactPayloads(t *testing.T) {
 	}
 	if !strings.Contains(joined, filepath.Join(gitRoot, ".harness")) {
 		t.Fatalf("expected .harness to remain masked when AllowGit=true: %s", joined)
+	}
+}
+
+func TestHostExecutionMode(t *testing.T) {
+	root := t.TempDir()
+	if _, err := New(Config{Root: root, ExecutionMode: "invalid"}); err == nil {
+		t.Fatal("expected invalid execution_mode to fail")
+	}
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".harness", "private"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(root, ".harness", "private", "scoped_env.json"), `{"demo":{"DEMO_SECRET":"ok-secret"},"bad":{"LD_PRELOAD":"/tmp/x"}}`)
+
+	t.Setenv("HOST_MODE_TEST_VAR", "from-host")
+	e, err := New(Config{Root: root, ExecutionMode: "host", DefaultTimeoutSec: 5, MaxTimeoutSec: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	// Host mode runs without Bubblewrap.
+	e.bwrap = ""
+
+	// 1. shell_exec inherits host env, runs in workspace root, reports honest flags.
+	r := call(t, e, "shell_exec", map[string]any{
+		"command":   `printf '%s:%s' "$HOST_MODE_TEST_VAR" "$PWD"`,
+		"read_only": true,
+	})
+	if r["exit_code"] != 0 || r["stdout"] != "from-host:"+e.cfg.Root || r["used_systemd_scope"] != false ||
+		r["read_only"] != false || r["allow_network"] != true || r["allow_gpu"] != true {
+		t.Fatalf("unexpected host shell_exec result: %v", r)
+	}
+
+	// 2. Subdirectory cwd works; traversal and .harness are rejected.
+	subRes := call(t, e, "shell_exec", map[string]any{"command": "pwd", "cwd": "sub"})
+	if subRes["exit_code"] != 0 || strings.TrimSpace(subRes["stdout"].(string)) != filepath.Join(e.cfg.Root, "sub") {
+		t.Fatalf("unexpected host cwd result: %v", subRes)
+	}
+	for _, badCWD := range []string{"..", "../outside", ".harness"} {
+		if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "pwd", "cwd": badCWD}); err == nil {
+			t.Fatalf("expected cwd %q to be rejected in host mode", badCWD)
+		}
+	}
+
+	// 3. code_run works without bwrap and still enforces clean-env/login_shell guards.
+	cr := call(t, e, "code_run", map[string]any{"language": "python3", "code": `import os; print(os.environ.get("HOST_MODE_TEST_VAR", ""))`})
+	if cr["exit_code"] != 0 || cr["stdout"] != "from-host\n" {
+		t.Fatalf("unexpected host code_run result: %v", cr)
+	}
+	if _, err := e.Call(context.Background(), "code_run", map[string]any{"language": "sh", "code": "true", "env_profile": "demo"}); err == nil {
+		t.Fatal("expected code_run env_profile to fail in host mode")
+	}
+	if _, err := e.Call(context.Background(), "code_run", map[string]any{"language": "sh", "code": "true", "login_shell": true}); err == nil {
+		t.Fatal("expected code_run login_shell to fail in host mode")
+	}
+
+	// 4. Scoped credential profile injection & forbidden variable rejection.
+	profRes := call(t, e, "shell_exec", map[string]any{"command": `printf '%s' "$DEMO_SECRET"`, "credential_profile": "demo"})
+	if profRes["exit_code"] != 0 || profRes["stdout"] != "ok-secret" {
+		t.Fatalf("unexpected host credential_profile result: %v", profRes)
+	}
+	if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "true", "credential_profile": "bad"}); err == nil {
+		t.Fatal("expected forbidden credential_profile variable to fail in host mode")
+	}
+
+	// 5. Timeout kills entire process group including background descendants.
+	pidFile := filepath.Join(root, "timeout_child.pid")
+	toRes := call(t, e, "shell_exec", map[string]any{
+		"command":     fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile),
+		"timeout_sec": 1,
+	})
+	if toRes["timed_out"] != true || toRes["exit_code"] != 124 {
+		t.Fatalf("expected timeout result, got: %v", toRes)
+	}
+	if raw, err := os.ReadFile(pidFile); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+			time.Sleep(50 * time.Millisecond)
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Fatalf("timeout left descendant pid %d alive (kill err=%v)", pid, err)
+			}
+		}
+	}
+
+	// 6. Emergency Stop cancels active host execution and kills its process group.
+	stopPidFile := filepath.Join(root, "stop_child.pid")
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- call(t, e, "shell_exec", map[string]any{
+			"command":     fmt.Sprintf("sleep 30 & echo $! > %q; wait", stopPidFile),
+			"timeout_sec": 10,
+		})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(stopPidFile); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e.Stop()
+	stopRes := <-done
+	if stopRes["canceled"] != true || stopRes["exit_code"] != 130 {
+		t.Fatalf("expected canceled stop result, got: %v", stopRes)
+	}
+	if raw, err := os.ReadFile(stopPidFile); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+			time.Sleep(50 * time.Millisecond)
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Fatalf("Stop() left descendant pid %d alive (kill err=%v)", pid, err)
+			}
+		}
+	}
+
+	// 7. NewScoped ALWAYS forces sandbox mode even when ExecutionMode="host" is passed.
+	scopedRoot := filepath.Join(t.TempDir(), ".wt", "scoped-task")
+	if err := os.MkdirAll(scopedRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(scopedRoot, ".git"), "gitdir: /nonexistent\n")
+	se, err := NewScoped(Config{Root: scopedRoot, ExecutionMode: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer se.Close()
+	if se.cfg.ExecutionMode != "sandbox" {
+		t.Fatalf("expected NewScoped to force sandbox mode, got %q", se.cfg.ExecutionMode)
+	}
+	se.bwrap = ""
+	if _, err := se.Command(context.Background(), Request{Command: "true"}); err == nil {
+		t.Fatal("expected scoped engine without bwrap to refuse execution")
+	}
+}
+
+func TestSandboxExecutionMode(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostTmp := t.TempDir()
+
+	// 1. Default empty execution_mode resolves to "sandbox".
+	e, err := New(Config{Root: root, AllowNetwork: true, TmpSize: "256M"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if e.cfg.ExecutionMode != "sandbox" {
+		t.Fatalf("expected default execution_mode=sandbox, got %q", e.cfg.ExecutionMode)
+	}
+
+	// 2. Sandbox mode with missing bwrap refuses execution (never falls back to host).
+	savedBwrap := e.bwrap
+	e.bwrap = ""
+	if _, err := e.Command(context.Background(), Request{Command: "true"}); err == nil {
+		t.Fatal("expected sandbox mode without bwrap to fail")
+	}
+	e.bwrap = savedBwrap
+	if e.bwrap == "" {
+		t.Skip("bwrap binary not installed on host")
+	}
+
+	// 3. Verify core isolation, read-only, network, detached, tmpfs size, and .git/.harness masking args.
+	cmd, err := e.Command(context.Background(), Request{Command: "true", ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ReleaseCommandFiles(cmd)
+	joined := strings.Join(cmd.Args, " ")
+	for _, want := range []string{
+		"--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop ALL",
+		"--new-session", "--clearenv", "--die-with-parent", "--share-net",
+		"--ro-bind-fd 3", "--seccomp 4",
+		fmt.Sprintf("--size %d --tmpfs /tmp", 256<<20),
+		filepath.Join(e.cfg.Root, ".harness"),
+		filepath.Join(e.cfg.Root, ".git"),
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("sandbox args missing %q:\n%s", want, joined)
+		}
+	}
+
+	// 4. Detached sandbox omits --die-with-parent; writable uses --bind-fd 3.
+	detCmd, err := e.Command(context.Background(), Request{Command: "true", Detached: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ReleaseCommandFiles(detCmd)
+	detJoined := strings.Join(detCmd.Args, " ")
+	if strings.Contains(detJoined, "--die-with-parent") {
+		t.Fatalf("detached sandbox command must omit --die-with-parent: %s", detJoined)
+	}
+	if !strings.Contains(detJoined, "--bind-fd 3") {
+		t.Fatalf("writable sandbox command missing --bind-fd 3: %s", detJoined)
+	}
+
+	// 5. TmpHostPath + AllowGit=true binds host tmp via --bind-fd and unmasks .git while keeping .harness masked.
+	he, err := New(Config{Root: root, TmpHostPath: hostTmp, AllowGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer he.Close()
+	hCmd, err := he.Command(context.Background(), Request{Command: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ReleaseCommandFiles(hCmd)
+	hJoined := strings.Join(hCmd.Args, " ")
+	if !strings.Contains(hJoined, "--bind-fd 5 /tmp") {
+		t.Fatalf("expected host tmp bind-fd mount: %s", hJoined)
+	}
+	if strings.Contains(hJoined, filepath.Join(he.cfg.Root, ".git")) {
+		t.Fatalf("expected .git unmasked when AllowGit=true: %s", hJoined)
+	}
+	if !strings.Contains(hJoined, filepath.Join(he.cfg.Root, ".harness")) {
+		t.Fatalf("expected .harness masked when AllowGit=true: %s", hJoined)
 	}
 }

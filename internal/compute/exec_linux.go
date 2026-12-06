@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -103,6 +104,10 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	execMode, allowNetwork, allowGPU, _ := e.Policy()
+	if execMode == "host" && !e.scoped {
+		return e.hostCommand(ctx, request, program)
+	}
 	if e.bwrap == "" {
 		return nil, errors.New("Bubblewrap is required for compute execution")
 	}
@@ -169,7 +174,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	for _, public := range []string{"/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/passwd", "/etc/group", "/etc/localtime"} {
 		args = append(args, "--ro-bind-try", public, public)
 	}
-	if e.cfg.AllowNetwork {
+	if allowNetwork {
 		args = append(args, "--share-net")
 		for _, path := range []string{"/etc/resolv.conf", "/etc/hosts"} {
 			args = append(args, "--ro-bind-try", path, path)
@@ -211,7 +216,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	if err != nil {
 		return nil, err
 	}
-	if e.cfg.AllowGPU && request.AllowGPU {
+	if allowGPU && request.AllowGPU {
 		args = append(args, "--ro-bind", "/sys", "/sys")
 		for _, dev := range []string{"/dev/nvidia0", "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset", "/dev/nvidia-caps", "/dev/dri"} {
 			args = append(args, "--dev-bind-try", dev, dev)
@@ -268,6 +273,70 @@ exec "$@"
 	cmd.ExtraFiles = files
 	cmd.WaitDelay = 500 * time.Millisecond
 	built = true
+	return cmd, nil
+}
+
+func (e *Engine) hostCommand(ctx context.Context, request Request, program []string) (*exec.Cmd, error) {
+	if request.TimeoutSec < 0 {
+		return nil, errors.New("timeout_sec must be nonnegative")
+	}
+	size := 0
+	for _, arg := range program {
+		size += len(arg)
+		if strings.ContainsRune(arg, 0) {
+			return nil, errors.New("program contains a NUL byte")
+		}
+	}
+	if size > maxProgramSize {
+		return nil, fmt.Errorf("program exceeds %d bytes", maxProgramSize)
+	}
+	cwd := request.CWD
+	if cwd == "" {
+		cwd = "."
+	}
+	rel, err := e.relative(cwd)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := e.openDir(rel, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid working directory: %w", err)
+	}
+	dir.Close()
+
+	argv := program
+	if request.TimeoutSec > 0 {
+		seconds := min(request.TimeoutSec, e.cfg.MaxTimeoutSec)
+		timeout := trustedTool("gnutimeout")
+		if timeout == "" {
+			timeout = "/usr/bin/timeout"
+		}
+		argv = append([]string{timeout, "--foreground", "--signal=KILL", strconv.Itoa(seconds)}, program...)
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = filepath.Join(e.cfg.Root, rel)
+	env := os.Environ()
+	if request.EnvProfile != "" {
+		profile, err := e.loadProfile(request.EnvProfile)
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range profile {
+			env = append(env, key+"="+value)
+		}
+	}
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return os.ErrProcessDone
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd, nil
 }
 
@@ -339,9 +408,11 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	if _, provided := a.values["detached"]; provided {
 		return nil, errors.New("detached mode is reserved for the jobs manager")
 	}
+	execMode, allowNetwork, allowGPU, _ := e.Policy()
+	hostMode := execMode == "host" && !e.scoped
 	request := Request{
 		CWD: a.str("cwd", "."), EnvProfile: a.str("env_profile", a.str("credential_profile", "")),
-		ReadOnly: a.boolean("read_only", false), AllowGPU: a.boolean("allow_gpu", name == "shell_exec" && e.cfg.AllowGPU),
+		ReadOnly: a.boolean("read_only", false), AllowGPU: a.boolean("allow_gpu", name == "shell_exec" && allowGPU),
 		LoginShell: a.boolean("login_shell", false),
 	}
 	seconds := a.integer("timeout_sec", e.cfg.DefaultTimeoutSec, 1, e.cfg.MaxTimeoutSec)
@@ -402,6 +473,9 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	err = cmd.Start()
 	ReleaseCommandFiles(cmd)
 	if err != nil {
+		if hostMode {
+			return nil, fmt.Errorf("start host execution: %w", err)
+		}
 		return nil, fmt.Errorf("start Bubblewrap execution: %w", err)
 	}
 	err = cmd.Wait()
@@ -432,8 +506,8 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		"ok": exitCode == 0, "exit_code": exitCode, "timed_out": timedOut, "canceled": canceled,
 		"duration_sec": time.Since(started).Seconds(), "stdout": clip(out, limit), "stderr": clip(errOut, limit),
 		"truncated": truncated, "spill_path": nil, "cwd": cwd,
-		"read_only": request.ReadOnly, "allow_network": e.cfg.AllowNetwork, "allow_gpu": e.cfg.AllowGPU && request.AllowGPU,
-		"used_systemd_scope": e.systemd != "",
+		"read_only": request.ReadOnly && !hostMode, "allow_network": hostMode || allowNetwork, "allow_gpu": hostMode || (allowGPU && request.AllowGPU),
+		"used_systemd_scope": !hostMode && e.systemd != "",
 	}, nil
 }
 

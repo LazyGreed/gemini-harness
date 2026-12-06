@@ -183,6 +183,16 @@ func harnessCatalog(defaultTimeout int) []operation {
 			r("stream_id"), r("verdict").choices("", "PASS", "FAIL", "NOT RUN", "BLOCKED"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), csvArray("gui_evidence_ids", 0), d("reviewer_kind", "self_review").choices("", "self_review", "mechanical_only").withBlankDefault(), s("verified_against"), s("summary")),
 		actions(signature("desktop", "desktop_manage", "Inspect desktop status or evidence, or manage the isolated desktop.", false,
 			d("action", "status"), s("url"), s("task_id"), d("limit", 20)), "status list_evidence", "start stop restart launch_browser"),
+		actions(signature("pty", "pty_session", "Manage persistent interactive PTY terminal sessions (shells, REPLs, dev servers) confined to the workspace.", false,
+			d("action", "list"), s("session_id"), s("name"), s("command"), d("cwd", "."), s("input"), d("append_newline", false), s("signal"),
+			i("cursor"), d("max_bytes", 16384), d("strip_ansi", true), d("wait_ms", 200), d("cols", 120), d("rows", 36)),
+			"list read", "open write resize close"),
+		actions(signature("lsp", "lsp_query", "Query local language servers (gopls, pyright, rust-analyzer, tsserver, clangd) for semantic code navigation and diagnostics.", false,
+			d("action", "servers"), s("path"), s("language"), s("root"), s("query"), d("line", 1), d("character", 1)),
+			"servers definition references hover symbols diagnostics", "stop"),
+		actions(signature("cdp", "browser_cdp", "Inspect and control a local Chrome/Chromium browser via Chrome DevTools Protocol (CDP) without Xvfb.", false,
+			d("action", "targets"), s("target_id"), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("max_chars", 8000)),
+			"targets dom_snapshot", "navigate eval click type screenshot"),
 	}
 }
 

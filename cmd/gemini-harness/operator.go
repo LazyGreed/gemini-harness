@@ -19,6 +19,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/release"
 )
 
 var workspaceResources = []gateway.Resource{
@@ -190,9 +191,11 @@ func doctor(ctx context.Context, cfg config, public, noDesktop bool, out io.Writ
 			}
 		}
 	}
-	ok := bwrapErr == nil && desktopOK && localOK && publicOK
+	hostMode := cfg.ExecutionMode == "host"
+	ok := (hostMode || bwrapErr == nil) && desktopOK && localOK && publicOK
 	err := printJSON(out, map[string]any{
-		"ok": ok, "workspace_root": cfg.WorkspaceRoot, "bwrap": map[string]any{"ok": bwrapErr == nil, "path": bwrap},
+		"ok": ok, "execution_mode": cfg.ExecutionMode, "workspace_root": cfg.WorkspaceRoot,
+		"bwrap":       map[string]any{"ok": hostMode || bwrapErr == nil, "available": bwrapErr == nil, "required": !hostMode, "path": bwrap},
 		"systemd_run": map[string]any{"available": systemdErr == nil, "path": systemd},
 		"cua_driver":  driver, "desktop": desk,
 		"local_http": map[string]any{"base_url": local, "checks": localChecks}, "public_http": publicHTTP,
@@ -300,7 +303,41 @@ func firstRows(result any, key string, maxRows int) []map[string]any {
 }
 
 func (app *application) dashboardData(ctx context.Context) dashboardData {
-	data := dashboardData{JobsStopFailed: app.jobsStopFailed.Load()}
+	cfg := app.currentConfig()
+	data := dashboardData{
+		JobsStopFailed: app.jobsStopFailed.Load(),
+		Version:        release.Version,
+		WorkspaceRoot:  cfg.WorkspaceRoot,
+		ExecutionMode:  cfg.ExecutionMode,
+		AllowGit:       cfg.AllowGit,
+		AllowNetwork:   cfg.AllowNetwork,
+		AllowGPU:       cfg.AllowGPU,
+		CDPURL:         cfg.CDPURL,
+		UptimeSec:      int(time.Since(app.started).Seconds()),
+	}
+	if data.ExecutionMode == "" {
+		data.ExecutionMode = "sandbox"
+	}
+	if app.pty != nil {
+		data.PTYSessions = app.pty.Snapshot()
+	}
+	if app.lsp != nil {
+		data.LSPServers = app.lsp.Snapshot()
+	}
+	if app.cdp != nil {
+		cdpCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		data.CDP = app.cdp.Snapshot(cdpCtx)
+		cancel()
+	}
+	projRes, _ := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
+	for _, row := range firstRows(projRes, "projects", 30) {
+		data.Projects = append(data.Projects, dashboardProject{
+			ID:       fieldText(row, "project_id"),
+			Name:     fieldText(row, "name"),
+			RootPath: fieldText(row, "root_path"),
+			RepoURL:  fieldText(row, "repo_url"),
+		})
+	}
 	tasks, taskErr := app.workflow.Call(ctx, "task_manage", map[string]any{"action": "list"})
 	taskRows := firstRows(tasks, "tasks", 20)
 	sessions := dashboardSection{Title: "Sessions", State: "MCP uses stateless HTTP."}
@@ -331,7 +368,20 @@ func (app *application) dashboardData(ctx context.Context) dashboardData {
 	}
 	data.Sections = append(data.Sections, sessions, listSection("Tasks", "No tasks yet.", taskRows, taskErr, "title"))
 	jobList, jobErr := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0})
-	jobSection := listSection("Jobs", "No jobs yet.", firstRows(jobList, "jobs", 20), jobErr, "name")
+	jobRows := firstRows(jobList, "jobs", 20)
+	for _, row := range jobRows {
+		pid := 0
+		if n, ok := telemetryNumber(row["pid"]); ok {
+			pid = int(n)
+		}
+		data.Jobs = append(data.Jobs, dashboardJob{
+			ID:     fieldText(row, "id"),
+			Name:   fieldText(row, "name"),
+			Status: fieldText(row, "status"),
+			PID:    pid,
+		})
+	}
+	jobSection := listSection("Jobs", "No jobs yet.", jobRows, jobErr, "name")
 	if snapshot, ok := jobList.(map[string]any); ok {
 		if admission, ok := snapshot["admission"].(map[string]any); ok {
 			stopError, _ := admission["error"].(string)
@@ -356,17 +406,66 @@ func (app *application) dashboardData(ctx context.Context) dashboardData {
 				}
 			}
 			data.Audit = append(data.Audit, row)
-		case "server_start", "server_shutdown", "desktop_unavailable", "emergency_stop", "stop_error", "job_stop_error":
+		case "server_start", "server_shutdown", "desktop_unavailable", "emergency_stop", "stop_error", "job_stop_error", "config_reload", "config_reload_error", "policy_update":
 			data.Events = append(data.Events, row)
 		}
 	}
 	return data
 }
 
+func (app *application) dashboardActions() *dashboardActions {
+	return &dashboardActions{
+		updatePolicy: app.updatePolicy,
+		reloadConfig: app.reloadConfig,
+		ptyOpen: func(ctx context.Context, command, cwd, name string) (any, error) {
+			return app.pty.Call(ctx, "pty_session", map[string]any{"action": "open", "command": command, "cwd": cwd, "name": name})
+		},
+		ptyWrite: func(ctx context.Context, id, input, signal string, newline bool) (any, error) {
+			args := map[string]any{"action": "write", "session_id": id, "input": input, "append_newline": newline}
+			if signal != "" {
+				args["signal"] = signal
+			}
+			return app.pty.Call(ctx, "pty_session", args)
+		},
+		ptyTail: func(id string) (string, any, error) {
+			text, info, err := app.pty.ReadTail(id, 32768, true)
+			return text, info, err
+		},
+		ptyClose: func(ctx context.Context, id string) (any, error) {
+			return app.pty.Call(ctx, "pty_session", map[string]any{"action": "close", "session_id": id})
+		},
+		lspStop: func(lang string) int {
+			return app.lsp.StopLanguage(lang)
+		},
+		cdpNavigate: func(ctx context.Context, targetID, targetURL string) (any, error) {
+			return app.cdp.Call(ctx, "browser_cdp", map[string]any{"action": "navigate", "target_id": targetID, "url": targetURL})
+		},
+		jobControl: func(ctx context.Context, jobID, action string) (any, error) {
+			return app.jobs.Call(ctx, "job_control", map[string]any{"job_id": jobID, "action": action})
+		},
+		projectRefresh: func(ctx context.Context, projectID string) (any, error) {
+			return app.callWorkflow(ctx, "project_manage", map[string]any{"action": "refresh", "project_id": projectID})
+		},
+	}
+}
+
 func (app *application) permissionSection() dashboardSection {
-	gpu := "GPU devices disabled."
-	if app.cfg.AllowGPU {
-		gpu = "GPU devices available to permitted shell commands and jobs."
+	cfg := app.currentConfig()
+	modeDesc := "Bubblewrap sandbox."
+	if cfg.ExecutionMode == "host" {
+		modeDesc = "Direct host execution (local CLI mode)."
+	}
+	netDesc := "Network disabled."
+	if cfg.ExecutionMode == "host" || cfg.AllowNetwork {
+		netDesc = "Network enabled."
+	}
+	gitDesc := ".git masked."
+	if cfg.ExecutionMode == "host" || cfg.AllowGit {
+		gitDesc = ".git exposed."
+	}
+	gpuDesc := "GPU disabled."
+	if cfg.ExecutionMode == "host" || cfg.AllowGPU {
+		gpuDesc = "GPU enabled."
 	}
 	desktop := "Disabled."
 	if app.desktop != nil {
@@ -374,8 +473,9 @@ func (app *application) permissionSection() dashboardSection {
 	}
 	return dashboardSection{Title: "Permissions", Rows: []dashboardRow{
 		{Title: "Gateway", Detail: "OAuth authorization required. Chats using the same OAuth connection share its identity."},
-		{Title: "Compute", Detail: "Bubblewrap required. Network access disabled. " + gpu},
-		{Title: "Code", Detail: "No network, GPU devices or scoped credentials."},
+		{Title: "Compute", Detail: modeDesc + " " + netDesc + " " + gitDesc + " " + gpuDesc},
+		{Title: "PTY / LSP", Detail: "Workspace-confined interactive terminals and local language servers."},
+		{Title: "CDP", Detail: "Loopback Chrome DevTools bridge (" + cfg.CDPURL + ")."},
 		{Title: "Desktop", Detail: desktop},
 	}}
 }

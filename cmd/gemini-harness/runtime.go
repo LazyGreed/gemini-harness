@@ -11,26 +11,36 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/cdp"
 	"github.com/LazyGreed/gemini-harness/internal/compute"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/internal/pty"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
 type application struct {
+	cfgMu          sync.RWMutex
 	cfg            config
+	configPath     string
 	compute        *compute.Engine
 	desktop        *desktop.Manager
 	jobs           *jobs.Manager
 	workflow       *workflow.Manager
+	pty            *pty.Manager
+	lsp            *lsp.Manager
+	cdp            *cdp.Client
 	dispatch       *dispatcher
 	gateway        *gateway.Server
 	started        time.Time
@@ -44,7 +54,7 @@ var errProjectImportBusy = errors.New("workspace is importing a GitHub project; 
 
 func computeConfig(cfg config, root string) compute.Config {
 	return compute.Config{
-		Root: root, AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, AllowGit: cfg.AllowGit, DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec,
+		Root: root, ExecutionMode: cfg.ExecutionMode, AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, AllowGit: cfg.AllowGit, DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec,
 		MaxOutputChars: cfg.MaxOutputChars, TasksMax: cfg.TasksMax, MemoryMax: cfg.MemoryMax, TmpSize: cfg.TmpSize, TmpHostPath: cfg.TmpHostPath, CPUQuota: cfg.CPUQuota,
 		RequireAggregateLimits: cfg.RequireAggregateLimits,
 	}
@@ -86,6 +96,18 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
+	app.pty, err = pty.New(cfg.WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	app.lsp, err = lsp.New(cfg.WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	app.cdp, err = cdp.New(cfg.WorkspaceRoot, cfg.CDPURL)
+	if err != nil {
+		return nil, err
+	}
 	app.workflow.SetWorktreeRootValidator(app.compute.CheckWorktreeRoot)
 	app.workflow.SetProjectMetadataEnroller(app.compute.EnrollProjectMetadata)
 	if app.desktop != nil {
@@ -116,6 +138,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.dispatch = newDispatcher(ops, published, map[string]callBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
+		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
 	}, newAuditLog(cfg), app.stop)
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
@@ -160,6 +183,12 @@ func (app *application) close() error {
 	if app.gateway != nil {
 		errs = append(errs, app.gateway.Close())
 	}
+	if app.pty != nil {
+		errs = append(errs, app.pty.Close())
+	}
+	if app.lsp != nil {
+		errs = append(errs, app.lsp.Close())
+	}
 	if app.workflow != nil {
 		errs = append(errs, app.workflow.Close())
 	}
@@ -177,6 +206,9 @@ func (app *application) close() error {
 
 func (app *application) stop() {
 	app.compute.Stop()
+	if app.pty != nil {
+		app.pty.Stop()
+	}
 	var stopping sync.WaitGroup
 	stopping.Go(func() {
 		started := time.Now()
@@ -251,6 +283,7 @@ func (app *application) runWorkflow(ctx context.Context, worktree, command strin
 		}
 	}
 	cfg := computeConfig(app.cfg, path)
+	cfg.ExecutionMode = "sandbox"
 	cfg.AllowGPU = false
 	cfg.AllowGit = false
 	engine, err := compute.NewScoped(cfg)
@@ -444,20 +477,94 @@ func desktopCommand(ctx context.Context, cfg config, action, target string, out 
 	return commandResult(printJSON(out, value))
 }
 
+func (app *application) currentConfig() config {
+	app.cfgMu.RLock()
+	defer app.cfgMu.RUnlock()
+	return app.cfg
+}
+
+func (app *application) updatePolicy(executionMode string, allowNetwork, allowGPU, allowGit bool, cdpURL string) error {
+	if executionMode == "" {
+		executionMode = "sandbox"
+	}
+	if err := app.compute.SetPolicy(executionMode, allowNetwork, allowGPU, allowGit); err != nil {
+		return err
+	}
+	if app.cdp != nil && strings.TrimSpace(cdpURL) != "" {
+		if err := app.cdp.SetURL(cdpURL); err != nil {
+			return err
+		}
+	}
+	app.cfgMu.Lock()
+	app.cfg.ExecutionMode = executionMode
+	app.cfg.AllowNetwork = allowNetwork
+	app.cfg.AllowGPU = allowGPU
+	app.cfg.AllowGit = allowGit
+	if strings.TrimSpace(cdpURL) != "" {
+		app.cfg.CDPURL = strings.TrimRight(strings.TrimSpace(cdpURL), "/")
+	}
+	app.cfgMu.Unlock()
+	if app.dispatch != nil {
+		app.dispatch.record("policy_update", "", true, time.Now())
+	}
+	return nil
+}
+
+func (app *application) reloadConfig() error {
+	cur := app.currentConfig()
+	next, _, err := loadConfig(cur.WorkspaceRoot, app.configPath, os.Getenv)
+	if err != nil {
+		if app.dispatch != nil {
+			app.dispatch.record("config_reload_error", "", false, time.Now())
+		}
+		return err
+	}
+	if err := app.updatePolicy(next.ExecutionMode, next.AllowNetwork, next.AllowGPU, next.AllowGit, next.CDPURL); err != nil {
+		return err
+	}
+	if app.dispatch != nil {
+		app.dispatch.record("config_reload", "", true, time.Now())
+	}
+	return nil
+}
+
 func (app *application) health(context.Context) (any, error) {
+	cfg := app.currentConfig()
 	_, bwrapErr := exec.LookPath("bwrap")
+	hostMode := cfg.ExecutionMode == "host"
+	ok := hostMode || bwrapErr == nil
 	status := "ok"
-	if bwrapErr != nil {
+	if !ok {
 		status = "degraded"
 	}
+	ptyActive := 0
+	if app.pty != nil {
+		for _, s := range app.pty.Snapshot() {
+			if s.Running {
+				ptyActive++
+			}
+		}
+	}
+	lspRunning := 0
+	if app.lsp != nil {
+		for _, s := range app.lsp.Snapshot() {
+			if s.Running {
+				lspRunning++
+			}
+		}
+	}
 	return map[string]any{
-		"ok": bwrapErr == nil, "status": status, "sandbox": map[string]bool{"bwrap": bwrapErr == nil},
+		"ok": ok, "status": status, "execution_mode": cfg.ExecutionMode,
+		"allow_git": cfg.AllowGit, "allow_network": cfg.AllowNetwork, "allow_gpu": cfg.AllowGPU,
+		"sandbox":         map[string]bool{"bwrap": bwrapErr == nil},
+		"pty_active":      ptyActive,
+		"lsp_running":     lspRunning,
 		"desktop_enabled": app.desktop != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
 		"uptime_sec": time.Since(app.started).Seconds(),
 	}, nil
 }
 
-func serve(ctx context.Context, cfg config, noDesktop, resetJobStop bool, level string, out io.Writer, ready *os.File) (err error) {
+func serve(ctx context.Context, cfg config, configPath string, noDesktop, resetJobStop bool, level string, out io.Writer, ready *os.File) (err error) {
 	gatewayListener, err := net.Listen("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return fmt.Errorf("listen for MCP: %w", err)
@@ -472,9 +579,10 @@ func serve(ctx context.Context, cfg config, noDesktop, resetJobStop bool, level 
 	if err != nil {
 		return err
 	}
+	app.configPath = configPath
 	defer func() { err = errors.Join(err, app.close()) }()
 	dashboardAddr := dashboardListener.Addr().String()
-	dashboard, err := newDashboard(dashboardAddr, app.dispatch, app.dashboardData)
+	dashboard, err := newDashboardWithActions(dashboardAddr, app.dispatch, app.dashboardData, app.dashboardActions())
 	if err != nil {
 		return err
 	}
@@ -485,6 +593,23 @@ func serve(ctx context.Context, cfg config, noDesktop, resetJobStop bool, level 
 	}
 	base, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sighup := make(chan os.Signal, 2)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go func() {
+		for {
+			select {
+			case <-base.Done():
+				return
+			case <-sighup:
+				if rErr := app.reloadConfig(); rErr != nil && (level == "debug" || level == "info" || level == "warning") {
+					log.Printf("config reload failed: %v", rErr)
+				} else if level == "debug" || level == "info" {
+					log.Printf("reloaded config live (execution_mode=%s)", app.currentConfig().ExecutionMode)
+				}
+			}
+		}
+	}()
 	mcpHTTP := httpServer(base, app.gateway)
 	localHTTP := httpServer(base, dashboard)
 	errs := make(chan error, 2)

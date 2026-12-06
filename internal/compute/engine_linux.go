@@ -20,6 +20,7 @@ import (
 // Config is trusted server configuration. Each Engine has one workspace root.
 type Config struct {
 	Root              string
+	ExecutionMode     string
 	AllowGPU          bool
 	AllowNetwork      bool
 	AllowGit          bool
@@ -79,6 +80,34 @@ type Engine struct {
 	active  map[*context.CancelFunc]struct{}
 }
 
+// Policy returns the current live compute execution policy.
+func (e *Engine) Policy() (executionMode string, allowNetwork, allowGPU, allowGit bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cfg.ExecutionMode, e.cfg.AllowNetwork, e.cfg.AllowGPU, e.cfg.AllowGit
+}
+
+// SetPolicy updates mutable execution policy live (for SIGHUP reload and dashboard toggles).
+// Scoped engines always remain locked to sandbox mode with GPU and Git disabled.
+func (e *Engine) SetPolicy(executionMode string, allowNetwork, allowGPU, allowGit bool) error {
+	if e.scoped {
+		return errors.New("cannot change policy on a scoped compute engine")
+	}
+	if executionMode == "" {
+		executionMode = "sandbox"
+	}
+	if executionMode != "sandbox" && executionMode != "host" {
+		return errors.New("execution_mode must be sandbox or host")
+	}
+	e.mu.Lock()
+	e.cfg.ExecutionMode = executionMode
+	e.cfg.AllowNetwork = allowNetwork
+	e.cfg.AllowGPU = allowGPU
+	e.cfg.AllowGit = allowGit
+	e.mu.Unlock()
+	return nil
+}
+
 func New(cfg Config) (*Engine, error) {
 	return newEngine(cfg, false)
 }
@@ -87,6 +116,7 @@ func New(cfg Config) (*Engine, error) {
 // runner. It mounts only that checkout and creates no host runtime directories.
 // The caller must validate the checkout against its workspace and plan first.
 func NewScoped(cfg Config) (*Engine, error) {
+	cfg.ExecutionMode = "sandbox"
 	cfg.AllowGPU = false
 	cfg.AllowGit = false
 	return newEngine(cfg, true)
@@ -112,6 +142,15 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 	defer workspaceSetupMu.Unlock()
 	if err = validateRoot(cfg.Root, scoped, accountHomeDir()); err != nil {
 		return nil, err
+	}
+	if cfg.ExecutionMode == "" {
+		cfg.ExecutionMode = "sandbox"
+	}
+	if cfg.ExecutionMode != "sandbox" && cfg.ExecutionMode != "host" {
+		return nil, errors.New("execution_mode must be sandbox or host")
+	}
+	if scoped && cfg.ExecutionMode != "sandbox" {
+		return nil, errors.New("scoped checkouts require sandbox execution mode")
 	}
 	if cfg.MaxTimeoutSec <= 0 {
 		cfg.MaxTimeoutSec = 1800

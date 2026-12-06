@@ -26,6 +26,7 @@ type config struct {
 	TunnelName             string   `toml:"tunnel_name"`
 	DashboardPort          int      `toml:"dashboard_port"`
 	ToolMode               string   `toml:"tool_mode"`
+	ExecutionMode          string   `toml:"execution_mode,omitempty"`
 	DefaultTimeoutSec      int      `toml:"default_timeout_sec"`
 	MaxTimeoutSec          int      `toml:"max_timeout_sec"`
 	MemoryMax              string   `toml:"memory_max"`
@@ -45,16 +46,17 @@ type config struct {
 	CuaJPEGQuality         int      `toml:"cua_jpeg_quality"`
 	CuaMaxImageWidth       int      `toml:"cua_max_image_width"`
 	CuaSocketPath          string   `toml:"cua_socket_path,omitempty"`
+	CDPURL                 string   `toml:"cdp_url,omitempty"`
 	AuditMaxBytes          int      `toml:"audit_max_bytes"`
 }
 
 func defaultConfig() config {
 	return config{
 		Host: "127.0.0.1", Port: 8765, PublicURL: "https://mcp.example.com", TunnelName: "gemini-mcp",
-		DashboardPort: 8766, ToolMode: "compact", DefaultTimeoutSec: 60, MaxTimeoutSec: 1800,
+		DashboardPort: 8766, ToolMode: "compact", ExecutionMode: "sandbox", DefaultTimeoutSec: 60, MaxTimeoutSec: 1800,
 		MemoryMax: "8G", TmpSize: "1G", CPUQuota: "800%", TasksMax: 512, MaxOutputChars: 12000, AllowGPU: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
-		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, AuditMaxBytes: 10 << 20,
+		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
 	}
 }
 
@@ -169,6 +171,9 @@ func (cfg config) validate() error {
 	if cfg.ToolMode != "compact" && cfg.ToolMode != "legacy" && cfg.ToolMode != "antigravity" {
 		return errors.New("tool_mode must be compact, legacy or antigravity")
 	}
+	if cfg.ExecutionMode != "" && cfg.ExecutionMode != "sandbox" && cfg.ExecutionMode != "host" {
+		return errors.New("execution_mode must be sandbox or host")
+	}
 	if cfg.DefaultTimeoutSec < 1 || cfg.MaxTimeoutSec < cfg.DefaultTimeoutSec || cfg.TasksMax < 1 || cfg.MaxOutputChars < 1 || cfg.AuditMaxBytes < 1 {
 		return errors.New("timeouts and runtime limits must be positive, and max_timeout_sec must cover default_timeout_sec")
 	}
@@ -185,6 +190,12 @@ func (cfg config) validate() error {
 	}
 	if cfg.CuaJPEGQuality < 1 || cfg.CuaJPEGQuality > 100 || cfg.CuaMaxImageWidth < 1 {
 		return errors.New("invalid CUA JPEG quality or maximum width")
+	}
+	if cfg.CDPURL != "" {
+		cdpParsed, err := url.Parse(cfg.CDPURL)
+		if err != nil || (cdpParsed.Scheme != "http" && cdpParsed.Scheme != "https") || !isLoopback(cdpParsed.Hostname()) {
+			return errors.New("cdp_url must be a loopback HTTP(S) URL")
+		}
 	}
 	return nil
 }

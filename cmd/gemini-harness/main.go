@@ -116,7 +116,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 		logLevel := flags.String("log-level", "info", "startup log level (debug, info, warning, error, critical)")
 		readyFD := flags.Int("ready-fd", -1, "inherited pipe descriptor for a startup readiness notification")
 		resetJobStop := flags.Bool("reset-job-stop", false, "resume job admission after inspecting stopped or interrupted jobs")
-		apply = func(cfg config, _ string) (int, error) {
+		apply = func(cfg config, configFile string) (int, error) {
 			if *noAuth {
 				return 2, errors.New("--no-auth is unavailable in the native OAuth gateway")
 			}
@@ -144,7 +144,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 			if ready != nil {
 				defer ready.Close()
 			}
-			return commandResult(serve(ctx, cfg, *noDesktop, *resetJobStop, *logLevel, stdout, ready))
+			return commandResult(serve(ctx, cfg, configFile, *noDesktop, *resetJobStop, *logLevel, stdout, ready))
 		}
 	case "auth":
 		flags.Usage = func() { fmt.Fprintln(stderr, "Usage: gemini-harness auth show [--reveal]") }
