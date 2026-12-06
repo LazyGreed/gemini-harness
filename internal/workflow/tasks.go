@@ -27,6 +27,25 @@ func (m *Manager) projects(ctx context.Context, args record) (any, error) {
 			return record{"ok": true, "project": p}, nil
 		}
 		return nil, errors.New("unknown project")
+	case "delete":
+		if strings.TrimSpace(id) == "" {
+			return nil, errors.New("project_id required for delete")
+		}
+		if m.state.Projects[id] == nil {
+			return nil, errors.New("unknown project")
+		}
+		next := m.state
+		next.Projects = maps.Clone(next.Projects)
+		delete(next.Projects, id)
+		body, err := m.encodeState(next, false)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.writeState(body); err != nil {
+			return nil, err
+		}
+		m.state = next
+		return record{"ok": true, "project_id": id}, nil
 	case "upsert":
 		if args["repo_url"] != nil {
 			return m.importProject(ctx, args)
@@ -71,6 +90,11 @@ func (m *Manager) projectID(id, root string) (string, error) {
 	if p := m.state.Projects[id]; p != nil && p.Root != root {
 		return "", errors.New("project root binding is immutable")
 	}
+	for _, task := range m.state.Tasks {
+		if task.ProjectID == id && task.Root != root {
+			return "", errors.New("project root binding is immutable for existing tasks")
+		}
+	}
 	if m.state.Projects[id] == nil && len(m.state.Projects) >= maxTasks {
 		return "", errors.New("project limit reached")
 	}
@@ -100,14 +124,41 @@ func (m *Manager) projectRoot(id string) (string, error) {
 	return "", errors.New("unknown project")
 }
 
+// ValidateTaskState checks task metadata before a batch executes any calls.
+func ValidateTaskState(action string, args map[string]any) error {
+	switch action {
+	case "create", "update", "checkpoint":
+		_, err := stateArg(args)
+		return err
+	default:
+		return nil
+	}
+}
+
 func stateArg(args record) (record, error) {
-	raw := str(args, "state_json")
-	if raw == "" {
+	field := "state_json"
+	packed := str(args, field)
+	if len(packed) > maxText || strings.ContainsRune(packed, 0) {
+		return nil, errors.New("invalid or oversized argument state_json")
+	}
+	body := []byte(packed)
+	if native, present := args["state"]; present {
+		if _, legacy := args[field]; legacy {
+			return nil, errors.New("supply only one of state and state_json")
+		}
+		field = "state"
+		var err error
+		body, err = json.Marshal(native)
+		if err != nil || len(body) > maxText {
+			return nil, errors.New("state must be bounded JSON")
+		}
+	}
+	if len(body) == 0 {
 		return nil, nil
 	}
 	var obj record
-	if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj == nil {
-		return nil, errors.New("state_json must be a JSON object")
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return nil, fmt.Errorf("%s must be a JSON object", field)
 	}
 	return obj, nil
 }

@@ -94,6 +94,67 @@ func TestMCPJSONFixtures(t *testing.T) {
 	}
 }
 
+func TestMCPStrictNativeArguments(t *testing.T) {
+	calls := 0
+	s := testServer(t, Config{
+		Tools: []Tool{{Name: "native", Properties: map[string]string{"args": "object"}}},
+		Call: func(_ context.Context, _ string, args map[string]any) (any, error) {
+			calls++
+			return args["args"], nil
+		},
+	})
+	creds, _ := s.Credentials()
+	call := func(arguments string) string {
+		w := mcpTestRequest(s, creds["operator_bearer_token"],
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"native","arguments":`+arguments+`}}`, localHeaders)
+		expectStatus(t, w, 200)
+		return w.Body.String()
+	}
+	for _, test := range []struct{ args, want string }{
+		{`{"args":{"id":1,"\u0069d":2}}`, `duplicate JSON key`},
+		{`{"args":{},"args":{}}`, `duplicate JSON key`},
+		{`{"args":{"deep":` + strings.Repeat("[", 40) + `1` + strings.Repeat("]", 40) + `}}`, `JSON nesting exceeds`},
+		{`{"args":[]}`, `must be of type object`},
+		{`{"args":{}} , "arguments": {"args":{}}`, `duplicate JSON key`},
+	} {
+		if got := call(test.args); !strings.Contains(got, test.want) || calls != 0 {
+			t.Fatalf("invalid native arguments dispatched (%d calls): %s", calls, got)
+		}
+	}
+	if got := call(`{"args":{"id":9007199254740993}}`); calls != 1 || !strings.Contains(got, `9007199254740993`) {
+		t.Fatalf("native integer was rounded: %s", got)
+	}
+}
+
+func TestMCPRejectsDuplicateEnvelopeKeys(t *testing.T) {
+	calls := 0
+	s := testServer(t, Config{
+		Tools: []Tool{{Name: "look"}},
+		Call: func(context.Context, string, map[string]any) (any, error) {
+			calls++
+			return "ok", nil
+		},
+	})
+	creds, _ := s.Credentials()
+	for _, fields := range []string{
+		`"params":{"name":"unregistered"},"params":{"name":"look"}`,
+		`"pa\u0072ams":{"name":"unregistered"},"params":{"name":"look"}`,
+		`"Params":{"name":"unregistered"},"params":{"name":"look"}`,
+		`"params":{"name":"look"},"unknown":1,"unknown":2`,
+	} {
+		w := mcpTestRequest(s, creds["operator_bearer_token"],
+			`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call",`+fields+`}`, localHeaders)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":-32600`) || calls != 0 {
+			t.Fatalf("duplicate envelope key dispatched (%d calls), HTTP %d: %s", calls, w.Code, w.Body.String())
+		}
+	}
+	w := mcpTestRequest(s, creds["operator_bearer_token"],
+		`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"look"}}`, localHeaders)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"id":9007199254740993`) || calls != 1 {
+		t.Fatalf("valid envelope or exact request ID lost: %s", w.Body.String())
+	}
+}
+
 type mcpToolResponseFixture ToolResponse
 
 func (r mcpToolResponseFixture) MCPToolResponse() ToolResponse { return ToolResponse(r) }

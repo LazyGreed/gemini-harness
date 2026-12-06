@@ -6,22 +6,33 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
 type argument struct {
 	Type     string `json:"type"`
 	Required bool   `json:"required,omitempty"`
 	Default  any    `json:"default,omitempty"`
+	alias    string
+	packed   bool
+	hidden   bool
+	items    string
+	minItems int
+	maxItems int
+	desktop  desktopArgumentShape
 }
 
 type operation struct {
-	Name        string              `json:"name"`
-	Description string              `json:"description"`
-	ReadOnly    bool                `json:"read_only"`
-	Arguments   map[string]argument `json:"arguments"`
-	Actions     map[string]bool     `json:"actions_read_only,omitempty"`
-	InputSchema json.RawMessage     `json:"input_schema,omitempty"`
-	backend     string
+	Name             string              `json:"name"`
+	Description      string              `json:"description"`
+	ReadOnly         bool                `json:"read_only"`
+	Arguments        map[string]argument `json:"arguments"`
+	Actions          map[string]bool     `json:"actions_read_only,omitempty"`
+	InputSchema      json.RawMessage     `json:"input_schema,omitempty"`
+	backend          string
+	hideFromDescribe bool
+	hideFromTools    bool
 }
 
 type arg struct {
@@ -35,6 +46,22 @@ func required(name, kind string) arg {
 
 func optional(name, kind string) arg {
 	return arg{name, argument{Type: kind}}
+}
+
+func array(name, items string, minItems, maxItems int) arg {
+	return arg{name, argument{Type: "array", Required: minItems > 0, items: items, minItems: minItems, maxItems: maxItems}}
+}
+
+func (a arg) withAlias(name string, packed bool) arg {
+	a.alias, a.packed = name, packed
+	return a
+}
+
+func (a argument) aliasType() string {
+	if a.packed {
+		return "string"
+	}
+	return a.Type
 }
 
 func defaulted(name string, value any) arg {
@@ -95,13 +122,13 @@ func harnessCatalog(defaultTimeout int) []operation {
 		signature("compute", "shell_exec", "Run a foreground shell command in the Bubblewrap sandbox.", false,
 			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile")),
 		signature("jobs", "job_start", "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. A timeout of zero leaves the job without a deadline. Remote task associations are unavailable because workspace tasks have no principal ownership.", false,
-			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile"), s("env_profile"), optional("artifact_paths", "array"), optional("checkpoint_paths", "array"), s("checkpoint_path")),
+			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile"), s("env_profile"), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path")),
 		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
 			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
-		actions(signature("workflow", "project_manage", "List or get workspace projects. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url. Omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name.", false,
-			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert"),
-		actions(signature("workflow", "task_manage", "List, get, create, update or checkpoint workspace tasks.", false,
-			d("action", "list"), s("task_id"), s("project_id"), s("title"), s("status"), s("goal"), s("label"), s("git_ref"), s("state_json"), s("root_path"),
+		actions(signature("workflow", "project_manage", "List, get, add, or delete workspace project registrations. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url and omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name. Delete requires project_id and preserves checkout files and task history.", false,
+			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert delete"),
+		actions(signature("workflow", "task_manage", "Manage workspace tasks, checkpoints, and worker sessions.", false,
+			d("action", "list"), s("task_id"), s("project_id"), s("title"), s("status"), s("goal"), s("label"), s("git_ref"), optional("state", "object").withAlias("state_json", true), s("root_path"),
 			s("stream_id"), s("session_id"), s("expected_ref"), s("command"), s("handoff"), i("timeout_sec"), i("cursor"), i("limit"), s("result"), s("summary")),
 			"list get list_checkpoints poll session", "create update checkpoint schedule handoff cancel complete_handoff"),
 		actions(signature("workflow", "recovery_ledger", "Inspect or transition a task's V2 recovery ledger.", false,
@@ -114,9 +141,9 @@ func harnessCatalog(defaultTimeout int) []operation {
 			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), s("write_globs_csv"), s("read_globs_csv"), s("depends_csv"), s("read_depends_csv"), d("status", "planned"), s("repo_path"), s("integration_worktree"), s("integration_ref")),
 			"list", "define_stream preflight ready invalidate join_check"),
 		signature("workflow", "v2_verify_stream", "Verify Git stream ownership and run bounded Bubblewrap checks.", false,
-			r("stream_id"), r("worktree_path"), r("base_ref"), r("write_globs_csv"), r("check_commands_json"), r("task_id"), s("expected_ref"), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
+			r("stream_id"), r("worktree_path"), r("base_ref"), r("write_globs_csv"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
 		signature("workflow", "v2_verify_integration", "Verify a bound integration checkout using read-only Bubblewrap checks.", false,
-			r("task_id"), r("integration_ref"), r("check_commands_json"), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
+			r("task_id"), r("integration_ref"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
 		signature("workflow", "v2_record_verdict", "Record a V2 verdict bound to revisions and evidence.", false,
 			r("stream_id"), r("verdict"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), s("gui_evidence_ids_csv"), d("reviewer_kind", "self_review"), s("verified_against"), s("summary")),
 		actions(signature("desktop", "desktop_manage", "Inspect desktop status or evidence, or manage the isolated desktop.", false,
@@ -126,12 +153,12 @@ func harnessCatalog(defaultTimeout int) []operation {
 
 func toolSignatures(mode string, catalog map[string]operation) []operation {
 	compact := []operation{
-		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args_json", "string")),
-		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments. To register a public GitHub repository, call project_manage with action upsert and repo_url.", false, required("name", "string"), optional("args_json", "string")),
-		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification.", true, optional("name", "string")),
-		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. calls_json is a JSON array of {name,args} entries. Results retain input order.", true, required("calls_json", "string")),
-		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read. calls_json is a JSON array of {name,args} entries.", false,
-			required("calls_json", "string"), defaulted("parallel", false), optional("stop_on_error", "boolean")),
+		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args", "object").withAlias("args_json", true)),
+		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments. To register a public GitHub repository, call project_manage with action upsert and repo_url.", false, required("name", "string"), optional("args", "object").withAlias("args_json", true)),
+		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification. Set include_schemas to include schemas in the operation list.", true, optional("name", "string"), defaulted("include_schemas", false)),
+		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. Results retain input order.", true, array("calls", "object", 1, maxBatchCalls).withAlias("calls_json", true)),
+		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read.", false,
+			array("calls", "object", 1, maxBatchCalls).withAlias("calls_json", true), defaulted("parallel", false), optional("stop_on_error", "boolean")),
 		codeSignature(),
 	}
 	switch mode {
@@ -150,8 +177,10 @@ func readFileSignature() operation {
 }
 
 func codeSignature() operation {
-	return signature("code", "code_run", "Run code in Bubblewrap without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
+	op := signature("code", "code_run", "Run code in Bubblewrap without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
 		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"))
+	op.hideFromDescribe = true
+	return op
 }
 
 func sortedOperations(catalog map[string]operation) []operation {
@@ -166,18 +195,59 @@ func sortedOperations(catalog map[string]operation) []operation {
 func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 	args := make(map[string]any, len(raw))
 	for name, value := range raw {
-		arg, known := op.Arguments[name]
-		if !known {
+		key, spec, legacy := op.argument(name)
+		if key == "" {
 			return nil, false, fmt.Errorf("%s: unknown argument %q", op.Name, name)
 		}
-		if value == nil && !arg.Required && arg.Default == nil {
+		if _, present := raw[key]; legacy && present {
+			return nil, false, fmt.Errorf("%s: supply only one of %s and %s", op.Name, key, name)
+		}
+		if value == nil && !spec.Required && spec.Default == nil && (!spec.packed || legacy) {
 			continue
 		}
-		checked, valid := checkedArgument(arg.Type, value)
-		if !valid {
-			return nil, false, fmt.Errorf("%s: %s must be %s", op.Name, name, arg.Type)
+		if legacy && spec.packed {
+			input, ok := value.(string)
+			if !ok {
+				return nil, false, fmt.Errorf("%s: %s must be string", op.Name, name)
+			}
+			if key == "state" {
+				// The task handler interprets legacy state only on actions that use it.
+				args[name] = input
+				continue
+			}
+			var err error
+			value, err = decodeArgumentJSON(input)
+			if err != nil {
+				return nil, false, fmt.Errorf("%s: %s: %w", op.Name, name, err)
+			}
 		}
-		args[name] = checked
+		checked, valid := checkedArgument(spec.Type, value)
+		if !valid {
+			return nil, false, fmt.Errorf("%s: %s must be %s", op.Name, name, spec.Type)
+		}
+		if spec.desktop != nil {
+			if err := spec.desktop.check(name, checked); err != nil {
+				return nil, false, fmt.Errorf("%s: %w", op.Name, err)
+			}
+		}
+		if !legacy && spec.packed {
+			if err := checkNativeArgument(checked); err != nil {
+				return nil, false, fmt.Errorf("%s: %s: %w", op.Name, name, err)
+			}
+		}
+		if items, ok := checked.([]any); ok {
+			if len(items) < spec.minItems || (spec.maxItems > 0 && len(items) > spec.maxItems) {
+				return nil, false, fmt.Errorf("%s: %s must contain %d to %d items", op.Name, name, spec.minItems, spec.maxItems)
+			}
+			if spec.items != "" {
+				for i, item := range items {
+					if _, ok := checkedArgument(spec.items, item); !ok {
+						return nil, false, fmt.Errorf("%s: %s item %d must be %s", op.Name, name, i+1, spec.items)
+					}
+				}
+			}
+		}
+		args[key] = checked
 	}
 	for name, arg := range op.Arguments {
 		if _, present := args[name]; present {
@@ -190,6 +260,12 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 			args[name] = arg.Default
 		}
 	}
+	if op.backend == "desktop" && op.Arguments["session_id"].alias == "session" {
+		if session, ok := args["session_id"]; ok {
+			args["session"] = session
+			delete(args, "session_id")
+		}
+	}
 	if op.Actions == nil {
 		return args, op.ReadOnly, nil
 	}
@@ -198,8 +274,30 @@ func (op operation) bind(raw map[string]any) (map[string]any, bool, error) {
 	if !known {
 		return nil, false, fmt.Errorf("%s: unknown action %q", op.Name, action)
 	}
+	if op.Name == "task_manage" {
+		if err := workflow.ValidateTaskState(action, args); err != nil {
+			return nil, false, fmt.Errorf("%s: %w", op.Name, err)
+		}
+	}
+	if op.Name == "project_manage" && action == "delete" {
+		if id, _ := args["project_id"].(string); strings.TrimSpace(id) == "" {
+			return nil, false, fmt.Errorf("%s: project_id required for delete", op.Name)
+		}
+	}
 	args["action"] = action
 	return args, readOnly, nil
+}
+
+func (op operation) argument(name string) (string, argument, bool) {
+	if spec, ok := op.Arguments[name]; ok {
+		return name, spec, false
+	}
+	for canonical, spec := range op.Arguments {
+		if spec.alias != "" && spec.alias == name {
+			return canonical, spec, true
+		}
+	}
+	return "", argument{}, false
 }
 
 func checkedArgument(kind string, value any) (any, bool) {

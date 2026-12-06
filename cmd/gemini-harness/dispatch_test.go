@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/desktop"
 )
 
 func testDispatcher(t *testing.T, backend callBackend) *dispatcher {
@@ -71,6 +73,100 @@ func TestDispatchPreflightAndOrder(t *testing.T) {
 	_, err = d.call(ctx, "inspect", map[string]any{"name": "task_manage"})
 	if err != nil || len(called) != 1 || called[0] != "task_manage" {
 		t.Fatalf("default action should be a read, got %v, %v", called, err)
+	}
+}
+
+func TestDispatchNativeValidationAndPreflight(t *testing.T) {
+	called := 0
+	d := testDispatcher(t, func(_ context.Context, _ string, args map[string]any) (any, error) {
+		called++
+		return args, nil
+	})
+	ctx := context.Background()
+	first := map[string]any{"name": "file_write", "args": map[string]any{"path": "first", "content": "ok"}}
+	for _, test := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"inspect", map[string]any{"name": "file_read", "args": map[string]any{"path": "ok"}, "args_json": `{"path":"ok"}`}},
+		{"inspect", map[string]any{"name": "file_read", "args": map[string]any{"path": "ok", "unknown": true}}},
+		{"inspect", map[string]any{"name": "file_read", "args": map[string]any{"path": strings.Repeat("x", maxArgumentJSON)}}},
+		{"inspect", map[string]any{"name": "file_read", "args": nil}},
+		{"batch", map[string]any{"calls": []any{first}, "calls_json": `[]`}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": []any{}}}}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "extra": true}}}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": map[string]any{"path": 3}}}}},
+		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": map[string]any{"path": strings.Repeat("x", maxArgumentJSON)}}}}},
+		{"batch", map[string]any{"calls": make([]any, maxBatchCalls+1)}},
+		{"batch_read", map[string]any{"calls": []any{first}}},
+		{"act", map[string]any{"name": "task_manage", "args": map[string]any{"action": "create", "title": "fixture", "state": []any{}}}},
+		{"act", map[string]any{"name": "task_manage", "args": map[string]any{"action": "create", "title": "fixture", "state": map[string]any{}, "state_json": `{}`}}},
+		{"act", map[string]any{"name": "v2_verify_integration", "args": map[string]any{"task_id": "fixture", "integration_ref": "ref", "check_commands": []any{"true", 4}}}},
+	} {
+		if _, err := d.call(ctx, test.tool, test.args); err == nil || called != 0 {
+			t.Fatalf("invalid %s dispatched %d calls: %v", test.tool, called, err)
+		}
+	}
+	second := map[string]any{"name": "file_read", "args": map[string]any{"path": "second"}}
+	value, err := d.call(ctx, "batch", map[string]any{"calls": []any{first, second}})
+	if err != nil || !value.(batchResponse).OK || called != 2 || value.(batchResponse).Results[1].Name != "file_read" {
+		t.Fatalf("native batch failed: %+v, %v", value, err)
+	}
+	d.emergencyStop()
+	if _, err := d.call(ctx, "act", first); !errors.Is(err, errEmergencyStop) || called != 2 {
+		t.Fatalf("native action skipped mutating latch: %v (%d calls)", err, called)
+	}
+	if _, err := d.call(ctx, "inspect", second); err != nil || called != 3 {
+		t.Fatalf("native read failed after stop: %v (%d calls)", err, called)
+	}
+}
+
+func TestBatchPrevalidatesTaskStateAndDesktopShapes(t *testing.T) {
+	cua, err := desktopCatalog(desktop.Names())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := append(harnessCatalog(60), cua...)
+	called := 0
+	backend := func(context.Context, string, map[string]any) (any, error) {
+		called++
+		return nil, nil
+	}
+	d := newDispatcher(ops, toolSignatures("compact", nil), map[string]callBackend{
+		"compute": backend, "workflow": backend, "desktop": backend,
+	}, nil, nil)
+	first := map[string]any{"name": "file_write", "args": map[string]any{"path": "first", "content": "ok"}}
+	for _, test := range []struct {
+		label, tool, want string
+		args              map[string]any
+	}{
+		{"malformed packed create", "task_manage", "state_json", map[string]any{"action": "create", "title": "Fixture", "state_json": "[1]"}},
+		{"oversized native update", "task_manage", "state", map[string]any{"action": "update", "task_id": "fixture", "state": map[string]any{"payload": strings.Repeat("x", 64<<10)}}},
+		{"malformed packed checkpoint", "task_manage", "state_json", map[string]any{"action": "checkpoint", "task_id": "fixture", "label": "Fixture", "state_json": "{\x00}"}},
+		{"oversized packed checkpoint", "task_manage", "state_json", map[string]any{"action": "checkpoint", "task_id": "fixture", "label": "Fixture", "state_json": "{" + strings.Repeat(" ", 64<<10) + "}"}},
+		{"invalid target pid", "cua_click", "target.pid", map[string]any{"target": map[string]any{"kind": "window", "pid": "123"}}},
+		{"missing target kind", "cua_click", "target.kind", map[string]any{"target": map[string]any{"pid": 123}}},
+		{"invalid hotkey entry", "cua_hotkey", "keys[1]", map[string]any{"keys": []any{"Ctrl", 2}}},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			called = 0
+			second := map[string]any{"name": test.tool, "args": test.args}
+			_, err := d.call(context.Background(), "batch", map[string]any{"calls": []any{first, second}})
+			if err == nil || !strings.Contains(err.Error(), test.want) || called != 0 {
+				t.Fatalf("invalid second call dispatched %d backend calls: %v", called, err)
+			}
+		})
+	}
+	for _, call := range []struct {
+		tool, name string
+		args       map[string]any
+	}{
+		{"inspect", "task_manage", map[string]any{"action": "list", "state_json": "ignored"}},
+		{"act", "cua_click", map[string]any{"target": map[string]any{"kind": "window", "future": true}, "session": "legacy", "pid": 1}},
+	} {
+		if _, err := d.call(context.Background(), call.tool, map[string]any{"name": call.name, "args": call.args}); err != nil {
+			t.Fatalf("compatibility call %s: %v", call.name, err)
+		}
 	}
 }
 

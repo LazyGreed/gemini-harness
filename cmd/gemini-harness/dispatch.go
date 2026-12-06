@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 )
 
 const (
@@ -91,30 +92,22 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 	case "describe":
 		if name, _ := args["name"].(string); name != "" {
 			if described, known := d.catalog[name]; known {
-				return described, nil
+				return described.description(true), nil
 			}
 			if described, known := d.published[name]; known {
-				return described, nil
+				return described.description(true), nil
 			}
 			return nil, fmt.Errorf("unknown operation %q", name)
 		}
 		items := make([]operation, 0, len(d.catalog))
 		for _, item := range sortedOperations(d.catalog) {
-			items = append(items, operation{Name: item.Name, Description: item.Description, ReadOnly: item.ReadOnly, Actions: item.Actions})
+			if !item.hideFromDescribe {
+				items = append(items, item.description(args["include_schemas"] == true))
+			}
 		}
 		return map[string]any{"ok": true, "operations": items}, nil
 	case "inspect", "act":
-		var inner map[string]any
-		if input, present := args["args_json"]; present {
-			decoded, err := decodeArgumentJSON(input.(string))
-			if err != nil {
-				return nil, fmt.Errorf("args_json: %w", err)
-			}
-			inner, err = asObject(decoded)
-			if err != nil {
-				return nil, fmt.Errorf("args_json: %w", err)
-			}
-		}
+		inner, _ := args["args"].(map[string]any)
 		call, err := d.prepare(args["name"].(string), inner)
 		if err != nil {
 			return nil, err
@@ -132,7 +125,7 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 			}
 			stopOnError = override.(bool)
 		}
-		return d.batch(ctx, args["calls_json"].(string), parallel, stopOnError)
+		return d.batch(ctx, args["calls"].([]any), parallel, stopOnError)
 	default:
 		return nil, errors.New("unregistered gateway operation")
 	}
@@ -219,15 +212,7 @@ type batchResponse struct {
 	Results []batchItem `json:"results"`
 }
 
-func (d *dispatcher) batch(ctx context.Context, input string, parallel, stopOnError bool) (batchResponse, error) {
-	decoded, err := decodeArgumentJSON(input)
-	if err != nil {
-		return batchResponse{}, fmt.Errorf("calls_json: %w", err)
-	}
-	entries, ok := decoded.([]any)
-	if !ok || len(entries) < 1 || len(entries) > maxBatchCalls {
-		return batchResponse{}, fmt.Errorf("calls_json must be an array of 1 to %d calls", maxBatchCalls)
-	}
+func (d *dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnError bool) (batchResponse, error) {
 	calls := make([]preparedCall, len(entries))
 	for i, entry := range entries {
 		object, err := asObject(entry)
@@ -320,61 +305,20 @@ func asObject(value any) (map[string]any, error) {
 	return nil, errors.New("expected a JSON object")
 }
 
+func checkNativeArgument(value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	if len(encoded) > maxArgumentJSON {
+		return fmt.Errorf("exceeds %d bytes", maxArgumentJSON)
+	}
+	return nil
+}
+
 func decodeArgumentJSON(input string) (any, error) {
 	if len(input) > maxArgumentJSON {
 		return nil, fmt.Errorf("exceeds %d bytes", maxArgumentJSON)
 	}
-	decoder := json.NewDecoder(strings.NewReader(input))
-	decoder.UseNumber()
-	value, err := decodeJSONValue(decoder, 0)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return nil, errors.New("expected exactly one JSON value")
-	}
-	return value, nil
-}
-
-func decodeJSONValue(decoder *json.Decoder, depth int) (any, error) {
-	if depth > 32 {
-		return nil, errors.New("JSON nesting exceeds 32 levels")
-	}
-	token, err := decoder.Token()
-	if err != nil {
-		return nil, err
-	}
-	switch token {
-	case json.Delim('{'):
-		object := make(map[string]any)
-		for decoder.More() {
-			key, err := decoder.Token()
-			if err != nil {
-				return nil, err
-			}
-			name := key.(string)
-			if _, duplicate := object[name]; duplicate {
-				return nil, fmt.Errorf("duplicate JSON key %q", name)
-			}
-			object[name], err = decodeJSONValue(decoder, depth+1)
-			if err != nil {
-				return nil, err
-			}
-		}
-		_, err := decoder.Token()
-		return object, err
-	case json.Delim('['):
-		array := make([]any, 0)
-		for decoder.More() {
-			item, err := decodeJSONValue(decoder, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			array = append(array, item)
-		}
-		_, err := decoder.Token()
-		return array, err
-	default:
-		return token, nil
-	}
+	return gateway.DecodeJSON(strings.NewReader(input), 32)
 }
