@@ -63,10 +63,27 @@ dest="${dest_dir}/${BIN_NAME}"
 dest_owner=$(ls -ld "$dest_dir" | awk '{print $3}')
 [ "$dest_owner" = "$(id -un)" ] ||
 	fail "${dest_dir} must be owned by the current user; chown it or set GEMINI_HARNESS_INSTALL_DIR"
+dest_group=$(ls -ld "$dest_dir" | awk '{print $4}')
 dest_mode=$(ls -ld "$dest_dir" | awk '{print $1}')
 case "$dest_mode" in
-?????w* | ????????w*)
-	fail "${dest_dir} must not be writable by group or other (use chmod go-w ${dest_dir})"
+????????w*)
+	fail "${dest_dir} must not be writable by other (use chmod o-w ${dest_dir})"
+	;;
+?????w*)
+	is_private_group=0
+	if [ "$dest_group" = "$dest_owner" ]; then
+		members=""
+		if command -v getent >/dev/null 2>&1; then
+			members=$(getent group "$dest_group" 2>/dev/null | awk -F: '{print $4}' || true)
+		elif [ -r /etc/group ]; then
+			members=$(awk -F: -v g="$dest_group" '$1 == g {print $4; exit}' /etc/group)
+		fi
+		case "$members" in
+		"" | "$dest_owner") is_private_group=1 ;;
+		esac
+	fi
+	[ "$is_private_group" = 1 ] ||
+		fail "${dest_dir} must not be writable by group '${dest_group}' (use chmod g-w ${dest_dir})"
 	;;
 esac
 [ ! -L "$dest" ] || fail "refusing to replace symlink ${dest}; remove it or set GEMINI_HARNESS_INSTALL_DIR"

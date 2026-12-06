@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -207,7 +208,7 @@ func TestUpdateRejectsWritableAncestor(t *testing.T) {
 	if err := os.WriteFile(target, []byte("binary"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(ancestor, 0o770); err != nil {
+	if err := os.Chmod(ancestor, 0o777); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(ancestor, 0o700) })
@@ -218,6 +219,16 @@ func TestUpdateRejectsWritableAncestor(t *testing.T) {
 	}))
 	if err == nil || !strings.Contains(err.Error(), "writable by group or other") {
 		t.Fatalf("error = %v, want a writable-ancestor refusal", err)
+	}
+}
+
+func TestIsUnsafeWriteModeRejectsSharedGroupAndWorld(t *testing.T) {
+	stat := &syscall.Stat_t{Uid: uint32(os.Geteuid()), Gid: 0}
+	if !isUnsafeWriteMode(0o775, stat) {
+		t.Fatal("expected group-writable root/shared group to be rejected")
+	}
+	if !isUnsafeWriteMode(0o757, &syscall.Stat_t{Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid())}) {
+		t.Fatal("expected world-writable mode to be rejected")
 	}
 }
 

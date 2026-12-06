@@ -12,15 +12,17 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
 // Version is the harness release version.
-const Version = "0.1.7"
+const Version = "0.1.8"
 
 const (
 	repository  = "LazyGreed/gemini-harness"
@@ -160,7 +162,7 @@ func checkOwnerMode(path string, info os.FileInfo, directory bool) error {
 	if !ok || int(stat.Uid) != os.Geteuid() {
 		return fmt.Errorf("refusing to update %s: it must be owned by the current user", path)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if isUnsafeWriteMode(info.Mode().Perm(), stat) {
 		kind := "file"
 		if directory {
 			kind = "directory"
@@ -172,16 +174,55 @@ func checkOwnerMode(path string, info os.FileInfo, directory bool) error {
 
 // checkAncestorMode validates directories above the executable's own
 // directory. Root-owned system directories are expected, but no ancestor may be
-// writable by group or other, or owned by an unrelated user.
+// writable by a shared group or other, or owned by an unrelated user.
 func checkAncestorMode(path string, info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || (int(stat.Uid) != os.Geteuid() && stat.Uid != 0) {
 		return fmt.Errorf("refusing to update %s: it must be owned by the current user or root", path)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if isUnsafeWriteMode(info.Mode().Perm(), stat) {
 		return fmt.Errorf("refusing to update %s: directory must not be writable by group or other (use chmod go-w)", path)
 	}
 	return nil
+}
+
+// isUnsafeWriteMode rejects any world-writable entry and any group-writable
+// entry unless the group is the current user's own single-user private group
+// (standard UPG layout on Linux distros with umask 0002).
+func isUnsafeWriteMode(perm os.FileMode, stat *syscall.Stat_t) bool {
+	if perm&0o002 != 0 {
+		return true
+	}
+	if perm&0o020 != 0 {
+		return !isPrivateUserGroup(stat.Uid, stat.Gid)
+	}
+	return false
+}
+
+func isPrivateUserGroup(uid, gid uint32) bool {
+	if int(uid) != os.Geteuid() || int(gid) != os.Getegid() {
+		return false
+	}
+	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	if err != nil || u.Username == "" {
+		return false
+	}
+	g, err := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10))
+	if err != nil || g.Name != u.Username {
+		return false
+	}
+	data, err := os.ReadFile("/etc/group")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Split(line, ":")
+		if len(fields) >= 4 && fields[0] == g.Name {
+			members := strings.TrimSpace(fields[3])
+			return members == "" || members == u.Username
+		}
+	}
+	return false
 }
 
 // manifestDigest selects the exact asset filename from SHA256SUMS. Missing,
