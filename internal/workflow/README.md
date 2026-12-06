@@ -1,25 +1,41 @@
 # Local Go workflow
 
-Quintet V2 binds a task to linked checkouts, owned paths, and Git revisions. A command runs in its assigned checkout. The operator reviews and commits the patch, then mechanical checks bind evidence to that revision. [Architecture](../../docs/architecture.md#worktrees-and-verification)
+Use this workflow to give each worker a separate Git checkout and a defined set of files to edit. The operator reviews and commits each worker's patch. Automated checks then record the exact Git revision and inputs they observed. [Architecture](../../docs/architecture.md#worktrees-and-verification)
+
+[Register or unregister a project](#register-a-project) · [Run a worker](#run-and-verify-a-local-worker) · [Hand off to another chat](#external-chat-handoffs) · [Find records and recovery state](#persistence-and-context)
 
 ## Register a project
 
-Ask Gemini “Register https://github.com/LazyGreed/gemini-harness” or call the compact MCP tool `act` with these arguments.
+To register a folder already in the workspace, use `project_manage/upsert` with `root_path` and `name`.
+
+On v0.1.3 or later, ask Gemini to register a public GitHub URL while workspace commands stay offline. To make the same request directly with the compact MCP catalog, call `act` with these arguments.
 
 ```json
-{"name":"project_manage","args_json":"{\"action\":\"upsert\",\"repo_url\":\"https://github.com/LazyGreed/gemini-harness\"}"}
+{"name":"project_manage","args":{"action":"upsert","repo_url":"https://github.com/LazyGreed/gemini-harness"}}
 ```
 
-This clones the public repository into `<workspace>/gemini-harness` and uses `gemini-harness` as the default project name. A repeat call reuses a full checkout with a matching origin, keeps its project ID, and updates metadata only when supplied. URL registration requires full-workspace shell and code calls and detached jobs to be idle. Retry once active calls and queued jobs have finished. For an existing local directory, use `project_manage/upsert` with `root_path` and `name`. To create managed linked worktrees for an imported repository, drain full-workspace sandboxes and detached jobs, add the repository’s workspace-relative path to `repository_roots` in `.harness/config.toml`, then restart the harness. [Managed worktree setup](../../docs/go-migration.md#managed-worktrees)
+The example clones to `<workspace>/gemini-harness` and defaults to the project name `gemini-harness`. Repeating the call reuses a full checkout with a matching origin and keeps its project ID. It changes metadata only when you supply new values. Let any full-workspace shell or code calls and queued or running jobs finish before you register a URL.
+
+To manage linked worktrees for an imported repository, add its workspace-relative path to `repository_roots` in `.harness/config.toml` and restart after active sandboxes and jobs have finished. [Managed worktree setup](../../docs/go-migration.md#managed-worktrees)
+
+### Unregister a project
+
+On v0.1.3 or later, list the registered entries and copy the exact ID of the one you want to remove. Call compact `act` with `name` set to `project_manage` and the following argument object.
+
+```json
+{"name":"project_manage","args":{"action":"delete","project_id":"PROJECT_ID"}}
+```
+
+Replace `PROJECT_ID` with the exact ID from the list. The operation removes the registration and keeps the checkout, its files, and workspace task history. You can register the same URL again. [Unregister in Gemini Web](../../docs/gemini-setup.md#unregister-a-project)
 
 ## Run and verify a local worker
 
-1. Register an existing project directory with `project_manage/upsert`, or supply a workspace-relative `root_path` to `task_manage/create`. Task records have a distinct persisted `session_id`. Project and task roots are fixed after registration.
-2. Use `worktree_manage/create` with the primary `repo_path`, `task_id`, and `stream_id`. `kind` selects `stream`, `integration`, or detached `review`. Create each checkout before defining its stream.
-3. Call `v2_stream_plan/define_stream` with the task and stream IDs, full `base_ref` in `branch@commit` format, and `write_globs_csv`. Supply `depends_csv`, `read_depends_csv`, and `read_globs_csv` for explicit edges. The linked checkout, branch, starting ref, base, scopes, and edges are immutable plan bindings. Forward references may be declared while defining the graph. Preflight and scheduling require all dependencies to exist. Globs support `?`, `*`, and component-wide `**`.
-4. Call `task_manage/schedule` with `task_id`, `stream_id`, the observed `expected_ref`, and an explicit local shell `command`. Optional `timeout_sec` defaults to 120 and is capped at 900. There are four concurrent runner slots shared by commands and verification, and at most 128 open worker sessions. A dependent command can queue before its prerequisites pass. It receives the currently verified dependency revisions at launch and checks those same revisions upon return. Provision any required upstream inputs before writing the command. The scheduler performs no merge or dependency checkout mutation.
-5. Call `task_manage/poll` with `cursor` (start at zero), optional `task_id` or `session_id`, and optional `limit` (default 50, maximum 200). Feed the returned `cursor` into subsequent calls. The cursor advances over events scanned, including filtered events. `latest_cursor`, `has_more`, and `history_truncated` identify the available window. `session` returns the current durable record for one session, and `cancel` requests cancellation. `worker_manage` is an alias for the same manager surface.
-6. A successful command may leave scoped edits in the worktree. The operator or coordinator inspects and commits the patch outside the worker sandbox, then calls `v2_verify_stream` with `task_id`, `stream_id`, `worktree_path`, `base_ref`, `write_globs_csv`, and `check_commands_json` (a JSON array of commands). Pass the observed `branch@commit` as `expected_ref` to pin the check. `v2_record_verdict` binds a local `PASS` to the task, stream, current ref, base, dependency revisions, snapshot, and returned `mechanical_evidence_id`. Without that evidence, command exit success does not release dependent work.
+1. **Set the task root.** Register a project with `project_manage/upsert`, or give `task_manage/create` a workspace-relative `root_path`. Roots stay fixed after registration. Task records have a separate `session_id`.
+2. **Create the checkout.** Call `worktree_manage/create` with primary `repo_path`, `task_id`, and `stream_id`. Use `kind` to select `stream`, `integration`, or a detached `review`. Create it before defining the stream.
+3. **Define the stream.** Call `v2_stream_plan/define_stream` with the task and stream IDs, `base_ref` as `branch@commit`, and `write_globs_csv`. Add `depends_csv`, `read_depends_csv`, and `read_globs_csv` for explicit dependencies. A saved stream fixes the checkout, branch, starting ref, base, paths, and dependencies. Globs support `?`, `*`, and component-wide `**`. Forward references are allowed while defining the plan. All dependencies must exist at preflight and scheduling.
+4. **Schedule the command.** Call `task_manage/schedule` with `task_id`, `stream_id`, the observed `expected_ref`, and a local shell `command`. Provision inputs yourself. Checks and commands share four runner slots, with at most 128 open worker sessions. `timeout_sec` defaults to 120 and maxes out at 900. A dependent command can queue early. At launch it receives the verified dependencies, which the scheduler checks again when the command returns. The scheduler leaves merges and dependency checkouts to the operator.
+5. **Follow the session.** Call `task_manage/poll` with `cursor` starting at zero and pass the returned cursor back. It advances past scanned events, even filtered events. Filter with `task_id` or `session_id`, and use `limit` up to 200 (default 50). `latest_cursor`, `has_more`, and `history_truncated` describe the available window. Use `session` to fetch a record or `cancel` to request cancellation. `worker_manage` is an alias.
+6. **Review, commit, and verify.** Review and commit the patch outside the sandbox. Call `v2_verify_stream` with `task_id`, `stream_id`, `worktree_path`, `base_ref`, `write_globs_csv`, and `check_commands_json` (an array of commands). Pin the observed `branch@commit` with `expected_ref`. Then `v2_record_verdict` records `PASS` against the task, stream, ref, base, dependency revisions, snapshot, and returned `mechanical_evidence_id`. Dependent work needs this evidence even if the command exited successfully.
 
 ## External chat handoffs
 
@@ -31,7 +47,9 @@ Use `task_manage/handoff` with the task and stream IDs, `expected_ref`, and expl
 
 `workflow.New(workspaceRoot, runner)` opens the workflow manager. `Call(ctx, tool, arguments)` takes decoded JSON arguments. `Stop()` cancels live commands, verification, and project clones, waits for active work, and records worker cancellation. `Close()` also releases the store and reports persistence errors. A runner must terminate its entire process tree on context cancellation and return an error on nonzero exit or cancellation.
 
-The app supplies the bwrap `Runner`. For command workers, bind only the selected checkout as writable. If the app makes other workspace files visible, mount them read-only. Hide control-plane and private directories and any credential material. Keep the linked Git admin and common directories read-only or absent. Disable GPU exposure for this runner profile. The workspace networking setting applies to scheduled commands and stream and integration checks. It defaults to offline. For a verification call (`readOnly=true`), pin every workspace mount read-only and provide scratch space separately. The command and check interfaces accept operator-specified shell code. They never execute commands inferred from Git hooks, project memory, or skill content.
+The app supplies the Bubblewrap `Runner`. A command worker gets a writable mount for its selected checkout. Mount any other visible workspace files read-only. Hide control-plane and private directories and credentials. Keep linked Git admin and common directories read-only or hidden. Disable GPU access for this runner profile.
+
+For verification (`readOnly=true`), mount every workspace path read-only and provide separate scratch space. On v0.1.3 or later, the workspace network setting applies to scheduled commands and stream and integration checks, with network access off by default. Run only operator-specified shell code. Git hooks, project memory, and skills supply no executable instructions to the runner. [Workspace network setting](../../docs/gemini-setup.md#workspace-network-access)
 
 ### Ownership and Git checks
 
@@ -45,7 +63,9 @@ Host Git for workflow checks receives an allowlisted environment, disabled hooks
 
 ## Persistence and context
 
-The single-writer store uses a locked and atomically replaced, versioned JSON file at `.harness/state/workflow-go-v1/state.json`. It is intentionally separate from Python SQLite and recovery files. Existing Python state is quarantined in place and listed by `workspace_bootstrap`. Re-register any Go projects, tasks, and evidence after inspecting the old records. Normal writes have a 32 MiB state budget. An oversized prospective write preserves the previous state, and inspection and polling remain available. Verification reserves space for its evidence before running, and the store has additional headroom for terminal worker transitions. Shrinking edits can free capacity after a terminal write. Normal shutdown persists cancellation. An unclean restart marks formerly running sessions `interrupted` and revalidates queued refs and dependencies before dispatch.
+- **State location.** The manager locks and atomically replaces the versioned JSON file at `.harness/state/workflow-go-v1/state.json`. `workspace_bootstrap` lists old Python SQLite and recovery state retained in place. Review the old records before registering the project entries, tasks, and evidence you still need in Go.
+- **Size limit.** A normal write can use up to 32 MiB. An oversized write preserves the previous state. Inspection and polling remain available. Verification reserves room for evidence before running, and the store keeps extra space for workers to record their final state. Shrinking edits can free capacity after a terminal write.
+- **Restart.** A clean shutdown records cancellation. After an unclean restart, the manager reports formerly running sessions as `interrupted` and checks queued refs and dependencies again before dispatch.
 
 ### Recovery ledger
 
