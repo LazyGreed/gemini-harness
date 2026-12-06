@@ -159,6 +159,10 @@ func TestBatchPrevalidatesTaskStateAndDesktopShapes(t *testing.T) {
 		{"partial click", "cua_click", "both x and y", map[string]any{"x": 3, "element_token": "s0000002a:11"}},
 		{"click with invalid token", "cua_click", "snapshot token", map[string]any{"element_token": "unbound"}},
 		{"click with no destination", "cua_click", "require a desktop target or a window_id", map[string]any{"x": 3, "y": 4}},
+		{"click with invalid button", "cua_click", "button", map[string]any{"target": map[string]any{"kind": "window", "pid": 3, "window_id": 7}, "x": 3, "y": 4, "button": "invalid"}},
+		{"click with invalid coordinate frame", "cua_click", "coordinate_frame", map[string]any{"window_id": 7, "x": 3, "y": 4, "coordinate_frame": "invalid"}},
+		{"click with invalid delivery mode", "cua_click", "delivery_mode", map[string]any{"element_token": "s0000002a:11", "delivery_mode": "invalid"}},
+		{"click with negative UI tree revision", "cua_click", "ui_tree_revision", map[string]any{"element_token": "s0000002a:11", "ui_tree_revision": -1}},
 		{"invalid hotkey entry", "cua_hotkey", "keys[1]", map[string]any{"keys": []any{"Ctrl", 2}}},
 		{"mixed click target", "cua_click", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "scope": "desktop", "x": 3, "y": 4}},
 		{"mixed drag target", "cua_drag", "flat selectors", map[string]any{"target": map[string]any{"kind": "desktop"}, "pid": 1, "from_x": 3, "from_y": 4, "to_x": 5, "to_y": 6}},
@@ -185,6 +189,8 @@ func TestBatchPrevalidatesTaskStateAndDesktopShapes(t *testing.T) {
 		{"act", "cua_click", map[string]any{"target": map[string]any{"kind": "desktop", "display_id": "primary"}, "x": 3, "y": 4}},
 		{"act", "cua_click", map[string]any{"element_token": "s0000002a:11"}},
 		{"act", "cua_click", map[string]any{"scope": "desktop", "x": 3, "y": 4}},
+		{"act", "cua_click", map[string]any{"scope": "", "pid": 3, "window_id": 7, "x": 3, "y": 4, "session": "legacy", "button": "LEFT", "delivery_mode": "FOREGROUND", "coordinate_frame": "", "count": 0}},
+		{"act", "cua_click", map[string]any{"window_id": 7, "x": 3, "y": 4, "button": "", "delivery_mode": "", "count": 4, "ui_tree_revision": 0}},
 		{"act", "code_run", map[string]any{"code": "true"}},
 	} {
 		if _, err := d.call(context.Background(), call.tool, map[string]any{"name": call.name, "args": call.args}); err != nil {

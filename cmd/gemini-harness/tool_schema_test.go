@@ -340,6 +340,14 @@ func TestRuntimeDesktopCompatibility(t *testing.T) {
 			if click["session"] != "old" || click["pid"] != float64(12) || click["window_id"] != float64(7) || click["target"] != nil {
 				t.Fatalf("flat selectors changed before desktop routing: %v", click)
 			}
+			for _, test := range []struct{ input, clamped int }{{0, 1}, {2, 2}, {4, 3}} {
+				click = call("act", "cua_click", map[string]any{
+					"scope": "desktop", "x": 5, "y": 10, "count": test.input, "button": "LEFT", "delivery_mode": "FOREGROUND", "session": "old",
+				})
+				if click["count"] != float64(test.clamped) || click["session"] != "old" || click["scope"] != "desktop" {
+					t.Fatalf("historical click behavior changed: %v", click)
+				}
+			}
 			for _, sessionKey := range []string{"session_id", "session"} {
 				pointer := call("act", "cua_browser_pointer", map[string]any{"target_id": "browser", "tab_id": "tab", "action": "hover", sessionKey: "required"})
 				if pointer["session"] != "required" || pointer["session_id"] != nil {

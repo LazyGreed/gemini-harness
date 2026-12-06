@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -58,7 +59,7 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 				return nil, fmt.Errorf("missing CUA type for %s argument %s", name, key)
 			}
 			field := argument{Type: kind}
-			if kind == "object" || kind == "array" {
+			if kind == "object" || kind == "array" || (name == "cua_click" && slices.Contains(clickValueFields, key)) {
 				field.desktop = desktopArgumentShape(shape)
 			}
 			op.Arguments[key] = field
@@ -122,6 +123,8 @@ func desktopCatalog(names map[string]bool) ([]operation, error) {
 }
 
 var flatDesktopTarget = [...]string{"pid", "window_id", "scope"}
+
+var clickValueFields = []string{"button", "coordinate_frame", "delivery_mode", "count", "ui_tree_revision"}
 
 var clickToken = regexp.MustCompile(`^s[0-9a-f]{8}:[0-9]+$`)
 
@@ -190,6 +193,9 @@ func (op operation) validateDesktopTarget(args map[string]any) error {
 	if op.Name != "cua_click" {
 		return nil
 	}
+	if err := op.validateClickValues(args); err != nil {
+		return err
+	}
 	_, hasX := args["x"]
 	_, hasY := args["y"]
 	if hasX != hasY {
@@ -211,8 +217,40 @@ func (op operation) validateDesktopTarget(args map[string]any) error {
 	return fmt.Errorf("click coordinates require a desktop target or a window_id")
 }
 
-// desktopArgumentShape checks nested types and required keys from the pinned schema.
-// The driver still interprets selectors, value constraints, and additional keys.
+func (op operation) validateClickValues(args map[string]any) error {
+	for _, key := range clickValueFields {
+		shape := op.Arguments[key].desktop
+		switch value := args[key].(type) {
+		case string:
+			allowed, _ := shape["enum"].([]any)
+			if key == "button" || key == "delivery_mode" {
+				value = strings.ToLower(value)
+			}
+			if value != "" && !slices.Contains(allowed, any(value)) {
+				return fmt.Errorf("invalid %s %q, expected one of %v", key, args[key], allowed)
+			}
+		case int:
+			if bound, ok := shape["minimum"].(json.Number); ok {
+				lower, _ := bound.Int64()
+				if int64(value) < lower {
+					if key != "count" {
+						return fmt.Errorf("%s must be at least %d", key, lower)
+					}
+					value = int(lower)
+				}
+			}
+			if bound, ok := shape["maximum"].(json.Number); ok {
+				upper, _ := bound.Int64()
+				value = min(value, int(upper))
+			}
+			// The driver clamps count to its supported press-train range.
+			args[key] = value
+		}
+	}
+	return nil
+}
+
+// desktopArgumentShape checks types and nested required keys from the pinned schema.
 type desktopArgumentShape map[string]any
 
 func (shape desktopArgumentShape) check(path string, value any) error {
