@@ -15,7 +15,7 @@ printf '%s\n' harness_bench_second_ok > "$bench_workspace/harness-bench-second.t
 
 Run one server at a time, or start both on different free MCP and dashboard ports. The example uses MCP ports `8765` and `8775`. Start each server with the matching local origin and use the same sandbox settings on both. [Local setup and credentials](gemini-setup.md#use-a-local-mcp-client)
 
-Put each server's local token in its own private file, for example with permissions `0600`. Set `legacy_bench_token_file` and `candidate_bench_token_file` to those file paths. If you already set `GEMINI_HARNESS_BENCH_TOKEN` in the process environment for the matching server, omit `-token-file`.
+Put each server's local token in its own private file, for example with permissions `0600`. Set `legacy_bench_token_file` and `candidate_bench_token_file` to those file paths. To omit `-token-file`, set `GEMINI_HARNESS_BENCH_TOKEN` in the environment of the process running `gemini-harness bench`, using the token for the server it will measure.
 
 ## Run a matched comparison
 

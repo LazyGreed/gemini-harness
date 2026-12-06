@@ -291,13 +291,17 @@ Check `gemini-harness desktop status` from the workspace. Use `gemini-harness de
 
 ## Resume job admission
 
-After using emergency stop, check the jobs in the local dashboard and confirm they have stopped or finished. A normal restart leaves new jobs paused. Stop the harness and run this from the workspace in your Linux terminal. Omit `--no-desktop` if you use the isolated desktop.
+After an emergency stop or an unclean shutdown, a normal restart can leave new jobs paused. Review the **Jobs** section of the local dashboard before resetting. If you used emergency stop, confirm that the stop was saved and cancellation finished. An unclean shutdown can pause jobs even without a saved emergency stop.
 
-```sh
-cd "$HOME/gemini-workspace" && gemini-harness serve --reset-job-stop --no-desktop
-```
+1. Press **Ctrl+C** in the terminal running the harness. If you normally use `start --tunnel`, stop that supervisor and wait for it to exit.
+2. In your Linux terminal, use the same workspace to run the reset. This starts the gateway and local dashboard without starting a tunnel. If you normally run `serve` with the isolated desktop, omit `--no-desktop`.
 
-In the dashboard's **Jobs** section, check that it accepts jobs again. The reset needs a saved emergency stop and completed cancellation. If you normally use `start --tunnel`, stop the foreground app before you restart the supervisor with that command.
+   ```sh
+   cd "$HOME/gemini-workspace" && gemini-harness serve --reset-job-stop --no-desktop
+   ```
+
+3. In the dashboard's **Jobs** section, confirm that new jobs are accepted again.
+4. To return to `start --tunnel`, press **Ctrl+C** to stop the temporary gateway. Wait for it to exit, then run `gemini-harness start --tunnel` from the same workspace. In a second terminal, run `gemini-harness doctor --public` from that workspace and confirm that `public_http` checks pass. For a desktop-free setup with a separately running connector, use `gemini-harness doctor --no-desktop --public`.
 
 ## Cut over an existing workspace
 
