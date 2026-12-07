@@ -568,8 +568,6 @@ func readOnlyAfterStop(name string, args record) bool {
 		return action(args, "list") == "list"
 	case "recovery_ledger":
 		return action(args, "status") == "status"
-	case "memory_manage":
-		return slices.Contains([]string{"read", "search"}, action(args, "read"))
 	case "skill_manage":
 		return slices.Contains([]string{"read", "read_file"}, action(args, "read"))
 	case "workspace_bootstrap", "skill_list":
@@ -616,8 +614,6 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 		output, err = m.worktrees(ctx, args)
 	case "workspace_bootstrap":
 		output, err = m.bootstrap(args)
-	case "memory_manage":
-		output, err = m.memory(args)
 	case "skill_list":
 		output, err = m.skills(args)
 	case "skill_manage":

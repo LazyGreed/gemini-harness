@@ -41,6 +41,7 @@ type config struct {
 	AllowNetwork           bool     `toml:"allow_network"`
 	AllowGit               bool     `toml:"allow_git"`
 	DisableDesktop         bool     `toml:"disable_desktop,omitempty"`
+	EnableSwarm            bool     `toml:"enable_swarm,omitempty"`
 	DesktopDisplay         string   `toml:"desktop_display"`
 	DesktopResolution      string   `toml:"desktop_resolution"`
 	CuaImageMode           string   `toml:"cua_image_mode"`

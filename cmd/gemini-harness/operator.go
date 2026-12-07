@@ -24,10 +24,7 @@ import (
 )
 
 var workspaceResources = []gateway.Resource{
-	{URI: "harness://workspace/identity", Name: "Workspace identity", MIMEType: "text/markdown"},
-	{URI: "harness://workspace/personality", Name: "Workspace personality", MIMEType: "text/markdown"},
 	{URI: "harness://workspace/agents", Name: "Workspace instructions", MIMEType: "text/markdown"},
-	{URI: "harness://workspace/memory", Name: "Workspace memory", MIMEType: "text/markdown"},
 	{URI: "harness://workflow/v2", Name: "Quintet Workflow v2 contract (adaptive low-ceremony)", MIMEType: "text/markdown"},
 	{URI: "harness://tasks", Name: "Workspace projects, tasks and jobs", MIMEType: "application/json"},
 }
@@ -49,8 +46,7 @@ func (app *application) readResource(ctx context.Context, uri string) (string, e
 		return string(body), err
 	}
 	filename := map[string]string{
-		"harness://workspace/identity": "IDENTITY.md", "harness://workspace/personality": "PERSONALITY.md",
-		"harness://workspace/agents": "AGENTS.md", "harness://workspace/memory": "MEMORY.md",
+		"harness://workspace/agents": "AGENTS.md",
 	}[uri]
 	if filename == "" {
 		return "", errors.New("unknown resource")
@@ -468,9 +464,12 @@ func (app *application) dashboardActions() *dashboardActions {
 			return app.checkpoint.Call(ctx, "checkpoint_manage", map[string]any{"action": "delete", "checkpoint_id": id})
 		},
 		swarmSpawn: func(ctx context.Context, role, prompt, cwd string) (any, error) {
-			return app.swarm.Call(ctx, "swarm_manage", map[string]any{"action": "spawn", "role": role, "prompt": prompt, "cwd": cwd})
+			return app.callSwarm(ctx, "swarm_manage", map[string]any{"action": "spawn", "role": role, "prompt": prompt, "cwd": cwd})
 		},
 		swarmOutput: func(id string) (any, error) {
+			if app.swarm == nil {
+				return nil, errors.New("swarm is disabled; set enable_swarm = true in config.toml")
+			}
 			out, errOut, info, err := app.swarm.OutputOf(id)
 			if err != nil {
 				return nil, err
@@ -478,7 +477,7 @@ func (app *application) dashboardActions() *dashboardActions {
 			return map[string]any{"ok": true, "agent": info, "output": out, "stderr": errOut}, nil
 		},
 		swarmStop: func(ctx context.Context, id string) (any, error) {
-			return app.swarm.Call(ctx, "swarm_manage", map[string]any{"action": "stop", "agent_id": id})
+			return app.callSwarm(ctx, "swarm_manage", map[string]any{"action": "stop", "agent_id": id})
 		},
 		projectRefresh: func(ctx context.Context, projectID string) (any, error) {
 			return app.callWorkflow(ctx, "project_manage", map[string]any{"action": "refresh", "project_id": projectID})

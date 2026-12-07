@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +39,7 @@ func (m *Manager) bootstrap(args record) (any, error) {
 		return nil, err
 	}
 	effective := record{}
-	for _, name := range []string{"IDENTITY.md", "PERSONALITY.md", "AGENTS.md", "MEMORY.md", "GEMINI.md"} {
+	for _, name := range []string{"AGENTS.md", "GEMINI.md"} {
 		s, exists, err := m.contextFile(name)
 		if err != nil {
 			return nil, err
@@ -79,131 +78,6 @@ func (m *Manager) bootstrap(args record) (any, error) {
 	}
 	return record{"ok": true, "workspace_root": m.root, "project_id": pid, "project_dir": root, "effective_context": effective,
 		"state": record{"projects": projectRows, "active_tasks": items, "cursor": m.state.Cursor}, "legacy_quarantined": m.legacy}, nil
-}
-
-type section struct{ Name, Body string }
-
-func memorySections(body string) (string, []section) {
-	lines := strings.Split(body, "\n")
-	var sections []section
-	start := 0
-	preamble := body
-	for i, line := range lines {
-		if !strings.HasPrefix(line, "## ") {
-			continue
-		}
-		if len(sections) == 0 {
-			preamble = strings.Join(lines[:i], "\n")
-		} else {
-			sections[len(sections)-1].Body = strings.Join(lines[start:i], "\n")
-		}
-		sections = append(sections, section{Name: strings.TrimSpace(line[3:])})
-		start = i + 1
-	}
-	if len(sections) > 0 {
-		sections[len(sections)-1].Body = strings.Join(lines[start:], "\n")
-	}
-	return preamble, sections
-}
-
-func (m *Manager) memory(args record) (any, error) {
-	root, err := m.projectRoot(str(args, "project_id"))
-	if err != nil {
-		return nil, err
-	}
-	path := filepath.Join(root, "MEMORY.md")
-	body, exists, err := m.contextFile(path)
-	if err != nil {
-		return nil, err
-	}
-	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
-	act := action(args, "read")
-	name := strings.TrimSpace(str(args, "section"))
-	if strings.ContainsAny(name, "\n\r") || len(name) > 256 {
-		return nil, errors.New("invalid memory section")
-	}
-	preamble, sections := memorySections(body)
-	idx := slices.IndexFunc(sections, func(s section) bool { return strings.EqualFold(s.Name, name) })
-	switch act {
-	case "read":
-		names := []string{}
-		for _, s := range sections {
-			names = append(names, s.Name)
-		}
-		content := body
-		if name != "" {
-			content = ""
-			if idx >= 0 {
-				content = strings.Trim(sections[idx].Body, "\n")
-			}
-		}
-		out := record{"path": path, "exists": exists, "sections": names, "section": name, "content": content, "sha256": nil}
-		if exists {
-			out["sha256"] = sha
-		}
-		return out, nil
-	case "search":
-		query := strings.TrimSpace(str(args, "query"))
-		if query == "" {
-			return nil, errors.New("memory query required")
-		}
-		matches := []record{}
-		active := ""
-		count := 0
-		for i, line := range strings.Split(body, "\n") {
-			if strings.HasPrefix(line, "## ") {
-				active = strings.TrimSpace(line[3:])
-			}
-			if strings.Contains(strings.ToLower(line), strings.ToLower(query)) {
-				count++
-				if len(matches) < 200 {
-					matches = append(matches, record{"line": i + 1, "section": active, "text": line})
-				}
-			}
-		}
-		return record{"path": path, "query": query, "count": count, "matches": matches, "truncated": count > len(matches)}, nil
-	case "append", "replace_section":
-		content := strings.Trim(str(args, "content"), "\n")
-		if strings.TrimSpace(content) == "" || (act == "replace_section" && name == "") {
-			return nil, errors.New("content and any required section must be nonempty")
-		}
-		if expected := str(args, "expected_sha256"); expected != "" && (!exists || expected != sha) {
-			return nil, errors.New("memory revision is stale")
-		}
-		if name == "" {
-			body = strings.TrimRight(body, "\n")
-			if body != "" {
-				body += "\n\n"
-			}
-			body += content + "\n"
-		} else {
-			if idx < 0 {
-				sections = append(sections, section{Name: name, Body: content})
-			} else if act == "replace_section" {
-				sections[idx].Body = content
-			} else {
-				existing := strings.Trim(sections[idx].Body, "\n")
-				if existing != "" {
-					existing += "\n"
-				}
-				sections[idx].Body = existing + content
-			}
-			body = strings.TrimRight(preamble, "\n")
-			for _, s := range sections {
-				if body != "" {
-					body += "\n\n"
-				}
-				body += "## " + s.Name + "\n\n" + strings.Trim(s.Body, "\n")
-			}
-			body += "\n"
-		}
-		if err := m.atomicWrite(path, []byte(body), maxContextFile); err != nil {
-			return nil, err
-		}
-		return record{"action": act, "path": path, "section": name, "created_section": name != "" && idx < 0, "sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(body)))}, nil
-	default:
-		return nil, fmt.Errorf("unsupported memory action %q", act)
-	}
 }
 
 func (m *Manager) dirEntries(path string, limit int) ([]os.DirEntry, error) {

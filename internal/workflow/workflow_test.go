@@ -537,11 +537,25 @@ func TestContextSkillsAndRecovery(t *testing.T) {
 		t.Fatal("second manager acquired the state lock")
 	}
 	call(t, m, "project_manage", record{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
-	call(t, m, "memory_manage", record{"action": "append", "project_id": "p", "section": "Facts", "content": "project note"})
-	call(t, m, "memory_manage", record{"action": "append", "section": "Facts", "content": "global note"})
+	writeFile(t, filepath.Join(root, "AGENTS.md"), "global instructions\n")
+	writeFile(t, filepath.Join(root, "p/AGENTS.md"), "project instructions\n")
+	writeFile(t, filepath.Join(root, "p/GEMINI.md"), "project gemini rules\n")
+	writeFile(t, filepath.Join(root, "IDENTITY.md"), "ignored identity\n")
+	writeFile(t, filepath.Join(root, "PERSONALITY.md"), "ignored personality\n")
+	writeFile(t, filepath.Join(root, "p/MEMORY.md"), "ignored memory\n")
+	rejected(t, m, "memory_manage", record{"action": "read"}, "unknown workflow tool")
 	boot := call(t, m, "workspace_bootstrap", record{"project_id": "p"})
-	if got := str(getRow(getRow(boot, "effective_context"), "MEMORY.md"), "content"); !strings.Contains(got, "project note") {
-		t.Fatalf("bad context: %v", boot)
+	ctxMap := getRow(boot, "effective_context")
+	if got := str(getRow(ctxMap, "AGENTS.md"), "content"); !strings.Contains(got, "project instructions") {
+		t.Fatalf("bad AGENTS.md context: %v", boot)
+	}
+	if got := str(getRow(ctxMap, "GEMINI.md"), "content"); !strings.Contains(got, "project gemini rules") {
+		t.Fatalf("bad GEMINI.md context: %v", boot)
+	}
+	for _, removed := range []string{"IDENTITY.md", "PERSONALITY.md", "MEMORY.md"} {
+		if _, exists := ctxMap[removed]; exists {
+			t.Fatalf("conversational context file %s should not be loaded: %v", removed, ctxMap)
+		}
 	}
 	if len(boot["legacy_quarantined"].([]any)) != 1 {
 		t.Fatalf("legacy state not quarantined: %v", boot)

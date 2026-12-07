@@ -109,7 +109,6 @@ func TestStopPreservesWorkflowReads(t *testing.T) {
 		{"worker_manage", record{"action": "cancel", "session_id": active["session_id"]}},
 		{"worktree_manage", record{"action": "remove"}},
 		{"v2_stream_plan", record{"action": "ready", "task_id": "stop"}},
-		{"memory_manage", record{"action": "append"}},
 		{"skill_manage", record{"action": "remove"}},
 		{"v2_record_verdict", record{"task_id": "stop", "stream_id": "verify", "verdict": "FAIL"}},
 		{"recovery_ledger", record{"action": "baseline"}},

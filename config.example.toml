@@ -54,6 +54,8 @@ allow_git = false
 
 # Disable Xvfb and Cua Driver when using host Chrome CDP (browser_cdp) exclusively.
 disable_desktop = false
+# Enable optional external agent CLI orchestration (swarm_manage).
+enable_swarm = false
 # Xvfb and Cua Driver. text_only archives JPEG evidence without image data
 # in the desktop result. multimodal enables image data in the backend.
 desktop_display = ":99"

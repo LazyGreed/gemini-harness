@@ -34,10 +34,7 @@ flowchart TD
 
 | Resource URI | Content |
 | :--- | :--- |
-| `harness://workspace/identity` | `IDENTITY.md` |
-| `harness://workspace/personality` | `PERSONALITY.md` |
 | `harness://workspace/agents` | `AGENTS.md` |
-| `harness://workspace/memory` | `MEMORY.md` |
 | `harness://workflow/v2` | Embedded Quintet Workflow v2 adaptive contract (`internal/workflow/quintet_v2.md`) |
 | `harness://tasks` | Bounded JSON snapshot of projects, tasks, and jobs |
 

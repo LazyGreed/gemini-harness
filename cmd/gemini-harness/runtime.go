@@ -118,10 +118,6 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
-	app.swarm, err = swarm.New(cfg.WorkspaceRoot)
-	if err != nil {
-		return nil, err
-	}
 	isHostMode := func() bool {
 		mode, _, _, _ := app.compute.Policy()
 		return mode == "host"
@@ -129,34 +125,40 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.pty.SetHostMode(isHostMode)
 	app.lsp.SetHostMode(isHostMode)
 	app.cdp.SetHostMode(isHostMode)
-	app.swarm.SetHostMode(isHostMode)
-	app.swarm.SetWorktreeCreator(func(ctx context.Context, repoPath, taskID, streamID string) (string, error) {
-		res, err := app.workflow.Call(ctx, "worktree_manage", map[string]any{
-			"action":    "create",
-			"repo_path": repoPath,
-			"task_id":   taskID,
-			"stream_id": streamID,
-			"kind":      "stream",
-		})
+	if cfg.EnableSwarm {
+		app.swarm, err = swarm.New(cfg.WorkspaceRoot)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		if m, ok := res.(map[string]any); ok {
-			if wt, ok := m["worktree_path"].(string); ok && wt != "" {
-				return wt, nil
+		app.swarm.SetHostMode(isHostMode)
+		app.swarm.SetWorktreeCreator(func(ctx context.Context, repoPath, taskID, streamID string) (string, error) {
+			res, err := app.workflow.Call(ctx, "worktree_manage", map[string]any{
+				"action":    "create",
+				"repo_path": repoPath,
+				"task_id":   taskID,
+				"stream_id": streamID,
+				"kind":      "stream",
+			})
+			if err != nil {
+				return "", err
 			}
-			if wt, ok := m["path"].(string); ok && wt != "" {
-				return wt, nil
+			if m, ok := res.(map[string]any); ok {
+				if wt, ok := m["worktree_path"].(string); ok && wt != "" {
+					return wt, nil
+				}
+				if wt, ok := m["path"].(string); ok && wt != "" {
+					return wt, nil
+				}
 			}
-		}
-		return "", errors.New("worktree_manage did not return a worktree path")
-	})
+			return "", errors.New("worktree_manage did not return a worktree path")
+		})
+	}
 	app.workflow.SetWorktreeRootValidator(app.compute.CheckWorktreeRoot)
 	app.workflow.SetProjectMetadataEnroller(app.compute.EnrollProjectMetadata)
 	if app.desktop != nil {
 		app.workflow.SetGUIEvidenceValidator(app.desktop.ValidateTaskEvidence)
 	}
-	ops := harnessCatalog(cfg.DefaultTimeoutSec)
+	ops := pruneDisabledOperations(harnessCatalog(cfg.DefaultTimeoutSec), cfg)
 	for _, op := range ops {
 		if op.Name == "job_start" {
 			op.Arguments["allow_gpu"] = defaulted("allow_gpu", cfg.AllowGPU).argument
@@ -215,7 +217,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
-		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call, "swarm": app.swarm.Call,
+		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call, "swarm": app.callSwarm,
 	}, newAuditLog(cfg), app.stop)
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
@@ -326,6 +328,13 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 		defer app.projectImport.RUnlock()
 	}
 	return app.compute.Call(ctx, name, args)
+}
+
+func (app *application) callSwarm(ctx context.Context, name string, args map[string]any) (any, error) {
+	if app.swarm == nil {
+		return nil, errors.New("swarm is disabled; set enable_swarm = true in config.toml")
+	}
+	return app.swarm.Call(ctx, name, args)
 }
 
 func (app *application) callJobs(ctx context.Context, name string, args map[string]any) (any, error) {
@@ -652,7 +661,7 @@ func (app *application) health(context.Context) (any, error) {
 		"sandbox":         map[string]bool{"bwrap": bwrapErr == nil},
 		"pty_active":      ptyActive,
 		"lsp_running":     lspRunning,
-		"desktop_enabled": app.desktop != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
+		"desktop_enabled": app.desktop != nil, "swarm_enabled": app.swarm != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
 		"uptime_sec": time.Since(app.started).Seconds(),
 	}, nil
 }

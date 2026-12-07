@@ -139,15 +139,13 @@ func harnessCatalog(defaultTimeout int) []operation {
 	r := func(name string) arg { return required(name, "string") }
 	d := defaulted
 	return []operation{
-		signature("workflow", "workspace_bootstrap", "Read workspace identity, memory, active tasks, GPU telemetry and desktop status.", true, s("project_id")),
+		signature("workflow", "workspace_bootstrap", "Read workspace instructions, active tasks, GPU telemetry and desktop status.", true, s("project_id")),
 		signature("compute", "file_read", "Read numbered lines from a workspace file or list a directory.", true, r("path"), d("start_line", 1), i("end_line"), i("max_lines")),
 		signature("compute", "file_search", "Find matching lines in workspace files.", true, r("pattern"), d("path", "."), d("regex", false), s("glob"), d("max_results", 50)),
 		signature("compute", "file_tree", "List files and directories in a bounded workspace tree.", true, d("path", "."), d("max_depth", 3), d("max_entries", 200)),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
 		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean")),
 		signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")),
-		actions(signature("workflow", "memory_manage", "Read, search, append to or replace a section in workspace or project memory.", false,
-			d("action", "read"), s("content"), s("section"), s("query"), s("project_id"), s("expected_sha256")), "read search", "append replace_section"),
 		actions(signature("workflow", "skill_manage", "Read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
 			d("action", "read"), s("name"), s("source"), s("project_id"), s("path")), "read read_file", "install_local install_git remove"),
 		signature("compute", "file_write", "Write a workspace file atomically with an optional expected SHA-256.", false,
@@ -208,6 +206,20 @@ func harnessCatalog(defaultTimeout int) []operation {
 			s("from"), s("to"), s("subject"), s("body"), d("limit", 50)),
 			"roles fleet status read_mailbox", "spawn swarm wait steer resume send_message stop prune"),
 	}
+}
+
+func pruneDisabledOperations(ops []operation, cfg config) []operation {
+	filtered := make([]operation, 0, len(ops))
+	for _, op := range ops {
+		if cfg.DisableDesktop && op.backend == "desktop" {
+			continue
+		}
+		if !cfg.EnableSwarm && op.backend == "swarm" {
+			continue
+		}
+		filtered = append(filtered, op)
+	}
+	return filtered
 }
 
 func toolSignatures(mode string, catalog map[string]operation) []operation {
