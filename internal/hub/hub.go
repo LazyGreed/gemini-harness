@@ -20,11 +20,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -41,8 +43,9 @@ const (
 
 // Config configures the single-port multi-user hub.
 type Config struct {
-	Listen         string            `toml:"listen"`
-	PublicURL      string            `toml:"public_url"`
+	Listen          string            `toml:"listen"`
+	DashboardListen string            `toml:"dashboard_listen"`
+	PublicURL       string            `toml:"public_url"`
 	SocketDir      string            `toml:"socket_dir"`
 	StatePath      string            `toml:"state_path"`
 	AllowUsers     []string          `toml:"allow_users"`
@@ -133,16 +136,20 @@ type tokenBinding struct {
 // Server is the single-port reverse-proxy and auth router.
 type Server struct {
 	cfg        Config
+	configPath string
 	allowed    map[string]bool
 	tokens     []tokenBinding
 	lookupUID  func(username string) (int, error)
 	wakeUser   func(ctx context.Context, username string) error
+	stopUser   func(ctx context.Context, username string) error
 	mu         sync.Mutex
 	proxies    map[string]*httputil.ReverseProxy
 	lastActive map[string]time.Time
 	oauthMu    sync.Mutex
 	oauth      oauthState
 	codes      map[string]authCodeRecord
+	csrfTokens map[string]time.Time
+	rateHits   map[string][]time.Time
 }
 
 // New creates a validated hub Server.
@@ -165,11 +172,21 @@ func New(cfg Config) (*Server, error) {
 		tokens:     bindings,
 		lookupUID:  systemLookupUID,
 		wakeUser:   systemdWakeUser,
+		stopUser:   systemdStopUser,
 		proxies:    make(map[string]*httputil.ReverseProxy),
 		lastActive: make(map[string]time.Time),
+		csrfTokens: make(map[string]time.Time),
+		rateHits:   make(map[string][]time.Time),
 	}
 	srv.loadOAuthState()
 	return srv, nil
+}
+
+// SetConfigPath records the hub.toml path for SIGHUP live reload.
+func (s *Server) SetConfigPath(path string) {
+	s.mu.Lock()
+	s.configPath = path
+	s.mu.Unlock()
 }
 
 func systemLookupUID(username string) (int, error) {
@@ -196,10 +213,13 @@ func (s *Server) SocketPath(username string) string {
 }
 
 func (s *Server) resolveToken(raw string) (string, bool) {
+	s.mu.Lock()
+	tokens := s.tokens
+	s.mu.Unlock()
 	sum := sha256.Sum256([]byte(raw))
 	matchedUser := ""
 	matched := 0
-	for _, b := range s.tokens {
+	for _, b := range tokens {
 		if subtle.ConstantTimeCompare(b.hash, sum[:]) == 1 {
 			matchedUser = b.user
 			matched++
@@ -212,15 +232,19 @@ func (s *Server) authorizeUser(username string) error {
 	if !validLinuxUsername(username) || username == "root" {
 		return fmt.Errorf("user %q is not allowed", username)
 	}
-	if len(s.allowed) > 0 && !s.allowed[username] {
+	s.mu.Lock()
+	allowed := s.allowed
+	minUID := s.cfg.MinUID
+	s.mu.Unlock()
+	if len(allowed) > 0 && !allowed[username] {
 		return fmt.Errorf("user %q is not in allow_users", username)
 	}
 	uid, err := s.lookupUID(username)
 	if err != nil {
 		return fmt.Errorf("lookup user %q: %w", username, err)
 	}
-	if uid < s.cfg.MinUID {
-		return fmt.Errorf("user %q uid %d below min_uid %d", username, uid, s.cfg.MinUID)
+	if uid < minUID {
+		return fmt.Errorf("user %q uid %d below min_uid %d", username, uid, minUID)
 	}
 	return nil
 }
@@ -351,18 +375,51 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Serve runs the hub HTTP server until ctx is cancelled.
+// Serve runs the hub HTTP server, SIGHUP config reloader, and idle worker reaper until ctx is cancelled.
 func (s *Server) Serve(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("hub: listen %s: %w", s.cfg.Listen, err)
 	}
 	defer ln.Close()
+	if _, dErr := s.startDashboard(ctx); dErr != nil {
+		return dErr
+	}
 	srv := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
 	}
+	sighup := make(chan os.Signal, 2)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighup:
+				s.mu.Lock()
+				path := s.configPath
+				s.mu.Unlock()
+				if path != "" {
+					_ = s.ReloadConfig(path)
+				}
+			}
+		}
+	}()
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.ReapIdle(ctx)
+			}
+		}
+	}()
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

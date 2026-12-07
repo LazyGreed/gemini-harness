@@ -77,6 +77,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 		}
 		return ops.Run(ops.Options{WorkspaceRoot: *workspace, ConfigPath: *configPath, Self: self}, global.Args(), signals, stdout, stderr)
 	case "hub":
+		if len(rest) > 0 && (rest[0] == "add-user" || rest[0] == "rotate-token" || rest[0] == "revoke-user") {
+			sub := rest[0]
+			flags := flag.NewFlagSet("gemini-harness hub "+sub, flag.ContinueOnError)
+			flags.SetOutput(stderr)
+			hubCfgPath := flags.String("config", "/etc/gemini-harness/hub.toml", "hub TOML configuration path")
+			if err := flags.Parse(rest[1:]); err != nil {
+				return flagError(err)
+			}
+			if flags.NArg() != 1 {
+				return 2, fmt.Errorf("usage: gemini-harness hub %s [--config FILE] <username>", sub)
+			}
+			res, err := hub.ManageUser(*hubCfgPath, sub, flags.Arg(0))
+			if err != nil {
+				return 1, err
+			}
+			enc, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Fprintln(stdout, string(enc))
+			return 0, nil
+		}
 		flags := flag.NewFlagSet("gemini-harness hub", flag.ContinueOnError)
 		flags.SetOutput(stderr)
 		hubCfgPath := flags.String("config", "/etc/gemini-harness/hub.toml", "hub TOML configuration path")
@@ -94,6 +113,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 		if err != nil {
 			return 1, err
 		}
+		srv.SetConfigPath(*hubCfgPath)
 		fmt.Fprintf(stdout, "Hub listening on %s (socket_dir=%s)\n", hcfg.Listen, hcfg.SocketDir)
 		return commandResult(srv.Serve(ctx))
 	case "install-system":

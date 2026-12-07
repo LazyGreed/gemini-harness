@@ -39,6 +39,7 @@ type dispatcher struct {
 	beforeTool    func(context.Context, string, map[string]any) (map[string]any, error)
 	afterTool     func(context.Context, string, any) (any, error)
 	describeExtra func() map[string]any
+	piextLookup   func(toolName string) (operation, bool)
 }
 
 func newDispatcher(operations, published []operation, routes map[string]callBackend, audit *auditLog, stop func()) *dispatcher {
@@ -101,12 +102,32 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 			if described, known := d.published[name]; known {
 				return described.description(true), nil
 			}
+			if strings.HasPrefix(name, "pi:") && d.piextLookup != nil {
+				if piOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
+					return piOp.description(true), nil
+				}
+			}
 			return nil, d.unknownOperationError(name)
 		}
 		items := make([]operation, 0, len(d.catalog))
 		includeSchemas := args["include_schemas"] == true
+		compact := args["compact"] == true
+		query := strings.ToLower(strings.TrimSpace(stringValue(args["query"])))
 		for _, item := range sortedOperations(d.catalog) {
 			if item.hideFromDescribe {
+				continue
+			}
+			if query != "" && !strings.Contains(strings.ToLower(item.Name), query) &&
+				!strings.Contains(strings.ToLower(item.Description), query) &&
+				!strings.Contains(strings.ToLower(item.backend), query) {
+				continue
+			}
+			if compact {
+				items = append(items, operation{
+					Name:        item.Name,
+					Description: item.Description,
+					ReadOnly:    item.ReadOnly,
+				})
 				continue
 			}
 			items = append(items, item.description(includeSchemas))
@@ -157,6 +178,14 @@ type preparedCall struct {
 }
 
 func (d *dispatcher) prepare(name string, args map[string]any) (preparedCall, error) {
+	if strings.HasPrefix(name, "pi:") && d.piextLookup != nil {
+		if piOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
+			if args == nil {
+				args = map[string]any{}
+			}
+			return preparedCall{op: piOp, args: args, readOnly: false}, nil
+		}
+	}
 	op, known := d.catalog[name]
 	if name == "code_run" {
 		op, known = d.published[name]

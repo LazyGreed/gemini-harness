@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHubRoutesAndIsolatesPerUser(t *testing.T) {
@@ -198,8 +199,35 @@ func TestHubOAuth21PKCEFlow(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Approve Access") {
 		t.Fatalf("authorize returned %d", rec.Code)
 	}
+	var csrfCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrfCookie = c
+		}
+	}
+	if csrfCookie == nil || csrfCookie.Value == "" {
+		t.Fatalf("missing CSRF cookie on authorize response")
+	}
+
+	// Missing CSRF token should re-render form (200) instead of redirecting
+	badForm := url.Values{
+		"client_id":      {regResp.ClientID},
+		"redirect_uri":   {redir},
+		"code_challenge": {challenge},
+		"state":          {"xyz"},
+		"username":       {"alice"},
+		"token":          {"alice-pass"},
+	}
+	badReq := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(badForm.Encode()))
+	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusOK || !strings.Contains(badRec.Body.String(), "CSRF") {
+		t.Fatalf("expected CSRF rejection, got %d", badRec.Code)
+	}
 
 	form := url.Values{
+		"csrf_token":     {csrfCookie.Value},
 		"client_id":      {regResp.ClientID},
 		"redirect_uri":   {redir},
 		"code_challenge": {challenge},
@@ -209,6 +237,7 @@ func TestHubOAuth21PKCEFlow(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(csrfCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound {
@@ -251,5 +280,92 @@ func TestHubOAuth21PKCEFlow(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"principal":"hub:alice"`) {
 		t.Fatalf("mcp with oauth token failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHubLifecycleManageReloadAndReap(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "hub.toml")
+	if err := os.WriteFile(cfgPath, []byte("listen = \"127.0.0.1:8765\"\npublic_url = \"https://mcp.example.com\"\nsocket_dir = \""+dir+"\"\nmin_uid = 1000\nidle_timeout_min = 1\nallow_users = []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// add-user -> rotate-token -> reload -> revoke-user
+	added, err := ManageUser(cfgPath, "add-user", "alice")
+	if err != nil || added.Token == "" {
+		t.Fatalf("add-user failed: %v %+v", err, added)
+	}
+	rotated, err := ManageUser(cfgPath, "rotate-token", "alice")
+	if err != nil || rotated.Token == "" || rotated.Token == added.Token {
+		t.Fatalf("rotate-token failed: %v %+v", err, rotated)
+	}
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, ok := srv.resolveToken(rotated.Token); !ok || u != "alice" {
+		t.Fatalf("expected rotated token to resolve alice, got %q %v", u, ok)
+	}
+
+	// Idle reaper test with live Unix healthz socket (pty_active=0)
+	aliceDir := filepath.Join(dir, "alice")
+	if err := os.MkdirAll(aliceDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(aliceDir, socketFilename)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	wSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"pty_active":0}`))
+	})}
+	go func() { _ = wSrv.Serve(ln) }()
+	defer wSrv.Close()
+
+	stopped := []string{}
+	srv.stopUser = func(_ context.Context, username string) error {
+		stopped = append(stopped, username)
+		return nil
+	}
+	srv.mu.Lock()
+	srv.lastActive["alice"] = time.Now().Add(-5 * time.Minute)
+	srv.mu.Unlock()
+	reaped := srv.ReapIdle(context.Background())
+	if len(reaped) != 1 || reaped[0] != "alice" || len(stopped) != 1 {
+		t.Fatalf("expected alice to be reaped, got reaped=%v stopped=%v", reaped, stopped)
+	}
+
+	// revoke-user + ReloadConfig
+	if _, err := ManageUser(cfgPath, "revoke-user", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ReloadConfig(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := srv.resolveToken(rotated.Token); ok {
+		t.Fatal("revoked token still resolved after ReloadConfig")
+	}
+
+	// Hub Admin Dashboard HTML + JSON status
+	dash := srv.DashboardHandler()
+	rec := httptest.NewRecorder()
+	dash.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("dashboard /api/status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	dash.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Gemini Harness Hub") {
+		t.Fatalf("dashboard / failed: %d", rec.Code)
+	}
+	if err := validateLoopbackListen("0.0.0.0:8766"); err == nil {
+		t.Fatal("expected non-loopback dashboard_listen to fail")
 	}
 }

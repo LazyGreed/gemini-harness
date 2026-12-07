@@ -25,6 +25,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/codemode"
 	"github.com/LazyGreed/gemini-harness/internal/compute"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
+	"github.com/LazyGreed/gemini-harness/internal/devtools"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/gitops"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
@@ -239,7 +240,8 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call, "swarm": app.callSwarm,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.callPiExt,
-		"handoff": app.callSessionHandoff,
+		"piext_direct": app.callPiExtDirect, "config_reload": app.callConfigReload,
+		"handoff": app.callSessionHandoff, "devtools": app.callDevTools,
 	}, newAuditLog(cfg), app.stop)
 	if app.piext != nil {
 		app.dispatch.beforeTool = func(ctx context.Context, tool string, args map[string]any) (map[string]any, error) {
@@ -265,12 +267,40 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		}
 		app.dispatch.describeExtra = func() map[string]any {
 			st := app.piext.Status()
+			tools := make([]map[string]string, 0, len(st.Tools))
+			for _, t := range st.Tools {
+				tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+			}
+			cmds := make([]map[string]string, 0, len(st.Commands))
+			for _, c := range st.Commands {
+				cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+			}
+			if len(tools) == 0 && len(cmds) == 0 {
+				return nil
+			}
 			return map[string]any{
 				"pi_extensions": map[string]any{
-					"tools":    st.Tools,
-					"commands": st.Commands,
+					"tools":    tools,
+					"commands": cmds,
 				},
 			}
+		}
+		app.dispatch.piextLookup = func(toolName string) (operation, bool) {
+			for _, t := range app.piext.Tools() {
+				if t.Name == toolName {
+					desc := t.Description
+					if desc == "" {
+						desc = "Pi extension tool from " + t.Extension
+					}
+					return operation{
+						Name:        "pi:" + t.Name,
+						Description: desc,
+						ReadOnly:    false,
+						backend:     "piext_direct",
+					}, true
+				}
+			}
+			return operation{}, false
 		}
 	}
 	app.gateway, err = gateway.New(gateway.Config{
@@ -395,7 +425,7 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 		}
 	}
 	res, err := app.compute.Call(ctx, name, forwardArgs)
-	if err != nil || !wantDiag || app.lsp == nil {
+	if err != nil {
 		return res, err
 	}
 	if name == "apply_patch" && boolValue(forwardArgs["dry_run"]) {
@@ -404,6 +434,13 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 	if m, ok := res.(map[string]any); ok {
 		paths := editedPathsForDiagnostics(name, forwardArgs, m)
 		if len(paths) > 0 {
+			if hookRes, hookErr := app.runOnEditHooks(ctx, paths); hookErr != nil {
+				return nil, hookErr
+			} else if len(hookRes) > 0 {
+				m["hooks"] = hookRes
+			}
+		}
+		if wantDiag && app.lsp != nil && len(paths) > 0 {
 			diagCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			diags := make([]any, 0, len(paths))
@@ -519,6 +556,9 @@ func (app *application) callGitOps(ctx context.Context, name string, args map[st
 			Action: stringValue(args["branch_action"]), Name: stringValue(args["name"]), Start: stringValue(args["start"]),
 		})
 	case "commit":
+		if _, hookErr := app.runOnCommitHooks(ctx, repoRoot); hookErr != nil {
+			return nil, hookErr
+		}
 		return repo.Commit(ctx, gitops.CommitOptions{
 			Message: stringValue(args["message"]), Paths: paths, Amend: boolValue(args["amend"]),
 			AllowEmpty: boolValue(args["allow_empty"]), NoVerify: boolValue(args["no_verify"]),
@@ -586,6 +626,115 @@ func (app *application) callPiExt(ctx context.Context, name string, args map[str
 		return map[string]any{"ok": true, "result": value}, nil
 	default:
 		return nil, fmt.Errorf("unknown pi_extensions action %q", action)
+	}
+}
+
+func (app *application) callPiExtDirect(ctx context.Context, name string, args map[string]any) (any, error) {
+	if app.piext == nil {
+		return nil, errors.New("pi extensions are disabled")
+	}
+	toolName := strings.TrimPrefix(name, "pi:")
+	if args == nil {
+		args = map[string]any{}
+	}
+	val, err := app.piext.CallTool(ctx, toolName, args)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "tool": toolName, "result": val}, nil
+}
+
+func (app *application) callConfigReload(_ context.Context, _ string, _ map[string]any) (any, error) {
+	if err := app.reloadConfig(); err != nil {
+		return nil, err
+	}
+	cfg := app.currentConfig()
+	return map[string]any{
+		"ok":             true,
+		"execution_mode": cfg.ExecutionMode,
+		"allow_git":      cfg.AllowGit,
+		"allow_network":  cfg.AllowNetwork,
+		"allow_gpu":      cfg.AllowGPU,
+		"cdp_url":        cfg.CDPURL,
+	}, nil
+}
+
+func (app *application) callDevTools(ctx context.Context, name string, args map[string]any) (any, error) {
+	cfg := app.currentConfig()
+	switch name {
+	case "repo_map":
+		return devtools.BuildRepoMap(cfg.WorkspaceRoot, devtools.RepoMapOptions{
+			Path:     stringValue(args["path"]),
+			MaxDepth: intValue(args["max_depth"]),
+			MaxFiles: intValue(args["max_files"]),
+			MaxChars: intValue(args["max_chars"]),
+		})
+	case "multi_edit":
+		rawEdits, _ := args["edits"].([]any)
+		specs := make([]devtools.EditSpec, 0, len(rawEdits))
+		for _, item := range rawEdits {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, errors.New("multi_edit: each edit must be an object")
+			}
+			specs = append(specs, devtools.EditSpec{
+				Path:       stringValue(m["path"]),
+				OldText:    stringValue(m["old_text"]),
+				NewText:    stringValue(m["new_text"]),
+				ReplaceAll: boolValue(m["replace_all"]),
+			})
+		}
+		dryRun := boolValue(args["dry_run"])
+		res, err := devtools.ApplyMultiEdit(cfg.WorkspaceRoot, specs, dryRun)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"ok": res.OK, "dry_run": res.DryRun, "count": res.Count, "files": res.Files}
+		if !dryRun && len(res.Files) > 0 {
+			edited := make([]string, 0, len(res.Files))
+			for _, f := range res.Files {
+				edited = append(edited, f.Path)
+			}
+			if hookRes, hookErr := app.runOnEditHooks(ctx, edited); hookErr != nil {
+				return nil, hookErr
+			} else if len(hookRes) > 0 {
+				out["hooks"] = hookRes
+			}
+		}
+		if boolValue(args["diagnostics"]) && !dryRun && app.lsp != nil && len(res.Files) > 0 {
+			diagCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			diags := make([]any, 0, min(len(res.Files), 5))
+			for i, f := range res.Files {
+				if i >= 5 {
+					break
+				}
+				fd, diagErr := app.lsp.DiagnosticsForFile(diagCtx, f.Path)
+				if diagErr != nil {
+					diags = append(diags, map[string]any{"path": f.Path, "error": diagErr.Error()})
+					continue
+				}
+				diags = append(diags, fd)
+			}
+			out["diagnostics"] = diags
+		}
+		return out, nil
+	case "test_run":
+		return devtools.RunTests(ctx, cfg.WorkspaceRoot, devtools.TestRunOptions{
+			RepoPath:   stringValue(args["repo_path"]),
+			Runner:     stringValue(args["runner"]),
+			Target:     stringValue(args["target"]),
+			Filter:     stringValue(args["filter"]),
+			TimeoutSec: intValue(args["timeout_sec"]),
+		})
+	case "web_fetch":
+		return devtools.FetchURL(ctx, devtools.WebFetchOptions{
+			URL:        stringValue(args["url"]),
+			MaxChars:   intValue(args["max_chars"]),
+			TimeoutSec: intValue(args["timeout_sec"]),
+		})
+	default:
+		return nil, fmt.Errorf("unknown devtools operation %q", name)
 	}
 }
 
@@ -721,11 +870,32 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 	result["desktop"], _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
 	if app.piext != nil {
 		st := app.piext.Status()
-		result["pi_extensions"] = map[string]any{
-			"extensions": st.Extensions,
-			"tools":      st.Tools,
-			"commands":   st.Commands,
+		skills := make([]map[string]string, 0, len(st.Skills))
+		for _, sk := range st.Skills {
+			skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
 		}
+		tools := make([]map[string]string, 0, len(st.Tools))
+		for _, t := range st.Tools {
+			tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+		}
+		cmds := make([]map[string]string, 0, len(st.Commands))
+		for _, c := range st.Commands {
+			cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+		}
+		result["pi_extensions"] = map[string]any{
+			"tools":    tools,
+			"commands": cmds,
+			"skills":   skills,
+		}
+	}
+	result["usage_hints"] = map[string]string{
+		"orient":        "Use repo_map for fast codebase overview; session_handoff to resume a fresh chat.",
+		"edit":          "Use multi_edit (atomic multi-file) or file_edit/apply_patch with diagnostics=true for inline LSP checks.",
+		"verify":        "Use test_run for structured pass/fail test summaries.",
+		"git":           "Use git_ops with repo_path for status/diff/log/branch/commit/fetch/pull/push/tag/stash.",
+		"pi_extensions": "Call loaded Pi tools via act(name='pi:<tool>') or describe(name='pi:<tool>'); load .pi skills lazily via skill_manage.",
+		"describe":      "Use describe(query='...') or describe(compact=true) for lean tool discovery.",
+		"hooks":         "Configure declarative .harness/hooks.toml ([[on_edit]] / [[on_commit]]) for deterministic checks.",
 	}
 	if app.lsp != nil {
 		result["lsp_servers"] = app.lsp.Snapshot()

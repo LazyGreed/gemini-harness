@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,11 +19,86 @@ import (
 )
 
 const (
-	oauthScope      = "mcp"
-	authCodeTTL     = 5 * time.Minute
-	accessTokenTTL  = 24 * time.Hour
-	refreshTokenTTL = 30 * 24 * time.Hour
+	oauthScope        = "mcp"
+	authCodeTTL       = 5 * time.Minute
+	accessTokenTTL    = 24 * time.Hour
+	refreshTokenTTL   = 30 * 24 * time.Hour
+	csrfTokenTTL      = 15 * time.Minute
+	rateLimitWindow   = 5 * time.Minute
+	rateLimitMaxHits  = 25
+	csrfCookieName    = "ghub_csrf"
 )
+
+func (s *Server) checkRateLimit(r *http.Request, bucket string) bool {
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	key := bucket + ":" + ip
+	now := time.Now()
+	cutoff := now.Add(-rateLimitWindow)
+
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	if s.rateHits == nil {
+		s.rateHits = make(map[string][]time.Time)
+	}
+	kept := s.rateHits[key][:0]
+	for _, ts := range s.rateHits[key] {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= rateLimitMaxHits {
+		s.rateHits[key] = kept
+		return false
+	}
+	s.rateHits[key] = append(kept, now)
+	return true
+}
+
+func (s *Server) issueCSRFToken(w http.ResponseWriter) string {
+	tok := randomSecret(24)
+	s.oauthMu.Lock()
+	if s.csrfTokens == nil {
+		s.csrfTokens = make(map[string]time.Time)
+	}
+	now := time.Now()
+	for k, exp := range s.csrfTokens {
+		if now.After(exp) {
+			delete(s.csrfTokens, k)
+		}
+	}
+	s.csrfTokens[tok] = now.Add(csrfTokenTTL)
+	s.oauthMu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name:     csrfCookieName,
+		Value:    tok,
+		Path:     "/oauth/consent",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(csrfTokenTTL.Seconds()),
+	})
+	return tok
+}
+
+func (s *Server) verifyCSRFToken(r *http.Request, formTok string) bool {
+	formTok = strings.TrimSpace(formTok)
+	if formTok == "" {
+		return false
+	}
+	cookie, err := r.Cookie(csrfCookieName)
+	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(formTok)) != 1 {
+		return false
+	}
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	exp, ok := s.csrfTokens[formTok]
+	if ok {
+		delete(s.csrfTokens, formTok)
+	}
+	return ok && time.Now().Before(exp)
+}
 
 type oauthClient struct {
 	ID           string   `json:"client_id"`
@@ -187,6 +263,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.checkRateLimit(r, "register") {
+		w.Header().Set("Retry-After", "60")
+		writeJSONResp(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
 	var req struct {
 		ClientName              string   `json:"client_name"`
 		RedirectURIs            []string `json:"redirect_uris"`
@@ -283,10 +364,14 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI, codeChallenge, state, errMsg string) {
+	csrfTok := s.issueCSRFToken(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	var options strings.Builder
-	for _, u := range s.cfg.AllowUsers {
+	s.mu.Lock()
+	allowUsers := append([]string(nil), s.cfg.AllowUsers...)
+	s.mu.Unlock()
+	for _, u := range allowUsers {
 		eu := html.EscapeString(u)
 		options.WriteString(`<option value="` + eu + `">` + eu + `</option>`)
 	}
@@ -298,8 +383,9 @@ func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI,
 <style>body{font-family:system-ui,sans-serif;max-width:420px;margin:48px auto;padding:0 16px;color:#111}
 label{display:block;margin:12px 0 4px;font-weight:600}select,input{width:100%%;padding:8px;box-sizing:border-box}
 button{margin-top:16px;width:100%%;padding:10px;background:#1d5c42;color:#fff;border:0;border-radius:6px;font-weight:600;cursor:pointer}</style>
-</head><body><h2>Gemini Harness Hub</h2><p>Authorize MCP access to your isolated <code>/home/&lt;user&gt;</code> workspace.</p>%s
+</head><body><h2>Gemini Harness Hub</h2><p>Authorize MCP access to your isolated <code>/home/&lt;user&gt;/gemini-workspace</code>.</p>%s
 <form method="POST" action="/oauth/consent">
+<input type="hidden" name="csrf_token" value="%s">
 <input type="hidden" name="client_id" value="%s">
 <input type="hidden" name="redirect_uri" value="%s">
 <input type="hidden" name="code_challenge" value="%s">
@@ -308,6 +394,7 @@ button{margin-top:16px;width:100%%;padding:10px;background:#1d5c42;color:#fff;bo
 <label for="token">User Access Secret</label><input id="token" name="token" type="password" required autocomplete="current-password">
 <button type="submit">Approve Access</button></form></body></html>`,
 		errHTML,
+		html.EscapeString(csrfTok),
 		html.EscapeString(clientID),
 		html.EscapeString(redirectURI),
 		html.EscapeString(codeChallenge),
@@ -321,6 +408,11 @@ func (s *Server) handleConsent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.checkRateLimit(r, "consent") {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
@@ -331,9 +423,14 @@ func (s *Server) handleConsent(w http.ResponseWriter, r *http.Request) {
 	state := r.FormValue("state")
 	username := strings.TrimSpace(r.FormValue("username"))
 	secret := strings.TrimSpace(r.FormValue("token"))
+	csrfTok := r.FormValue("csrf_token")
 
 	if clientID == "" || redirectURI == "" || codeChallenge == "" || !s.validClientRedirect(clientID, redirectURI) {
 		http.Error(w, "Invalid OAuth consent request", http.StatusBadRequest)
+		return
+	}
+	if !s.verifyCSRFToken(r, csrfTok) {
+		s.renderConsentForm(w, clientID, redirectURI, codeChallenge, state, "Session expired or invalid CSRF token. Please try again.")
 		return
 	}
 	resolvedUser, ok := s.resolveToken(secret)

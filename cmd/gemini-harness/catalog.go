@@ -141,6 +141,11 @@ func harnessCatalog(defaultTimeout int) []operation {
 	return []operation{
 		signature("workflow", "workspace_bootstrap", "Read workspace instructions, active tasks, GPU telemetry, loaded Pi extensions, LSP servers, PTYs, and desktop status.", true, s("project_id")),
 		signature("handoff", "session_handoff", "Build a compact one-shot session handoff snapshot (projects, tasks, git status/diff stat, running jobs, active PTYs, checkpoints, Pi extensions, LSP, CDP) for fresh-chat continuity.", true, s("repo_path"), s("project_id")),
+		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (execution_mode, allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
+		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level Go/Python/TS/Rust signatures) in one bounded call.", true, d("path", "."), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000)),
+		signature("devtools", "multi_edit", "Apply multiple exact-text file edits atomically with full rollback on error and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), d("dry_run", false), d("diagnostics", false)),
+		signature("devtools", "test_run", "Auto-detect and run project tests (go, pytest, cargo, npm) and return structured pass/fail counts plus failing test names and error tail.", false, d("repo_path", "."), d("runner", "auto").choices("", "auto", "go", "pytest", "cargo", "npm"), s("target"), s("filter"), d("timeout_sec", 120)),
+		signature("devtools", "web_fetch", "Fetch an HTTP(S) URL (including local loopback dev servers) and return readable stripped text or pretty JSON.", true, r("url"), d("max_chars", 12000), d("timeout_sec", 15)),
 		signature("compute", "file_read", "Read numbered lines from a workspace file or list a directory.", true, r("path"), d("start_line", 1), i("end_line"), i("max_lines")),
 		signature("compute", "file_search", "Find matching lines in workspace files.", true, r("pattern"), d("path", "."), d("regex", false), s("glob"), d("max_results", 50)),
 		signature("compute", "file_tree", "List files and directories in a bounded workspace tree.", true, d("path", "."), d("max_depth", 3), d("max_entries", 200)),
@@ -242,7 +247,7 @@ func toolSignatures(mode string, catalog map[string]operation) []operation {
 	compact := []operation{
 		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args", "object").withAlias("args_json", true)),
 		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments. To register a public GitHub repository, call project_manage with action upsert and repo_url.", false, required("name", "string"), optional("args", "object").withAlias("args_json", true)),
-		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification. Set include_schemas to include schemas in the operation list.", true, optional("name", "string"), defaulted("include_schemas", false)),
+		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification. Use query to filter or compact=true for minimal name+description entries.", true, optional("name", "string"), optional("query", "string"), defaulted("compact", false), defaulted("include_schemas", false)),
 		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. Results retain input order.", true, array("calls", "object", 1, maxBatchCalls).withAlias("calls_json", true)),
 		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read.", false,
 			array("calls", "object", 1, maxBatchCalls).withAlias("calls_json", true), defaulted("parallel", false), optional("stop_on_error", "boolean")),
