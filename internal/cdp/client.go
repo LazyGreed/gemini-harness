@@ -70,6 +70,7 @@ type Snapshot struct {
 type Client struct {
 	root       string
 	mu         sync.RWMutex
+	launchMu   sync.Mutex
 	cdpURL     string
 	hostMode   func() bool
 	http       *http.Client
@@ -193,7 +194,13 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 	case "targets":
 		snap := c.Snapshot(ctx)
 		if !snap.Connected {
-			return map[string]any{"ok": false, "url": snap.URL, "connected": false, "error": snap.Error}, nil
+			return map[string]any{
+				"ok":        false,
+				"url":       snap.URL,
+				"connected": false,
+				"error":     snap.Error,
+				"hint":      "CDP endpoint offline; call browser_cdp with action: \"launch\" (or navigate/eval/click/type/screenshot, which auto-launch headless Chromium).",
+			}, nil
 		}
 		return map[string]any{"ok": true, "url": snap.URL, "connected": true, "browser": snap.Browser, "targets": snap.Targets}, nil
 	case "console":
@@ -220,6 +227,9 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if targetURL == "" {
 			return nil, errors.New("url is required for navigate")
 		}
+		if err := c.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
 		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Page.navigate", map[string]any{"url": targetURL})
 		if err != nil {
 			return nil, err
@@ -229,6 +239,9 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		expr := argutil.Str(args, "expression", "")
 		if strings.TrimSpace(expr) == "" {
 			return nil, errors.New("expression is required for eval")
+		}
+		if err := c.ensureConnected(ctx); err != nil {
+			return nil, err
 		}
 		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{
 			"expression":    expr,
@@ -260,6 +273,9 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if strings.TrimSpace(sel) == "" {
 			return nil, errors.New("selector is required for click")
 		}
+		if err := c.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
 		selJSON, _ := json.Marshal(sel)
 		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {clicked: false, error: 'not found'}; el.click(); return {clicked: true, tag: el.tagName}; })()`, string(selJSON))
 		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
@@ -272,6 +288,9 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		text := argutil.Str(args, "text", "")
 		if strings.TrimSpace(sel) == "" {
 			return nil, errors.New("selector is required for type")
+		}
+		if err := c.ensureConnected(ctx); err != nil {
+			return nil, err
 		}
 		selJSON, _ := json.Marshal(sel)
 		txtJSON, _ := json.Marshal(text)
@@ -298,6 +317,9 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 			} else {
 				displayPath = filepath.Clean(outPath)
 			}
+		}
+		if err := c.ensureConnected(ctx); err != nil {
+			return nil, err
 		}
 		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Page.captureScreenshot", map[string]any{"format": "png"})
 		if err != nil {
@@ -356,7 +378,23 @@ func stopManagedBrowser(cmd *exec.Cmd, dir string) {
 	}
 }
 
+func (c *Client) ensureConnected(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := c.listTargets(ctx, c.URL()); err == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := c.launchBrowser(ctx)
+	return err
+}
+
 func (c *Client) launchBrowser(ctx context.Context) (any, error) {
+	c.launchMu.Lock()
+	defer c.launchMu.Unlock()
 	if snap := c.Snapshot(ctx); snap.Connected {
 		return map[string]any{
 			"ok":              true,
