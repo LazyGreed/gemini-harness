@@ -738,6 +738,19 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 			MaxChars:   intValue(args["max_chars"]),
 			TimeoutSec: intValue(args["timeout_sec"]),
 		})
+	case "monitor":
+		return devtools.Monitor(ctx, cfg.WorkspaceRoot, devtools.MonitorOptions{
+			Kind:       stringValue(args["kind"]),
+			Target:     stringValue(args["target"]),
+			Pattern:    stringValue(args["pattern"]),
+			StatusCode: intValue(args["status_code"]),
+			Invert:     boolValue(args["invert"]),
+			FromStart:  boolValue(args["from_start"]),
+			OnChange:   boolValue(args["on_change"]),
+			TimeoutSec: intValue(args["timeout_sec"]),
+			IntervalMs: intValue(args["interval_ms"]),
+			HostMode:   isHost,
+		})
 	default:
 		return nil, fmt.Errorf("unknown devtools operation %q", name)
 	}
