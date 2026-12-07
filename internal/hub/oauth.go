@@ -124,14 +124,21 @@ func (s *Server) resolveOAuthToken(raw string) (string, bool) {
 
 func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 	pub := strings.TrimRight(s.cfg.PublicURL, "/")
+	if origin := r.Header.Get("Origin"); origin != "" {
+		w.Header().Add("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
+	}
 	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	}
 	switch r.URL.Path {
+	case "/.well-known/google-connected-apps":
+		writeJSONResp(w, http.StatusNotFound, map[string]string{"error": "not_configured"})
+		return true
 	case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
 		writeJSONResp(w, http.StatusOK, map[string]any{
 			"resource":                 pub + "/mcp",
@@ -141,17 +148,19 @@ func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 		})
 		return true
 	case "/.well-known/oauth-authorization-server":
+		methods := []string{"client_secret_post", "client_secret_basic", "none"}
 		writeJSONResp(w, http.StatusOK, map[string]any{
-			"issuer":                                pub,
-			"authorization_endpoint":                pub + "/authorize",
-			"token_endpoint":                        pub + "/token",
-			"registration_endpoint":                 pub + "/register",
-			"revocation_endpoint":                   pub + "/revoke",
-			"response_types_supported":              []string{"code"},
-			"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
-			"code_challenge_methods_supported":      []string{"S256"},
-			"token_endpoint_auth_methods_supported": []string{"none", "client_secret_post", "client_secret_basic"},
-			"scopes_supported":                      []string{oauthScope},
+			"issuer":                                    pub,
+			"authorization_endpoint":                    pub + "/authorize",
+			"token_endpoint":                            pub + "/token",
+			"registration_endpoint":                     pub + "/register",
+			"revocation_endpoint":                       pub + "/revoke",
+			"response_types_supported":                  []string{"code"},
+			"grant_types_supported":                     []string{"authorization_code", "refresh_token", "client_credentials"},
+			"code_challenge_methods_supported":          []string{"S256"},
+			"token_endpoint_auth_methods_supported":     methods,
+			"revocation_endpoint_auth_methods_supported": methods,
+			"scopes_supported":                          []string{oauthScope},
 		})
 		return true
 	case "/register":
@@ -179,8 +188,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ClientName   string   `json:"client_name"`
-		RedirectURIs []string `json:"redirect_uris"`
+		ClientName              string   `json:"client_name"`
+		RedirectURIs            []string `json:"redirect_uris"`
+		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
@@ -197,26 +207,38 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
+	if authMethod == "" {
+		authMethod = "client_secret_post"
+	}
 	client := oauthClient{
-		ID:           "hub_" + randomSecret(16),
-		Secret:       randomSecret(24),
+		ID:           "gemini-hub-" + randomSecret(16),
 		Name:         strings.TrimSpace(req.ClientName),
 		RedirectURIs: req.RedirectURIs,
+	}
+	if authMethod != "none" {
+		client.Secret = randomSecret(24)
 	}
 	s.oauthMu.Lock()
 	s.oauth.Clients[client.ID] = client
 	s.saveOAuthStateLocked()
 	s.oauthMu.Unlock()
 
-	writeJSONResp(w, http.StatusCreated, map[string]any{
-		"client_id":                client.ID,
-		"client_secret":            client.Secret,
-		"client_name":              client.Name,
-		"redirect_uris":            client.RedirectURIs,
-		"grant_types":              []string{"authorization_code", "refresh_token"},
-		"response_types":           []string{"code"},
-		"token_endpoint_auth_method": "client_secret_post",
-	})
+	resp := map[string]any{
+		"client_id":                  client.ID,
+		"client_id_issued_at":        time.Now().Unix(),
+		"client_name":                client.Name,
+		"redirect_uris":              client.RedirectURIs,
+		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"response_types":             []string{"code"},
+		"token_endpoint_auth_method": authMethod,
+		"scope":                      oauthScope,
+	}
+	if client.Secret != "" {
+		resp["client_secret"] = client.Secret
+		resp["client_secret_expires_at"] = 0
+	}
+	writeJSONResp(w, http.StatusCreated, resp)
 }
 
 func (s *Server) validClientRedirect(clientID, redirectURI string) bool {

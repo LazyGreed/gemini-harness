@@ -144,7 +144,8 @@ ProtectHome=tmpfs
 BindPaths=/home/%%i
 PrivateTmp=yes
 NoNewPrivileges=yes
-ExecStart=/usr/local/bin/gemini-harness --workspace-root /home/%%i serve --unix-socket /run/gemini-harness/%%i/mcp.sock --trusted-proxy
+ExecStartPre=/bin/mkdir -p -m 700 /home/%%i/gemini-workspace
+ExecStart=/usr/local/bin/gemini-harness --workspace-root /home/%%i/gemini-workspace serve --unix-socket /run/gemini-harness/%%i/mcp.sock --trusted-proxy
 Restart=on-failure
 RestartSec=3
 

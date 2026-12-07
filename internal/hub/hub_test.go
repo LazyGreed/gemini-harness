@@ -122,7 +122,7 @@ func TestInstallSystemWritesHardenedUnits(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := string(workerBytes)
-	for _, want := range []string{"User=%i", "ProtectHome=tmpfs", "BindPaths=/home/%i", "--unix-socket", "--trusted-proxy"} {
+	for _, want := range []string{"User=%i", "ProtectHome=tmpfs", "BindPaths=/home/%i", "--workspace-root /home/%i/gemini-workspace", "--unix-socket", "--trusted-proxy"} {
 		if !strings.Contains(worker, want) {
 			t.Fatalf("worker unit missing %q:\n%s", want, worker)
 		}

@@ -18,11 +18,11 @@ flowchart TB
     A -->|"token -> bob"| SB["/run/gemini-harness/bob/mcp.sock (0660 bob:hub)"]
 
     subgraph WA["gemini-harness@alice (User=alice, ProtectHome=tmpfs)"]
-        DA["Worker (--workspace-root /home/alice)"] --> FA["/home/alice ONLY"]
+        DA["Worker (--workspace-root /home/alice/gemini-workspace)"] --> FA["/home/alice/gemini-workspace ONLY"]
     end
 
     subgraph WB["gemini-harness@bob (User=bob, ProtectHome=tmpfs)"]
-        DB["Worker (--workspace-root /home/bob)"] --> FB["/home/bob ONLY"]
+        DB["Worker (--workspace-root /home/bob/gemini-workspace)"] --> FB["/home/bob/gemini-workspace ONLY"]
     end
 
     SA --> DA
