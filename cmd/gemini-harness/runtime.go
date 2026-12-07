@@ -26,9 +26,12 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/compute"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/gitops"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
+	"github.com/LazyGreed/gemini-harness/internal/search"
 	"github.com/LazyGreed/gemini-harness/internal/swarm"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
@@ -43,10 +46,12 @@ type application struct {
 	workflow       *workflow.Manager
 	pty            *pty.Manager
 	lsp            *lsp.Manager
+	search         *search.Searcher
 	cdp            *cdp.Client
 	checkpoint     *checkpoint.Manager
 	codemode       *codemode.Runner
 	swarm          *swarm.Manager
+	piext          *piext.Manager
 	dispatch       *dispatcher
 	gateway        *gateway.Server
 	started        time.Time
@@ -110,6 +115,10 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
+	app.search, err = search.New(cfg.WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
 	app.cdp, err = cdp.New(cfg.WorkspaceRoot, cfg.CDPURL)
 	if err != nil {
 		return nil, err
@@ -117,6 +126,16 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.checkpoint, err = checkpoint.New(cfg.WorkspaceRoot)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.EnablePiExtensions {
+		mode := piext.ExecutionSandbox
+		if cfg.ExecutionMode == "host" {
+			mode = piext.ExecutionHost
+		}
+		app.piext, err = piext.New(piext.Config{WorkspaceRoot: cfg.WorkspaceRoot, ExtensionPaths: cfg.PiExtensionPaths, ExecutionMode: mode})
+		if err != nil {
+			return nil, err
+		}
 	}
 	isHostMode := func() bool {
 		mode, _, _, _ := app.compute.Policy()
@@ -218,6 +237,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call, "swarm": app.callSwarm,
+		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.callPiExt,
 	}, newAuditLog(cfg), app.stop)
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
@@ -273,6 +293,9 @@ func (app *application) close() error {
 	}
 	if app.swarm != nil {
 		errs = append(errs, app.swarm.Close())
+	}
+	if app.piext != nil {
+		errs = append(errs, app.piext.Close())
 	}
 	if app.workflow != nil {
 		errs = append(errs, app.workflow.Close())
@@ -348,6 +371,113 @@ func (app *application) callJobs(ctx context.Context, name string, args map[stri
 		defer app.projectImport.RUnlock()
 	}
 	return app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
+}
+
+func (app *application) callGitOps(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name != "git_ops" {
+		return nil, fmt.Errorf("unknown gitops tool %q", name)
+	}
+	repo, err := gitops.New(app.currentConfig().WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	action, _ := args["action"].(string)
+	paths := stringValues(args["paths"])
+	switch action {
+	case "status":
+		return repo.Status(ctx, gitops.StatusOptions{Paths: paths})
+	case "diff":
+		return repo.Diff(ctx, gitops.DiffOptions{
+			Staged: boolValue(args["staged"]), Ref: stringValue(args["ref"]), Paths: paths,
+			Context: intValue(args["context"]), Stat: boolValue(args["stat"]),
+		})
+	case "log":
+		return repo.Log(ctx, gitops.LogOptions{Ref: stringValue(args["ref"]), Paths: paths, MaxCount: intValue(args["max_count"])})
+	case "branch":
+		return repo.Branch(ctx, gitops.BranchOptions{
+			Action: stringValue(args["branch_action"]), Name: stringValue(args["name"]), Start: stringValue(args["start"]),
+		})
+	case "commit":
+		return repo.Commit(ctx, gitops.CommitOptions{
+			Message: stringValue(args["message"]), Paths: paths, Amend: boolValue(args["amend"]),
+			AllowEmpty: boolValue(args["allow_empty"]), NoVerify: boolValue(args["no_verify"]),
+		})
+	default:
+		return nil, fmt.Errorf("unknown git_ops action %q", action)
+	}
+}
+
+func (app *application) callPiExt(ctx context.Context, name string, args map[string]any) (any, error) {
+	if app.piext == nil {
+		return nil, errors.New("pi extensions are disabled; set enable_pi_extensions = true in config.toml")
+	}
+	if name != "pi_extensions" {
+		return nil, fmt.Errorf("unknown piext tool %q", name)
+	}
+	action, _ := args["action"].(string)
+	switch action {
+	case "status":
+		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
+	case "reload":
+		if err := app.piext.Reload(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
+	case "call_tool", "call_command":
+		target, _ := args["name"].(string)
+		if strings.TrimSpace(target) == "" {
+			return nil, fmt.Errorf("pi_extensions: name is required for %s", action)
+		}
+		callArgs, _ := args["args"].(map[string]any)
+		if callArgs == nil {
+			callArgs = map[string]any{}
+		}
+		var value any
+		var err error
+		if action == "call_tool" {
+			value, err = app.piext.CallTool(ctx, target, callArgs)
+		} else {
+			value, err = app.piext.CallCommand(ctx, target, callArgs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "result": value}, nil
+	default:
+		return nil, fmt.Errorf("unknown pi_extensions action %q", action)
+	}
+}
+
+func stringValue(raw any) string {
+	value, _ := raw.(string)
+	return value
+}
+
+func intValue(raw any) int {
+	value, _ := raw.(int)
+	return value
+}
+
+func boolValue(raw any) bool {
+	value, _ := raw.(bool)
+	return value
+}
+
+func stringValues(raw any) []string {
+	switch values := raw.(type) {
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, value := range values {
+			if text, ok := value.(string); ok {
+				out = append(out, text)
+			}
+		}
+		return out
+	case []string:
+		return values
+	default:
+		return nil
+	}
 }
 
 func (app *application) jobCommand(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
@@ -661,7 +791,7 @@ func (app *application) health(context.Context) (any, error) {
 		"sandbox":         map[string]bool{"bwrap": bwrapErr == nil},
 		"pty_active":      ptyActive,
 		"lsp_running":     lspRunning,
-		"desktop_enabled": app.desktop != nil, "swarm_enabled": app.swarm != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
+		"desktop_enabled": app.desktop != nil, "swarm_enabled": app.swarm != nil, "pi_extensions_enabled": app.piext != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
 		"uptime_sec": time.Since(app.started).Seconds(),
 	}, nil
 }

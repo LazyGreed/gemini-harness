@@ -307,15 +307,16 @@ func firstRows(result any, key string, maxRows int) []map[string]any {
 func (app *application) dashboardData(ctx context.Context) dashboardData {
 	cfg := app.currentConfig()
 	data := dashboardData{
-		JobsStopFailed: app.jobsStopFailed.Load(),
-		Version:        release.Version,
-		WorkspaceRoot:  cfg.WorkspaceRoot,
-		ExecutionMode:  cfg.ExecutionMode,
-		AllowGit:       cfg.AllowGit,
-		AllowNetwork:   cfg.AllowNetwork,
-		AllowGPU:       cfg.AllowGPU,
-		CDPURL:         cfg.CDPURL,
-		UptimeSec:      int(time.Since(app.started).Seconds()),
+		JobsStopFailed:      app.jobsStopFailed.Load(),
+		Version:             release.Version,
+		WorkspaceRoot:       cfg.WorkspaceRoot,
+		ExecutionMode:       cfg.ExecutionMode,
+		AllowGit:            cfg.AllowGit,
+		AllowNetwork:        cfg.AllowNetwork,
+		AllowGPU:            cfg.AllowGPU,
+		CDPURL:              cfg.CDPURL,
+		UptimeSec:           int(time.Since(app.started).Seconds()),
+		PiExtensionsEnabled: app.piext != nil,
 	}
 	if data.ExecutionMode == "" {
 		data.ExecutionMode = "sandbox"
@@ -339,6 +340,9 @@ func (app *application) dashboardData(ctx context.Context) dashboardData {
 	if app.swarm != nil {
 		data.SwarmAgents = app.swarm.Snapshot("")
 		data.SwarmMailbox = app.swarm.ReadMailbox("", "", 15)
+	}
+	if app.piext != nil {
+		data.PiExt = app.piext.Status()
 	}
 	projRes, _ := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
 	for _, row := range firstRows(projRes, "projects", 30) {
@@ -481,6 +485,15 @@ func (app *application) dashboardActions() *dashboardActions {
 		},
 		projectRefresh: func(ctx context.Context, projectID string) (any, error) {
 			return app.callWorkflow(ctx, "project_manage", map[string]any{"action": "refresh", "project_id": projectID})
+		},
+		piextReload: func(ctx context.Context) (any, error) {
+			if app.piext == nil {
+				return nil, errors.New("pi extensions are disabled; set enable_pi_extensions = true in config.toml")
+			}
+			if err := app.piext.Reload(ctx); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "status": app.piext.Status()}, nil
 		},
 		lightState: app.dashboardLightState,
 	}

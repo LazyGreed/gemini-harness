@@ -42,6 +42,8 @@ type config struct {
 	AllowGit               bool     `toml:"allow_git"`
 	DisableDesktop         bool     `toml:"disable_desktop,omitempty"`
 	EnableSwarm            bool     `toml:"enable_swarm,omitempty"`
+	EnablePiExtensions     bool     `toml:"enable_pi_extensions,omitempty"`
+	PiExtensionPaths       []string `toml:"pi_extension_paths,omitempty"`
 	DesktopDisplay         string   `toml:"desktop_display"`
 	DesktopResolution      string   `toml:"desktop_resolution"`
 	CuaImageMode           string   `toml:"cua_image_mode"`

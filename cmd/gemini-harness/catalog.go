@@ -144,7 +144,7 @@ func harnessCatalog(defaultTimeout int) []operation {
 		signature("compute", "file_search", "Find matching lines in workspace files.", true, r("pattern"), d("path", "."), d("regex", false), s("glob"), d("max_results", 50)),
 		signature("compute", "file_tree", "List files and directories in a bounded workspace tree.", true, d("path", "."), d("max_depth", 3), d("max_entries", 200)),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
-		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean")),
+		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), s("project_id")),
 		signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")),
 		actions(signature("workflow", "skill_manage", "Read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
 			d("action", "read"), s("name"), s("source"), s("project_id"), s("path")), "read read_file", "install_local install_git remove"),
@@ -155,7 +155,7 @@ func harnessCatalog(defaultTimeout int) []operation {
 		signature("compute", "shell_exec", "Run a foreground shell command in the Bubblewrap sandbox.", false,
 			r("command"), d("cwd", "."), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile").described(profileDescription)),
 		signature("jobs", "job_start", "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. A timeout of zero leaves the job without a deadline. Remote task associations are unavailable because workspace tasks have no principal ownership.", false,
-			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean")),
+			r("command"), d("cwd", "."), s("name"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id")),
 		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
 			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
 		signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")),
@@ -189,6 +189,12 @@ func harnessCatalog(defaultTimeout int) []operation {
 		actions(signature("lsp", "lsp_query", "Query or refactor via local language servers (gopls, ruff, rust-analyzer, tsserver, clangd).", false,
 			d("action", "servers"), s("path"), s("language"), s("root"), s("query"), s("new_name"), d("line", 1), d("character", 1)),
 			"servers definition references hover symbols diagnostics", "rename format stop"),
+		signature("search", "symbol_search", "Search workspace symbols and text with Go AST indexing, ripgrep, or a bounded native walker.", true,
+			r("query"), d("regex", false), d("case_sensitive", false), d("mode", "auto").choices("", "auto", "go", "text"), csvArray("kinds", 0), csvArray("extensions", 0), d("path", "."), d("max_results", 100)),
+		actions(signature("gitops", "git_ops", "Inspect or update the workspace Git checkout with bounded, workspace-confined commands.", false,
+			d("action", "status"), csvArray("paths", 0), d("staged", false), s("ref"), d("context", 3), d("stat", false), i("max_count"),
+			d("branch_action", "list").choices("", "list", "create", "delete"), s("name"), s("start"), s("message"), d("amend", false), d("allow_empty", false), d("no_verify", false)),
+			"status diff log", "branch commit"),
 		actions(signature("cdp", "browser_cdp", "Inspect and control a local Chrome/Chromium browser via persistent Chrome DevTools Protocol (CDP) sessions with console/network capture.", false,
 			d("action", "targets"), s("target_id"), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false)),
 			"targets dom_snapshot console network", "navigate eval click type screenshot"),
@@ -205,6 +211,9 @@ func harnessCatalog(defaultTimeout int) []operation {
 			array("agents", "object", 0, 16).withAlias("agents_json", true),
 			s("from"), s("to"), s("subject"), s("body"), d("limit", 50)),
 			"roles fleet status read_mailbox", "spawn swarm wait steer resume send_message stop prune"),
+		actions(signature("piext", "pi_extensions", "Inspect or control isolated Pi extension hosts, including registered tools and commands.", false,
+			d("action", "status"), s("name"), optional("args", "object").withAlias("args_json", true)),
+			"status", "reload call_tool call_command"),
 	}
 }
 
@@ -215,6 +224,9 @@ func pruneDisabledOperations(ops []operation, cfg config) []operation {
 			continue
 		}
 		if !cfg.EnableSwarm && op.backend == "swarm" {
+			continue
+		}
+		if !cfg.EnablePiExtensions && op.backend == "piext" {
 			continue
 		}
 		filtered = append(filtered, op)

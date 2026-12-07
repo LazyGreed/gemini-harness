@@ -19,6 +19,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
 	"github.com/LazyGreed/gemini-harness/internal/checkpoint"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
 	"github.com/LazyGreed/gemini-harness/internal/swarm"
 )
@@ -56,33 +57,35 @@ type dashboardJob struct {
 }
 
 type dashboardData struct {
-	Version        string
-	WorkspaceRoot  string
-	ExecutionMode  string
-	AllowGit       bool
-	AllowNetwork   bool
-	AllowGPU       bool
-	CDPURL         string
-	UptimeSec      int
-	HasActions     bool
-	PTYSessions    []pty.SessionInfo
-	LSPServers     []lsp.ServerStatus
-	CDP            cdp.Snapshot
-	Checkpoints    []checkpoint.Manifest
-	SwarmAgents    []swarm.AgentInfo
-	SwarmMailbox   []swarm.MailMessage
-	Projects       []dashboardProject
-	Jobs           []dashboardJob
-	Sections       []dashboardSection
-	GPU            []dashboardMetric
-	GPUState       string
-	Audit          []auditEntry
-	Events         []auditEntry
-	AuditErr       bool
-	Stopped        bool
-	Stopping       bool
-	JobsStopFailed bool
-	Token          string
+	Version             string
+	WorkspaceRoot       string
+	ExecutionMode       string
+	AllowGit            bool
+	AllowNetwork        bool
+	AllowGPU            bool
+	CDPURL              string
+	UptimeSec           int
+	HasActions          bool
+	PTYSessions         []pty.SessionInfo
+	LSPServers          []lsp.ServerStatus
+	CDP                 cdp.Snapshot
+	Checkpoints         []checkpoint.Manifest
+	SwarmAgents         []swarm.AgentInfo
+	SwarmMailbox        []swarm.MailMessage
+	PiExtensionsEnabled bool
+	PiExt               piext.Status
+	Projects            []dashboardProject
+	Jobs                []dashboardJob
+	Sections            []dashboardSection
+	GPU                 []dashboardMetric
+	GPUState            string
+	Audit               []auditEntry
+	Events              []auditEntry
+	AuditErr            bool
+	Stopped             bool
+	Stopping            bool
+	JobsStopFailed      bool
+	Token               string
 }
 
 type dashboardActions struct {
@@ -102,6 +105,7 @@ type dashboardActions struct {
 	swarmOutput       func(id string) (any, error)
 	swarmStop         func(ctx context.Context, id string) (any, error)
 	projectRefresh    func(ctx context.Context, projectID string) (any, error)
+	piextReload       func(ctx context.Context) (any, error)
 	lightState        func() map[string]any
 }
 
@@ -239,7 +243,7 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/action/policy", "/action/reload", "/action/pty/open", "/action/pty/write", "/action/pty/close",
 		"/action/lsp/stop", "/action/cdp/navigate", "/action/job/control", "/action/project/refresh",
 		"/action/checkpoint/restore", "/action/checkpoint/delete",
-		"/action/swarm/spawn", "/action/swarm/stop":
+		"/action/swarm/spawn", "/action/swarm/stop", "/action/piext/reload":
 		d.handleAction(w, r, sameOrigin)
 	default:
 		http.NotFound(w, r)
@@ -309,6 +313,8 @@ func (d *dashboard) handleAction(w http.ResponseWriter, r *http.Request, sameOri
 		res, err = d.actions.jobControl(ctx, r.PostForm.Get("job_id"), r.PostForm.Get("action"))
 	case "/action/project/refresh":
 		res, err = d.actions.projectRefresh(ctx, r.PostForm.Get("project_id"))
+	case "/action/piext/reload":
+		res, err = d.actions.piextReload(ctx)
 	}
 
 	if wantJSON {
@@ -694,6 +700,39 @@ tbody th { font-weight: 620; }
       </form>
     </div>
   </section>
+
+  {{if .PiExtensionsEnabled}}
+  <section class="panel" style="margin-block-start: var(--gap);">
+    <div class="panel-head">
+      <h2>Pi Extensions ({{len .PiExt.Extensions}})</h2>
+      <div class="btn-group">
+        <span class="pill">{{.PiExt.ExecutionMode}} · {{.PiExt.Runtime}}</span>
+        {{if .HasActions}}
+        <form method="post" action="/action/piext/reload">
+          <input type="hidden" name="token" value="{{.Token}}">
+          <button class="control sm" type="submit">Reload</button>
+        </form>
+        {{end}}
+      </div>
+    </div>
+    {{if .PiExt.Extensions}}
+    <ul class="rows" role="list">
+      {{range .PiExt.Extensions}}
+      <li class="item-row">
+        <div>
+          <span class="item-name">{{.Name}} <span class="item-sub">{{.Source}}</span></span>
+          <span class="item-sub">{{len .Tools}} tool(s) · {{len .Commands}} command(s){{if .Hooks}} · {{len .Hooks}} hook(s){{end}}</span>
+        </div>
+        <div class="item-status"><span class="pill{{if eq .Status "loaded"}} ok{{else}} danger{{end}}">{{.Status}}</span></div>
+      </li>
+      {{end}}
+    </ul>
+    {{else}}
+    <p class="panel-note">No Pi extensions discovered. Enable <code>enable_pi_extensions</code> and add paths under <code>pi_extension_paths</code>.</p>
+    {{end}}
+    {{if .PiExt.Warnings}}<p class="panel-note">{{len .PiExt.Warnings}} warning(s) from discovery or registration.</p>{{end}}
+  </section>
+  {{end}}
 
   <div class="grid-2">
     <section class="panel">

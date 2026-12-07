@@ -56,6 +56,10 @@ allow_git = false
 disable_desktop = false
 # Enable optional external agent CLI orchestration (swarm_manage).
 enable_swarm = false
+# Load Pi packages/extensions in isolated Node/Bun sidecars (pi_extensions).
+enable_pi_extensions = false
+# Extra extension files or directories (workspace-relative or absolute).
+# pi_extension_paths = []
 # Xvfb and Cua Driver. text_only archives JPEG evidence without image data
 # in the desktop result. multimodal enables image data in the backend.
 desktop_display = ":99"
