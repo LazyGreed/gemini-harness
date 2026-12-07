@@ -643,11 +643,237 @@ func (r *Repo) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 	}
 	args = append(args, remote)
 	args = append(args, refspecs...)
-	res, err := r.exec(ctx, args...)
+	res, err := r.execRemote(ctx, args...)
 	if err != nil {
 		return PushResult{}, err
 	}
 	return PushResult{Remote: remote, Refspecs: refspecs, Output: res.stdout}, nil
+}
+
+// FetchOptions describes a bounded remote fetch.
+type FetchOptions struct {
+	Remote string
+	Prune  bool
+	Tags   bool
+}
+
+// FetchResult summarizes a completed git fetch.
+type FetchResult struct {
+	Remote string `json:"remote"`
+	Output string `json:"output"`
+}
+
+// Fetch updates remote-tracking refs without modifying the working tree.
+func (r *Repo) Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
+	remote := strings.TrimSpace(opts.Remote)
+	if remote == "" {
+		remote = "origin"
+	}
+	if strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\r\n\x00") {
+		return FetchResult{}, fmt.Errorf("invalid remote %q", remote)
+	}
+	args := []string{"fetch"}
+	if opts.Prune {
+		args = append(args, "--prune")
+	}
+	if opts.Tags {
+		args = append(args, "--tags")
+	}
+	args = append(args, remote)
+	res, err := r.execRemote(ctx, args...)
+	if err != nil {
+		return FetchResult{}, err
+	}
+	out := strings.TrimSpace(res.stdout)
+	if out == "" {
+		out = res.stderr
+	}
+	return FetchResult{Remote: remote, Output: out}, nil
+}
+
+// PullOptions describes a safe fast-forward or rebase pull.
+type PullOptions struct {
+	Remote string
+	Branch string
+	Rebase bool
+}
+
+// PullResult summarizes a completed git pull.
+type PullResult struct {
+	Remote string `json:"remote"`
+	Branch string `json:"branch,omitempty"`
+	Rebase bool   `json:"rebase"`
+	Output string `json:"output"`
+}
+
+// Pull integrates remote changes using --ff-only by default (or --rebase when requested).
+func (r *Repo) Pull(ctx context.Context, opts PullOptions) (PullResult, error) {
+	remote := strings.TrimSpace(opts.Remote)
+	if remote == "" {
+		remote = "origin"
+	}
+	if strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\r\n\x00") {
+		return PullResult{}, fmt.Errorf("invalid remote %q", remote)
+	}
+	branch := strings.TrimSpace(opts.Branch)
+	if branch != "" && (strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, "\r\n\x00")) {
+		return PullResult{}, fmt.Errorf("invalid branch %q", branch)
+	}
+	args := []string{"pull"}
+	if opts.Rebase {
+		args = append(args, "--rebase")
+	} else {
+		args = append(args, "--ff-only")
+	}
+	args = append(args, remote)
+	if branch != "" {
+		args = append(args, branch)
+	}
+	res, err := r.execRemote(ctx, args...)
+	if err != nil {
+		return PullResult{}, err
+	}
+	out := strings.TrimSpace(res.stdout)
+	if out == "" {
+		out = res.stderr
+	}
+	return PullResult{Remote: remote, Branch: branch, Rebase: opts.Rebase, Output: out}, nil
+}
+
+// TagOptions describes listing, creating, or deleting local Git tags.
+type TagOptions struct {
+	Action  string // list, create, delete
+	Name    string
+	Ref     string
+	Message string
+}
+
+// TagResult summarizes a tag operation.
+type TagResult struct {
+	Action string   `json:"action"`
+	Name   string   `json:"name,omitempty"`
+	Tags   []string `json:"tags,omitempty"`
+}
+
+// Tag lists, creates (annotated when Message is set), or deletes a local tag.
+func (r *Repo) Tag(ctx context.Context, opts TagOptions) (TagResult, error) {
+	action := strings.ToLower(strings.TrimSpace(opts.Action))
+	if action == "" {
+		action = "list"
+	}
+	switch action {
+	case "list":
+		res, err := r.exec(ctx, "tag", "--sort=-v:refname")
+		if err != nil {
+			return TagResult{}, err
+		}
+		tags := []string{}
+		for _, line := range strings.Split(res.stdout, "\n") {
+			if t := strings.TrimSpace(line); t != "" {
+				tags = append(tags, t)
+			}
+		}
+		return TagResult{Action: "list", Tags: tags}, nil
+	case "create":
+		name := strings.TrimSpace(opts.Name)
+		if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, "\r\n\x00") {
+			return TagResult{}, fmt.Errorf("invalid tag name %q", opts.Name)
+		}
+		args := []string{"tag"}
+		if msg := strings.TrimSpace(opts.Message); msg != "" {
+			args = append(args, "-a", name, "-m", msg)
+		} else {
+			args = append(args, name)
+		}
+		if ref := strings.TrimSpace(opts.Ref); ref != "" {
+			sha, err := r.commitISH(ctx, ref)
+			if err != nil {
+				return TagResult{}, err
+			}
+			args = append(args, sha)
+		}
+		if _, err := r.exec(ctx, args...); err != nil {
+			return TagResult{}, err
+		}
+		return TagResult{Action: "create", Name: name}, nil
+	case "delete":
+		name := strings.TrimSpace(opts.Name)
+		if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, "\r\n\x00") {
+			return TagResult{}, fmt.Errorf("invalid tag name %q", opts.Name)
+		}
+		if _, err := r.exec(ctx, "tag", "-d", name); err != nil {
+			return TagResult{}, err
+		}
+		return TagResult{Action: "delete", Name: name}, nil
+	default:
+		return TagResult{}, fmt.Errorf("unknown tag action %q", opts.Action)
+	}
+}
+
+// StashOptions describes stash list, push, pop, apply, or drop operations.
+type StashOptions struct {
+	Action           string // list, push, pop, apply, drop
+	Message          string
+	StashRef         string
+	IncludeUntracked bool
+}
+
+// StashResult summarizes a stash operation.
+type StashResult struct {
+	Action  string   `json:"action"`
+	Entries []string `json:"entries,omitempty"`
+	Output  string   `json:"output,omitempty"`
+}
+
+// Stash manages local Git stash entries cleanly.
+func (r *Repo) Stash(ctx context.Context, opts StashOptions) (StashResult, error) {
+	action := strings.ToLower(strings.TrimSpace(opts.Action))
+	if action == "" {
+		action = "list"
+	}
+	stashRef := strings.TrimSpace(opts.StashRef)
+	if stashRef != "" && (strings.HasPrefix(stashRef, "-") || strings.ContainsAny(stashRef, "\r\n\x00")) {
+		return StashResult{}, fmt.Errorf("invalid stash ref %q", opts.StashRef)
+	}
+	switch action {
+	case "list":
+		res, err := r.exec(ctx, "stash", "list")
+		if err != nil {
+			return StashResult{}, err
+		}
+		entries := []string{}
+		for _, line := range strings.Split(res.stdout, "\n") {
+			if s := strings.TrimSpace(line); s != "" {
+				entries = append(entries, s)
+			}
+		}
+		return StashResult{Action: "list", Entries: entries}, nil
+	case "push":
+		args := []string{"stash", "push"}
+		if opts.IncludeUntracked {
+			args = append(args, "--include-untracked")
+		}
+		if msg := strings.TrimSpace(opts.Message); msg != "" {
+			args = append(args, "-m", msg)
+		}
+		res, err := r.exec(ctx, args...)
+		if err != nil {
+			return StashResult{}, err
+		}
+		return StashResult{Action: "push", Output: strings.TrimSpace(res.stdout)}, nil
+	case "pop", "apply", "drop":
+		args := []string{"stash", action}
+		if stashRef != "" {
+			args = append(args, stashRef)
+		}
+		res, err := r.exec(ctx, args...)
+		if err != nil {
+			return StashResult{}, err
+		}
+		return StashResult{Action: action, Output: strings.TrimSpace(res.stdout)}, nil
+	default:
+		return StashResult{}, fmt.Errorf("unknown stash action %q", opts.Action)
+	}
 }
 
 func (r *Repo) commitISH(ctx context.Context, ref string) (string, error) {
@@ -753,12 +979,34 @@ func (r *Repo) env() []string {
 }
 
 func (r *Repo) exec(ctx context.Context, args ...string) (execResult, error) {
+	return r.execWithEnv(ctx, r.env(), args...)
+}
+
+func (r *Repo) execRemote(ctx context.Context, args ...string) (execResult, error) {
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_PAGER=cat",
+		"PAGER=cat",
+		"GIT_EDITOR=true",
+		"LC_ALL=C",
+	}
+	for _, key := range []string{"HOME", "USER", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN"} {
+		if val := os.Getenv(key); val != "" {
+			env = append(env, key+"="+val)
+		}
+	}
+	return r.execWithEnv(ctx, env, args...)
+}
+
+func (r *Repo) execWithEnv(ctx context.Context, env []string, args ...string) (execResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, r.git, append(r.baseArgs(), args...)...)
 	cmd.Dir = r.root
-	cmd.Env = r.env()
+	cmd.Env = env
 	stdout := &limitedBuffer{limit: r.maxOutput}
 	stderr := &limitedBuffer{limit: 64 << 10}
 	cmd.Stdout = stdout

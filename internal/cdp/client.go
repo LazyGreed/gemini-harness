@@ -14,10 +14,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
@@ -66,12 +68,14 @@ type Snapshot struct {
 // Client connects to a loopback Chrome/Chromium remote debugging endpoint and
 // maintains persistent per-target sessions for console/network event capture.
 type Client struct {
-	root     string
-	mu       sync.RWMutex
-	cdpURL   string
-	hostMode func() bool
-	http     *http.Client
-	sessions map[string]*targetSession
+	root       string
+	mu         sync.RWMutex
+	cdpURL     string
+	hostMode   func() bool
+	http       *http.Client
+	sessions   map[string]*targetSession
+	managedCmd *exec.Cmd
+	managedDir string
 }
 
 // SetHostMode registers a dynamic check for execution_mode == "host".
@@ -97,15 +101,20 @@ func New(workspaceRoot, cdpURL string) (*Client, error) {
 	}, nil
 }
 
-// Close closes all persistent target WebSocket sessions.
+// Close closes all persistent target WebSocket sessions and stops any managed browser.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	sessions := c.sessions
 	c.sessions = make(map[string]*targetSession)
+	cmd := c.managedCmd
+	dir := c.managedDir
+	c.managedCmd = nil
+	c.managedDir = ""
 	c.mu.Unlock()
 	for _, s := range sessions {
 		s.close()
 	}
+	stopManagedBrowser(cmd, dir)
 	return nil
 }
 
@@ -309,9 +318,125 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 			return map[string]any{"ok": true, "target_id": target.ID, "path": displayPath, "bytes": len(raw)}, nil
 		}
 		return map[string]any{"ok": true, "target_id": target.ID, "bytes": len(raw)}, nil
+	case "launch":
+		return c.launchBrowser(ctx)
+	case "close":
+		return c.closeBrowser()
 	default:
 		return nil, fmt.Errorf("unsupported browser_cdp action %q", action)
 	}
+}
+
+func findChromiumBinary() (string, error) {
+	for _, name := range []string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable"} {
+		if path, err := exec.LookPath(name); err == nil {
+			return path, nil
+		}
+	}
+	return "", errors.New("no Chrome/Chromium binary found in PATH (tried chromium, chromium-browser, google-chrome, google-chrome-stable)")
+}
+
+func stopManagedBrowser(cmd *exec.Cmd, dir string) {
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		done := make(chan struct{})
+		go func() {
+			_, _ = cmd.Process.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+		}
+	}
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+func (c *Client) launchBrowser(ctx context.Context) (any, error) {
+	if snap := c.Snapshot(ctx); snap.Connected {
+		return map[string]any{
+			"ok":              true,
+			"launched":        false,
+			"already_running": true,
+			"url":             snap.URL,
+			"browser":         snap.Browser,
+			"targets":         snap.Targets,
+		}, nil
+	}
+	bin, err := findChromiumBinary()
+	if err != nil {
+		return nil, err
+	}
+	base := c.URL()
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, err
+	}
+	port := u.Port()
+	if port == "" {
+		port = "9222"
+	}
+	userDataDir, err := os.MkdirTemp("", "gemini-cdp-*")
+	if err != nil {
+		return nil, fmt.Errorf("cdp: create profile dir: %w", err)
+	}
+	cmd := exec.Command(bin,
+		"--headless=new",
+		"--remote-debugging-address=127.0.0.1",
+		"--remote-debugging-port="+port,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-gpu",
+		"--user-data-dir="+userDataDir,
+		"about:blank",
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(userDataDir)
+		return nil, fmt.Errorf("cdp: launch %s: %w", bin, err)
+	}
+	c.mu.Lock()
+	oldCmd, oldDir := c.managedCmd, c.managedDir
+	c.managedCmd = cmd
+	c.managedDir = userDataDir
+	c.mu.Unlock()
+	if oldCmd != nil || oldDir != "" {
+		stopManagedBrowser(oldCmd, oldDir)
+	}
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			_ = c.Close()
+			return nil, ctx.Err()
+		}
+		if snap := c.Snapshot(ctx); snap.Connected {
+			return map[string]any{
+				"ok":       true,
+				"launched": true,
+				"pid":      cmd.Process.Pid,
+				"binary":   bin,
+				"url":      snap.URL,
+				"browser":  snap.Browser,
+				"targets":  snap.Targets,
+			}, nil
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	_ = c.Close()
+	return nil, fmt.Errorf("cdp: browser did not become ready on %s within 8s", base)
+}
+
+func (c *Client) closeBrowser() (any, error) {
+	c.mu.Lock()
+	hadManaged := c.managedCmd != nil
+	c.mu.Unlock()
+	_ = c.Close()
+	return map[string]any{"ok": true, "closed": true, "stopped_managed": hadManaged}, nil
 }
 
 func extractValue(res map[string]any) any {

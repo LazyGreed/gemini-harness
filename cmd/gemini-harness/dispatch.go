@@ -26,16 +26,19 @@ var errEmergencyStop = errors.New("emergency stop is engaged; mutating tools are
 type callBackend func(context.Context, string, map[string]any) (any, error)
 
 type dispatcher struct {
-	catalog   map[string]operation
-	published map[string]operation
-	routes    map[string]callBackend
-	reads     chan struct{}
-	latch     context.Context
-	trip      context.CancelFunc
-	stop      func()
-	stopOnce  sync.Once
-	stopped   chan struct{}
-	audit     *auditLog
+	catalog       map[string]operation
+	published     map[string]operation
+	routes        map[string]callBackend
+	reads         chan struct{}
+	latch         context.Context
+	trip          context.CancelFunc
+	stop          func()
+	stopOnce      sync.Once
+	stopped       chan struct{}
+	audit         *auditLog
+	beforeTool    func(context.Context, string, map[string]any) (map[string]any, error)
+	afterTool     func(context.Context, string, any) (any, error)
+	describeExtra func() map[string]any
 }
 
 func newDispatcher(operations, published []operation, routes map[string]callBackend, audit *auditLog, stop func()) *dispatcher {
@@ -108,7 +111,13 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 			}
 			items = append(items, item.description(includeSchemas))
 		}
-		return map[string]any{"ok": true, "operations": items}, nil
+		resp := map[string]any{"ok": true, "operations": items}
+		if d.describeExtra != nil {
+			for k, v := range d.describeExtra() {
+				resp[k] = v
+			}
+		}
+		return resp, nil
 	case "inspect", "act":
 		inner, _ := args["args"].(map[string]any)
 		call, err := d.prepare(args["name"].(string), inner)
@@ -315,7 +324,27 @@ func (d *dispatcher) execute(ctx context.Context, call preparedCall, audit bool)
 	if !exists {
 		return nil, fmt.Errorf("%s is unavailable", call.op.Name)
 	}
-	return backend(ctx, call.op.Name, call.args)
+	callArgs := call.args
+	if call.op.backend != "piext" && d.beforeTool != nil {
+		mutated, hookErr := d.beforeTool(ctx, call.op.Name, callArgs)
+		if hookErr != nil {
+			return nil, hookErr
+		}
+		if mutated != nil {
+			callArgs = mutated
+		}
+	}
+	res, err := backend(ctx, call.op.Name, callArgs)
+	if err != nil {
+		return res, err
+	}
+	if call.op.backend != "piext" && d.afterTool != nil {
+		modified, hookErr := d.afterTool(ctx, call.op.Name, res)
+		if hookErr == nil && modified != nil {
+			return modified, nil
+		}
+	}
+	return res, nil
 }
 
 func callSucceeded(value any, err error) bool {

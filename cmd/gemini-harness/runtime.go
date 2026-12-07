@@ -239,7 +239,40 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call, "swarm": app.callSwarm,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.callPiExt,
+		"handoff": app.callSessionHandoff,
 	}, newAuditLog(cfg), app.stop)
+	if app.piext != nil {
+		app.dispatch.beforeTool = func(ctx context.Context, tool string, args map[string]any) (map[string]any, error) {
+			decision, err := app.piext.InterceptToolCall(ctx, tool, args)
+			if err != nil {
+				return args, nil
+			}
+			if decision.Block {
+				reason := strings.TrimSpace(decision.Reason)
+				if reason == "" {
+					reason = "blocked by pi extension"
+				}
+				return nil, fmt.Errorf("pi_extensions: %s blocked: %s", tool, reason)
+			}
+			return decision.Args, nil
+		}
+		app.dispatch.afterTool = func(ctx context.Context, tool string, result any) (any, error) {
+			decision, err := app.piext.ProcessToolResult(ctx, tool, result)
+			if err != nil || !decision.Modified {
+				return result, nil
+			}
+			return decision.Result, nil
+		}
+		app.dispatch.describeExtra = func() map[string]any {
+			st := app.piext.Status()
+			return map[string]any{
+				"pi_extensions": map[string]any{
+					"tools":    st.Tools,
+					"commands": st.Commands,
+				},
+			}
+		}
+	}
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
 		Call: app.dispatch.call, Resources: workspaceResources, ReadResource: app.readResource, Health: app.health,
@@ -351,7 +384,85 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 		}
 		defer app.projectImport.RUnlock()
 	}
-	return app.compute.Call(ctx, name, args)
+	wantDiag := boolValue(args["diagnostics"])
+	forwardArgs := args
+	if _, hasDiag := args["diagnostics"]; hasDiag && (name == "file_write" || name == "file_edit" || name == "apply_patch") {
+		forwardArgs = make(map[string]any, len(args))
+		for k, v := range args {
+			if k != "diagnostics" {
+				forwardArgs[k] = v
+			}
+		}
+	}
+	res, err := app.compute.Call(ctx, name, forwardArgs)
+	if err != nil || !wantDiag || app.lsp == nil {
+		return res, err
+	}
+	if name == "apply_patch" && boolValue(forwardArgs["dry_run"]) {
+		return res, nil
+	}
+	if m, ok := res.(map[string]any); ok {
+		paths := editedPathsForDiagnostics(name, forwardArgs, m)
+		if len(paths) > 0 {
+			diagCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			diags := make([]any, 0, len(paths))
+			for _, p := range paths {
+				fd, diagErr := app.lsp.DiagnosticsForFile(diagCtx, p)
+				if diagErr != nil {
+					diags = append(diags, map[string]any{"path": p, "error": diagErr.Error()})
+					continue
+				}
+				diags = append(diags, fd)
+			}
+			m["diagnostics"] = diags
+		}
+	}
+	return res, nil
+}
+
+func editedPathsForDiagnostics(name string, args, res map[string]any) []string {
+	switch name {
+	case "file_write", "file_edit":
+		if p := strings.TrimSpace(stringValue(args["path"])); p != "" {
+			return []string{p}
+		}
+	case "apply_patch":
+		rawFiles, ok := res["files"].([]any)
+		if !ok {
+			if typed, ok2 := res["files"].([]map[string]any); ok2 {
+				out := make([]string, 0, min(len(typed), 5))
+				for _, f := range typed {
+					if boolValue(f["deleted"]) {
+						continue
+					}
+					if p := strings.TrimSpace(stringValue(f["path"])); p != "" {
+						out = append(out, p)
+						if len(out) >= 5 {
+							break
+						}
+					}
+				}
+				return out
+			}
+			return nil
+		}
+		out := make([]string, 0, min(len(rawFiles), 5))
+		for _, item := range rawFiles {
+			f, ok := item.(map[string]any)
+			if !ok || boolValue(f["deleted"]) {
+				continue
+			}
+			if p := strings.TrimSpace(stringValue(f["path"])); p != "" {
+				out = append(out, p)
+				if len(out) >= 5 {
+					break
+				}
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 func (app *application) callSwarm(ctx context.Context, name string, args map[string]any) (any, error) {
@@ -411,6 +522,26 @@ func (app *application) callGitOps(ctx context.Context, name string, args map[st
 		return repo.Commit(ctx, gitops.CommitOptions{
 			Message: stringValue(args["message"]), Paths: paths, Amend: boolValue(args["amend"]),
 			AllowEmpty: boolValue(args["allow_empty"]), NoVerify: boolValue(args["no_verify"]),
+		})
+	case "fetch":
+		return repo.Fetch(ctx, gitops.FetchOptions{
+			Remote: stringValue(args["remote"]), Prune: boolValue(args["prune"]), Tags: boolValue(args["tags"]),
+		})
+	case "pull":
+		return repo.Pull(ctx, gitops.PullOptions{
+			Remote: stringValue(args["remote"]), Branch: stringValue(args["name"]), Rebase: boolValue(args["rebase"]),
+		})
+	case "push":
+		return repo.Push(ctx, gitops.PushOptions{
+			Remote: stringValue(args["remote"]), Refspecs: stringValues(args["refspecs"]), SetUpstream: boolValue(args["set_upstream"]),
+		})
+	case "tag":
+		return repo.Tag(ctx, gitops.TagOptions{
+			Action: stringValue(args["tag_action"]), Name: stringValue(args["name"]), Ref: stringValue(args["ref"]), Message: stringValue(args["message"]),
+		})
+	case "stash":
+		return repo.Stash(ctx, gitops.StashOptions{
+			Action: stringValue(args["stash_action"]), Message: stringValue(args["message"]), StashRef: stringValue(args["stash_ref"]), IncludeUntracked: boolValue(args["include_untracked"]),
 		})
 	default:
 		return nil, fmt.Errorf("unknown git_ops action %q", action)
@@ -588,6 +719,25 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 	result["public_url"] = cfg.PublicURL
 	result["gpu"], _ = app.callJobs(ctx, "gpu_status", nil)
 	result["desktop"], _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
+	if app.piext != nil {
+		st := app.piext.Status()
+		result["pi_extensions"] = map[string]any{
+			"extensions": st.Extensions,
+			"tools":      st.Tools,
+			"commands":   st.Commands,
+		}
+	}
+	if app.lsp != nil {
+		result["lsp_servers"] = app.lsp.Snapshot()
+	}
+	if app.pty != nil {
+		result["pty_sessions"] = app.pty.Snapshot()
+	}
+	if app.cdp != nil {
+		cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+		result["cdp"] = app.cdp.Snapshot(cdpCtx)
+		cancel()
+	}
 	if state, ok := result["state"].(map[string]any); ok {
 		jobList, jobErr := app.callJobs(ctx, "job_inspect", map[string]any{"tail_lines": 0})
 		if jobErr == nil {
@@ -601,6 +751,78 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 		}
 	}
 	return result, nil
+}
+
+func (app *application) callSessionHandoff(ctx context.Context, _ string, args map[string]any) (any, error) {
+	cfg := app.currentConfig()
+	projectID := strings.TrimSpace(stringValue(args["project_id"]))
+	repoPath := strings.TrimSpace(stringValue(args["repo_path"]))
+	if repoPath == "" {
+		repoPath = "."
+	}
+	handoff := map[string]any{
+		"ok":             true,
+		"generated_at":   time.Now().UTC().Format(time.RFC3339),
+		"workspace_root": cfg.WorkspaceRoot,
+		"execution_mode": cfg.ExecutionMode,
+	}
+	if projects, err := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"}); err == nil {
+		handoff["projects"] = firstRows(projects, "projects", 30)
+	}
+	taskArgs := map[string]any{"action": "list"}
+	if projectID != "" {
+		taskArgs["project_id"] = projectID
+	}
+	if tasks, err := app.workflow.Call(ctx, "task_manage", taskArgs); err == nil {
+		handoff["tasks"] = firstRows(tasks, "tasks", 30)
+	}
+	jobArgs := map[string]any{"tail_lines": 0}
+	if projectID != "" {
+		jobArgs["project_id"] = projectID
+	}
+	if jobsRes, err := app.callJobs(ctx, "job_inspect", jobArgs); err == nil {
+		handoff["jobs"] = firstRows(jobsRes, "jobs", 20)
+	}
+	if repoRoot, err := hostpath.Resolve(cfg.WorkspaceRoot, repoPath, false); err == nil {
+		if repo, err := gitops.New(repoRoot); err == nil {
+			gitSummary := map[string]any{"repo_path": repoPath}
+			if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
+				gitSummary["status"] = st
+			}
+			if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil {
+				gitSummary["diff_files"] = diff.Files
+			}
+			if logRes, err := repo.Log(ctx, gitops.LogOptions{MaxCount: 5}); err == nil {
+				gitSummary["recent_commits"] = logRes.Entries
+			}
+			handoff["git"] = gitSummary
+		}
+	}
+	if app.pty != nil {
+		handoff["pty_sessions"] = app.pty.Snapshot()
+	}
+	if app.checkpoint != nil {
+		if cps, err := app.checkpoint.Call(ctx, "checkpoint_manage", map[string]any{"action": "list"}); err == nil {
+			handoff["checkpoints"] = cps
+		}
+	}
+	if app.piext != nil {
+		st := app.piext.Status()
+		handoff["pi_extensions"] = map[string]any{
+			"extensions": st.Extensions,
+			"tools":      st.Tools,
+			"commands":   st.Commands,
+		}
+	}
+	if app.lsp != nil {
+		handoff["lsp_servers"] = app.lsp.Snapshot()
+	}
+	if app.cdp != nil {
+		cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+		handoff["cdp"] = app.cdp.Snapshot(cdpCtx)
+		cancel()
+	}
+	return handoff, nil
 }
 
 func (app *application) readFile(ctx context.Context, _ string, args map[string]any) (any, error) {
