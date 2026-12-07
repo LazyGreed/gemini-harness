@@ -1,6 +1,6 @@
-# Features Guide (`v0.2.6`)
+# Features Guide (`v0.2.8`)
 
-Concrete usage reference for Gemini Harness operations. Call read-only operations through `inspect` (or `batch_read`) and mutating operations through `act` (or `batch`).
+Usage reference for Gemini Harness operations. Call read-only operations through `inspect` (or `batch_read`) and mutating operations through `act` (or `batch`).
 
 ---
 
@@ -13,22 +13,23 @@ Concrete usage reference for Gemini Harness operations. Call read-only operation
 
 ## Code Navigation, Editing & Testing
 
-- **`repo_map`:** Generates a compressed file tree with top-level Go AST and Python/TypeScript/JavaScript/Rust signatures (`path`, `max_depth`, `max_files`, `max_chars`).
-- **`multi_edit`:** Applies up to 64 exact-text edits across multiple files atomically (validates all matches in memory first; rolls back on write failure). Supports `dry_run: true` and inline LSP `diagnostics: true`.
-- **`file_write` / `file_edit` / `apply_patch`:** Atomic workspace-confined edits with optional `expected_sha256` and inline LSP `diagnostics: true`. `apply_patch` supports multi-hunk fuzzy unified diffs and `dry_run: true`.
-- **`test_run`:** Auto-detects `go`, `pytest`, `cargo`, or `npm` in `repo_path` (supports `target`, `filter`, `timeout_sec`) and returns parsed `passed`/`failed` counts plus only failing test names and a bounded failure tail.
+- **`repo_map`:** Generates a compressed file tree with top-level signatures for Go (AST), Python, TypeScript/JavaScript, Rust, C/C++, Java, Kotlin, Ruby, PHP, Zig, and Shell, or pass a custom regex via `pattern` (`path`, `max_depth`, `max_files`, `max_chars`). In `sandbox` mode, per-file symlinks escaping the workspace are skipped.
+- **`multi_edit`:** Applies up to 64 exact-text edits across multiple files using unpredictable temp files (`os.CreateTemp`), `Sync()` + `Rename()`, and best-effort rollback that reports any restoration error. Supports `dry_run: true` and inline LSP `diagnostics: true`.
+- **`file_write` / `file_edit` / `apply_patch`:** Atomic edits with optional `expected_sha256` and inline LSP `diagnostics: true`. `apply_patch` supports multi-hunk fuzzy unified diffs and `dry_run: true`.
+- **`test_run`:** Executes inside the active compute boundary (Bubblewrap in `sandbox` mode, host in `host` mode). Auto-detects `go`, `pytest`, `unittest` (automatic fallback when `pytest` is absent, honoring `target` and `filter`), `cargo`, and `npm`, or runs any arbitrary runner via `command` (`runner: "custom"`). Returns structured `passed`/`failed` counts, failing test names, and a bounded failure tail.
+- **`monitor`:** Read-only bounded condition waiter (`inspect`, zero confirmation prompt) supporting five kinds: `http` (status code + regex, SSRF-checked), `tcp` (`host:port`), `file` (exists, `on_change`, or regex), `log` (tail or `from_start` with rotation handling and regex), and `pid` (exit or `invert: true`). Defaults to `timeout_sec: 20` and `interval_ms: 250` to stay safely under reverse-proxy timeouts.
 - **`web_fetch`:** Performs a bounded HTTP(S) `GET` (`url`, `max_chars`, `timeout_sec`), stripping HTML to readable text or pretty-printing JSON. Allows loopback dev servers (`127.0.0.1`, `localhost`) and blocks cloud metadata/link-local IPs.
 
 ## First-Class Git & Symbol Search
 
-- **`git_ops`:** Structured, workspace-confined Git commands with optional `repo_path` for nested repositories:
+- **`git_ops`:** Structured Git commands with optional `repo_path` for nested repositories:
   - Read: `status`, `diff` (`staged`, `stat`, `context`, `ref`, `paths`), `log` (`max_count`, `ref`, `paths`).
   - Write: `branch` (`list`/`create`/`delete`), `commit` (`message`, `paths`, refuses amending published commits), `fetch`, `pull` (`--ff-only` default or `rebase: true`), `push` (rejects force-push), `tag` (`list`/`create`/`delete`), and `stash` (`list`/`push`/`pop`/`apply`/`drop`).
 - **`symbol_search`:** Go AST indexing (`engine: "go-ast"`) with ripgrep/native fallback (`query`, `path`, `mode`, `kinds`, `extensions`, `regex`, `case_sensitive`, `max_results`).
 
 ## Declarative Boundary Hooks (`.harness/hooks.toml`)
 
-Run deterministic checks on edits and commits without writing an extension:
+Run deterministic checks on edits and commits inside the active execution boundary (Bubblewrap in `sandbox` mode, host in `host` mode) without writing an extension:
 
 ```toml
 [[on_edit]]
@@ -45,7 +46,7 @@ timeout_sec = 60
 block_on_fail = true
 ```
 
-`on_edit` runs after `file_write`, `file_edit`, `multi_edit`, and `apply_patch` (skipped on `dry_run`). `on_commit` runs before `git_ops commit` and blocks the commit on non-zero exit by default.
+`on_edit` runs after `file_write`, `file_edit`, `multi_edit`, and `apply_patch` (skipped on `dry_run`). When `block_on_fail = true` fails, modified files are rolled back to their pre-edit snapshots before returning the error. `on_commit` runs before `git_ops commit` and blocks the commit on non-zero exit by default.
 
 ## Isolated Pi Extensions (`.pi`)
 
@@ -59,8 +60,8 @@ Enable with `enable_pi_extensions = true` in `.harness/config.toml`.
 ## Dev Runtime: PTY, LSP, CDP, Jobs & Codemode
 
 - **`pty_session`:** Persistent Linux `/dev/ptmx` terminals (`open`, `write`, `read`, `resize`, `close`, `list`) with `expect_regex` and `settle_ms`.
-- **`lsp_query`:** Lazy stdio LSP clients for `gopls`, `ruff`, `rust-analyzer`, `typescript-language-server`, and `clangd` (`servers`, `definition`, `references`, `hover`, `symbols`, `diagnostics`, `rename`, `format`, `stop`).
-- **`browser_cdp`:** Persistent Chrome DevTools Protocol client with on-demand headless Chromium `launch` and `close`, plus `targets`, `navigate`, `dom_snapshot`, `console`, `network`, `eval`, `click`, `type`, and `screenshot`.
+- **`lsp_query`:** Lazy stdio LSP clients auto-detecting `gopls`, `ruff`, `rust-analyzer`, `typescript-language-server`, and `clangd`, or pass `server_cmd` (e.g. `"basedpyright-langserver --stdio"`, `"zls"`, `"jdtls"`) to run any installed language server (`servers`, `definition`, `references`, `hover`, `symbols`, `diagnostics`, `rename`, `format`, `stop`).
+- **`browser_cdp`:** Persistent Chrome DevTools Protocol client. Mutating actions (`navigate`, `eval`, `click`, `type`, `screenshot`) auto-launch headless Chromium on `127.0.0.1:9222` when offline; `targets` remains read-only and returns a launch hint when offline. Explicit `launch` and `close` are also supported.
 - **`job_start` / `job_inspect` / `job_control` / `job_stop`:** Detached background jobs with `priority` queuing, `project_id` filtering, `metric_regex` extraction, and `gpu_status` telemetry.
 - **`codemode`:** Run a single JavaScript (`node`) or Python script orchestrating `tools.<op>(args)` over an ephemeral authenticated loopback RPC bridge.
 - **`checkpoint_manage`:** Create, list, restore, or delete SHA-256 file rollback checkpoints.

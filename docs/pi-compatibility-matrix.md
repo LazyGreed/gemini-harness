@@ -12,7 +12,7 @@ document is the authoritative support contract for `internal/piext`.
 | **Tier 2** | Shimmed | Tool-pipeline hooks, lifecycle hooks, `pi.exec`, `pi.events`, and `AbortSignal` are bridged to the Go runtime with per-extension permissions. |
 | **Tier 3** | Explicitly unsupported / gated | Agent-loop, inference, compaction, custom TUI, and interactive UI APIs fail cleanly or are routed through Control Center policy. |
 
-## Tier 1 — Full support
+## Tier 1: Full support
 
 | Pi surface | Harness behavior | Notes |
 | :--- | :--- | :--- |
@@ -30,7 +30,7 @@ Discovery locations:
 - `config.toml` / `Config.ExtensionPaths` entries (files, directories, or package manifests)
 - `~/.pi/agent/packages/*/package.json` and `.pi/packages/*/package.json` manifests
 
-## Tier 2 — Shimmed
+## Tier 2: Shimmed
 
 | Pi surface | Harness behavior | Permission gate |
 | :--- | :--- | :--- |
@@ -51,7 +51,7 @@ Tier 2 semantics:
 - A failing hook produces a warning and does not crash other extensions.
 - Hook failures do not silently bypass a deliberate `block` from an earlier extension.
 
-## Tier 3 — Explicitly unsupported / gated
+## Tier 3: Explicitly unsupported / gated
 
 | Pi surface | Behavior |
 | :--- | :--- |

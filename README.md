@@ -2,7 +2,7 @@
 
 # Gemini Harness
 
-**A single-binary Go MCP server that turns any Linux machine into a local coding workspace for Gemini Web.**
+**Single-binary Go MCP server that turns any Linux machine into a local coding workspace for Gemini Web.**
 
 <p>
   <a href="https://github.com/LazyGreed/gemini-harness/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/LazyGreed/gemini-harness?style=flat-square&color=1d5c42"></a>
@@ -18,14 +18,14 @@
 
 ---
 
-Gemini Harness exposes **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) over Streamable HTTP (`POST /mcp`, OAuth 2.1 + PKCE). Gemini Web supplies the model; the Go runtime handles execution, isolation, and local state.
+Gemini Harness exposes **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) over Streamable HTTP (`POST /mcp`, OAuth 2.1 + PKCE). Gemini Web provides the model; the Go binary handles execution, sandboxing, and local state.
 
 ```mermaid
 flowchart LR
   G["Gemini Web / MCP Client"] -->|"Cloudflare Tunnel or Tailscale"| GW["Go MCP Gateway (:8765)<br/>OAuth 2.1 · PKCE · Audit"]
-  GW --> FS["Files & Code<br/>repo_map · multi_edit · apply_patch · test_run"]
+  GW --> FS["Code & Tests<br/>repo_map · multi_edit · apply_patch · test_run"]
   GW --> GIT["Git & Search<br/>git_ops · symbol_search (Go AST / rg)"]
-  GW --> DEV["Dev Runtime<br/>PTY · LSP · Chrome CDP · Jobs · GPU"]
+  GW --> DEV["Dev Runtime<br/>PTY · LSP · Chrome CDP · monitor · Jobs · GPU"]
   GW --> PI["Pi Extensions (.pi)<br/>Node/Bun Sidecar · Tier 1 & 2 Hooks"]
   GW --> WF["Workflow v2 & Hooks<br/>Worktrees · Checkpoints · hooks.toml"]
   UI["Control Center (:8766)<br/>Loopback SSE Dashboard"] -.-> GW
@@ -33,7 +33,7 @@ flowchart LR
 
 ## Quick Start
 
-Requires **Linux (`amd64` or `arm64`)**, `git`, `curl`, and optionally `bubblewrap` (required only for `sandbox` mode).
+Requires **Linux (`amd64` or `arm64`)**, `git`, `curl`, and optionally `bubblewrap` (only needed for `sandbox` mode).
 
 ```sh
 # 1. Install
@@ -55,12 +55,12 @@ Open **`http://127.0.0.1:8766/`** for the local Control Center. To connect Gemin
 
 | Area | Operations | What it does |
 | :--- | :--- | :--- |
-| **Lean Discovery** | `describe`, `workspace_bootstrap`, `session_handoff` | Prunes disabled subsystems, supports `query` and `compact=true` filtering, surfaces `.pi` skills/tools as `{name, description}`, and builds one-shot fresh-chat resume snapshots. |
-| **Code & Editing** | `repo_map`, `multi_edit`, `file_edit`, `apply_patch`, `test_run` | Compressed Aider-style codebase map, atomic multi-file edits with rollback, fuzzy unified diffs, optional inline LSP `diagnostics: true`, and structured test pass/fail summaries. |
-| **Git & Search** | `git_ops`, `symbol_search` | Workspace-confined `status`, `diff`, `log`, `branch`, `commit`, `fetch`, `pull`, `push` (blocks force-push), `tag`, and `stash` with nested `repo_path`; Go AST + ripgrep symbol search. |
+| **Lean Discovery** | `describe`, `workspace_bootstrap`, `session_handoff` | Prunes disabled subsystems, supports `query` and `compact=true` filtering, surfaces `.pi` skills/tools as `{name, description}`, and builds one-shot resume snapshots for fresh chats. |
+| **Code & Editing** | `repo_map`, `multi_edit`, `file_edit`, `apply_patch`, `test_run` | Multi-language codebase map (with custom `pattern`), multi-file edits with unpredictable temp files and rollback error reporting, inline LSP `diagnostics: true`, and sandboxed test execution (auto-detect or custom `command`). |
+| **Git & Search** | `git_ops`, `symbol_search` | Structured `status`, `diff`, `log`, `branch`, `commit`, `fetch`, `pull`, `push` (blocks force-push), `tag`, and `stash` with nested `repo_path`; Go AST + ripgrep symbol search. |
 | **Pi Extensions (`.pi`)** | `pi_extensions`, `pi:<tool>` | Runs `.pi` packages and extensions in an isolated Node/Bun sidecar with live Tier 2 `tool_call`/`tool_result` hooks, direct `pi:<tool>` dispatch, and hot `reload`. |
-| **Declarative Hooks** | `.harness/hooks.toml` | Runs deterministic `[[on_edit]]` (glob-filtered) and `[[on_commit]]` shell gates without writing JS extensions. |
-| **Dev Runtime** | `pty_session`, `lsp_query`, `browser_cdp`, `web_fetch`, `job_start` | Persistent `/dev/ptmx` terminals, stdio LSP (`gopls`, `ruff`, `rust-analyzer`, `tsserver`, `clangd`), on-demand headless Chrome CDP (`launch`/`close`), loopback-safe HTTP fetch, and priority GPU/CPU job queues. |
+| **Declarative Hooks** | `.harness/hooks.toml` | Runs sandboxed `[[on_edit]]` (glob-filtered, automatic file rollback on `block_on_fail`) and `[[on_commit]]` shell gates without writing JS extensions. |
+| **Dev Runtime** | `pty_session`, `lsp_query`, `browser_cdp`, `monitor`, `web_fetch`, `job_start` | Persistent `/dev/ptmx` terminals, stdio LSP for any installed server (`server_cmd` or defaults), auto-launching headless Chrome CDP, bounded condition waiter (`http`/`tcp`/`file`/`log`/`pid`), loopback-safe HTTP fetch, and priority GPU/CPU job queues. |
 | **Live Policy** | `config_reload`, `checkpoint_manage`, Control Center | Hot-reload `.harness/config.toml` from chat or via `SIGHUP`, SHA-256 file rollback checkpoints, and instant Emergency Stop. |
 
 ## Host vs Sandbox
@@ -69,7 +69,8 @@ Switch modes in `.harness/config.toml`, via `config_reload`, `SIGHUP`, or the Co
 
 | Setting | `sandbox` (default) | `host` |
 | :--- | :--- | :--- |
-| **Process isolation** | Bubblewrap (`--unshare-all`, `--seccomp`, `--clearenv`) | Direct Linux user execution (workspace `cwd` confined) |
+| **Process isolation** | Bubblewrap (`--unshare-all`, `--seccomp`, `--clearenv`) for shell, `test_run`, and hooks | Direct Linux user execution |
+| **Path confinement** | Workspace root only (per-file symlink checks, `.harness` blocked) | Host paths allowed outside workspace (`.harness` still blocked) |
 | **`$HOME`, SSH, `git`/`gh`** | Isolated temp home (`.git` opt-in via `allow_git`) | Inherited from your Linux user |
 | **Network & GPU** | Opt-in (`allow_network`, `allow_gpu`) | Full host network and GPU |
 | **Audit log & Emergency Stop** | Enforced | Enforced |
@@ -115,7 +116,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 
 | Guide | Covers |
 | :--- | :--- |
-| **[Features Guide](docs/features.md)** | Usage examples for `repo_map`, `multi_edit`, `test_run`, `web_fetch`, `git_ops`, `hooks.toml`, `pi_extensions`, PTY, LSP, CDP, and jobs. |
+| **[Features Guide](docs/features.md)** | Usage reference for `repo_map`, `multi_edit`, `test_run`, `monitor`, `web_fetch`, `git_ops`, `hooks.toml`, `pi_extensions`, PTY, LSP, CDP, and jobs. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port admin hub, systemd isolation, `hub` CLI, Tailscale Serve/Funnel, and uninstall steps. |
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Prerequisites, workspace init, Cloudflare Tunnel, and linking Gemini Web. |
 | **[Architecture](docs/architecture.md)** | Request flow, execution boundaries, catalog modes, and persistent state paths. |

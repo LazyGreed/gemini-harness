@@ -11,17 +11,17 @@
 
 Verify native Gemini Web linking, tool calls, OAuth refresh, and Mobile reuse against your live daemon using the checklist below. For a personal app, leave Gemini's confirmations enabled so you can review requests to write or run commands. Google's public Connected Apps Registry restricts generic command dispatch and operation discovery. [Connected Apps policy](https://developers.google.com/connected-apps/connected-apps-policy)
 
-## v0.2.0 Live Gemini Web Acceptance Checklist
+## v0.2.8 Live Gemini Web Acceptance Checklist
 
-Run these checks in a live Gemini Web chat connected to your `v0.2.0` MCP app:
+Run these checks in a live Gemini Web chat connected to your `v0.2.8` MCP app:
 
-1. **Version & Health:** Confirm `gemini-harness version` returns `v0.2.0` and `GET /healthz` reports `ok: true` plus your expected `execution_mode`, `desktop_enabled`, `swarm_enabled`, and `pi_extensions_enabled` flags.
-2. **Dynamic Catalog Pruning:** Call `describe` and confirm `memory_manage` is absent, disabled subsystems (`cua_*`/`desktop_manage`, `swarm_manage`, `pi_extensions`) are hidden, and `git_ops` + `symbol_search` are advertised.
-3. **First-Class Git & Symbol Search:** Run `git_ops` (`status`, `log`, `diff`) and `symbol_search` (Go AST + text mode) inside a repo.
-4. **Pi Extensions (if enabled):** Call `pi_extensions` (`status`, then `reload` after adding a Tier 1 tool or command in `.pi/extensions/`), execute `call_tool`/`call_command`, and confirm Tier 3 hooks fail cleanly.
-5. **Priority & Multi-Project Jobs:** Submit two queued jobs via `job_start` with different `priority` and `project_id` values; confirm higher priority runs first and `job_inspect(project_id=...)` filters and retains metrics/artifacts.
+1. **Version & Health:** Confirm `gemini-harness version` returns `v0.2.8` and `GET /healthz` reports `ok: true` plus your expected `execution_mode`, `desktop_enabled`, `swarm_enabled`, and `pi_extensions_enabled` flags.
+2. **Dynamic Catalog Pruning:** Call `describe` (`compact: true`) and confirm disabled subsystems (`cua_*`/`desktop_manage`, `swarm_manage`, `pi_extensions`) are hidden while `repo_map`, `multi_edit`, `test_run`, `monitor`, `git_ops`, and `symbol_search` are advertised.
+3. **Code, Git & Condition Waits:** Run `repo_map`, `test_run` (auto-detect or custom `command`), `git_ops` (`status`, `log`, `diff`), `symbol_search`, and `monitor` (`http`, `tcp`, `file`, `log`, or `pid`).
+4. **Auto-Launch CDP & Custom LSP:** Call `browser_cdp` (`eval` or `navigate`) with Chrome stopped and confirm headless Chromium auto-launches on `127.0.0.1:9222` (`close` cleans it up); test `lsp_query` with defaults or `server_cmd`.
+5. **Pi Extensions (if enabled):** Call `pi_extensions` (`status`, then `reload` after adding a Tier 1 tool or command in `.pi/extensions/`), invoke `pi:<tool>` directly, and confirm Tier 3 hooks fail cleanly.
 6. **Cancellation & Reconnect:** Cancel a long-running `shell_exec` or `codemode` turn mid-flight in Gemini Web and verify zero orphan child processes remain; verify `pty_session` and `browser_cdp` reattach cleanly after reconnect.
-7. **OAuth Refresh & Mobile Reuse:** Wait >1 hour (access token expiry) and run a read-only call to confirm seamless OAuth refresh; test the same linked app from Gemini Mobile.
+7. **OAuth Refresh & Mobile Reuse:** Wait >1 hour (access token expiry) and run a read-only call to confirm automatic OAuth refresh; test the same linked app from Gemini Mobile.
 
 ## Tool schemas and transport
 
