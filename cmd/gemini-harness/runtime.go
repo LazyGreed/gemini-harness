@@ -425,6 +425,12 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 			}
 		}
 	}
+	isEditOp := name == "file_write" || name == "file_edit" || (name == "apply_patch" && !boolValue(forwardArgs["dry_run"]))
+	var backups []fileBackup
+	if isEditOp && app.hasBlockingOnEditHooks() {
+		cfg := app.currentConfig()
+		backups = snapshotEditBackups(cfg.WorkspaceRoot, preEditPathsForOp(name, forwardArgs), cfg.ExecutionMode == "host")
+	}
 	res, err := app.compute.Call(ctx, name, forwardArgs)
 	if err != nil {
 		return res, err
@@ -436,6 +442,11 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 		paths := editedPathsForDiagnostics(name, forwardArgs, m)
 		if len(paths) > 0 {
 			if hookRes, hookErr := app.runOnEditHooks(ctx, paths); hookErr != nil {
+				if len(backups) > 0 {
+					if rbErr := restoreEditBackups(backups); rbErr != nil {
+						return nil, fmt.Errorf("%w (rollback failed: %v)", hookErr, rbErr)
+					}
+				}
 				return nil, hookErr
 			} else if len(hookRes) > 0 {
 				m["hooks"] = hookRes
@@ -457,6 +468,35 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 		}
 	}
 	return res, nil
+}
+
+func preEditPathsForOp(name string, args map[string]any) []string {
+	switch name {
+	case "file_write", "file_edit":
+		if p := strings.TrimSpace(stringValue(args["path"])); p != "" {
+			return []string{p}
+		}
+	case "apply_patch":
+		patch := stringValue(args["patch"])
+		var paths []string
+		for _, line := range strings.Split(patch, "\n") {
+			if strings.HasPrefix(line, "+++ ") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+				p = strings.TrimPrefix(p, "b/")
+				if p != "" && p != "/dev/null" {
+					paths = append(paths, p)
+				}
+			} else if strings.HasPrefix(line, "--- ") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "--- "))
+				p = strings.TrimPrefix(p, "a/")
+				if p != "" && p != "/dev/null" {
+					paths = append(paths, p)
+				}
+			}
+		}
+		return paths
+	}
+	return nil
 }
 
 func editedPathsForDiagnostics(name string, args, res map[string]any) []string {
@@ -671,6 +711,7 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 			MaxDepth: intValue(args["max_depth"]),
 			MaxFiles: intValue(args["max_files"]),
 			MaxChars: intValue(args["max_chars"]),
+			Pattern:  stringValue(args["pattern"]),
 			HostMode: isHost,
 		})
 	case "multi_edit":
@@ -689,6 +730,14 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 			})
 		}
 		dryRun := boolValue(args["dry_run"])
+		var backups []fileBackup
+		if !dryRun && app.hasBlockingOnEditHooks() {
+			prePaths := make([]string, 0, len(specs))
+			for _, sp := range specs {
+				prePaths = append(prePaths, sp.Path)
+			}
+			backups = snapshotEditBackups(cfg.WorkspaceRoot, prePaths, isHost)
+		}
 		res, err := devtools.ApplyMultiEdit(cfg.WorkspaceRoot, specs, dryRun, isHost)
 		if err != nil {
 			return nil, err
@@ -700,6 +749,11 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 				edited = append(edited, f.Path)
 			}
 			if hookRes, hookErr := app.runOnEditHooks(ctx, edited); hookErr != nil {
+				if len(backups) > 0 {
+					if rbErr := restoreEditBackups(backups); rbErr != nil {
+						return nil, fmt.Errorf("%w (rollback failed: %v)", hookErr, rbErr)
+					}
+				}
 				return nil, hookErr
 			} else if len(hookRes) > 0 {
 				out["hooks"] = hookRes
@@ -727,10 +781,12 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 		return devtools.RunTests(ctx, cfg.WorkspaceRoot, devtools.TestRunOptions{
 			RepoPath:   stringValue(args["repo_path"]),
 			Runner:     stringValue(args["runner"]),
+			Command:    stringValue(args["command"]),
 			Target:     stringValue(args["target"]),
 			Filter:     stringValue(args["filter"]),
 			TimeoutSec: intValue(args["timeout_sec"]),
 			HostMode:   isHost,
+			Executor:   app.runComputeCommand,
 		})
 	case "web_fetch":
 		return devtools.FetchURL(ctx, devtools.WebFetchOptions{

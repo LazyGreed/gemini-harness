@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
@@ -43,7 +44,7 @@ type editFilePlan struct {
 	replacements int
 }
 
-// ApplyMultiEdit validates all edits in memory and applies them atomically with rollback on write failure.
+// ApplyMultiEdit validates all edits in memory and applies them with unpredictable temp files and best-effort rollback reporting.
 func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode bool) (MultiEditResult, error) {
 	if len(edits) == 0 {
 		return MultiEditResult{}, errors.New("multi_edit: edits array must be non-empty")
@@ -107,15 +108,12 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 		plan := plans[abs]
 		sum := sha256.Sum256([]byte(plan.updated))
 		if !dryRun {
-			tmp := plan.abs + ".multiedit.tmp"
-			if err := os.WriteFile(tmp, []byte(plan.updated), plan.mode); err != nil {
-				rollbackPlans(written)
+			if err := atomicWriteFile(plan.abs, []byte(plan.updated), plan.mode); err != nil {
+				rbErr := rollbackPlans(written)
+				if rbErr != nil {
+					return MultiEditResult{}, fmt.Errorf("multi_edit: write %s: %w (rollback failed: %v)", plan.rel, err, rbErr)
+				}
 				return MultiEditResult{}, fmt.Errorf("multi_edit: write %s: %w", plan.rel, err)
-			}
-			if err := os.Rename(tmp, plan.abs); err != nil {
-				_ = os.Remove(tmp)
-				rollbackPlans(written)
-				return MultiEditResult{}, fmt.Errorf("multi_edit: rename %s: %w", plan.rel, err)
 			}
 			written = append(written, plan)
 		}
@@ -128,9 +126,47 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 	return out, nil
 }
 
-func rollbackPlans(written []*editFilePlan) {
+func atomicWriteFile(target string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(target), ".multiedit-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func rollbackPlans(written []*editFilePlan) error {
+	var errs []error
 	for i := len(written) - 1; i >= 0; i-- {
 		p := written[i]
-		_ = os.WriteFile(p.abs, p.original, p.mode)
+		if err := atomicWriteFile(p.abs, p.original, p.mode); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", p.rel, err))
+		}
 	}
+	return errors.Join(errs...)
 }

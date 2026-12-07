@@ -9,20 +9,26 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
+// ShellExecutor runs a shell command inside the active execution boundary (Bubblewrap in sandbox mode, host in host mode).
+type ShellExecutor func(ctx context.Context, cwd, command string, timeoutSec int) (exitCode int, combined string, err error)
+
 // TestRunOptions configures structured test execution.
 type TestRunOptions struct {
 	RepoPath   string
-	Runner     string // auto, go, pytest, unittest, cargo, npm
+	Runner     string // auto, go, pytest, unittest, cargo, npm, custom
+	Command    string // optional explicit test command overriding runner auto-detection
 	Target     string // optional package/file/test target
 	Filter     string // optional test name filter (-run / -k / --filter)
 	TimeoutSec int
 	HostMode   bool
+	Executor   ShellExecutor // when set, executes inside compute engine (sandbox/host) instead of raw exec.CommandContext
 }
 
 // TestRunResult summarizes a test run with compact failure diagnostics.
@@ -40,31 +46,27 @@ type TestRunResult struct {
 }
 
 var (
-	goFailRe     = regexp.MustCompile(`^---\s+FAIL:\s+(\S+)`)
-	goPassRe     = regexp.MustCompile(`^---\s+PASS:\s+(\S+)`)
-	pytestFailRe = regexp.MustCompile(`^FAILED\s+(\S+)`)
-	cargoFailRe  = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+FAILED`)
-	cargoPassRe  = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+ok`)
+	goFailRe          = regexp.MustCompile(`^---\s+FAIL:\s+(\S+)`)
+	goPassRe          = regexp.MustCompile(`^---\s+PASS:\s+(\S+)`)
+	pytestFailRe      = regexp.MustCompile(`^FAILED\s+(\S+)`)
+	pytestPassCountRe = regexp.MustCompile(`\b(\d+)\s+passed\b`)
+	pytestFailCountRe = regexp.MustCompile(`\b(\d+)\s+(?:failed|errors?)\b`)
+	unittestPassRe    = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+ok$`)
+	unittestFailRe    = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+(?:FAIL|ERROR)$`)
+	unittestRanRe     = regexp.MustCompile(`^Ran\s+(\d+)\s+tests?\s+in\b`)
+	cargoFailRe       = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+FAILED`)
+	cargoPassRe       = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+ok`)
+	genericPassRe     = regexp.MustCompile(`(?i)\b(\d+)\s+(?:passed|passing)\b`)
+	genericFailRe     = regexp.MustCompile(`(?i)\b(\d+)\s+(?:failed|failing)\b`)
 )
 
-// RunTests auto-detects the project test runner, executes bounded tests, and returns parsed pass/fail output.
+// RunTests auto-detects (or runs a custom) project test command and returns parsed pass/fail output.
 func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (TestRunResult, error) {
 	rel := strings.TrimSpace(opts.RepoPath)
 	if rel == "" {
 		rel = "."
 	}
 	dir, err := hostpath.Resolve(workspaceRoot, rel, opts.HostMode)
-	if err != nil {
-		return TestRunResult{}, err
-	}
-	runner := strings.ToLower(strings.TrimSpace(opts.Runner))
-	if runner == "" || runner == "auto" {
-		runner = detectTestRunner(dir)
-		if runner == "" {
-			return TestRunResult{}, fmt.Errorf("test_run: could not detect test runner in %q (pass runner=go|pytest|cargo|npm)", rel)
-		}
-	}
-	bin, args, err := buildTestCommand(runner, opts.Target, opts.Filter)
 	if err != nil {
 		return TestRunResult{}, err
 	}
@@ -75,34 +77,82 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 	if timeoutSec > 600 {
 		timeoutSec = 600
 	}
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
 
-	start := time.Now()
-	cmd := exec.CommandContext(runCtx, bin, args...)
-	cmd.Dir = dir
-	var combined bytes.Buffer
-	cmd.Stdout = &combined
-	cmd.Stderr = &combined
-	runErr := cmd.Run()
-	dur := time.Since(start).Seconds()
+	var (
+		runner   string
+		cmdLine  string
+		bin      string
+		cmdArgs  []string
+		isCustom bool
+	)
 
-	exitCode := 0
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return TestRunResult{}, fmt.Errorf("test_run: %w", runErr)
+	if custom := strings.TrimSpace(opts.Command); custom != "" {
+		runner = "custom"
+		cmdLine = custom
+		isCustom = true
+	} else {
+		runner = strings.ToLower(strings.TrimSpace(opts.Runner))
+		if runner == "" || runner == "auto" {
+			runner = detectTestRunner(dir)
+			if runner == "" {
+				return TestRunResult{}, fmt.Errorf("test_run: could not detect test runner in %q (pass command=... or runner=go|pytest|unittest|cargo|npm)", rel)
+			}
 		}
+		var buildErr error
+		bin, cmdArgs, buildErr = buildTestCommand(runner, opts.Target, opts.Filter)
+		if buildErr != nil {
+			return TestRunResult{}, buildErr
+		}
+		parts := make([]string, 0, len(cmdArgs)+1)
+		parts = append(parts, quoteShellArg(bin))
+		for _, a := range cmdArgs {
+			parts = append(parts, quoteShellArg(a))
+		}
+		cmdLine = strings.Join(parts, " ")
 	}
 
-	raw := combined.String()
-	passed, failed, failedTests := parseTestOutput(runner, raw)
+	start := time.Now()
+	var (
+		exitCode int
+		raw      string
+	)
+	if opts.Executor != nil {
+		var execErr error
+		exitCode, raw, execErr = opts.Executor(ctx, rel, cmdLine, timeoutSec)
+		if execErr != nil {
+			return TestRunResult{}, fmt.Errorf("test_run: %w", execErr)
+		}
+	} else {
+		runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+		defer cancel()
+		var cmd *exec.Cmd
+		if isCustom {
+			cmd = exec.CommandContext(runCtx, "sh", "-c", cmdLine)
+		} else {
+			cmd = exec.CommandContext(runCtx, bin, cmdArgs...)
+		}
+		cmd.Dir = dir
+		var combined bytes.Buffer
+		cmd.Stdout = &combined
+		cmd.Stderr = &combined
+		runErr := cmd.Run()
+		if runErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(runErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				return TestRunResult{}, fmt.Errorf("test_run: %w", runErr)
+			}
+		}
+		raw = combined.String()
+	}
+	dur := time.Since(start).Seconds()
+
+	passed, failed, failedTests := parseTestOutput(runner, raw, exitCode == 0)
 	res := TestRunResult{
 		OK:          exitCode == 0,
 		Runner:      runner,
-		Command:     bin + " " + strings.Join(args, " "),
+		Command:     cmdLine,
 		ExitCode:    exitCode,
 		DurationSec: dur,
 		Passed:      passed,
@@ -114,6 +164,24 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 		res.FailureTail = tailChars(raw, 4000)
 	}
 	return res, nil
+}
+
+func quoteShellArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '/' || r == '.' || r == '-' || r == '_' || r == '=' || r == ':' || r == '+' || r == ',') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
 func detectTestRunner(dir string) string {
@@ -151,6 +219,19 @@ func detectTestRunner(dir string) string {
 	return ""
 }
 
+func buildUnittestArgs(target, filter string) []string {
+	var args []string
+	if target != "" {
+		args = []string{"-m", "unittest", "-v", target}
+	} else {
+		args = []string{"-m", "unittest", "discover", "-v"}
+	}
+	if filter != "" {
+		args = append(args, "-k", filter)
+	}
+	return args
+}
+
 func buildTestCommand(runner, target, filter string) (string, []string, error) {
 	target = strings.TrimSpace(target)
 	filter = strings.TrimSpace(filter)
@@ -172,16 +253,11 @@ func buildTestCommand(runner, target, filter string) (string, []string, error) {
 	case "pytest":
 		bin, err := exec.LookPath("pytest")
 		if err != nil {
-			// Fall back cleanly to python3 -m unittest when pytest is unavailable.
 			pyBin, pyErr := exec.LookPath("python3")
 			if pyErr != nil {
 				return "", nil, errors.New("neither pytest nor python3 found in PATH")
 			}
-			args := []string{"-m", "unittest", "discover", "-v"}
-			if filter != "" {
-				args = append(args, "-k", filter)
-			}
-			return pyBin, args, nil
+			return pyBin, buildUnittestArgs(target, filter), nil
 		}
 		args := []string{"-q", "--tb=short"}
 		if filter != "" {
@@ -196,11 +272,7 @@ func buildTestCommand(runner, target, filter string) (string, []string, error) {
 		if err != nil {
 			return "", nil, errors.New("python3 binary not found in PATH")
 		}
-		args := []string{"-m", "unittest", "discover", "-v"}
-		if filter != "" {
-			args = append(args, "-k", filter)
-		}
-		return pyBin, args, nil
+		return pyBin, buildUnittestArgs(target, filter), nil
 	case "cargo":
 		bin, err := exec.LookPath("cargo")
 		if err != nil {
@@ -219,20 +291,24 @@ func buildTestCommand(runner, target, filter string) (string, []string, error) {
 		if err != nil {
 			return "", nil, errors.New("npm binary not found in PATH")
 		}
-		args := []string{"test", "--"}
-		if filter != "" {
-			args = append(args, filter)
-		}
-		if target != "" {
-			args = append(args, target)
+		args := []string{"test"}
+		if filter != "" || target != "" {
+			args = append(args, "--")
+			if filter != "" {
+				args = append(args, filter)
+			}
+			if target != "" {
+				args = append(args, target)
+			}
 		}
 		return bin, args, nil
 	default:
-		return "", nil, fmt.Errorf("unsupported test runner %q", runner)
+		return "", nil, fmt.Errorf("unsupported test runner %q (use command=... for arbitrary runners)", runner)
 	}
 }
 
-func parseTestOutput(runner, raw string) (passed, failed int, failedTests []string) {
+func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTests []string) {
+	ranTotal := 0
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		switch runner {
@@ -245,8 +321,28 @@ func parseTestOutput(runner, raw string) (passed, failed int, failedTests []stri
 			}
 		case "pytest":
 			if m := pytestFailRe.FindStringSubmatch(line); len(m) == 2 {
-				failed++
 				failedTests = append(failedTests, m[1])
+			}
+			if m := pytestPassCountRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > passed {
+					passed = n
+				}
+			}
+			if m := pytestFailCountRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > failed {
+					failed = n
+				}
+			}
+		case "unittest":
+			if unittestPassRe.MatchString(line) {
+				passed++
+			} else if m := unittestFailRe.FindStringSubmatch(line); len(m) == 2 {
+				failed++
+				failedTests = append(failedTests, strings.TrimSpace(m[1]))
+			} else if m := unittestRanRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil {
+					ranTotal = n
+				}
 			}
 		case "cargo":
 			if cargoPassRe.MatchString(line) {
@@ -255,6 +351,27 @@ func parseTestOutput(runner, raw string) (passed, failed int, failedTests []stri
 				failed++
 				failedTests = append(failedTests, m[1])
 			}
+		default: // npm, custom
+			if m := genericPassRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > passed {
+					passed = n
+				}
+			}
+			if m := genericFailRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > failed {
+					failed = n
+				}
+			}
+		}
+	}
+	if runner == "pytest" && failed == 0 && len(failedTests) > 0 {
+		failed = len(failedTests)
+	}
+	if runner == "unittest" && passed == 0 && failed == 0 && ranTotal > 0 {
+		if ok {
+			passed = ranTotal
+		} else {
+			failed = ranTotal
 		}
 	}
 	return passed, failed, failedTests

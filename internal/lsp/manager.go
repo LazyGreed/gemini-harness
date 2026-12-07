@@ -248,16 +248,20 @@ func (m *Manager) Close() error {
 func (m *Manager) query(ctx context.Context, action string, args map[string]any) (any, error) {
 	relPath := strings.TrimSpace(argutil.Str(args, "path", ""))
 	lang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "")))
+	serverCmd := strings.TrimSpace(argutil.Str(args, "server_cmd", ""))
 	if action == "symbols" && relPath == "" {
 		query := argutil.Str(args, "query", "")
+		if lang == "" && serverCmd == "" {
+			return nil, errors.New("path, language, or server_cmd is required for symbols")
+		}
 		if lang == "" {
-			return nil, errors.New("path or language is required for symbols")
+			lang = "custom"
 		}
 		rootDir, relRoot, err := m.resolveDir(argutil.Str(args, "root", "."))
 		if err != nil {
 			return nil, err
 		}
-		c, err := m.clientFor(ctx, lang, rootDir, relRoot)
+		c, err := m.clientForCmd(ctx, lang, serverCmd, rootDir, relRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -275,15 +279,23 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 	if lang == "" {
 		lang = detectLanguage(absFile)
 	}
+	if lang == "" && serverCmd != "" {
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(absFile)), ".")
+		if ext != "" {
+			lang = ext
+		} else {
+			lang = "custom"
+		}
+	}
 	if lang == "" {
-		return nil, fmt.Errorf("cannot detect language for %q; specify language explicitly", relPath)
+		return nil, fmt.Errorf("cannot detect language for %q; specify language or server_cmd explicitly", relPath)
 	}
 	projectRoot := m.detectProjectRoot(absFile)
 	relRoot, _ := filepath.Rel(m.root, projectRoot)
 	if relRoot == "" {
 		relRoot = "."
 	}
-	c, err := m.clientFor(ctx, lang, projectRoot, relRoot)
+	c, err := m.clientForCmd(ctx, lang, serverCmd, projectRoot, relRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -578,7 +590,30 @@ func resolveSpec(language string) (serverSpec, string, error) {
 }
 
 func (m *Manager) clientFor(ctx context.Context, language, projectRoot, relRoot string) (*client, error) {
+	return m.clientForCmd(ctx, language, "", projectRoot, relRoot)
+}
+
+func resolveCustomSpec(language, serverCmd string) (serverSpec, string, error) {
+	fields := strings.Fields(serverCmd)
+	if len(fields) == 0 {
+		return serverSpec{}, "", errors.New("server_cmd must be non-empty")
+	}
+	binPath, err := exec.LookPath(fields[0])
+	if err != nil {
+		return serverSpec{}, "", fmt.Errorf("language server binary %q not found in PATH: %w", fields[0], err)
+	}
+	return serverSpec{
+		Language: language,
+		Binary:   fields[0],
+		Args:     fields[1:],
+	}, binPath, nil
+}
+
+func (m *Manager) clientForCmd(ctx context.Context, language, serverCmd, projectRoot, relRoot string) (*client, error) {
 	key := language + ":" + projectRoot
+	if serverCmd != "" {
+		key = language + ":" + serverCmd + ":" + projectRoot
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -593,7 +628,16 @@ func (m *Manager) clientFor(ctx context.Context, language, projectRoot, relRoot 
 	}
 	m.mu.Unlock()
 
-	spec, binPath, err := resolveSpec(language)
+	var (
+		spec    serverSpec
+		binPath string
+		err     error
+	)
+	if serverCmd != "" {
+		spec, binPath, err = resolveCustomSpec(language, serverCmd)
+	} else {
+		spec, binPath, err = resolveSpec(language)
+	}
 	if err != nil {
 		return nil, err
 	}

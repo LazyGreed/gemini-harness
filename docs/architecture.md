@@ -43,12 +43,12 @@ flowchart TD
 ### Compute (`sandbox` vs `host`)
 
 - **`sandbox` mode (default):** runs commands inside Bubblewrap (`--unshare-all`, `--unshare-user`, `--disable-userns`, `--cap-drop ALL`, `--new-session`, `--clearenv`, `--seccomp`). `/tmp` uses a configurable tmpfs (`tmp_size`, default `1G`) or an operator-validated host bind (`tmp_host_path` via `--bind-fd` with `O_NOFOLLOW|O_DIRECTORY`). `.harness` is always masked; `.git` is masked by default and opt-in via `allow_git = true`. Networking is opt-in via `allow_network = true`.
-- **`host` mode:** executes `shell_exec`, `code_run`, and `job_start` directly on the host with workspace `cwd` confinement, inheriting `$HOME`, `git`/`gh` credentials, caches, network, and GPU while preserving process-group cancellation (`Setpgid: true`), timeouts, emergency stop, and audit logging.
+- **`host` mode:** executes `shell_exec`, `code_run`, `test_run`, `job_start`, and declarative hooks directly on the host, and allows host paths outside the workspace (while still blocking `.harness`, system safety guards, and preserving process-group cancellation `Setpgid: true`, timeouts, emergency stop, and audit logging).
 - **Scoped V2 checks (`compute.NewScoped`):** always hard-locked to `sandbox` mode with `allow_gpu = false` and `allow_git = false`, regardless of workspace `execution_mode`.
 
 ### Files, Patching, PTY, LSP, CDP, Codemode, & Swarm
 
-- **File tools, `apply_patch`, `git_ops` & `symbol_search`:** strictly confined to workspace root via `internal/hostpath`, rejecting `.harness`, symlink escapes, force-pushes, and amending published commits.
+- **File tools, `apply_patch`, `git_ops` & `symbol_search`:** in `sandbox` mode, strictly confined to workspace root via `internal/hostpath` (rejecting `.harness` and symlink escapes); in `host` mode, `hostpath.Resolve` permits host paths outside the workspace while still rejecting `.harness`, force-pushes, and amending published commits.
 - **`internal/piext`:** isolated Node/Bun sidecar host for Pi packages and TypeScript/JS extensions (loopback RPC in `host` mode, private Unix socket + Bubblewrap with `.harness`/`.git` masked in `sandbox` mode), authenticated by per-extension server-mapped bearer tokens with allowlisted environment variables and `O_NOFOLLOW` file confinement.
 - **`internal/devtools`:** `repo_map` (Go AST + regex signatures), atomic `multi_edit` with rollback, structured `test_run` (`go`/`pytest`/`cargo`/`npm`), and SSRF-hardened `web_fetch`.
 - **`internal/hub`:** single-port multi-user admin router with OAuth 2.1 + PKCE, CSRF/rate limiting, `SIGHUP` live reload, idle worker reaping, `hub` CLI (`add-user`/`rotate-token`/`revoke-user`), and loopback Admin Dashboard.
