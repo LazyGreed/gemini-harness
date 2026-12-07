@@ -1,0 +1,454 @@
+package piext
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const (
+	maxDiscoveredExtensions = 128
+	maxManifestBytes        = 256 << 10
+	maxSkillFrontmatter     = 4096
+	maxSkillEntries         = 128
+)
+
+type packageManifest struct {
+	Name       string     `json:"name"`
+	Extensions []string   `json:"extensions"`
+	Pi         piManifest `json:"pi"`
+}
+
+type piManifest struct {
+	Extensions  []string     `json:"extensions"`
+	Permissions *Permissions `json:"permissions"`
+}
+
+type discoveredExtension struct {
+	Name        string
+	Path        string
+	Source      string
+	PackageName string
+	Permissions *Permissions
+}
+
+type extensionFile struct {
+	name        string
+	path        string
+	source      string
+	packageName string
+	permissions *Permissions
+}
+
+func (m *Manager) userHome() (string, error) {
+	if m.cfg.HomeDir != "" {
+		return m.cfg.HomeDir, nil
+	}
+	return os.UserHomeDir()
+}
+
+// discover scans global, project, configured, and package-manifest locations.
+// Invalid entries become warnings rather than fatal errors so one broken
+// extension cannot hide the rest.
+func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
+	home, err := m.userHome()
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve home directory: %w", err)
+	}
+	var warnings []HookWarning
+	candidates := []extensionFile{}
+
+	addExt := func(ext discoveredExtension) {
+		candidates = append(candidates, extensionFile{
+			name:        ext.Name,
+			path:        ext.Path,
+			source:      ext.Source,
+			packageName: ext.PackageName,
+			permissions: ext.Permissions,
+		})
+	}
+	addFile := func(path, source string) {
+		addExt(discoveredExtension{Path: path, Source: source})
+	}
+	scanDir := func(dir, source string) {
+		if dir == "" {
+			return
+		}
+		scanPackageOrFiles(dir, source, addExt, &warnings)
+	}
+	scanPackages := func(root, source string) {
+		entries, err := os.ReadDir(root)
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err != nil {
+			warnings = append(warnings, HookWarning{Event: "discovery", Message: err.Error()})
+			return
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			scanPackageOrFiles(filepath.Join(root, entry.Name()), source, addExt, &warnings)
+		}
+	}
+
+	scanDir(filepath.Join(home, ".pi", "agent", "extensions"), "global")
+	scanDir(filepath.Join(m.cfg.WorkspaceRoot, ".pi", "extensions"), "project")
+	scanPackages(filepath.Join(home, ".pi", "agent", "packages"), "package")
+	scanPackages(filepath.Join(home, ".pi", "packages"), "package")
+	scanPackages(filepath.Join(m.cfg.WorkspaceRoot, ".pi", "packages"), "package")
+
+	for _, raw := range m.cfg.ExtensionPaths {
+		path := strings.TrimSpace(raw)
+		if path == "" {
+			continue
+		}
+		if strings.HasPrefix(path, "~/") {
+			path = filepath.Join(home, path[2:])
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(m.cfg.WorkspaceRoot, path)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			warnings = append(warnings, HookWarning{Event: "discovery", Message: fmt.Sprintf("%s: %v", raw, err)})
+			continue
+		}
+		if info.IsDir() {
+			scanPackageOrFiles(path, "config", addExt, &warnings)
+			continue
+		}
+		addFile(path, "config")
+	}
+
+	// Deduplicate by canonical entry path while preserving order.
+	seen := map[string]bool{}
+	used := map[string]int{}
+	out := []discoveredExtension{}
+	for _, candidate := range candidates {
+		absolute, err := filepath.Abs(candidate.path)
+		if err != nil {
+			warnings = append(warnings, HookWarning{Event: "discovery", Message: err.Error()})
+			continue
+		}
+		info, err := os.Stat(absolute)
+		if err != nil || !info.Mode().IsRegular() {
+			warnings = append(warnings, HookWarning{Event: "discovery", Message: fmt.Sprintf("extension entry is not a regular file: %s", absolute)})
+			continue
+		}
+		if seen[absolute] {
+			continue
+		}
+		seen[absolute] = true
+		name := candidate.name
+		if name == "" {
+			name = extensionName(absolute)
+		}
+		if used[name] > 0 {
+			used[name]++
+			name = fmt.Sprintf("%s-%d", name, used[name])
+		} else {
+			used[name] = 1
+		}
+		out = append(out, discoveredExtension{
+			Name:        name,
+			Path:        absolute,
+			Source:      candidate.source,
+			PackageName: candidate.packageName,
+			Permissions: candidate.permissions,
+		})
+		if len(out) >= maxDiscoveredExtensions {
+			warnings = append(warnings, HookWarning{Event: "discovery", Message: "extension discovery limit reached"})
+			break
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Name == out[j].Name {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, warnings, nil
+}
+
+// scanPackageOrFiles handles a directory that may be a Pi package (manifest) or
+// a plain extension directory.
+func scanPackageOrFiles(dir, source string, addExt func(discoveredExtension), warnings *[]HookWarning) {
+	manifestPath := filepath.Join(dir, "package.json")
+	if info, err := os.Stat(manifestPath); err == nil && info.Mode().IsRegular() {
+		found, err := readManifest(dir, source)
+		if err != nil {
+			*warnings = append(*warnings, HookWarning{Event: "discovery", Message: fmt.Sprintf("%s: %v", manifestPath, err)})
+			return
+		}
+		if len(found) > 0 {
+			for _, ext := range found {
+				addExt(ext)
+			}
+			return
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		*warnings = append(*warnings, HookWarning{Event: "discovery", Message: err.Error()})
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			child := filepath.Join(dir, entry.Name())
+			if info, err := os.Stat(filepath.Join(child, "package.json")); err == nil && info.Mode().IsRegular() {
+				found, err := readManifest(child, source)
+				if err != nil {
+					*warnings = append(*warnings, HookWarning{Event: "discovery", Message: fmt.Sprintf("%s: %v", child, err)})
+					continue
+				}
+				for _, ext := range found {
+					addExt(ext)
+				}
+			}
+			continue
+		}
+		if isExtensionFile(entry.Name()) {
+			addExt(discoveredExtension{Path: filepath.Join(dir, entry.Name()), Source: source})
+		}
+	}
+}
+
+func readManifest(dir, source string) ([]discoveredExtension, error) {
+	manifestPath := filepath.Join(dir, "package.json")
+	info, err := os.Stat(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxManifestBytes {
+		return nil, errors.New("package manifest exceeds size limit")
+	}
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	var manifest packageManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return nil, fmt.Errorf("invalid package manifest: %w", err)
+	}
+	entries := manifest.Pi.Extensions
+	if len(entries) == 0 {
+		entries = manifest.Extensions
+	}
+	name := sanitizeName(manifest.Name)
+	if name == "" {
+		name = sanitizeName(filepath.Base(dir))
+	}
+	out := []discoveredExtension{}
+	for _, entry := range entries {
+		resolved, err := resolvePackageEntry(dir, entry)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, discoveredExtension{
+			Name:        name,
+			Path:        resolved,
+			Source:      source,
+			PackageName: manifest.Name,
+			Permissions: manifest.Pi.Permissions,
+		})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("package manifest declares no extensions")
+	}
+	return out, nil
+}
+
+func resolvePackageEntry(dir, entry string) (string, error) {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return "", errors.New("empty extension entry")
+	}
+	candidate := filepath.Join(dir, filepath.FromSlash(entry))
+	absolute, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	base, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if !withinRoot(base, absolute) {
+		return "", fmt.Errorf("extension entry escapes package directory: %s", entry)
+	}
+	info, err := os.Stat(absolute)
+	if err == nil && info.IsDir() {
+		for _, index := range []string{"index.js", "index.mjs", "index.cjs", "index.ts"} {
+			indexPath := filepath.Join(absolute, index)
+			if fi, err := os.Stat(indexPath); err == nil && fi.Mode().IsRegular() {
+				return confinedEntry(base, indexPath)
+			}
+		}
+		return "", fmt.Errorf("extension directory has no index entry: %s", entry)
+	}
+	if err == nil && info.Mode().IsRegular() {
+		return confinedEntry(base, absolute)
+	}
+	for _, suffix := range []string{".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"} {
+		withSuffix := absolute + suffix
+		if fi, err := os.Stat(withSuffix); err == nil && fi.Mode().IsRegular() {
+			return confinedEntry(base, withSuffix)
+		}
+	}
+	return "", fmt.Errorf("extension entry not found: %s", entry)
+}
+
+// confinedEntry rejects symlinks that escape the package directory.
+func confinedEntry(base, entry string) (string, error) {
+	canonicalBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return "", err
+	}
+	canonicalEntry, err := filepath.EvalSymlinks(entry)
+	if err != nil {
+		return "", err
+	}
+	if !withinRoot(canonicalBase, canonicalEntry) {
+		return "", fmt.Errorf("extension entry escapes package directory: %s", entry)
+	}
+	return canonicalEntry, nil
+}
+
+func isExtensionFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts":
+		return true
+	default:
+		return false
+	}
+}
+
+func extensionName(path string) string {
+	base := filepath.Base(path)
+	base = strings.TrimSuffix(base, filepath.Ext(base))
+	return sanitizeName(base)
+}
+
+func sanitizeName(name string) string {
+	name = strings.TrimSpace(strings.ToLower(name))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range name {
+		allowed := r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.'
+		if allowed {
+			b.WriteRune(r)
+			lastDash = r == '-'
+			continue
+		}
+		if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func withinRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (m *Manager) resolvePermissions(ext discoveredExtension) Permissions {
+	perms := DefaultPermissions()
+	if m.cfg.DefaultPermissions != nil {
+		perms = *m.cfg.DefaultPermissions
+	}
+	if ext.Permissions != nil {
+		perms = *ext.Permissions
+	}
+	if override, ok := m.cfg.PermissionOverrides[ext.Name]; ok {
+		perms = override
+	}
+	if override, ok := m.cfg.PermissionOverrides[ext.Path]; ok {
+		perms = override
+	}
+	return perms
+}
+
+func (m *Manager) discoverSkills() []SkillInfo {
+	home, err := m.userHome()
+	if err != nil {
+		return nil
+	}
+	type root struct {
+		dir   string
+		scope string
+	}
+	roots := []root{
+		{dir: filepath.Join(home, ".pi", "agent", "skills"), scope: "global"},
+		{dir: filepath.Join(m.cfg.WorkspaceRoot, ".pi", "skills"), scope: "project"},
+	}
+	out := []SkillInfo{}
+	for _, root := range roots {
+		entries, err := os.ReadDir(root.dir)
+		if err != nil {
+			continue
+		}
+		for i, entry := range entries {
+			if i >= maxSkillEntries || !entry.IsDir() {
+				continue
+			}
+			path := filepath.Join(root.dir, entry.Name(), "SKILL.md")
+			name, description := skillFrontmatter(path)
+			if name == "" {
+				name = entry.Name()
+			}
+			out = append(out, SkillInfo{Name: name, Description: description, Scope: root.scope, Path: path})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name == out[j].Name {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func skillFrontmatter(path string) (string, string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	buf := make([]byte, maxSkillFrontmatter)
+	n, _ := f.Read(buf)
+	lines := strings.Split(strings.ReplaceAll(string(buf[:n]), "\r\n", "\n"), "\n")
+	if len(lines) == 0 || lines[0] != "---" {
+		return "", ""
+	}
+	var name, description string
+	for _, line := range lines[1:] {
+		if line == "---" {
+			break
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		value = strings.Trim(strings.TrimSpace(value), "\"'")
+		switch strings.TrimSpace(key) {
+		case "name":
+			name = value
+		case "description":
+			description = value
+		}
+	}
+	return name, description
+}

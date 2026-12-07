@@ -1,0 +1,142 @@
+# Pi Compatibility Matrix (v0.2.0)
+
+The Gemini Harness Pi compatibility layer consumes Pi packages, extensions, and
+skills without requiring the Pi CLI, Pi inference, or provider credentials. This
+document is the authoritative support contract for `internal/piext`.
+
+## Summary
+
+| Tier | Promise | Behavior |
+| :--- | :--- | :--- |
+| **Tier 1** | Full support | Registered tools, commands, skills, and CLI/MCP-backed extensions work through the harness dispatcher. |
+| **Tier 2** | Shimmed | Tool-pipeline hooks, lifecycle hooks, `pi.exec`, `pi.events`, and `AbortSignal` are bridged to the Go runtime with per-extension permissions. |
+| **Tier 3** | Explicitly unsupported / gated | Agent-loop, inference, compaction, custom TUI, and interactive UI APIs fail cleanly or are routed through Control Center policy. |
+
+## Tier 1 — Full support
+
+| Pi surface | Harness behavior | Notes |
+| :--- | :--- | :--- |
+| `pi.registerTool(spec)` | Tool metadata is exposed to the harness catalog; `execute` runs in the isolated extension host. | JSON Schema / TypeBox parameter objects are passed through as declared. Tool results are returned as the extension produced them. |
+| `pi.registerCommand(spec)` / `pi.registerCommand("name", spec)` | Command is exposed as a callable harness operation. | Handlers receive parsed arguments plus a context containing `signal`, `cwd`, and `pi`. |
+| Skills (`~/.pi/agent/skills/`, `.pi/skills/`) | Discovered and reported in `Status()`; skill content remains available through the existing harness skill tooling. | No inference or Pi runtime is required. |
+| CLI-backed extensions | Extensions may call `pi.exec()` when the `exec` permission is granted. | In sandbox mode, exec is re-confined with Bubblewrap. |
+| MCP-backed extensions | MCP calls flow through the harness MCP bridge; extensions do not receive provider credentials. | Standard harness MCP policy applies. |
+| Package manifests | `package.json` with `"pi": {"extensions": [...]}` or top-level `"extensions": [...]`. | Entries are resolved relative to the package directory and must remain inside it. |
+
+Discovery locations:
+
+- `~/.pi/agent/extensions/` (global)
+- `.pi/extensions/` (project-local)
+- `config.toml` / `Config.ExtensionPaths` entries (files, directories, or package manifests)
+- `~/.pi/agent/packages/*/package.json` and `.pi/packages/*/package.json` manifests
+
+## Tier 2 — Shimmed
+
+| Pi surface | Harness behavior | Permission gate |
+| :--- | :--- | :--- |
+| `pi.on("tool_execution_start", handler)` | Emitted before a harness tool runs. | `tool_override` |
+| `pi.on("tool_call", handler)` | May return `{block: true, reason}` to stop a call, or `{args: {...}}` to mutate arguments. | `tool_override` |
+| `pi.on("tool_execution_update", handler)` | Receives streaming updates from extension tools that call `onUpdate`. | `tool_override` |
+| `pi.on("tool_result", handler)` | May return `{result: ...}` to replace a result or `{redact: true}` to redact it. | `tool_override` |
+| `pi.on("tool_execution_end", handler)` | Emitted after execution completes. | `tool_override` |
+| `pi.on("session_start" / "session_shutdown", handler)` | Bridged lifecycle hooks. | none |
+| `pi.exec(command, args?, options?)` | Authenticated loopback RPC to the Go runtime; output is bounded. | `exec` |
+| `pi.events` (`on`, `once`, `off`, `emit`) | In-process extension emitter; harness events can be pushed into it. | none |
+| `AbortSignal` | Every tool and hook invocation receives a signal tied to the request/cancellation context. | none |
+
+Tier 2 semantics:
+
+- Hooks run in deterministic discovery order across extensions.
+- `tool_call` decisions compose: the first `block` wins; argument mutations are applied sequentially.
+- A failing hook produces a warning and does not crash other extensions.
+- Hook failures do not silently bypass a deliberate `block` from an earlier extension.
+
+## Tier 3 — Explicitly unsupported / gated
+
+| Pi surface | Behavior |
+| :--- | :--- |
+| `pi.on("context")`, `pi.on("context_with_system")` | Registration is rejected with a Tier 3 warning; `RunHook` returns `ErrTier3`. Extensions stay loaded. |
+| `pi.on("before_provider_headers")`, `pi.on("model_select")`, `pi.on("compaction")` | Same clean rejection. |
+| Custom TUI components, entry renderers, message renderers, themes | Registration methods warn and return without registering. |
+| Interactive `ctx.ui` dialogs (`confirm`, `select`, `input`) | Reject with a Tier 3 error; non-interactive `notify` is forwarded to the Control Center/log channel. |
+| Pi CLI session/runtime APIs | Unavailable. There is no Pi CLI or Pi inference dependency. |
+
+Tier 3 calls never throw during extension activation. Rejections are recorded in
+`Status()` so the Control Center can show exactly what a package expected.
+
+## Permissions
+
+Every extension receives an explicit permission set:
+
+| Permission | Controls |
+| :--- | :--- |
+| `fs` | `fs_read`, `fs_write`, and `fs_list` RPC actions. Paths stay inside the workspace or the extension directory. |
+| `network` | Whether sandboxed hosts share the network namespace. Network access is off by default. |
+| `exec` | `pi.exec` and harness exec RPC actions. |
+| `tool_override` | Tier 2 tool-pipeline hooks that can block, mutate, or redact. |
+
+Permissions can be supplied by a package manifest:
+
+```json
+{
+  "name": "example-extension",
+  "pi": {
+    "extensions": ["dist/index.js"],
+    "permissions": {
+      "fs": true,
+      "exec": false,
+      "network": false,
+      "tool_override": true
+    }
+  }
+}
+```
+
+Harness configuration (`Config.PermissionOverrides`) takes precedence over
+manifest permissions, which take precedence over the defaults.
+
+## Isolation model
+
+- **Host mode** (`execution_mode = "host"`): extension processes run with the
+  workspace as their working directory and communicate over authenticated
+  loopback JSON-RPC (per-manager token, per-request extension identity).
+- **Sandbox mode** (default): the Node/Bun sidecar runs under Bubblewrap with a
+  read-only root, writable workspace, private PID/IPC/UTS namespaces, and no
+  network namespace unless `network` is granted. Authenticated JSON-RPC uses a
+  private Unix socket inside the confined runtime directory; in host mode the
+  same handler is exposed on loopback. The token header and request shape are
+  identical in both transports.
+- Missing Bubblewrap in sandbox mode is a hard error. Sandbox mode never falls
+  back to host execution.
+
+## Extension API shim
+
+`internal/piext` embeds a JavaScript/TypeScript `ExtensionAPI` shim compatible
+with both module aliases:
+
+- `@earendil-works/pi-coding-agent`
+- `@mariozechner/pi-coding-agent` (legacy)
+
+Supported entry shapes:
+
+```js
+export default function activate(pi) { /* ... */ }
+// or
+export async function activate(pi) { /* ... */ }
+// or CommonJS:
+module.exports = { activate(pi) { /* ... */ } };
+```
+
+TypeScript entries are stripped with Node's built-in
+`module.stripTypeScriptTypes` when available, with a bounded fallback stripper
+for older runtimes. Extension-local bare imports are resolved from the extension
+directory, giving a lightweight `jiti`-style loader without adding Go
+dependencies.
+
+## Verification
+
+- Unit and integration coverage lives in `internal/piext/manager_test.go`.
+- Tests prove Tier 1 tool/command execution, Tier 2 `tool_call` block/mutate and
+  `tool_result` redaction, hot reload, and Tier 3 graceful rejection with no Pi
+  CLI or inference installed.
+- Local checks: `go vet ./internal/piext` and `go test -race ./internal/piext`.
