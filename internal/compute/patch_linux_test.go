@@ -4,8 +4,10 @@ package compute
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -135,5 +137,133 @@ func TestApplyPatchHeaderPrefixModeAndSandboxSymlink(t *testing.T) {
 	escapeDiff := "--- a/escape/secret.txt\n+++ b/escape/secret.txt\n@@ -1 +1 @@\n-outside\n+pwned\n"
 	if _, err := sb.Call(context.Background(), "apply_patch", map[string]any{"patch": escapeDiff}); err == nil {
 		t.Fatal("expected sandbox apply_patch symlink escape to fail")
+	}
+}
+
+func TestApplyPatchFuzzyContextShiftAndWhitespace(t *testing.T) {
+	root := t.TempDir()
+	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	var src strings.Builder
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&src, "filler %d\n", i)
+	}
+	src.WriteString("func value() int {\n    return 1\n}\n")
+	writeFixture(t, filepath.Join(root, "a.go"), src.String())
+
+	// The hunk header claims line 1 while the real context starts at line 11.
+	// The removed line also differs only by whitespace, exercising both the
+	// bounded offset search and whitespace-normalized fallback.
+	diff := `--- a/a.go
++++ b/a.go
+@@ -1,3 +1,3 @@
+ func value() int {
+-return 1
++    return 2
+ }
+`
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": diff}); err != nil {
+		t.Fatalf("fuzzy patch failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "a.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "    return 2\n") || strings.Contains(string(got), "return 1") {
+		t.Fatalf("unexpected fuzzy result: %q", string(got))
+	}
+	if !strings.Contains(string(got), "filler 10\n") {
+		t.Fatalf("fuzzy patch lost leading context: %q", string(got))
+	}
+}
+
+func TestApplyPatchAmbiguousContextRejected(t *testing.T) {
+	root := t.TempDir()
+	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	var src strings.Builder
+	src.WriteString("other\n")
+	for i := 0; i < 10; i++ {
+		src.WriteString("target\n")
+	}
+	original := src.String()
+	writeFixture(t, filepath.Join(root, "a.txt"), original)
+
+	diff := `--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-target
++changed
+`
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": diff}); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous context error, got %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "a.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != original {
+		t.Fatalf("ambiguous patch modified file: %q", string(got))
+	}
+}
+
+func TestApplyPatchHintDisambiguatesDuplicateContext(t *testing.T) {
+	root := t.TempDir()
+	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	writeFixture(t, filepath.Join(root, "a.txt"), "target\nmiddle\ntarget\n")
+	diff := `--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-target
++changed
+`
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": diff}); err != nil {
+		t.Fatalf("hinted duplicate patch failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "a.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "changed\nmiddle\ntarget\n" {
+		t.Fatalf("expected hinted occurrence to change, got %q", string(got))
+	}
+}
+
+func TestApplyPatchRejectsContextOutsideFuzzWindow(t *testing.T) {
+	root := t.TempDir()
+	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	var src strings.Builder
+	for i := 0; i < 80; i++ {
+		fmt.Fprintf(&src, "filler %d\n", i)
+	}
+	src.WriteString("unique context\n")
+	writeFixture(t, filepath.Join(root, "a.txt"), src.String())
+
+	diff := `--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-unique context
++changed
+`
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": diff}); err == nil {
+		t.Fatal("expected context outside fuzz window to fail")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/url"
 	"os"
@@ -103,15 +104,65 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	}
 }
 
-// Snapshot returns installed and active language servers.
+// FileDiagnostics is the result of a post-edit diagnostics fetch.
+type FileDiagnostics struct {
+	Path        string `json:"path"`
+	URI         string `json:"uri"`
+	Language    string `json:"language"`
+	Diagnostics []any  `json:"diagnostics"`
+}
+
+// DiagnosticsForFile synchronizes one file with the appropriate language
+// server and returns fresh diagnostics. Repeated calls without a content change
+// return the cached result immediately; edits force a wait for the next publish.
+func (m *Manager) DiagnosticsForFile(ctx context.Context, path string) (FileDiagnostics, error) {
+	return m.diagnosticsForFile(ctx, path, 600*time.Millisecond)
+}
+
+func (m *Manager) diagnosticsForFile(ctx context.Context, relPath string, wait time.Duration) (FileDiagnostics, error) {
+	absFile, relOut, err := m.resolveFile(relPath)
+	if err != nil {
+		return FileDiagnostics{}, err
+	}
+	lang := detectLanguage(absFile)
+	if lang == "" {
+		return FileDiagnostics{}, fmt.Errorf("cannot detect language for %q; specify language explicitly", relPath)
+	}
+	projectRoot := m.detectProjectRoot(absFile)
+	relRoot, err := filepath.Rel(m.root, projectRoot)
+	if err != nil || relRoot == "" {
+		relRoot = "."
+	}
+	c, err := m.clientFor(ctx, lang, projectRoot, relRoot)
+	if err != nil {
+		return FileDiagnostics{}, err
+	}
+	sync, err := c.syncDocument(absFile)
+	if err != nil {
+		return FileDiagnostics{}, err
+	}
+	if relOut == "" {
+		relOut = relPath
+	}
+	return FileDiagnostics{
+		Path:        relOut,
+		URI:         sync.URI,
+		Language:    lang,
+		Diagnostics: c.diagnosticsAfter(ctx, sync, wait),
+	}, nil
+}
+
+// Snapshot returns installed language servers plus every active per-root client.
+// Multiple clients for one language are reported separately so nested project
+// roots cannot mask each other.
 func (m *Manager) Snapshot() []ServerStatus {
-	seenLang := make(map[string]ServerStatus)
+	installed := make(map[string]ServerStatus)
 	for _, spec := range defaultSpecs {
-		if prev, ok := seenLang[spec.Language]; ok && prev.Available {
+		if prev, ok := installed[spec.Language]; ok && prev.Available {
 			continue
 		}
 		path, err := exec.LookPath(spec.Binary)
-		seenLang[spec.Language] = ServerStatus{
+		installed[spec.Language] = ServerStatus{
 			Language:  spec.Language,
 			Binary:    spec.Binary,
 			Path:      path,
@@ -119,6 +170,8 @@ func (m *Manager) Snapshot() []ServerStatus {
 		}
 	}
 	m.mu.Lock()
+	running := make([]ServerStatus, 0, len(m.clients))
+	active := make(map[string]bool, len(m.clients))
 	for _, c := range m.clients {
 		c.mu.Lock()
 		closed := c.closed
@@ -127,23 +180,35 @@ func (m *Manager) Snapshot() []ServerStatus {
 		if closed {
 			continue
 		}
-		st := seenLang[c.spec.Language]
-		st.Language = c.spec.Language
-		st.Binary = c.spec.Binary
-		st.Available = true
-		st.Running = true
-		st.Root = c.relRoot
-		st.StartedAt = c.startedAt
-		st.OpenDocs = docs
-		seenLang[c.spec.Language] = st
+		st := ServerStatus{
+			Language:  c.spec.Language,
+			Binary:    c.spec.Binary,
+			Available: true,
+			Running:   true,
+			Root:      c.relRoot,
+			StartedAt: c.startedAt,
+			OpenDocs:  docs,
+		}
+		if base, ok := installed[c.spec.Language]; ok {
+			st.Path = base.Path
+		}
+		running = append(running, st)
+		active[c.spec.Language] = true
 	}
 	m.mu.Unlock()
 
-	out := make([]ServerStatus, 0, len(seenLang))
-	for _, st := range seenLang {
-		out = append(out, st)
+	out := append(make([]ServerStatus, 0, len(running)+len(installed)), running...)
+	for language, st := range installed {
+		if !active[language] {
+			out = append(out, st)
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Language < out[j].Language })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Language != out[j].Language {
+			return out[i].Language < out[j].Language
+		}
+		return out[i].Root < out[j].Root
+	})
 	return out
 }
 
@@ -222,10 +287,11 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 	if err != nil {
 		return nil, err
 	}
-	uri, err := c.syncDocument(absFile)
+	sync, err := c.syncDocument(absFile)
 	if err != nil {
 		return nil, err
 	}
+	uri := sync.URI
 
 	line := argutil.Int(args, "line", 1, 1, 1<<24) - 1 // 1-indexed input -> 0-indexed LSP
 	char := argutil.Int(args, "character", 1, 1, 1<<16) - 1
@@ -261,7 +327,7 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		}
 		return map[string]any{"ok": true, "language": c.spec.Language, "symbols": res}, nil
 	case "diagnostics":
-		diags := c.waitDiagnostics(ctx, uri, 600*time.Millisecond)
+		diags := c.diagnosticsAfter(ctx, sync, 600*time.Millisecond)
 		return map[string]any{"ok": true, "language": c.spec.Language, "uri": uri, "diagnostics": diags}, nil
 	case "rename":
 		newName := strings.TrimSpace(argutil.Str(args, "new_name", ""))
@@ -577,7 +643,9 @@ type client struct {
 	mu       sync.Mutex
 	pend     map[int64]chan rpcResponse
 	docs     map[string]int
+	docHash  map[string]uint64
 	diags    map[string][]any
+	diagSeq  map[string]uint64
 	diagCh   chan struct{}
 	closed   bool
 	waitOnce sync.Once
@@ -638,7 +706,9 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 		onExit:    onExit,
 		pend:      make(map[int64]chan rpcResponse),
 		docs:      make(map[string]int),
+		docHash:   make(map[string]uint64),
 		diags:     make(map[string][]any),
+		diagSeq:   make(map[string]uint64),
 		diagCh:    make(chan struct{}),
 	}
 	go c.readLoop(stdout)
@@ -722,6 +792,7 @@ func (c *client) readLoop(r io.Reader) {
 			if json.Unmarshal(env.Params, &p) == nil && p.URI != "" {
 				c.mu.Lock()
 				c.diags[p.URI] = p.Diagnostics
+				c.diagSeq[p.URI]++
 				ch := c.diagCh
 				c.diagCh = make(chan struct{})
 				c.mu.Unlock()
@@ -803,16 +874,36 @@ func (c *client) call(ctx context.Context, method string, params any, out any) e
 	}
 }
 
-func (c *client) syncDocument(absPath string) (string, error) {
+// docSync describes the document state sent to a language server.
+type docSync struct {
+	URI     string
+	Changed bool
+	Since   uint64
+}
+
+func (c *client) syncDocument(absPath string) (docSync, error) {
 	data, err := os.ReadFile(absPath)
 	if err != nil {
-		return "", err
+		return docSync{}, err
 	}
 	uri := fileURI(absPath)
+	h := fnv.New64a()
+	_, _ = h.Write(data)
+	digest := h.Sum64()
+
 	c.mu.Lock()
-	ver := c.docs[uri] + 1
+	prevVer := c.docs[uri]
+	if prevVer > 0 && c.docHash[uri] == digest {
+		c.mu.Unlock()
+		return docSync{URI: uri}, nil
+	}
+	ver := prevVer + 1
 	c.docs[uri] = ver
+	c.docHash[uri] = digest
+	since := c.diagSeq[uri]
+	delete(c.diags, uri)
 	c.mu.Unlock()
+
 	if ver == 1 {
 		err = c.notify("textDocument/didOpen", map[string]any{
 			"textDocument": map[string]any{
@@ -828,18 +919,38 @@ func (c *client) syncDocument(absPath string) (string, error) {
 			"contentChanges": []map[string]any{{"text": string(data)}},
 		})
 	}
-	return uri, err
+	if err != nil {
+		return docSync{}, err
+	}
+	return docSync{URI: uri, Changed: true, Since: since}, nil
 }
 
-func (c *client) waitDiagnostics(ctx context.Context, uri string, wait time.Duration) []any {
+func (c *client) diagnosticsAfter(ctx context.Context, sync docSync, wait time.Duration) []any {
+	if !sync.Changed {
+		c.mu.Lock()
+		d, ok := c.diags[sync.URI]
+		c.mu.Unlock()
+		if ok {
+			if d == nil {
+				return []any{}
+			}
+			return d
+		}
+		return c.waitDiagnostics(ctx, sync.URI, 0, wait)
+	}
+	return c.waitDiagnostics(ctx, sync.URI, sync.Since, wait)
+}
+
+func (c *client) waitDiagnostics(ctx context.Context, uri string, since uint64, wait time.Duration) []any {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
 		c.mu.Lock()
 		d, ok := c.diags[uri]
+		seq := c.diagSeq[uri]
 		ch := c.diagCh
 		c.mu.Unlock()
-		if ok {
+		if ok && seq > since {
 			if d == nil {
 				return []any{}
 			}

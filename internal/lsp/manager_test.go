@@ -378,3 +378,145 @@ while True:
 		t.Fatalf("expected respawned LSP server with new PID, got same %q", pid2)
 	}
 }
+
+const fakeDiagnosticsServer = `#!/usr/bin/env python3
+import sys, json, os
+
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+cwd = os.getcwd()
+while True:
+    length = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        s = line.decode("ascii", "ignore").strip()
+        if s == "":
+            break
+        if s.lower().startswith("content-length:"):
+            length = int(s.split(":", 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    msg = json.loads(body.decode("utf-8"))
+    method = msg.get("method", "")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        uri = td["uri"]
+        if method == "textDocument/didOpen":
+            text = td.get("text", "")
+        else:
+            text = msg["params"]["contentChanges"][0]["text"]
+        state = "bad" if "bad" in text else "clean"
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": [{"message": state + ":" + os.path.basename(cwd)}]}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": []})
+`
+
+func installFakeDiagnosticsServer(t *testing.T) {
+	t.Helper()
+	binDir := t.TempDir()
+	path := filepath.Join(binDir, "ruff")
+	if err := os.WriteFile(path, []byte(fakeDiagnosticsServer), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+}
+
+func TestLSPDiagnosticsForFileFreshAfterEdit(t *testing.T) {
+	installFakeDiagnosticsServer(t)
+	root := t.TempDir()
+	src := filepath.Join(root, "app.py")
+	if err := os.WriteFile(src, []byte("good = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ctx := context.Background()
+
+	diag, err := m.DiagnosticsForFile(ctx, "app.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diag.Language != "python" || !strings.HasPrefix(diag.URI, "file://") || len(diag.Diagnostics) != 1 {
+		t.Fatalf("unexpected diagnostics result: %+v", diag)
+	}
+	if msg := diag.Diagnostics[0].(map[string]any)["message"]; msg != "clean:"+filepath.Base(root) {
+		t.Fatalf("unexpected initial diagnostic: %v", msg)
+	}
+
+	// A post-edit fetch must wait for the new publish, not the cached result.
+	if err := os.WriteFile(src, []byte("bad = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diag, err = m.DiagnosticsForFile(ctx, "app.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diag.Diagnostics) != 1 {
+		t.Fatalf("expected one fresh diagnostic, got %+v", diag.Diagnostics)
+	}
+	if msg := diag.Diagnostics[0].(map[string]any)["message"]; msg != "bad:"+filepath.Base(root) {
+		t.Fatalf("expected fresh post-edit diagnostic, got %v", msg)
+	}
+
+	if _, err := m.DiagnosticsForFile(ctx, "../secret.py"); err == nil {
+		t.Fatal("expected traversal path to be rejected")
+	}
+}
+
+func TestLSPDiagnosticsForFileMultiRoot(t *testing.T) {
+	installFakeDiagnosticsServer(t)
+	root := t.TempDir()
+	for _, sub := range []string{"subA", "subB"} {
+		dir := filepath.Join(root, sub)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\nname = \""+sub+"\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte("value = 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ctx := context.Background()
+
+	for _, sub := range []string{"subA", "subB"} {
+		diag, err := m.DiagnosticsForFile(ctx, filepath.Join(sub, "app.py"))
+		if err != nil {
+			t.Fatalf("%s diagnostics failed: %v", sub, err)
+		}
+		if len(diag.Diagnostics) != 1 {
+			t.Fatalf("%s expected one diagnostic, got %+v", sub, diag.Diagnostics)
+		}
+		if msg := diag.Diagnostics[0].(map[string]any)["message"]; msg != "clean:"+sub {
+			t.Fatalf("%s used the wrong project root: %v", sub, msg)
+		}
+	}
+
+	roots := map[string]bool{}
+	for _, st := range m.Snapshot() {
+		if st.Language == "python" && st.Running {
+			roots[st.Root] = true
+		}
+	}
+	for _, sub := range []string{"subA", "subB"} {
+		if !roots[sub] {
+			t.Fatalf("expected a running python client for %s, got %+v", sub, roots)
+		}
+	}
+}

@@ -333,8 +333,11 @@ func applyHunks(orig string, hunks []patchHunk) (string, error) {
 			}
 		}
 		targetIdx := max(0, h.OldStart-1+offset)
-		pos := findHunkPosition(lines, expected, targetIdx)
-		if pos < 0 {
+		pos, matchErr := findHunkPosition(lines, expected, targetIdx)
+		if matchErr != nil {
+			if errors.Is(matchErr, errAmbiguousHunk) {
+				return "", fmt.Errorf("hunk %d context is ambiguous near line %d", hi+1, h.OldStart)
+			}
 			return "", fmt.Errorf("hunk %d failed to match context near line %d", hi+1, h.OldStart)
 		}
 		next := make([]string, 0, len(lines)-len(expected)+len(replacement))
@@ -354,35 +357,82 @@ func applyHunks(orig string, hunks []patchHunk) (string, error) {
 	return out, nil
 }
 
-func findHunkPosition(lines, expected []string, hint int) int {
+const maxHunkFuzz = 50
+
+var (
+	errAmbiguousHunk = errors.New("ambiguous hunk context")
+	errHunkNotFound  = errors.New("hunk context not found")
+)
+
+func findHunkPosition(lines, expected []string, hint int) (int, error) {
 	if len(expected) == 0 {
 		if hint > len(lines) {
-			return len(lines)
+			return len(lines), nil
 		}
-		return hint
+		if hint < 0 {
+			return 0, nil
+		}
+		return hint, nil
 	}
-	matchesAt := func(idx int) bool {
-		if idx < 0 || idx+len(expected) > len(lines) {
+
+	// Prefer an exact match at the hinted line. The line number disambiguates
+	// repeated context that legitimately appears elsewhere in the file.
+	if hunkMatchesAt(lines, expected, hint, false) {
+		return hint, nil
+	}
+	if matches := collectHunkMatches(lines, expected, hint, false); len(matches) == 1 {
+		return matches[0], nil
+	} else if len(matches) > 1 {
+		return -1, errAmbiguousHunk
+	}
+
+	// Retry with whitespace-normalized lines for patches produced against a
+	// differently formatted checkout. Keep the same bounded offset window.
+	if hunkMatchesAt(lines, expected, hint, true) {
+		return hint, nil
+	}
+	if matches := collectHunkMatches(lines, expected, hint, true); len(matches) == 1 {
+		return matches[0], nil
+	} else if len(matches) > 1 {
+		return -1, errAmbiguousHunk
+	}
+	return -1, errHunkNotFound
+}
+
+func collectHunkMatches(lines, expected []string, hint int, normalized bool) []int {
+	if len(expected) == 0 || len(expected) > len(lines) {
+		return nil
+	}
+	low := max(0, hint-maxHunkFuzz)
+	high := min(len(lines)-len(expected), hint+maxHunkFuzz)
+	if high < low {
+		return nil
+	}
+	matches := make([]int, 0, 2)
+	for idx := low; idx <= high; idx++ {
+		if hunkMatchesAt(lines, expected, idx, normalized) {
+			matches = append(matches, idx)
+		}
+	}
+	return matches
+}
+
+func hunkMatchesAt(lines, expected []string, idx int, normalized bool) bool {
+	if idx < 0 || idx+len(expected) > len(lines) {
+		return false
+	}
+	for i := range expected {
+		actual, want := lines[idx+i], expected[i]
+		if normalized {
+			actual, want = normalizeHunkLine(actual), normalizeHunkLine(want)
+		}
+		if actual != want {
 			return false
 		}
-		for i := range expected {
-			if lines[idx+i] != expected[i] {
-				return false
-			}
-		}
-		return true
 	}
-	if matchesAt(hint) {
-		return hint
-	}
-	// Search outward within +/- 50 lines for shifted context.
-	for delta := 1; delta <= 50; delta++ {
-		if matchesAt(hint - delta) {
-			return hint - delta
-		}
-		if matchesAt(hint + delta) {
-			return hint + delta
-		}
-	}
-	return -1
+	return true
+}
+
+func normalizeHunkLine(line string) string {
+	return strings.Join(strings.Fields(line), " ")
 }
