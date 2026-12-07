@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -197,5 +196,3 @@ func (s *Server) startDashboard(ctx context.Context) (*http.Server, error) {
 	}()
 	return srv, nil
 }
-
-var _ = json.Marshal

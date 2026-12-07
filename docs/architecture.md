@@ -50,7 +50,9 @@ flowchart TD
 
 - **File tools, `apply_patch`, `git_ops` & `symbol_search`:** strictly confined to workspace root via `internal/hostpath`, rejecting `.harness`, symlink escapes, force-pushes, and amending published commits.
 - **`internal/piext`:** isolated Node/Bun sidecar host for Pi packages and TypeScript/JS extensions (loopback RPC in `host` mode, private Unix socket + Bubblewrap with `.harness`/`.git` masked in `sandbox` mode), authenticated by per-extension server-mapped bearer tokens with allowlisted environment variables and `O_NOFOLLOW` file confinement.
-- **`internal/eval`:** E2E agent evaluation runner and deterministic JSON/Markdown scorecard generator comparing Gemini Web + Harness against terminal coding agents.
+- **`internal/devtools`:** `repo_map` (Go AST + regex signatures), atomic `multi_edit` with rollback, structured `test_run` (`go`/`pytest`/`cargo`/`npm`), and SSRF-hardened `web_fetch`.
+- **`internal/hub`:** single-port multi-user admin router with OAuth 2.1 + PKCE, CSRF/rate limiting, `SIGHUP` live reload, idle worker reaping, `hub` CLI (`add-user`/`rotate-token`/`revoke-user`), and loopback Admin Dashboard.
+- **`cmd/gemini-harness/hooks.go`:** declarative `.harness/hooks.toml` (`[[on_edit]]` and `[[on_commit]]`) boundary checks.
 - **`internal/pty`:** pure-Linux `/dev/ptmx` sessions confined to workspace `cwd` (excluding `.harness`), bounded 256 KiB output ring buffer, terminated on emergency stop.
 - **`internal/lsp`:** JSON-RPC 2.0 stdio clients (`gopls`, `ruff server`, `rust-analyzer`, `typescript-language-server`, `clangd`), workspace-confined edits on `rename`/`format`.
 - **`internal/cdp`:** loopback-only (`127.0.0.1` / `localhost`) HTTP + RFC 6455 WebSocket client with persistent per-target console/network capture.

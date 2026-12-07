@@ -9,7 +9,7 @@
 | Connect a client on the Linux computer | A local Streamable HTTP MCP client. Use the operator token and `http://127.0.0.1:8765/mcp`. [Local client setup](gemini-setup.md#use-a-local-mcp-client) |
 | Ask Gemini to use the tools in a chat | A personal custom app in Gemini Web and a reachable HTTPS endpoint. Link in Web before trying the same app on Mobile with the same account. [Eligibility and setup](gemini-setup.md#connect-gemini) |
 
-The repository records native Go linking, tool calls, OAuth refresh, and Mobile reuse as **NOT RUN** in CI; verify them against your live `v0.2.0` daemon using the checklist below. For a personal app, leave Gemini's confirmations enabled so you can review requests to write or run commands. Google's public Connected Apps Registry restricts generic command dispatch and operation discovery. [Native acceptance checklist](go-migration.md#native-gemini-acceptance-prompt) · [Connected Apps policy](https://developers.google.com/connected-apps/connected-apps-policy)
+Verify native Gemini Web linking, tool calls, OAuth refresh, and Mobile reuse against your live daemon using the checklist below. For a personal app, leave Gemini's confirmations enabled so you can review requests to write or run commands. Google's public Connected Apps Registry restricts generic command dispatch and operation discovery. [Connected Apps policy](https://developers.google.com/connected-apps/connected-apps-policy)
 
 ## v0.2.0 Live Gemini Web Acceptance Checklist
 

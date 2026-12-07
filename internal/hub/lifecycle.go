@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -218,6 +217,3 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 	}
 	return res, nil
 }
-
-// Ensure no unused import errors.
-var _ = errors.New

@@ -117,7 +117,7 @@ In your client, use `operator_bearer_token` as the Bearer token in the `Authoriz
 
 Gemini Web needs an HTTPS address it can reach. A Cloudflare Tunnel gives Gemini that public address and forwards requests to the harness. The same Google account can use the linked app on Web and Mobile. Gemini inference uses your account without a separate Gemini API key or model API bill. Hosting and optional compute costs depend on your setup.
 
-Google lists these requirements for custom apps: US location, age 18 or older, a personal Google account, English, and Gemini History enabled. Check that the account shows **Gemini Apps Developer Mode** before setting up an address. The repository records native Web and Mobile acceptance and OAuth refresh as **NOT RUN**. [Google account eligibility](https://support.google.com/gemini/answer/17209137) · [Native acceptance checklist](go-migration.md#native-gemini-acceptance-prompt)
+Google lists these requirements for custom apps: US location, age 18 or older, a personal Google account, English, and Gemini History enabled. Check that the account shows **Gemini Apps Developer Mode** before setting up an address. [Google account eligibility](https://support.google.com/gemini/answer/17209137)
 
 ### Create or reuse a named tunnel
 
@@ -217,7 +217,7 @@ In a new **Gemini Web chat**, `@`-mention the app you linked, then paste this pr
 
 > Use the connected app to read its workspace summary (`workspace_bootstrap`). Tell me whether the read succeeded. Do not edit files or run commands.
 
-Approve the read if Gemini asks. In Developer Mode, open the same app's **Event Log** and look for a successful tool call, usually `inspect` in the default catalog. The Event Log confirms whether Gemini used the harness. To check Mobile, use the same Google account and record it only after seeing an actual Mobile tool call. [Tool schemas and Event Log](https://developers.google.com/connected-apps/mcp/dev-mode/usage) · [Native acceptance checklist](go-migration.md#native-gemini-acceptance-prompt)
+Approve the read if Gemini asks. In Developer Mode, open the same app's **Event Log** and look for a successful tool call, usually `inspect` in the default catalog. The Event Log confirms whether Gemini used the harness. [Tool schemas and Event Log](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
 
 ### Troubleshoot the connection
 
@@ -307,4 +307,4 @@ After an emergency stop or an unclean shutdown, a normal restart can leave new j
 
 1. While the Python service still manages its jobs, let them finish or stop them by ID. Verify their final states. The Go harness opens a separate job store.
 2. Stop legacy writers. Keep protected backups of the configuration, OAuth files and SQLite database, project and task database, ledgers, job logs, artifacts, and desktop evidence. Keep the workspace context Markdown files. Review old settings and `GEMINI_HARNESS_*` overrides before starting the Go harness.
-3. Start the Go harness on the final intended origin. Reconnect the old Gemini app or link a Go test app and complete fresh OAuth approval. Go uses its own grants and client registrations. Use the Go operator Bearer for local clients. Re-register the repository entries and tasks you still need and keep the old records for reference. [Cutover rehearsal](go-migration.md#before-testing-or-switching-runtimes)
+3. Start the harness on the final intended origin. Reconnect the Gemini app and complete fresh OAuth approval if the origin changed. Re-register any repository entries you need.

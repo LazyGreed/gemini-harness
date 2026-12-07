@@ -1,6 +1,6 @@
 # Harness benchmark
 
-Use this benchmark to compare how quickly two local harness servers answer the same test requests. It measures how much data the servers send, how long requests take, and how many succeed per second. It measures server work without calling a model. [Historical results](go-migration.md#benchmark-results)
+Use this benchmark to compare how quickly two local harness servers answer the same test requests. It measures payload size, latency, and throughput without calling a model.
 
 [Prepare test files](#prepare-the-workspaces) · [Run the benchmark](#run-a-matched-comparison) · [Read the report](#read-the-report)
 
