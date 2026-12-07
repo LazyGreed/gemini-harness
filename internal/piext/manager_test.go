@@ -1,8 +1,12 @@
 package piext
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -344,6 +348,139 @@ export default function (pi) {
 	}
 	if output != "denied" {
 		t.Fatalf("exec permission was not enforced: %#v", output)
+	}
+}
+
+func TestFSWriteRejectsSymlinkEscape(t *testing.T) {
+	workspace := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "target.txt")
+	if err := os.WriteFile(target, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(workspace, "escape.txt")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	m := &Manager{cfg: Config{WorkspaceRoot: workspace}}
+	if _, err := m.runFS(context.Background(), "", Permissions{FS: true}, "fs_write", map[string]any{
+		"path": "escape.txt", "content": "pwned",
+	}); err == nil {
+		t.Fatal("expected fs_write through workspace symlink to fail")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "original" {
+		t.Fatalf("symlink target was modified: %q", data)
+	}
+	if _, err := m.runFS(context.Background(), "", Permissions{FS: true}, "fs_write", map[string]any{
+		"path": "safe.txt", "content": "ok",
+	}); err != nil {
+		t.Fatalf("regular write should succeed: %v", err)
+	}
+}
+
+func TestRPCRejectsUnknownTokenAndBindsIdentity(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, "ok.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{
+		cfg: Config{WorkspaceRoot: workspace},
+		tokens: map[string]string{
+			"token-alpha": "alpha",
+			"token-beta":  "beta",
+		},
+		livePerm: map[string]Permissions{
+			"alpha": {FS: false},
+			"beta":  {FS: true},
+		},
+	}
+	server := httptest.NewServer(http.HandlerFunc(m.handleRPC))
+	defer server.Close()
+
+	call := func(token, extension string) (*http.Response, map[string]any) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{
+			"action": "fs_read",
+			"args":   map[string]any{"path": "ok.txt"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, server.URL, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(tokenHeader, token)
+		req.Header.Set("X-Piext-Extension", extension)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var decoded map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&decoded)
+		return resp, decoded
+	}
+
+	resp, _ := call("not-a-token", "beta")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unknown token should be forbidden, got %d", resp.StatusCode)
+	}
+
+	resp, decoded := call("token-alpha", "beta")
+	if resp.StatusCode != http.StatusOK || decoded["ok"] != false {
+		t.Fatalf("alpha token spoofing beta should be rejected: status=%d body=%v", resp.StatusCode, decoded)
+	}
+	if message, _ := decoded["error"].(string); !strings.Contains(message, "lacks fs permission") {
+		t.Fatalf("alpha token should retain alpha permissions: %v", decoded)
+	}
+
+	resp, decoded = call("token-beta", "alpha")
+	if resp.StatusCode != http.StatusOK || decoded["ok"] != true {
+		t.Fatalf("beta token should retain beta permissions despite header spoof: status=%d body=%v", resp.StatusCode, decoded)
+	}
+}
+
+func TestSidecarEnvAllowlist(t *testing.T) {
+	t.Setenv("HARNESS_TEST_SECRET", "super-secret")
+	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("TZ", "UTC")
+	m := &Manager{cfg: Config{WorkspaceRoot: "/workspace"}, runtimeDir: "/runtime"}
+	env := strings.Join(m.sidecarEnv(discoveredExtension{Name: "alpha", Path: "/ext.js"}, "tok", "", "", ""), "\n")
+	if strings.Contains(env, "super-secret") || strings.Contains(env, "HARNESS_TEST_SECRET") {
+		t.Fatalf("sidecar env leaked host secret: %s", env)
+	}
+	for _, want := range []string{"PIEXT_NAME=alpha", "PIEXT_TOKEN=tok", "PATH=/usr/bin:/bin", "TZ=UTC"} {
+		if !strings.Contains(env, want) {
+			t.Fatalf("sidecar env missing %q: %s", want, env)
+		}
+	}
+}
+
+func TestBwrapArgsMasksHarnessState(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, ".harness", "private"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{cfg: Config{ExecutionMode: ExecutionSandbox}}
+	args := m.bwrapArgs(workspace, "", "", false)
+	joined := strings.Join(args, " ")
+	for _, hidden := range []string{".harness", ".git"} {
+		masked := filepath.Join(workspace, hidden)
+		if !strings.Contains(joined, "--tmpfs "+masked) {
+			t.Fatalf("missing tmpfs mask for %s in %s", masked, joined)
+		}
+	}
+	bindAt := strings.Index(joined, "--bind "+workspace+" "+workspace)
+	maskAt := strings.Index(joined, "--tmpfs "+filepath.Join(workspace, ".harness"))
+	if bindAt == -1 || maskAt == -1 || maskAt < bindAt {
+		t.Fatalf("harness mask must follow the workspace bind: %s", joined)
 	}
 }
 

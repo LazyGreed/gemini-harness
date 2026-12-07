@@ -106,7 +106,6 @@ function rpc(action, args) {
       'Content-Type': 'application/json',
       'Content-Length': payload.length,
       'X-Piext-Token': TOKEN,
-      'X-Piext-Extension': NAME,
     };
     const onResponse = (res) => {
       const chunks = [];

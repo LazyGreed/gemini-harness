@@ -362,8 +362,9 @@ func (app *application) callSwarm(ctx context.Context, name string, args map[str
 
 func (app *application) callJobs(ctx context.Context, name string, args map[string]any) (any, error) {
 	if name == "job_start" {
-		if timeout, present := args["timeout_sec"].(int); present && (timeout < 0 || timeout > app.cfg.MaxTimeoutSec) {
-			return nil, fmt.Errorf("job timeout_sec must be between 0 and %d", app.cfg.MaxTimeoutSec)
+		cfg := app.currentConfig()
+		if timeout, present := args["timeout_sec"].(int); present && (timeout < 0 || timeout > cfg.MaxTimeoutSec) {
+			return nil, fmt.Errorf("job timeout_sec must be between 0 and %d", cfg.MaxTimeoutSec)
 		}
 		if !app.projectImport.TryRLock() {
 			return nil, errProjectImportBusy
@@ -494,11 +495,12 @@ func (app *application) jobCommand(ctx context.Context, args map[string]any) (*e
 }
 
 func (app *application) runWorkflow(ctx context.Context, worktree, command string, readOnly bool) (any, error) {
+	appCfg := app.currentConfig()
 	path, err := filepath.EvalSymlinks(worktree)
 	if err != nil || path != filepath.Clean(worktree) {
 		return nil, errors.New("workflow checkout no longer resolves to its validated path")
 	}
-	rel, err := filepath.Rel(app.cfg.WorkspaceRoot, path)
+	rel, err := filepath.Rel(appCfg.WorkspaceRoot, path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, errors.New("workflow checkout is outside the workspace")
 	}
@@ -507,7 +509,7 @@ func (app *application) runWorkflow(ctx context.Context, worktree, command strin
 			return nil, errors.New("workflow checkout overlaps protected state")
 		}
 	}
-	cfg := computeConfig(app.cfg, path)
+	cfg := computeConfig(appCfg, path)
 	cfg.ExecutionMode = "sandbox"
 	cfg.AllowGPU = false
 	cfg.AllowGit = false
@@ -545,6 +547,7 @@ func workflowTimeoutSeconds(remaining time.Duration, maximum int) int {
 }
 
 func (app *application) callWorkflow(ctx context.Context, name string, args map[string]any) (any, error) {
+	cfg := app.currentConfig()
 	if name == "project_manage" && ((args["action"] == "upsert" && args["repo_url"] != nil) || args["action"] == "refresh") {
 		if !app.projectImport.TryLock() {
 			return nil, errors.New("workspace shell, code or job admission is active, or another GitHub project import is in progress; retry when it finishes")
@@ -573,7 +576,7 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 	if !ok {
 		return value, nil
 	}
-	result["public_url"] = app.cfg.PublicURL
+	result["public_url"] = cfg.PublicURL
 	result["gpu"], _ = app.callJobs(ctx, "gpu_status", nil)
 	result["desktop"], _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
 	if state, ok := result["state"].(map[string]any); ok {

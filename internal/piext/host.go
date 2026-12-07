@@ -3,7 +3,9 @@ package piext
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -25,7 +28,6 @@ const (
 	maxLogLines    = 400
 	readyPrefix    = "PIEXT_READY "
 	tokenHeader    = "X-Piext-Token"
-	extensionHdr   = "X-Piext-Extension"
 	hostScriptName = "host.cjs"
 	shimScriptName = "shim.mjs"
 )
@@ -105,10 +107,14 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 		rpcSocket = m.unixPath
 		rpcURL = ""
 	}
+	token, err := newSidecarToken()
+	if err != nil {
+		return nil, err
+	}
 	s := &sidecar{
 		ext:        ext,
 		perms:      perms,
-		token:      m.token,
+		token:      token,
 		baseURL:    rpcURL,
 		socketPath: socketPath,
 		logs:       newLogRing(maxLogLines),
@@ -120,7 +126,7 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 		s.client = &http.Client{Timeout: 0}
 	}
 
-	command, err := m.sidecarCommand(ctx, runtime, ext, hostSocket, rpcURL, rpcSocket)
+	command, err := m.sidecarCommand(ctx, runtime, ext, token, hostSocket, rpcURL, rpcSocket)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +139,9 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 		return nil, fmt.Errorf("attach extension stderr: %w", err)
 	}
 	s.cmd = command
+	m.bindToken(s.token, ext.Name)
 	if err := command.Start(); err != nil {
+		m.unbindToken(s.token)
 		return nil, fmt.Errorf("start extension host: %w", err)
 	}
 	go func() { s.wait <- command.Wait() }()
@@ -152,11 +160,14 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 		select {
 		case <-ctx.Done():
 			s.shutdown()
+			m.unbindToken(s.token)
 			return nil, ctx.Err()
 		case <-timer.C:
 			s.shutdown()
+			m.unbindToken(s.token)
 			return nil, fmt.Errorf("extension host did not become ready in %s: %s", startTimeout, s.logs.String())
 		case err := <-s.wait:
+			m.unbindToken(s.token)
 			return nil, fmt.Errorf("extension host exited before ready: %v: %s", err, s.logs.String())
 		case line, ok := <-lines:
 			if !ok {
@@ -168,6 +179,7 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 			}
 			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, readyPrefix)), &ready); err != nil {
 				s.shutdown()
+				m.unbindToken(s.token)
 				return nil, fmt.Errorf("invalid extension ready payload: %w", err)
 			}
 			goto ready
@@ -203,12 +215,59 @@ ready:
 	return s, nil
 }
 
-func (m *Manager) sidecarCommand(ctx context.Context, runtime string, ext discoveredExtension, hostSocket, rpcURL, rpcSocket string) (*exec.Cmd, error) {
-	hostPath := filepath.Join(m.runtimeDir, hostScriptName)
-	env := append(os.Environ(),
+func newSidecarToken() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("piext: token: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// bindToken maps a per-extension bearer token to its server-side identity.
+func (m *Manager) bindToken(token, extName string) {
+	m.mu.Lock()
+	if m.tokens == nil {
+		m.tokens = map[string]string{}
+	}
+	m.tokens[token] = extName
+	m.mu.Unlock()
+}
+
+func (m *Manager) unbindToken(token string) {
+	m.mu.Lock()
+	delete(m.tokens, token)
+	m.mu.Unlock()
+}
+
+// identityForToken resolves a bearer token to the extension name bound by the
+// harness. Client-supplied extension headers are never trusted.
+func (m *Manager) identityForToken(token string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	name := ""
+	matched := 0
+	for candidate, extName := range m.tokens {
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) == 1 {
+			name = extName
+			matched = 1
+		}
+	}
+	return name, matched == 1
+}
+
+// sidecarEnv builds a minimal allowlisted environment so extension sidecars
+// never inherit harness API keys or other host secrets.
+func (m *Manager) sidecarEnv(ext discoveredExtension, token, hostSocket, rpcURL, rpcSocket string) []string {
+	env := make([]string, 0, 6+9)
+	for _, key := range []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return append(env,
 		"PIEXT_ENTRY="+ext.Path,
 		"PIEXT_NAME="+ext.Name,
-		"PIEXT_TOKEN="+m.token,
+		"PIEXT_TOKEN="+token,
 		"PIEXT_RPC_URL="+rpcURL,
 		"PIEXT_RPC_SOCKET="+rpcSocket,
 		"PIEXT_HOST_SOCKET="+hostSocket,
@@ -216,6 +275,11 @@ func (m *Manager) sidecarCommand(ctx context.Context, runtime string, ext discov
 		"PIEXT_RUNTIME_DIR="+m.runtimeDir,
 		"PIEXT_PERMISSIONS="+permissionsJSON(m.resolvePermissions(ext)),
 	)
+}
+
+func (m *Manager) sidecarCommand(ctx context.Context, runtime string, ext discoveredExtension, token, hostSocket, rpcURL, rpcSocket string) (*exec.Cmd, error) {
+	hostPath := filepath.Join(m.runtimeDir, hostScriptName)
+	env := m.sidecarEnv(ext, token, hostSocket, rpcURL, rpcSocket)
 	if m.cfg.ExecutionMode == ExecutionSandbox {
 		args := m.bwrapArgs(m.cfg.WorkspaceRoot, ext.Path, m.runtimeDir, m.resolvePermissions(ext).Network)
 		args = append(args, runtime, hostPath)
@@ -272,7 +336,6 @@ func (s *sidecar) call(ctx context.Context, action string, payload map[string]an
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(tokenHeader, s.token)
-	req.Header.Set(extensionHdr, s.ext.Name)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("extension rpc %s: %w", action, err)
@@ -370,11 +433,11 @@ func (m *Manager) handleRPC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get(tokenHeader)), []byte(m.token)) != 1 {
+	extName, ok := m.identityForToken(r.Header.Get(tokenHeader))
+	if !ok {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	extName := r.Header.Get(extensionHdr)
 	perms, ok := m.permissionsFor(extName)
 	if !ok {
 		writeRPC(w, false, nil, "unknown extension identity")
@@ -501,6 +564,14 @@ func (m *Manager) bwrapArgs(workspace, entryPath, runtimeDir string, network boo
 	args = append(args, "--bind", workspace, workspace)
 	if runtimeDir != "" {
 		args = append(args, "--bind", runtimeDir, runtimeDir)
+	}
+	// Mask harness state and Git metadata after the workspace bind so
+	// untrusted extension code cannot read credentials or manipulate history.
+	for _, hidden := range []string{".harness", ".git"} {
+		masked := filepath.Join(workspace, hidden)
+		if _, err := os.Stat(masked); err == nil {
+			args = append(args, "--tmpfs", masked)
+		}
 	}
 	args = append(args,
 		"--chdir", workspace,
@@ -643,7 +714,14 @@ func (m *Manager) runFS(ctx context.Context, extName string, perms Permissions, 
 		if err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(resolved)
+		// Open without following a final symlink and stat the same descriptor
+		// so a path swap between check and read cannot escape the workspace.
+		file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		info, err := file.Stat()
 		if err != nil {
 			return nil, err
 		}
@@ -653,9 +731,12 @@ func (m *Manager) runFS(ctx context.Context, extName string, perms Permissions, 
 		if info.Size() > maxRPCBody {
 			return nil, errors.New("file exceeds fs_read limit")
 		}
-		data, err := os.ReadFile(resolved)
+		data, err := io.ReadAll(io.LimitReader(file, maxRPCBody+1))
 		if err != nil {
 			return nil, err
+		}
+		if len(data) > maxRPCBody {
+			return nil, errors.New("file exceeds fs_read limit")
 		}
 		return map[string]any{"path": resolved, "content": string(data), "size": len(data)}, nil
 	case "fs_write":
@@ -670,7 +751,15 @@ func (m *Manager) runFS(ctx context.Context, extName string, perms Permissions, 
 		if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(resolved, []byte(content), 0o644); err != nil {
+		file, err := openWriteNoFollow(resolved)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := file.WriteString(content); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		if err := file.Close(); err != nil {
 			return nil, err
 		}
 		return map[string]any{"path": resolved, "size": len(content)}, nil
@@ -696,6 +785,23 @@ func (m *Manager) runFS(ctx context.Context, extName string, perms Permissions, 
 	default:
 		return nil, errors.New("unknown fs action")
 	}
+}
+
+// openWriteNoFollow rejects a symlink at the final path component and opens the
+// file itself with O_NOFOLLOW so a workspace symlink can never redirect a write
+// outside the permitted roots.
+func openWriteNoFollow(path string) (*os.File, error) {
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, errors.New("refusing to write through symlink")
+		}
+		if info.IsDir() {
+			return nil, errors.New("fs_write target is a directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
 }
 
 func entrySize(entry os.DirEntry) int64 {

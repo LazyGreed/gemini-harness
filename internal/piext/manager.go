@@ -2,8 +2,6 @@ package piext
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -27,7 +25,7 @@ const (
 type Manager struct {
 	cfg Config
 
-	token      string
+	tokens     map[string]string
 	runtimeDir string
 	tcpURL     string
 	unixPath   string
@@ -92,6 +90,7 @@ func New(cfg Config) (*Manager, error) {
 
 	m := &Manager{
 		cfg:      cfg,
+		tokens:   map[string]string{},
 		sides:    map[string]*sidecar{},
 		livePerm: map[string]Permissions{},
 		tools:    map[string]*sidecar{},
@@ -116,13 +115,6 @@ func New(cfg Config) (*Manager, error) {
 		_ = os.RemoveAll(runtimeDir)
 		return nil, err
 	}
-
-	tokenBytes := make([]byte, 24)
-	if _, err := rand.Read(tokenBytes); err != nil {
-		_ = os.RemoveAll(runtimeDir)
-		return nil, fmt.Errorf("piext: token: %w", err)
-	}
-	m.token = hex.EncodeToString(tokenBytes)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", m.handleRPC)
@@ -271,7 +263,13 @@ func (m *Manager) Reload(ctx context.Context) error {
 		}
 	}
 
+	activeTokens := make(map[string]string, len(newSides))
+	for name, side := range newSides {
+		activeTokens[side.token] = name
+	}
+
 	m.mu.Lock()
+	m.tokens = activeTokens
 	m.sides = newSides
 	m.livePerm = newPerms
 	m.tools = tools
