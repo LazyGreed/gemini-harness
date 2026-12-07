@@ -44,6 +44,7 @@ type Config struct {
 	Listen         string            `toml:"listen"`
 	PublicURL      string            `toml:"public_url"`
 	SocketDir      string            `toml:"socket_dir"`
+	StatePath      string            `toml:"state_path"`
 	AllowUsers     []string          `toml:"allow_users"`
 	Tokens         map[string]string `toml:"tokens"` // bearer_token -> linux_username
 	MinUID         int               `toml:"min_uid"`
@@ -57,6 +58,7 @@ func DefaultConfig() Config {
 		Listen:         defaultListen,
 		PublicURL:      "https://mcp.example.com",
 		SocketDir:      defaultSocketDir,
+		StatePath:      "/var/lib/gemini-harness/hub-oauth.json",
 		MinUID:         defaultMinUID,
 		WakeTimeoutSec: 5,
 	}
@@ -138,6 +140,9 @@ type Server struct {
 	mu         sync.Mutex
 	proxies    map[string]*httputil.ReverseProxy
 	lastActive map[string]time.Time
+	oauthMu    sync.Mutex
+	oauth      oauthState
+	codes      map[string]authCodeRecord
 }
 
 // New creates a validated hub Server.
@@ -154,7 +159,7 @@ func New(cfg Config) (*Server, error) {
 		sum := sha256.Sum256([]byte(tok))
 		bindings = append(bindings, tokenBinding{hash: sum[:], user: u})
 	}
-	return &Server{
+	srv := &Server{
 		cfg:        cfg,
 		allowed:    allowed,
 		tokens:     bindings,
@@ -162,7 +167,9 @@ func New(cfg Config) (*Server, error) {
 		wakeUser:   systemdWakeUser,
 		proxies:    make(map[string]*httputil.ReverseProxy),
 		lastActive: make(map[string]time.Time),
-	}, nil
+	}
+	srv.loadOAuthState()
+	return srv, nil
 }
 
 func systemLookupUID(username string) (int, error) {
@@ -281,11 +288,14 @@ func (s *Server) proxyFor(username, sockPath string) *httputil.ReverseProxy {
 	return proxy
 }
 
-// ServeHTTP handles /healthz and authenticated per-user reverse proxying.
+// ServeHTTP handles /healthz, OAuth 2.1 + PKCE endpoints, and authenticated per-user reverse proxying.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.URL.Path == "/healthz" {
 		s.serveHealth(w)
+		return
+	}
+	if s.handleOAuthRoute(w, r) {
 		return
 	}
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -295,7 +305,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	username, valid := s.resolveToken(strings.TrimSpace(token))
+	rawTok := strings.TrimSpace(token)
+	username, valid := s.resolveOAuthToken(rawTok)
+	if !valid {
+		username, valid = s.resolveToken(rawTok)
+	}
 	if !valid {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
