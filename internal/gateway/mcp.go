@@ -348,11 +348,83 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		rpcError(w, http.StatusBadRequest, nil, -32600, "Invalid JSON-RPC request")
 		return
 	}
+	if message.Method == "notifications/cancelled" {
+		s.handleCancellation(principal, message.Params)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
 	if message.Method == "" || len(message.ID) == 0 {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	s.dispatch(w, r, message, principal)
+}
+
+// inflightRequest identifies one cancellable JSON-RPC request. MCP request IDs
+// are only unique per client, so the principal is part of the registry key.
+type inflightRequest struct {
+	cancel context.CancelFunc
+}
+
+func inflightKey(principal string, id json.RawMessage) string {
+	return principal + "\x00" + string(id)
+}
+
+func (s *Server) registerInflight(principal string, id json.RawMessage, cancel context.CancelFunc) *inflightRequest {
+	entry := &inflightRequest{cancel: cancel}
+	key := inflightKey(principal, id)
+	s.inflightMu.Lock()
+	if s.inflight == nil {
+		s.inflight = make(map[string]map[*inflightRequest]struct{})
+	}
+	set := s.inflight[key]
+	if set == nil {
+		set = make(map[*inflightRequest]struct{})
+		s.inflight[key] = set
+	}
+	set[entry] = struct{}{}
+	s.inflightMu.Unlock()
+	return entry
+}
+
+func (s *Server) unregisterInflight(principal string, id json.RawMessage, entry *inflightRequest) {
+	key := inflightKey(principal, id)
+	s.inflightMu.Lock()
+	if set := s.inflight[key]; set != nil {
+		delete(set, entry)
+		if len(set) == 0 {
+			delete(s.inflight, key)
+		}
+	}
+	s.inflightMu.Unlock()
+}
+
+// cancelInflight cancels every active request matching principal and id. It
+// removes the entries first so a late duplicate notification is a no-op.
+func (s *Server) cancelInflight(principal string, id json.RawMessage) int {
+	key := inflightKey(principal, id)
+	s.inflightMu.Lock()
+	set := s.inflight[key]
+	delete(s.inflight, key)
+	cancels := make([]context.CancelFunc, 0, len(set))
+	for entry := range set {
+		cancels = append(cancels, entry.cancel)
+	}
+	s.inflightMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return len(cancels)
+}
+
+func (s *Server) handleCancellation(principal string, params json.RawMessage) {
+	var payload struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &payload) != nil || len(payload.RequestID) == 0 || !validID(payload.RequestID) {
+		return
+	}
+	s.cancelInflight(principal, payload.RequestID)
 }
 
 func (s *Server) grantsChanged(before os.FileInfo, beforeErr error) bool {
@@ -495,6 +567,15 @@ func rpcResult(w http.ResponseWriter, id json.RawMessage, result any) {
 }
 
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call rpcMessage, principal string) {
+	if len(call.ID) != 0 {
+		ctx, cancel := context.WithCancel(r.Context())
+		entry := s.registerInflight(principal, call.ID, cancel)
+		defer func() {
+			s.unregisterInflight(principal, call.ID, entry)
+			cancel()
+		}()
+		r = r.WithContext(ctx)
+	}
 	switch call.Method {
 	case "initialize":
 		var params struct {

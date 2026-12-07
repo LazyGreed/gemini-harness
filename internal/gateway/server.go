@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,6 +52,9 @@ type Server struct {
 	resources  map[string]Resource
 	resList    []Resource
 	bearerHash string
+
+	inflightMu sync.Mutex
+	inflight   map[string]map[*inflightRequest]struct{}
 }
 
 func New(cfg Config) (*Server, error) {

@@ -119,6 +119,8 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	switch action {
 	case "open":
 		return m.open(ctx, args)
+	case "attach":
+		return m.attachSession(argutil.Str(args, "session_id", ""))
 	case "write":
 		return m.write(args)
 	case "read":
@@ -225,7 +227,15 @@ func (m *Manager) resolveCWD(raw string) (string, string, error) {
 	return resolved, rel, nil
 }
 
-func (m *Manager) open(_ context.Context, args map[string]any) (any, error) {
+func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Reattaching is idempotent: a client that lost its response after a tunnel
+	// drop can open with the saved session_id and receive the live session.
+	if id := strings.TrimSpace(argutil.Str(args, "session_id", "")); id != "" {
+		return m.attachSession(id)
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -288,6 +298,12 @@ func (m *Manager) open(_ context.Context, args map[string]any) (any, error) {
 		return nil, fmt.Errorf("start pty process: %w", err)
 	}
 	slave.Close()
+	if err := ctx.Err(); err != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = master.Close()
+		_ = cmd.Wait()
+		return nil, err
+	}
 
 	id := newID()
 	s := &session{
@@ -397,6 +413,14 @@ func (m *Manager) resize(args map[string]any) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"ok": true, "session_id": s.id, "cols": cols, "rows": rows}, nil
+}
+
+func (m *Manager) attachSession(id string) (any, error) {
+	s, err := m.get(id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "session": s.info(), "reattached": true}, nil
 }
 
 func (m *Manager) closeSession(id string) (any, error) {

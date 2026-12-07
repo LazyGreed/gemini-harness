@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
@@ -188,6 +189,11 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		"CODEMODE_RPC_URL="+rpcURL,
 		"CODEMODE_RPC_TOKEN="+token,
 	)
+	// Put the interpreter and any user-spawned children in a dedicated process
+	// group so a cancelled turn or dropped HTTP connection cannot orphan them.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -226,6 +232,22 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		"stderr":       errStr,
 		"truncated":    truncated,
 	}, nil
+}
+
+// killProcessGroup terminates the interpreter and every child it spawned in
+// the dedicated process group. ESRCH means the group is already gone.
+func killProcessGroup(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	pid := cmd.Process.Pid
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+		if !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return os.ErrProcessDone
+	}
+	return os.ErrProcessDone
 }
 
 func writeRPC(w http.ResponseWriter, ok bool, result any, errMsg string) {

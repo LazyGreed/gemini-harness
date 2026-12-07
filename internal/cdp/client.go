@@ -371,6 +371,9 @@ func (c *Client) listTargets(ctx context.Context, base string) ([]Target, error)
 }
 
 func (c *Client) sessionFor(ctx context.Context, targetID string) (*targetSession, Target, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, Target{}, err
+	}
 	targets, err := c.listTargets(ctx, c.URL())
 	if err != nil {
 		return nil, Target{}, err
@@ -434,6 +437,9 @@ func (c *Client) evictSession(targetID string, s *targetSession) {
 }
 
 func (c *Client) callSession(ctx context.Context, targetID, method string, params map[string]any) (map[string]any, Target, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, Target{}, err
+	}
 	sess, target, err := c.sessionFor(ctx, targetID)
 	if err != nil {
 		return nil, Target{}, err
@@ -455,7 +461,8 @@ func isRetryableSessionErr(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, errSessionClosed) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, errSessionClosed) || errors.Is(err, os.ErrDeadlineExceeded) {
 		return true
 	}
 	var netErr *net.OpError
@@ -672,6 +679,9 @@ func (s *targetSession) readNetwork(limit int, clear, errorsOnly bool) []Network
 }
 
 func (s *targetSession) call(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	id := s.nextID.Add(1)
 	ch := make(chan cdpResp, 1)
 	s.mu.Lock()
@@ -734,6 +744,13 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Abort the handshake promptly when the caller is cancelled or the turn is
+	// disconnected, and bound it by any context deadline.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
 	var keyBytes [16]byte
 	_, _ = rand.Read(keyBytes[:])
 	key := base64.StdEncoding.EncodeToString(keyBytes[:])
@@ -759,6 +776,7 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 			break
 		}
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return &wsConn{conn: conn, br: br}, nil
 }
 

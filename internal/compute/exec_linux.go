@@ -271,9 +271,29 @@ exec "$@"
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Env = append([]string(nil), e.hostEnv...)
 	cmd.ExtraFiles = files
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
 	cmd.WaitDelay = 500 * time.Millisecond
 	built = true
 	return cmd, nil
+}
+
+// killProcessTree terminates a command and, when it leads its own process
+// group (host mode Setpgid or Bubblewrap --new-session), every descendant in
+// that group. The process kill remains the fallback for wrapper supervisors
+// such as systemd-run and prlimit.
+func killProcessTree(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	pid := cmd.Process.Pid
+	if pgid, err := syscall.Getpgid(pid); err == nil && pgid == pid {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	return os.ErrProcessDone
 }
 
 func (e *Engine) hostCommand(ctx context.Context, request Request, program []string) (*exec.Cmd, error) {
@@ -340,16 +360,8 @@ func (e *Engine) hostCommand(ctx context.Context, request Request, program []str
 		}
 	}
 	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return err
-		}
-		return os.ErrProcessDone
-	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
 	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd, nil
 }
