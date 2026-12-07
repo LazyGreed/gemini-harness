@@ -18,7 +18,7 @@ Report security issues privately via [GitHub Security Advisories](https://github
 
 ### Files, patching, and checkpoints
 
-- `file_read`, `file_search`, `file_tree`, `file_write`, `file_edit`, `apply_patch`, and `checkpoint_manage` stay confined to the workspace root, validate symlinks, and block `.harness` and `.git`.
+- `file_read`, `file_search`, `file_tree`, `file_write`, `file_edit`, `apply_patch`, `symbol_search`, `git_ops`, and `checkpoint_manage` stay confined to the workspace root, validate symlinks, and block `.harness` escapes (`git_ops` additionally blocks force-push, forced branch deletion, and amending published commits).
 - Public GitHub imports (`project_manage` `upsert`/`refresh`) run anonymously over HTTPS with credential helpers, hooks, prompts, and submodule recursion disabled, and require full-workspace compute/jobs to be idle.
 
 ### Resource limits
@@ -27,6 +27,7 @@ User `systemd-run` scopes enforce `memory_max`, `cpu_quota`, and `tasks_max` in 
 
 ## Local agent tools
 
+- **Isolated Pi Extensions (`pi_extensions`, opt-in via `enable_pi_extensions = true`):** Sidecar processes run with an allowlisted environment (no inherited harness secrets), per-extension server-mapped bearer tokens (preventing cross-extension permission spoofing), `O_NOFOLLOW` single-fd read/write confinement, and `.harness`/`.git` tmpfs masking inside Bubblewrap sandboxes.
 - **Codemode (`codemode`):** Each invocation spins up an ephemeral `127.0.0.1:0` HTTP RPC bridge authenticated by a fresh 256-bit random `X-Codemode-Token`. Nested `codemode` calls are blocked, tool invocations are capped (`max_tool_calls`), and every RPC call executes through the main dispatcher (subject to audit logging and emergency stop).
 - **Subagents & `/swarm` (`swarm_manage`):** Confines working directories to the workspace, enforces read-only tool presets (`read,grep,find,ls`) on `vera`/`nora`/`iris` roles, runs in isolated process groups, and cancels all active subagents on emergency stop.
 - **Interactive PTY (`pty_session`):** Confines `cwd` to the workspace (blocking `.harness`), bounds output buffers, and terminates all active sessions on emergency stop.

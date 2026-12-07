@@ -1,8 +1,8 @@
 # Features & Power-User Guide
 
-This guide covers every local-agent capability added in Gemini Harness (`v0.1.5`–`v0.1.6`) with concrete examples.
+This guide covers every local-agent capability in Gemini Harness (`v0.2.0`) with concrete examples.
 
-[Host CLI Mode & Live Reload](#host-cli-mode--live-reload) · [Codemode](#pi-style-codemode) · [/swarm & Subagents](#swarm--subagents) · [Interactive PTY](#interactive-pty-terminals) · [Semantic LSP](#headless-semantic-lsp) · [Chrome CDP](#persistent-host-chrome-cdp) · [Patch & Checkpoints](#multi-file-apply_patch--checkpoints)
+[Host CLI Mode & Live Reload](#host-cli-mode--live-reload) · [First-Class Git & Symbol Search](#first-class-git--symbol-search) · [Isolated Pi Extensions](#isolated-pi-extensions) · [Priority & Multi-Project Jobs](#priority--multi-project-jobs) · [Codemode](#pi-style-codemode) · [/swarm & Subagents](#swarm--subagents) · [Interactive PTY](#interactive-pty-terminals) · [Semantic LSP](#headless-semantic-lsp) · [Chrome CDP](#persistent-host-chrome-cdp) · [Patch & Checkpoints](#multi-file-apply_patch--checkpoints)
 
 ---
 
@@ -26,6 +26,38 @@ cdp_url = "http://127.0.0.1:9222"
 - **From the browser:** open `http://127.0.0.1:8766/`, flip **Execution Mode** (`host` ↔ `sandbox`) or flags in the **Live Execution Policy** bar, and click **Apply Live** (tick **Save to `config.toml`** to persist across restarts).
 
 > Scoped V2 workflow verification (`v2_verify_stream`, `v2_verify_integration`) always remains locked to Bubblewrap `sandbox` mode for deterministic, isolated checks.
+
+---
+
+## First-Class Git & Symbol Search
+
+- **`git_ops`:** Structured, workspace-confined Git operations without brittle shell escaping:
+  - Read actions: `status`, `diff` (`staged`, `stat`, `context`, `ref`, `paths`), `log` (`max_count`, `ref`, `paths`).
+  - Write actions: `branch` (`branch_action`: `list`/`create`/`delete`, never forces delete), `commit` (`message`, `paths`, `amend` blocked on published commits). Force-push is always rejected.
+- **`symbol_search`:** Fast workspace symbol & text search (`query`, `path`, `mode`: `auto`/`go`/`text`, `kinds`, `extensions`, `regex`, `case_sensitive`, `max_results`). Indexes Go files via `go/ast` (`engine: "go-ast"`) and falls back to ripgrep or a bounded native walker for other languages.
+
+---
+
+## Isolated Pi Extensions
+
+Enable Pi packages and TypeScript/JS extensions without requiring the Pi CLI or Pi inference:
+
+```toml
+# .harness/config.toml
+enable_pi_extensions = true
+# pi_extension_paths = ["/path/to/extra/extensions"]
+```
+
+- Auto-discovers `~/.pi/agent/extensions/`, `.pi/extensions/`, configured paths, and `package.json` manifests (`"pi": {"extensions": [...]}` / `"extensions": [...]`).
+- Actions on `pi_extensions`: `status` (read-only), `reload` (hot-reload), `call_tool`, and `call_command`.
+- See [Pi Compatibility Matrix](pi-compatibility-matrix.md) for Tier 1 (tools/commands/skills), Tier 2 (tool-call/result hooks), and Tier 3 (unsupported TUI/inference hooks).
+
+---
+
+## Priority & Multi-Project Jobs
+
+- `job_start` accepts optional `priority` (higher integer runs first within queued GPU and CPU lanes) and `project_id` (scopes jobs per project).
+- `job_inspect` accepts `project_id` to filter jobs by project and returns persisted artifact paths, checkpoint paths, and latest parsed metrics across gateway restarts.
 
 ---
 
@@ -56,9 +88,9 @@ Every call flows through an ephemeral `127.0.0.1:0` HTTP RPC bridge protected by
 
 ---
 
-## `/swarm` & Subagents
+## `/swarm` & Subagents (Optional)
 
-`swarm_manage` turns Gemini Harness into a multi-agent coordinator backed by your local `pi` CLI (with automatic fallback to `claude` or `codex`).
+Set `enable_swarm = true` in `.harness/config.toml` to enable `swarm_manage` (disabled by default in `v0.2.0` so Gemini Web handles native subagents without extra catalog overhead). When enabled, `swarm_manage` turns Gemini Harness into a multi-agent coordinator backed by your local `pi` CLI (with automatic fallback to `claude` or `codex`).
 
 ### Role Discovery
 

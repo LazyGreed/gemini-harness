@@ -2,7 +2,7 @@
 
 # Gemini Harness
 
-**Turn any Linux machine into a full local AI coding environment for Gemini — with Antigravity-style host CLI execution, Bubblewrap sandboxing, Pi-style Codemode, `/swarm` subagents, LSP, PTY, Chrome CDP, and a live Control Center.**
+**Turn any Linux machine into a full local AI coding environment for Gemini Web — with Bubblewrap/Host execution, first-class Git, Go AST + ripgrep symbol search, isolated Pi extensions, Codemode, LSP, PTY, Chrome CDP, priority GPU/CPU jobs, and a live Control Center.**
 
 <a href="https://github.com/LazyGreed/gemini-harness/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/LazyGreed/gemini-harness?style=flat-square&color=1d5c42"></a>
 <a href="go.mod"><img alt="Go 1.25+" src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&logo=go&logoColor=white"></a>
@@ -85,7 +85,9 @@ execution_mode = "host"
 allow_git = true
 allow_network = true
 allow_gpu = true
-disable_desktop = true          # Skip Xvfb when using host Chrome CDP
+disable_desktop = true          # Skip Xvfb and prune ~35 cua_* ops from describe
+enable_pi_extensions = true     # Enable isolated Pi extensions (~/.pi/agent/extensions, .pi/extensions)
+enable_swarm = false            # Opt-in external agent CLI orchestration (swarm_manage)
 cdp_url = "http://127.0.0.1:9222"
 ```
 
@@ -95,14 +97,17 @@ cdp_url = "http://127.0.0.1:9222"
 
 | Feature | Tool / Endpoint | What it gives you |
 | :--- | :--- | :--- |
-| **Pi-Style Codemode** | `codemode` | Run top-level `await` JavaScript (`node`) or Python scripts that compose multiple harness tools (`tools.<name>(args)`, `searchTools()`, `describeTool()`, `agent()`, `parallel()`, `pipeline()`) over an ephemeral authenticated loopback RPC bridge — filtering 80 KB of raw output down to a compact answer in one turn. |
-| **`/swarm` & Subagents** | `swarm_manage` | Spawn, steer (`pi -p -c`), wait on, or stop parallel subagents using your local `pi` (or `claude`/`codex`) CLI. Auto-discovers Quintet roles from `~/.pi/agent/agents/*.md`, enforces read-only presets on `vera`/`nora`/`iris`, supports `isolate_worktree` (delegating to V2 `worktree_manage` when `task_id` is set), and provides a peer mailbox for `Felix ↔ Vera` handoffs. |
-| **Interactive PTY Terminals** | `pty_session` | Pure-Linux `/dev/ptmx` persistent shells, REPLs, and dev servers (`open`, `write`, `read` with `expect_regex`/`settle_ms`, `resize`, `SIGINT`/`EOF`, `close`). |
-| **Headless Semantic LSP** | `lsp_query` | Lazy JSON-RPC stdio bridge over installed `gopls`, `ruff server` (Python), `rust-analyzer`, `typescript-language-server`, and `clangd` — `definition`, `references`, `hover`, `symbols`, `diagnostics`, `rename`, and `format`. |
-| **Persistent Chrome CDP** | `browser_cdp` | Connect directly to local Chrome (`--remote-debugging-port=9222`) without Xvfb. Persistent per-target WebSocket sessions capture `console` logs/exceptions and `network` responses alongside `dom_snapshot`, `navigate`, `eval`, `click`, `type`, and `screenshot`. |
-| **Multi-File Patching & Checkpoints** | `apply_patch`, `checkpoint_manage` | Atomic multi-file/multi-hunk unified-diff patching with `dry_run`, plus lightweight workspace file snapshots under `.harness/private/checkpoints/` for one-click rollback. |
-| **Quintet Workflow v2** | `v2_stream_plan`, `v2_verify_stream`, `recovery_ledger` | Adaptive low-ceremony V2 workflow (`single_stream_fast` with `landing: true`, `independent_parallel`, `promoted_dag`), lazy recovery ledger, and embedded contract at `harness://workflow/v2`. |
-| **Background Jobs & GPU Telemetry** | `job_start`, `job_inspect`, `gpu_status` | Detached `Setsid` jobs with `pidfd` process-group signaling, log tailing, and coalesced singleflight `nvidia-smi` + host CPU/RAM/disk telemetry. |
+| **Dynamic Catalog Pruning & Cancellation** | `describe`, `POST /mcp` | Automatically hides disabled subsystems (`cua_*`/`desktop_manage`, `swarm_manage`, `pi_extensions`) from `describe` (>40% payload reduction) and propagates MCP `notifications/cancelled` + HTTP disconnects directly into active process groups. |
+| **First-Class Git & Symbol Search** | `git_ops`, `symbol_search` | Workspace-confined `status`, `diff`, `log`, `branch`, and safe `commit` guardrails (no force-push, no amending published commits), plus Go AST + ripgrep symbol/code search with bounded snippets. |
+| **Isolated Pi Extensions** | `pi_extensions` | Load Pi packages & TypeScript/JS extensions (`~/.pi/agent/extensions/`, `.pi/extensions/`, `package.json` manifests) in an isolated Node/Bun sidecar with per-extension bearer tokens, `O_NOFOLLOW` confinement, `.harness`/`.git` Bubblewrap masking, and live `reload` — zero Pi CLI or inference required. See [Pi Compatibility Matrix](docs/pi-compatibility-matrix.md). |
+| **Pi-Style Codemode** | `codemode` | Run top-level `await` JavaScript (`node`) or Python scripts that compose multiple harness tools (`tools.<name>(args)`, `searchTools()`, `describeTool()`, `agent()`, `parallel()`, `pipeline()`) over an ephemeral authenticated loopback RPC bridge. |
+| **Optional `/swarm` & Subagents** | `swarm_manage` | Opt-in (`enable_swarm = true`) multi-agent coordinator backed by local `pi`/`claude`/`codex` CLIs with Quintet roles, worktree isolation, and peer mailbox. |
+| **Interactive PTY Terminals** | `pty_session` | Pure-Linux `/dev/ptmx` persistent shells, REPLs, and dev servers with idempotent reattach, `expect_regex`/`settle_ms`, resize, and signals. |
+| **Headless Semantic LSP** | `lsp_query` | Lazy JSON-RPC stdio bridge over installed `gopls`, `ruff server`, `rust-analyzer`, `typescript-language-server`, and `clangd` — `definition`, `references`, `hover`, `symbols`, `diagnostics`, `rename`, and `format`. |
+| **Persistent Chrome CDP** | `browser_cdp` | Connect directly to local Chrome (`--remote-debugging-port=9222`) without Xvfb, with idempotent target reattach and persistent console/network capture. |
+| **Fuzzy Patching & Checkpoints** | `apply_patch`, `checkpoint_manage` | Atomic multi-file/multi-hunk unified-diff patching with bounded fuzzy context matching and `dry_run`, plus SHA-256 workspace rollback checkpoints. |
+| **Priority Jobs & GPU Telemetry** | `job_start`, `job_inspect`, `gpu_status` | Detached `Setsid` jobs with GPU vs CPU priority queues (`priority`), `project_id` filtering, durable artifact/checkpoint/metric indexing, and `nvidia-smi` + host telemetry. |
+| **Quintet Workflow v2** | `v2_stream_plan`, `v2_verify_stream`, `recovery_ledger` | Adaptive low-ceremony V2 workflow (`single_stream_fast`, `independent_parallel`, `promoted_dag`), lazy recovery ledger, and embedded contract at `harness://workflow/v2`. |
 
 See **[docs/features.md](docs/features.md)** for full usage examples and parameters.
 
@@ -116,7 +121,7 @@ Listening strictly on loopback **`http://127.0.0.1:8766/`** (protected by Host/O
 - **Live Execution Policy Bar:** hot-swap `host` ↔ `sandbox`, `allow_git`, `allow_network`, `allow_gpu`, and `cdp_url` with an optional **Save to `config.toml`** checkbox and one-click **Reload `config.toml`** (`SIGHUP`).
 - **Interactive PTY Console:** open shells, stream live output, send commands, and fire `Ctrl-C` / `Ctrl-D` right from the browser.
 - **Subagent FleetView & Peer Mailbox:** spawn Quintet workers, inspect output drawers, stop runaway agents, and watch `Felix ↔ Vera` handoffs.
-- **LSP, Chrome CDP, Projects, Jobs & Checkpoints:** view installed/running language servers, navigate open Chrome tabs, one-click `Refresh` GitHub projects, stream background job logs, restore/delete checkpoints, inspect GPU meters, and live-filter the Tool Audit log.
+- **LSP, Chrome CDP, Pi Extensions, Projects, Jobs & Checkpoints:** view installed/running language servers, inspect and hot-reload Pi extensions, navigate open Chrome tabs, one-click `Refresh` GitHub projects, stream background job logs, restore/delete checkpoints, inspect GPU meters, and live-filter the Tool Audit log.
 - **Emergency Stop:** immediately cancels active compute, PTY terminals, subagents, jobs, and desktop actions while latching mutations off until restart.
 
 <details>
@@ -146,7 +151,9 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 
 | Guide | What's inside |
 | :--- | :--- |
-| **[Feature & Tool Guide](docs/features.md)** | Copy-paste examples for Codemode, `/swarm`, PTY, Ruff/Go/Rust/TS LSP, Chrome CDP, `apply_patch`, checkpoints, & live reload. |
+| **[Feature & Tool Guide](docs/features.md)** | Copy-paste examples for `git_ops`, `symbol_search`, `pi_extensions`, Codemode, `/swarm`, PTY, LSP, Chrome CDP, `apply_patch`, priority jobs, & live reload. |
+| **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1–3 compatibility matrix for Pi packages, `ExtensionAPI` tools, commands, and hooks without Pi inference. |
+| **[v0.2.0 Roadmap](docs/roadmap-v0.2.0.md)** | Milestone architecture and exit criteria from `v0.1.9` to `v0.2.0`. |
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | First-time setup checklist, Cloudflare Tunnel + OAuth linking with Gemini Web, local MCP clients, and update checklist. |
 | **[Architecture](docs/architecture.md)** | Request flow, execution boundaries, catalog modes, persistent state paths, and Quintet v2 integration. |
 | **[Security Policy](SECURITY.md)** | Host vs Sandbox trust model, OAuth 2.1/PKCE, CSRF/CSP dashboard hardening, and emergency stop recovery. |
