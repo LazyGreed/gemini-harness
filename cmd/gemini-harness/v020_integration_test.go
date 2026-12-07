@@ -203,4 +203,28 @@ func TestV020Integration(t *testing.T) {
 			t.Fatalf("Pi Extensions panel missing from Control Center: HTTP %d", recorder.Code)
 		}
 	})
+
+	t.Run("git_ops nested repo_path", func(t *testing.T) {
+		root := t.TempDir()
+		sub := filepath.Join(root, "subrepo")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initRuntimeRepo(t, sub)
+		cfg := defaultConfig()
+		cfg.WorkspaceRoot = root
+		cfg.ExecutionMode = "host"
+		cfg.DisableDesktop = true
+		app := runtimeFixture(t, cfg)
+
+		status := v020Call(t, app, "inspect", "git_ops", map[string]any{"action": "status", "repo_path": "subrepo"})
+		if status["branch"] == "" {
+			t.Fatalf("nested git_ops status failed: %+v", status)
+		}
+		if _, err := app.dispatch.call(context.Background(), "inspect", map[string]any{
+			"name": "git_ops", "args": map[string]any{"action": "status", "repo_path": "../escape"},
+		}); err == nil {
+			t.Fatal("expected workspace escape error for repo_path=../escape")
+		}
+	})
 }

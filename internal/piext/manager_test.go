@@ -539,3 +539,48 @@ module.exports = {
 		t.Fatalf("unexpected sandbox tool output: %#v", output)
 	}
 }
+
+func TestSidecarSurvivesCanceledReloadContext(t *testing.T) {
+	workspace := t.TempDir()
+	home := t.TempDir()
+	writeExtension(t, filepath.Join(workspace, ".pi", "extensions", "persist.js"), `
+module.exports = function(pi) {
+  pi.registerTool({ name: "persist_echo", async execute(_id, params) { return { echoed: params.msg }; } });
+  pi.registerCommand("persist_greet", async (args) => ({ hi: args.name }));
+};
+`)
+	m, err := New(Config{
+		WorkspaceRoot: workspace,
+		HomeDir:       home,
+		ExecutionMode: ExecutionHost,
+		StartTimeout:  15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	if err := m.Reload(reqCtx); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	// Simulate HTTP MCP request context cancellation immediately after reload returns.
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+
+	toolOut, err := m.CallTool(context.Background(), "persist_echo", map[string]any{"msg": "alive"})
+	if err != nil {
+		t.Fatalf("CallTool failed after reload ctx cancel: %v", err)
+	}
+	if row, ok := toolOut.(map[string]any); !ok || row["echoed"] != "alive" {
+		t.Fatalf("unexpected tool output: %#v", toolOut)
+	}
+	cmdOut, err := m.CallCommand(context.Background(), "persist_greet", map[string]any{"name": "gemini"})
+	if err != nil {
+		t.Fatalf("CallCommand failed after reload ctx cancel: %v", err)
+	}
+	if row, ok := cmdOut.(map[string]any); !ok || row["hi"] != "gemini" {
+		t.Fatalf("unexpected command output: %#v", cmdOut)
+	}
+}

@@ -126,7 +126,7 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 		s.client = &http.Client{Timeout: 0}
 	}
 
-	command, err := m.sidecarCommand(ctx, runtime, ext, token, hostSocket, rpcURL, rpcSocket)
+	command, err := m.sidecarCommand(runtime, ext, token, hostSocket, rpcURL, rpcSocket)
 	if err != nil {
 		return nil, err
 	}
@@ -277,18 +277,18 @@ func (m *Manager) sidecarEnv(ext discoveredExtension, token, hostSocket, rpcURL,
 	)
 }
 
-func (m *Manager) sidecarCommand(ctx context.Context, runtime string, ext discoveredExtension, token, hostSocket, rpcURL, rpcSocket string) (*exec.Cmd, error) {
+func (m *Manager) sidecarCommand(runtime string, ext discoveredExtension, token, hostSocket, rpcURL, rpcSocket string) (*exec.Cmd, error) {
 	hostPath := filepath.Join(m.runtimeDir, hostScriptName)
 	env := m.sidecarEnv(ext, token, hostSocket, rpcURL, rpcSocket)
 	if m.cfg.ExecutionMode == ExecutionSandbox {
 		args := m.bwrapArgs(m.cfg.WorkspaceRoot, ext.Path, m.runtimeDir, m.resolvePermissions(ext).Network)
 		args = append(args, runtime, hostPath)
-		cmd := exec.CommandContext(ctx, m.bwrapPath, args...)
+		cmd := exec.Command(m.bwrapPath, args...)
 		cmd.Dir = m.cfg.WorkspaceRoot
 		cmd.Env = env
 		return cmd, nil
 	}
-	cmd := exec.CommandContext(ctx, runtime, hostPath)
+	cmd := exec.Command(runtime, hostPath)
 	cmd.Dir = m.cfg.WorkspaceRoot
 	cmd.Env = env
 	return cmd, nil

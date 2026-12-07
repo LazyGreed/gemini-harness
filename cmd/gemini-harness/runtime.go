@@ -27,6 +27,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/gitops"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
@@ -378,7 +379,15 @@ func (app *application) callGitOps(ctx context.Context, name string, args map[st
 	if name != "git_ops" {
 		return nil, fmt.Errorf("unknown gitops tool %q", name)
 	}
-	repo, err := gitops.New(app.currentConfig().WorkspaceRoot)
+	repoPath := stringValue(args["repo_path"])
+	if strings.TrimSpace(repoPath) == "" {
+		repoPath = "."
+	}
+	repoRoot, err := hostpath.Resolve(app.currentConfig().WorkspaceRoot, repoPath, false)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := gitops.New(repoRoot)
 	if err != nil {
 		return nil, err
 	}
