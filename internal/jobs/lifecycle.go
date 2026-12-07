@@ -305,7 +305,10 @@ func (m *Manager) refresh(j *entry, now time.Time) (*proc, error) {
 	default:
 		terminal(&next, failed, code, next.Error)
 	}
-	return nil, m.persist(j, next)
+	if err := m.persist(j, next); err != nil {
+		return nil, err
+	}
+	return nil, m.captureIndex(j)
 }
 
 func (m *Manager) requestStop(j *entry, sig syscall.Signal, reason string, grace time.Duration) error {

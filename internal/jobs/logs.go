@@ -208,8 +208,12 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 	if err != nil {
 		return nil, err
 	}
+	project, err := stringArg(args, "project_id", "", 256)
+	if err != nil {
+		return nil, err
+	}
 	if id == "" {
-		return m.list(owner)
+		return m.list(owner, project)
 	}
 	tail, err := numberArg(args, "tail_lines", 80, maxTail, true)
 	if err != nil {
@@ -241,7 +245,7 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 	deadline := time.Now().Add(time.Duration(seconds * float64(time.Second)))
 	for {
 		m.mu.Lock()
-		j, err := m.find(owner, id)
+		j, err := m.findProject(owner, id, project)
 		var stats *proc
 		if err == nil {
 			stats, err = m.refresh(j, time.Now().UTC())
@@ -258,7 +262,25 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 			return nil, err
 		}
 		if cursor == nil || log.nextCursor > *cursor || !r.active() || !time.Now().Before(deadline) {
-			view := r.view()
+			artifactView, artifactIndex := m.pathStatuses(r.ArtifactPaths)
+			checkpointView, checkpointIndex := m.pathStatuses(r.CheckpointPaths)
+			next := j.record
+			changed := false
+			if !sameIndexes(next.ArtifactIndex, artifactIndex) {
+				next.ArtifactIndex, changed = artifactIndex, true
+			}
+			if !sameIndexes(next.CheckpointIndex, checkpointIndex) {
+				next.CheckpointIndex, changed = checkpointIndex, true
+			}
+			if len(log.metrics) > 0 && !sameMetrics(next.LatestMetrics, log.metrics) {
+				now := time.Now().UTC()
+				next.LatestMetrics, next.MetricsUpdatedAt, changed = cloneMetrics(log.metrics), &now, true
+			}
+			var indexErr error
+			if changed {
+				indexErr = m.persist(j, next)
+			}
+			view := j.record.view()
 			if !includeCommand {
 				delete(view, "command")
 			}
@@ -267,14 +289,18 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 					view["blocked_by"] = blocker
 				}
 			}
+			if indexErr != nil {
+				view["index_error"] = indexErr.Error()
+			}
 			view["proc_stats"] = procView(stats)
 			view["tail"], view["total_lines"] = strings.Join(log.lines, "\n"), log.total
 			if cursor == nil {
 				view["tail_lines"] = log.lines
 			}
 			view["metrics"], view["metric_history"] = log.metrics, log.history
+			view["latest_metrics"] = cloneMetrics(j.record.LatestMetrics)
+			view["artifacts"], view["checkpoints"] = artifactView, checkpointView
 			view["cursor"], view["next_cursor"], view["log_size"], view["log_truncated"] = log.cursor, log.nextCursor, log.size, log.truncated
-			view["artifacts"], view["checkpoints"] = m.pathStatus(r.ArtifactPaths), m.pathStatus(r.CheckpointPaths)
 			m.mu.Unlock()
 			return view, nil
 		}
@@ -292,20 +318,7 @@ func procView(stats *proc) any {
 	return stats.view()
 }
 
-func (m *Manager) pathStatus(paths []string) []map[string]any {
-	status := make([]map[string]any, 0, len(paths))
-	for _, path := range paths {
-		available, err := m.store.artifact(path)
-		entry := map[string]any{"path": path, "available": available}
-		if err != nil {
-			entry["error"] = err.Error()
-		}
-		status = append(status, entry)
-	}
-	return status
-}
-
-func (m *Manager) list(owner string) (any, error) {
+func (m *Manager) list(owner, project string) (any, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -315,6 +328,9 @@ func (m *Manager) list(owner string) (any, error) {
 	for index := len(m.order) - 1; index >= 0 && len(items) < 30; index-- {
 		j := m.order[index]
 		if !j.visibleTo(owner) {
+			continue
+		}
+		if project != "" && j.ProjectID != project {
 			continue
 		}
 		stats, err := m.refresh(j, time.Now().UTC())
@@ -334,6 +350,9 @@ func (m *Manager) list(owner string) (any, error) {
 		items = append(items, view)
 	}
 	view := map[string]any{"jobs": items, "count": len(items)}
+	if project != "" {
+		view["project_id"] = project
+	}
 	if owner == "" {
 		view["admission"] = m.admission()
 	}

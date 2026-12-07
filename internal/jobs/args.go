@@ -141,7 +141,7 @@ func (m *Manager) startRequest(args map[string]any) (*record, error) {
 		field *string
 		limit int
 	}{
-		{"name", &r.Name, 256}, {"task_id", &r.TaskID, 256}, {"env_profile", &r.EnvProfile, 256}, {"metric_regex", &r.MetricRegex, 2048},
+		{"name", &r.Name, 256}, {"task_id", &r.TaskID, 256}, {"env_profile", &r.EnvProfile, 256}, {"project_id", &r.ProjectID, 256}, {"metric_regex", &r.MetricRegex, 2048},
 	} {
 		*entry.field, err = stringArg(args, entry.key, "", entry.limit)
 		if err != nil {
@@ -184,6 +184,11 @@ func (m *Manager) startRequest(args map[string]any) (*record, error) {
 		return nil, err
 	}
 	r.TimeoutSec = int(seconds)
+	priority, err := numberArg(args, "priority", 0, 1_000_000, true)
+	if err != nil {
+		return nil, err
+	}
+	r.Priority = int(priority)
 	if r.ArtifactPaths, err = pathArgs(args, "artifact_paths"); err != nil {
 		return nil, err
 	}
@@ -202,6 +207,10 @@ func (m *Manager) startRequest(args map[string]any) (*record, error) {
 		}
 	}
 	return r, nil
+}
+
+func validProjectID(id string) bool {
+	return len(id) <= 256 && !strings.ContainsRune(id, 0)
 }
 
 func scalar(value string) any {

@@ -59,37 +59,43 @@ const (
 )
 
 type record struct {
-	Version          int        `json:"version"`
-	ID               string     `json:"id"`
-	Name             string     `json:"name"`
-	Command          string     `json:"command"`
-	CWD              string     `json:"cwd"`
-	Owner            string     `json:"owner,omitempty"`
-	TaskID           string     `json:"task_id"`
-	EnvProfile       string     `json:"env_profile"`
-	AllowGPU         bool       `json:"allow_gpu"`
-	AllowNetwork     bool       `json:"allow_network"`
-	TimeoutSec       int        `json:"timeout_sec"`
-	MetricRegex      string     `json:"metric_regex"`
-	ArtifactPaths    []string   `json:"artifact_paths"`
-	CheckpointPaths  []string   `json:"checkpoint_paths"`
-	Status           string     `json:"status"`
-	Error            string     `json:"error,omitempty"`
-	BootID           string     `json:"boot_id"`
-	Leader           identity   `json:"leader"`
-	Target           identity   `json:"target"`
-	Sandbox          bool       `json:"sandbox"`
-	ExitCode         *int       `json:"exit_code"`
-	CreatedAt        time.Time  `json:"created_at"`
-	StartedAt        *time.Time `json:"started_at"`
-	FinishedAt       *time.Time `json:"finished_at"`
-	Deadline         time.Time  `json:"deadline,omitempty"`
-	StopReason       string     `json:"stop_reason,omitempty"`
-	KillAfter        time.Time  `json:"kill_after,omitempty"`
-	LaunchPhase      string     `json:"launch_phase,omitempty"`
-	ObservedExitCode *int       `json:"observed_exit_code,omitempty"`
-	PendingSignal    int        `json:"pending_signal,omitempty"`
-	Signal           int        `json:"signal,omitempty"`
+	Version          int            `json:"version"`
+	ID               string         `json:"id"`
+	Name             string         `json:"name"`
+	Command          string         `json:"command"`
+	CWD              string         `json:"cwd"`
+	Owner            string         `json:"owner,omitempty"`
+	TaskID           string         `json:"task_id"`
+	EnvProfile       string         `json:"env_profile"`
+	AllowGPU         bool           `json:"allow_gpu"`
+	AllowNetwork     bool           `json:"allow_network"`
+	TimeoutSec       int            `json:"timeout_sec"`
+	MetricRegex      string         `json:"metric_regex"`
+	ArtifactPaths    []string       `json:"artifact_paths"`
+	CheckpointPaths  []string       `json:"checkpoint_paths"`
+	Priority         int            `json:"priority"`
+	ProjectID        string         `json:"project_id,omitempty"`
+	ArtifactIndex    []pathIndex    `json:"artifact_index,omitempty"`
+	CheckpointIndex  []pathIndex    `json:"checkpoint_index,omitempty"`
+	LatestMetrics    map[string]any `json:"latest_metrics,omitempty"`
+	MetricsUpdatedAt *time.Time     `json:"metrics_updated_at,omitempty"`
+	Status           string         `json:"status"`
+	Error            string         `json:"error,omitempty"`
+	BootID           string         `json:"boot_id"`
+	Leader           identity       `json:"leader"`
+	Target           identity       `json:"target"`
+	Sandbox          bool           `json:"sandbox"`
+	ExitCode         *int           `json:"exit_code"`
+	CreatedAt        time.Time      `json:"created_at"`
+	StartedAt        *time.Time     `json:"started_at"`
+	FinishedAt       *time.Time     `json:"finished_at"`
+	Deadline         time.Time      `json:"deadline,omitempty"`
+	StopReason       string         `json:"stop_reason,omitempty"`
+	KillAfter        time.Time      `json:"kill_after,omitempty"`
+	LaunchPhase      string         `json:"launch_phase,omitempty"`
+	ObservedExitCode *int           `json:"observed_exit_code,omitempty"`
+	PendingSignal    int            `json:"pending_signal,omitempty"`
+	Signal           int            `json:"signal,omitempty"`
 }
 
 type entry struct {
@@ -172,12 +178,15 @@ func (r *record) view() map[string]any {
 	}
 	return map[string]any{
 		"id": r.ID, "name": r.Name, "command": r.Command, "cwd": r.CWD,
-		"owner": r.Owner, "task_id": r.TaskID, "env_profile": r.EnvProfile, "status": r.Status,
+		"owner": r.Owner, "task_id": r.TaskID, "env_profile": r.EnvProfile, "project_id": r.ProjectID,
+		"priority": r.Priority, "status": r.Status,
 		"pid": pid, "pgid": group, "exit_code": code, "error": r.Error,
 		"allow_gpu": r.AllowGPU, "allow_network": r.AllowNetwork, "timeout_sec": r.TimeoutSec,
 		"metric_regex": r.MetricRegex, "log_path": filepath.Join(storePath, r.ID+".log"),
 		"artifact_paths": append([]string{}, r.ArtifactPaths...), "checkpoint_paths": append([]string{}, r.CheckpointPaths...),
-		"created_at": r.CreatedAt, "started_at": startedAt, "finished_at": finishedAt,
+		"artifacts": pathIndexViews(r.ArtifactIndex), "checkpoints": pathIndexViews(r.CheckpointIndex),
+		"latest_metrics": cloneMetrics(r.LatestMetrics),
+		"created_at":     r.CreatedAt, "started_at": startedAt, "finished_at": finishedAt,
 		"stop_reason": r.StopReason, "launch_phase": r.LaunchPhase, "observed_exit_code": observed,
 		"pending_signal": r.PendingSignal, "delivered_signal": r.Signal,
 	}
@@ -186,15 +195,15 @@ func (r *record) view() map[string]any {
 // Manager owns admission and monitoring for one workspace. Its private store
 // is locked exclusively until Close. Every state transition is journaled.
 type Manager struct {
-	root    string
-	store   *store
-	build   Builder
-	options Options
-	bootID  string
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wake    chan struct{}
-	done    chan struct{}
+	root         string
+	store        *store
+	build        Builder
+	options      Options
+	bootID       string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wake         chan struct{}
+	done         chan struct{}
 	gpuSlot      chan struct{}
 	gpuMu        sync.Mutex
 	gpuInflight  *gpuCall
@@ -202,7 +211,7 @@ type Manager struct {
 	gpuCacheData []map[string]any
 	gpuCacheErr  error
 
-	mu sync.Mutex
+	mu          sync.Mutex
 	closed      bool
 	stopped     bool
 	stopDurable bool
@@ -334,6 +343,17 @@ func (m *Manager) find(owner, id string) (*entry, error) {
 	return job, nil
 }
 
+func (m *Manager) findProject(owner, id, project string) (*entry, error) {
+	job, err := m.find(owner, id)
+	if err != nil {
+		return nil, err
+	}
+	if project != "" && job.ProjectID != project {
+		return nil, fmt.Errorf("unknown job_id %q", id)
+	}
+	return job, nil
+}
+
 func (m *Manager) loop() {
 	defer close(m.done)
 	ticker := time.NewTicker(pollEvery)
@@ -385,6 +405,7 @@ func (m *Manager) schedule() *entry {
 	if m.stopped || m.unclean {
 		return nil
 	}
+	var candidate *entry
 	for _, j := range m.order {
 		if j.Status != queued {
 			continue
@@ -402,11 +423,19 @@ func (m *Manager) schedule() *entry {
 		} else if cpuActive >= m.options.MaxRunning {
 			continue
 		}
-		next.Status, next.LaunchPhase = starting, launchPreparing
-		if m.persist(j, next) == nil {
-			return j
+		// Higher priority wins within a lane. m.order is chronological, so a
+		// strict comparison keeps the oldest job first among equal priorities.
+		if candidate == nil || j.Priority > candidate.Priority {
+			candidate = j
 		}
+	}
+	if candidate == nil {
 		return nil
+	}
+	next := candidate.record
+	next.Status, next.LaunchPhase = starting, launchPreparing
+	if m.persist(candidate, next) == nil {
+		return candidate
 	}
 	return nil
 }

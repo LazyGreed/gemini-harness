@@ -190,7 +190,7 @@ func (s *store) load() ([]*record, error) {
 		if err := json.Unmarshal(data, &record); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", filename, err)
 		}
-		if record.ID != id || record.Version != 1 || !record.validStatus() || !validOwner(record.Owner) {
+		if record.ID != id || record.Version != 1 || !record.validStatus() || !validOwner(record.Owner) || record.Priority < 0 || !validProjectID(record.ProjectID) {
 			return nil, fmt.Errorf("invalid job record %q", filename)
 		}
 		records = append(records, &record)
@@ -211,36 +211,6 @@ func workspacePath(path string) (string, error) {
 }
 
 func (s *store) artifact(path string) (bool, error) {
-	path, err := workspacePath(path)
-	if err != nil {
-		return false, err
-	}
-	parts := strings.Split(path, "/")
-	parent := s.workspace
-	defer func() {
-		if parent != s.workspace {
-			parent.Close()
-		}
-	}()
-	for index, part := range parts {
-		file, err := openChild(parent, part, openPath, 0)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if parent != s.workspace {
-			parent.Close()
-		}
-		parent = file
-		info, err := file.Stat()
-		if err != nil {
-			return false, err
-		}
-		if !info.IsDir() && (index < len(parts)-1 || !info.Mode().IsRegular()) {
-			return false, fmt.Errorf("unsafe artifact path %q", path)
-		}
-	}
-	return true, nil
+	index, err := s.indexPath(path)
+	return index.Available, err
 }
