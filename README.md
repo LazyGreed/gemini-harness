@@ -16,7 +16,7 @@
 
 ---
 
-Gemini Harness is a single-binary, zero-bloat Go MCP server (`POST /mcp` with OAuth 2.1 + PKCE) that bridges **Gemini Web** (via Cloudflare Tunnel) or any **local MCP client** directly to your Linux workstation.
+Gemini Harness is a single-binary, zero-bloat Go MCP server (`POST /mcp` with OAuth 2.1 + PKCE) that bridges **Gemini Web** (via Cloudflare Tunnel or Tailscale Funnel) or any **local MCP client** directly to your Linux workstation — single-user or multi-user on one port.
 
 Out of the box, it exposes **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) to keep prompt token overhead minimal while unlocking a complete local engineering toolkit:
 
@@ -98,8 +98,10 @@ cdp_url = "http://127.0.0.1:9222"
 | Feature | Tool / Endpoint | What it gives you |
 | :--- | :--- | :--- |
 | **Dynamic Catalog Pruning & Cancellation** | `describe`, `POST /mcp` | Automatically hides disabled subsystems (`cua_*`/`desktop_manage`, `swarm_manage`, `pi_extensions`) from `describe` (>40% payload reduction) and propagates MCP `notifications/cancelled` + HTTP disconnects directly into active process groups. |
-| **First-Class Git & Symbol Search** | `git_ops`, `symbol_search` | Workspace-confined `status`, `diff`, `log`, `branch`, and safe `commit` guardrails (no force-push, no amending published commits), plus Go AST + ripgrep symbol/code search with bounded snippets. |
-| **Isolated Pi Extensions** | `pi_extensions` | Load Pi packages & TypeScript/JS extensions (`~/.pi/agent/extensions/`, `.pi/extensions/`, `package.json` manifests) in an isolated Node/Bun sidecar with per-extension bearer tokens, `O_NOFOLLOW` confinement, `.harness`/`.git` Bubblewrap masking, and live `reload` — zero Pi CLI or inference required. See [Pi Compatibility Matrix](docs/pi-compatibility-matrix.md). |
+| **First-Class Git & Symbol Search** | `git_ops`, `symbol_search` | Workspace-confined `status`, `diff`, `log`, `branch`, `commit`, `fetch`, `pull`, `push` (no force-push), `tag`, and `stash` with nested `repo_path` support, plus Go AST + ripgrep symbol/code search. |
+| **Isolated Pi Extensions** | `pi_extensions` | Load Pi packages & TypeScript/JS extensions (`~/.pi/agent/extensions/`, `.pi/extensions/`, `package.json` manifests) in an isolated Node/Bun sidecar with live Tier 2 `tool_call`/`tool_result` hooks, auto-surfacing in `describe` & `workspace_bootstrap`, and hot `reload` — zero Pi CLI or inference required. See [Pi Compatibility Matrix](docs/pi-compatibility-matrix.md). |
+| **Fresh-Chat Continuity & Inline LSP** | `session_handoff`, `file_edit`, `apply_patch` | One-shot `session_handoff` snapshot (projects, tasks, git status/diff/log, jobs, PTYs, checkpoints, Pi extensions, LSP, CDP) plus optional `diagnostics: true` inline LSP checks after edits. |
+| **Multi-User Hub & Tailscale** | `hub`, `install-system`, `start --tailscale-funnel` | Single-port admin hub routing per-user bearer tokens over `0660` Unix sockets to isolated `gemini-harness@%i` systemd workers (`ProtectHome=tmpfs`, `BindPaths=/home/%i`), plus built-in Tailscale Serve/Funnel support. See [Multi-User Hub & Tailscale Guide](docs/multi-user-hub.md). |
 | **Pi-Style Codemode** | `codemode` | Run top-level `await` JavaScript (`node`) or Python scripts that compose multiple harness tools (`tools.<name>(args)`, `searchTools()`, `describeTool()`, `agent()`, `parallel()`, `pipeline()`) over an ephemeral authenticated loopback RPC bridge. |
 | **Optional `/swarm` & Subagents** | `swarm_manage` | Opt-in (`enable_swarm = true`) multi-agent coordinator backed by local `pi`/`claude`/`codex` CLIs with Quintet roles, worktree isolation, and peer mailbox. |
 | **Interactive PTY Terminals** | `pty_session` | Pure-Linux `/dev/ptmx` persistent shells, REPLs, and dev servers with idempotent reattach, `expect_regex`/`settle_ms`, resize, and signals. |
@@ -154,6 +156,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | **[Feature & Tool Guide](docs/features.md)** | Copy-paste examples for `git_ops`, `symbol_search`, `pi_extensions`, Codemode, `/swarm`, PTY, LSP, Chrome CDP, `apply_patch`, priority jobs, & live reload. |
 | **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1–3 compatibility matrix for Pi packages, `ExtensionAPI` tools, commands, and hooks without Pi inference. |
 | **[v0.2.0 Roadmap](docs/roadmap-v0.2.0.md)** | Milestone architecture and exit criteria from `v0.1.9` to `v0.2.0`. |
+| **[Multi-User Hub & Tailscale Guide](docs/multi-user-hub.md)** | Single-port admin hub (`install-system`, `hub.toml`, `gemini-harness@%i`), Tailscale Serve/Funnel, and clean uninstall steps. |
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | First-time setup checklist, Cloudflare Tunnel + OAuth linking with Gemini Web, local MCP clients, and update checklist. |
 | **[Architecture](docs/architecture.md)** | Request flow, execution boundaries, catalog modes, persistent state paths, and Quintet v2 integration. |
 | **[Security Policy](SECURITY.md)** | Host vs Sandbox trust model, OAuth 2.1/PKCE, CSRF/CSP dashboard hardening, and emergency stop recovery. |

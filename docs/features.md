@@ -1,6 +1,6 @@
 # Features & Power-User Guide
 
-This guide covers every local-agent capability in Gemini Harness (`v0.2.0`) with concrete examples.
+This guide covers every local-agent capability in Gemini Harness (`v0.2.3`) with concrete examples.
 
 [Host CLI Mode & Live Reload](#host-cli-mode--live-reload) · [First-Class Git & Symbol Search](#first-class-git--symbol-search) · [Isolated Pi Extensions](#isolated-pi-extensions) · [Priority & Multi-Project Jobs](#priority--multi-project-jobs) · [Codemode](#pi-style-codemode) · [/swarm & Subagents](#swarm--subagents) · [Interactive PTY](#interactive-pty-terminals) · [Semantic LSP](#headless-semantic-lsp) · [Chrome CDP](#persistent-host-chrome-cdp) · [Patch & Checkpoints](#multi-file-apply_patch--checkpoints)
 
@@ -31,10 +31,13 @@ cdp_url = "http://127.0.0.1:9222"
 
 ## First-Class Git & Symbol Search
 
-- **`git_ops`:** Structured, workspace-confined Git operations without brittle shell escaping:
+- **`git_ops`:** Structured, workspace-confined Git operations (supporting nested `repo_path`) without brittle shell escaping:
   - Read actions: `status`, `diff` (`staged`, `stat`, `context`, `ref`, `paths`), `log` (`max_count`, `ref`, `paths`).
-  - Write actions: `branch` (`branch_action`: `list`/`create`/`delete`, never forces delete), `commit` (`message`, `paths`, `amend` blocked on published commits). Force-push is always rejected.
+  - Write actions: `branch` (`list`/`create`/`delete`), `commit` (`message`, `paths`, `amend` blocked on published commits), `fetch`, `pull` (`--ff-only` / `--rebase`), `push` (force-push always rejected), `tag` (`list`/`create`/`delete`), and `stash` (`list`/`push`/`pop`/`apply`/`drop`).
 - **`symbol_search`:** Fast workspace symbol & text search (`query`, `path`, `mode`: `auto`/`go`/`text`, `kinds`, `extensions`, `regex`, `case_sensitive`, `max_results`). Indexes Go files via `go/ast` (`engine: "go-ast"`) and falls back to ripgrep or a bounded native walker for other languages.
+- **Inline post-edit diagnostics & `session_handoff`:** Pass `diagnostics: true` on `file_write`, `file_edit`, or `apply_patch` to return LSP diagnostics in the same call. Call `session_handoff` (`repo_path`, `project_id`) for a compact one-shot resume snapshot in fresh chats.
+- **On-demand `browser_cdp`:** Use `action: "launch"` to spawn headless Chromium on demand and `action: "close"` for clean process-group teardown.
+- **Multi-user Hub & Tailscale:** See [docs/multi-user-hub.md](multi-user-hub.md) for `gemini-harness install-system`, `gemini-harness hub`, `start --tailscale` / `--tailscale-funnel`, and hub removal.
 
 ---
 
