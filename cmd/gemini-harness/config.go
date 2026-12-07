@@ -52,6 +52,8 @@ type config struct {
 	CuaSocketPath          string   `toml:"cua_socket_path,omitempty"`
 	CDPURL                 string   `toml:"cdp_url,omitempty"`
 	AuditMaxBytes          int      `toml:"audit_max_bytes"`
+	UnixSocket             string   `toml:"-"`
+	TrustedProxy           bool     `toml:"-"`
 }
 
 func defaultConfig() config {

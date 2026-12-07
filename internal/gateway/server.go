@@ -36,6 +36,7 @@ type Config struct {
 	Health             func(context.Context) (any, error)
 	StaticRedirectURIs []string
 	TrustCloudflare    bool
+	TrustedProxy       bool
 }
 
 // Server is an HTTP handler backed by workspace-local credentials and grants.
@@ -140,7 +141,7 @@ func Principal(ctx context.Context) string {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !s.allowedHost(r.Host) {
+	if !s.cfg.TrustedProxy && !s.allowedHost(r.Host) {
 		http.Error(w, "Invalid Host", http.StatusForbidden)
 		return
 	}

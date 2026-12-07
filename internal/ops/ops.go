@@ -19,7 +19,8 @@ const usage = `Usage: gemini-harness [--workspace-root DIR] [--config FILE] <ins
 Commands:
   install [--source-root DIR]             Build ./cmd/gemini-harness with Go
   install --package FILE --sha256 DIGEST  Install a verified local executable
-  start [--local-only | --tunnel]         Run in the foreground (local by default)
+  start [--local-only | --tunnel | --tailscale | --tailscale-funnel]
+          Run in the foreground (local by default)
           [--harness-binary FILE]         Use a specific application executable
 
 --workspace-root defaults to GEMINI_HARNESS_WORKSPACE_ROOT or the working
@@ -93,7 +94,7 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	}
 	flags := opts.flags(name)
 	var install installOptions
-	var localOnly, tunnel bool
+	var localOnly, tunnel, tailscaleServe, tailscaleFunnel bool
 	switch name {
 	case "install":
 		flags.StringVar(&install.source, "source-root", "", "Go application source checkout")
@@ -102,6 +103,8 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	case "start":
 		flags.BoolVar(&localOnly, "local-only", false, "run only the application (default)")
 		flags.BoolVar(&tunnel, "tunnel", false, "run cloudflared with the existing config")
+		flags.BoolVar(&tailscaleServe, "tailscale", false, "expose over private Tailscale Serve HTTPS")
+		flags.BoolVar(&tailscaleFunnel, "tailscale-funnel", false, "expose publicly over Tailscale Funnel HTTPS")
 	default:
 		return 2, fmt.Errorf("unknown command %q (use --help)", name)
 	}
@@ -116,8 +119,14 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	if name == "install" && explicitBinary {
 		return 2, errors.New("use --package and --sha256 to install a prebuilt executable")
 	}
-	if localOnly && tunnel {
-		return 2, errors.New("--local-only and --tunnel are mutually exclusive")
+	modeCount := 0
+	for _, enabled := range []bool{localOnly, tunnel, tailscaleServe, tailscaleFunnel} {
+		if enabled {
+			modeCount++
+		}
+	}
+	if modeCount > 1 {
+		return 2, errors.New("--local-only, --tunnel, --tailscale, and --tailscale-funnel are mutually exclusive")
 	}
 	if opts.config != "" && !filepath.IsAbs(opts.config) {
 		absolute, err := filepath.Abs(opts.config)
@@ -149,17 +158,22 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 		cmd:  ws.command(binary, "serve"),
 		hint: "check the workspace configuration and run gemini-harness doctor",
 	}
-	if !tunnel {
+	if !tunnel && !tailscaleServe && !tailscaleFunnel {
 		return supervise(signals, app)
 	}
 	notices, finish := startTunnelNotices(stderr)
 	defer finish()
-	cf, err := ws.tunnel(notices)
+	var tun service
+	if tunnel {
+		tun, err = ws.tunnel(notices)
+	} else {
+		tun, err = ws.tailscaleTunnel(tailscaleFunnel, notices)
+	}
 	if err != nil {
 		return 1, err
 	}
 	app.readyWithin = tunnelReadinessTimeout
-	return supervise(signals, app, cf)
+	return supervise(signals, app, tun)
 }
 
 func flagResult(err error) (int, error) {

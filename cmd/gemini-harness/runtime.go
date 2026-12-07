@@ -276,7 +276,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
 		Call: app.dispatch.call, Resources: workspaceResources, ReadResource: app.readResource, Health: app.health,
-		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare,
+		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy,
 	})
 	if err != nil {
 		return nil, err
@@ -1031,12 +1031,34 @@ func (app *application) health(context.Context) (any, error) {
 }
 
 func serve(ctx context.Context, cfg config, configPath string, noDesktop, resetJobStop bool, level string, out io.Writer, ready *os.File) (err error) {
-	gatewayListener, err := net.Listen("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
-	if err != nil {
-		return fmt.Errorf("listen for MCP: %w", err)
+	var gatewayListener net.Listener
+	if cfg.UnixSocket != "" {
+		if err := os.MkdirAll(filepath.Dir(cfg.UnixSocket), 0o750); err != nil {
+			return fmt.Errorf("create unix socket dir: %w", err)
+		}
+		_ = os.Remove(cfg.UnixSocket)
+		gatewayListener, err = net.Listen("unix", cfg.UnixSocket)
+		if err != nil {
+			return fmt.Errorf("listen for MCP on unix socket: %w", err)
+		}
+		if chmodErr := os.Chmod(cfg.UnixSocket, 0o660); chmodErr != nil {
+			gatewayListener.Close()
+			_ = os.Remove(cfg.UnixSocket)
+			return fmt.Errorf("chmod unix socket: %w", chmodErr)
+		}
+		defer os.Remove(cfg.UnixSocket)
+	} else {
+		gatewayListener, err = net.Listen("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
+		if err != nil {
+			return fmt.Errorf("listen for MCP: %w", err)
+		}
 	}
 	defer gatewayListener.Close()
-	dashboardListener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.DashboardPort)))
+	dashboardPort := cfg.DashboardPort
+	if cfg.UnixSocket != "" {
+		dashboardPort = 0
+	}
+	dashboardListener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(dashboardPort)))
 	if err != nil {
 		return fmt.Errorf("listen for loopback dashboard: %w", err)
 	}

@@ -1,0 +1,368 @@
+// Package hub implements the single-port multi-user admin gateway for gemini-harness.
+//
+// Each authenticated bearer token maps strictly to one allowed Linux username
+// (uid >= 1000). The hub never executes user code; it reverse-proxies HTTP/SSE
+// traffic over per-user Unix sockets (/run/gemini-harness/<user>/mcp.sock) and
+// optionally auto-wakes gemini-harness@<user>.service on demand.
+package hub
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+const (
+	defaultListen     = "127.0.0.1:8765"
+	defaultSocketDir  = "/run/gemini-harness"
+	defaultMinUID     = 1000
+	defaultWakeWait   = 5 * time.Second
+	socketFilename    = "mcp.sock"
+	principalHeader   = "X-Harness-Principal"
+)
+
+// Config configures the single-port multi-user hub.
+type Config struct {
+	Listen         string            `toml:"listen"`
+	PublicURL      string            `toml:"public_url"`
+	SocketDir      string            `toml:"socket_dir"`
+	AllowUsers     []string          `toml:"allow_users"`
+	Tokens         map[string]string `toml:"tokens"` // bearer_token -> linux_username
+	MinUID         int               `toml:"min_uid"`
+	IdleTimeoutMin int               `toml:"idle_timeout_min"`
+	WakeTimeoutSec int               `toml:"wake_timeout_sec"`
+}
+
+// DefaultConfig returns safe defaults for /etc/gemini-harness/hub.toml.
+func DefaultConfig() Config {
+	return Config{
+		Listen:         defaultListen,
+		PublicURL:      "https://mcp.example.com",
+		SocketDir:      defaultSocketDir,
+		MinUID:         defaultMinUID,
+		WakeTimeoutSec: 5,
+	}
+}
+
+// LoadConfig reads and validates a hub TOML configuration file.
+func LoadConfig(path string) (Config, error) {
+	cfg := DefaultConfig()
+	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+		return Config{}, fmt.Errorf("hub: read config %s: %w", path, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate checks hub configuration invariants.
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Listen) == "" {
+		c.Listen = defaultListen
+	}
+	if strings.TrimSpace(c.SocketDir) == "" {
+		c.SocketDir = defaultSocketDir
+	}
+	if c.MinUID < defaultMinUID {
+		c.MinUID = defaultMinUID
+	}
+	if c.WakeTimeoutSec <= 0 {
+		c.WakeTimeoutSec = 5
+	}
+	for _, u := range c.AllowUsers {
+		if !validLinuxUsername(u) {
+			return fmt.Errorf("hub: invalid allow_users entry %q", u)
+		}
+		if u == "root" {
+			return errors.New("hub: root is forbidden in allow_users")
+		}
+	}
+	for tok, u := range c.Tokens {
+		if strings.TrimSpace(tok) == "" {
+			return errors.New("hub: empty token in config")
+		}
+		if !validLinuxUsername(u) || u == "root" {
+			return fmt.Errorf("hub: invalid token target user %q", u)
+		}
+	}
+	return nil
+}
+
+func validLinuxUsername(name string) bool {
+	if name == "" || len(name) > 32 {
+		return false
+	}
+	for i, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
+		if i == 0 && !(r >= 'a' && r <= 'z' || r == '_') {
+			return false
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+type tokenBinding struct {
+	hash []byte
+	user string
+}
+
+// Server is the single-port reverse-proxy and auth router.
+type Server struct {
+	cfg        Config
+	allowed    map[string]bool
+	tokens     []tokenBinding
+	lookupUID  func(username string) (int, error)
+	wakeUser   func(ctx context.Context, username string) error
+	mu         sync.Mutex
+	proxies    map[string]*httputil.ReverseProxy
+	lastActive map[string]time.Time
+}
+
+// New creates a validated hub Server.
+func New(cfg Config) (*Server, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]bool, len(cfg.AllowUsers))
+	for _, u := range cfg.AllowUsers {
+		allowed[u] = true
+	}
+	bindings := make([]tokenBinding, 0, len(cfg.Tokens))
+	for tok, u := range cfg.Tokens {
+		sum := sha256.Sum256([]byte(tok))
+		bindings = append(bindings, tokenBinding{hash: sum[:], user: u})
+	}
+	return &Server{
+		cfg:        cfg,
+		allowed:    allowed,
+		tokens:     bindings,
+		lookupUID:  systemLookupUID,
+		wakeUser:   systemdWakeUser,
+		proxies:    make(map[string]*httputil.ReverseProxy),
+		lastActive: make(map[string]time.Time),
+	}, nil
+}
+
+func systemLookupUID(username string) (int, error) {
+	u, err := user.Lookup(username)
+	if err != nil {
+		return -1, err
+	}
+	return strconv.Atoi(u.Uid)
+}
+
+func systemdWakeUser(ctx context.Context, username string) error {
+	unit := fmt.Sprintf("gemini-harness@%s.service", username)
+	cmd := exec.CommandContext(ctx, "systemctl", "start", unit)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl start %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// SocketPath returns the confined per-user Unix socket path.
+func (s *Server) SocketPath(username string) string {
+	return filepath.Join(s.cfg.SocketDir, username, socketFilename)
+}
+
+func (s *Server) resolveToken(raw string) (string, bool) {
+	sum := sha256.Sum256([]byte(raw))
+	matchedUser := ""
+	matched := 0
+	for _, b := range s.tokens {
+		if subtle.ConstantTimeCompare(b.hash, sum[:]) == 1 {
+			matchedUser = b.user
+			matched++
+		}
+	}
+	return matchedUser, matched == 1
+}
+
+func (s *Server) authorizeUser(username string) error {
+	if !validLinuxUsername(username) || username == "root" {
+		return fmt.Errorf("user %q is not allowed", username)
+	}
+	if len(s.allowed) > 0 && !s.allowed[username] {
+		return fmt.Errorf("user %q is not in allow_users", username)
+	}
+	uid, err := s.lookupUID(username)
+	if err != nil {
+		return fmt.Errorf("lookup user %q: %w", username, err)
+	}
+	if uid < s.cfg.MinUID {
+		return fmt.Errorf("user %q uid %d below min_uid %d", username, uid, s.cfg.MinUID)
+	}
+	return nil
+}
+
+func (s *Server) ensureSocket(ctx context.Context, username string) (string, error) {
+	sock := s.SocketPath(username)
+	if _, err := os.Stat(sock); err == nil {
+		return sock, nil
+	}
+	if s.wakeUser == nil {
+		return "", fmt.Errorf("worker socket %s not found and auto-wake disabled", sock)
+	}
+	wakeTimeout := time.Duration(s.cfg.WakeTimeoutSec) * time.Second
+	if wakeTimeout <= 0 {
+		wakeTimeout = defaultWakeWait
+	}
+	wakeCtx, cancel := context.WithTimeout(ctx, wakeTimeout)
+	defer cancel()
+	if err := s.wakeUser(wakeCtx, username); err != nil {
+		return "", err
+	}
+	deadline := time.Now().Add(wakeTimeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sock); err == nil {
+			return sock, nil
+		}
+		select {
+		case <-wakeCtx.Done():
+			return "", fmt.Errorf("worker socket %s did not appear: %w", sock, wakeCtx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return "", fmt.Errorf("worker socket %s did not become ready within %s", sock, wakeTimeout)
+}
+
+func (s *Server) proxyFor(username, sockPath string) *httputil.ReverseProxy {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastActive[username] = time.Now()
+	if p, ok := s.proxies[username]; ok {
+		return p
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sockPath)
+		},
+	}
+	target, _ := url.Parse("http://unix")
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = transport
+	proxy.FlushInterval = -1 // stream SSE immediately
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		req.Header.Del(principalHeader)
+		req.Header.Set(principalHeader, "hub:"+username)
+		req.Header.Del("Authorization")
+		req.Host = "127.0.0.1"
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+		http.Error(w, fmt.Sprintf("worker proxy error for %s: %v", username, err), http.StatusBadGateway)
+	}
+	s.proxies[username] = proxy
+	return proxy
+}
+
+// ServeHTTP handles /healthz and authenticated per-user reverse proxying.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Path == "/healthz" {
+		s.serveHealth(w)
+		return
+	}
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	token, ok := strings.CutPrefix(authz, "Bearer ")
+	if !ok || strings.TrimSpace(token) == "" {
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp", scope="mcp"`, strings.TrimRight(s.cfg.PublicURL, "/")))
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	username, valid := s.resolveToken(strings.TrimSpace(token))
+	if !valid {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if err := s.authorizeUser(username); err != nil {
+		http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
+		return
+	}
+	sock, err := s.ensureSocket(r.Context(), username)
+	if err != nil {
+		http.Error(w, "Worker unavailable: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	s.proxyFor(username, sock).ServeHTTP(w, r)
+}
+
+func (s *Server) serveHealth(w http.ResponseWriter) {
+	active := []string{}
+	for _, u := range s.cfg.AllowUsers {
+		if _, err := os.Stat(s.SocketPath(u)); err == nil {
+			active = append(active, u)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":             true,
+		"mode":           "hub",
+		"listen":         s.cfg.Listen,
+		"socket_dir":     s.cfg.SocketDir,
+		"allow_users":    s.cfg.AllowUsers,
+		"active_sockets": active,
+	})
+}
+
+// HashToken returns the SHA-256 hex digest of a bearer token (for operator tooling).
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// Serve runs the hub HTTP server until ctx is cancelled.
+func (s *Server) Serve(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("hub: listen %s: %w", s.cfg.Listen, err)
+	}
+	defer ln.Close()
+	srv := &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       time.Minute,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	case err := <-errCh:
+		return err
+	}
+}

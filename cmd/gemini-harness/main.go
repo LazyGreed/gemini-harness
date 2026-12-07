@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/LazyGreed/gemini-harness/internal/bench"
+	"github.com/LazyGreed/gemini-harness/internal/hub"
 	"github.com/LazyGreed/gemini-harness/internal/ops"
 	"github.com/LazyGreed/gemini-harness/internal/release"
 )
@@ -42,7 +43,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 	showVersion := global.Bool("version", false, "print the version")
 	global.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: gemini-harness [--workspace-root DIR] [--config FILE] [--version] <command> [flags]")
-		fmt.Fprintln(stderr, "Commands: start install serve doctor auth init desktop bench update version")
+		fmt.Fprintln(stderr, "Commands: start install install-system hub serve doctor auth init desktop bench update version")
 		global.PrintDefaults()
 	}
 	if err := global.Parse(args); err != nil {
@@ -75,6 +76,57 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 			return 1, fmt.Errorf("locate the running executable: %w", err)
 		}
 		return ops.Run(ops.Options{WorkspaceRoot: *workspace, ConfigPath: *configPath, Self: self}, global.Args(), signals, stdout, stderr)
+	case "hub":
+		flags := flag.NewFlagSet("gemini-harness hub", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		hubCfgPath := flags.String("config", "/etc/gemini-harness/hub.toml", "hub TOML configuration path")
+		if err := flags.Parse(rest); err != nil {
+			return flagError(err)
+		}
+		if flags.NArg() != 0 {
+			return 2, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		}
+		hcfg, err := hub.LoadConfig(*hubCfgPath)
+		if err != nil {
+			return 1, err
+		}
+		srv, err := hub.New(hcfg)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(stdout, "Hub listening on %s (socket_dir=%s)\n", hcfg.Listen, hcfg.SocketDir)
+		return commandResult(srv.Serve(ctx))
+	case "install-system":
+		flags := flag.NewFlagSet("gemini-harness install-system", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		prefix := flags.String("prefix", "/", "root prefix (default /)")
+		listen := flags.String("listen", "127.0.0.1:8765", "hub bind address")
+		publicURL := flags.String("public-url", "https://mcp.example.com", "public HTTPS origin")
+		allowCSV := flags.String("allow-users", "", "comma-separated Linux usernames allowed to connect")
+		dryRun := flags.Bool("dry-run", false, "print planned files without writing")
+		if err := flags.Parse(rest); err != nil {
+			return flagError(err)
+		}
+		if flags.NArg() != 0 {
+			return 2, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		}
+		self, _ := os.Executable()
+		var allow []string
+		for _, u := range strings.Split(*allowCSV, ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				allow = append(allow, u)
+			}
+		}
+		res, err := hub.InstallSystem(hub.SystemInstallOptions{
+			Prefix: *prefix, BinaryPath: self, Listen: *listen, PublicURL: *publicURL, AllowUsers: allow, DryRun: *dryRun,
+		})
+		if err != nil {
+			return 1, err
+		}
+		for _, f := range res.Files {
+			fmt.Fprintln(stdout, f)
+		}
+		return 0, nil
 	case "bench":
 		return bench.Run(ctx, rest, stdout, stderr), nil
 	case "update":
@@ -116,10 +168,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 		logLevel := flags.String("log-level", "info", "startup log level (debug, info, warning, error, critical)")
 		readyFD := flags.Int("ready-fd", -1, "inherited pipe descriptor for a startup readiness notification")
 		resetJobStop := flags.Bool("reset-job-stop", false, "resume job admission after inspecting stopped or interrupted jobs")
+		unixSocket := flags.String("unix-socket", "", "listen for MCP on a confined Unix domain socket instead of TCP")
+		trustedProxy := flags.Bool("trusted-proxy", false, "trust X-Harness-Principal from a local Unix-socket hub (requires --unix-socket)")
 		apply = func(cfg config, configFile string) (int, error) {
 			if *noAuth {
 				return 2, errors.New("--no-auth is unavailable in the native OAuth gateway")
 			}
+			if *trustedProxy && strings.TrimSpace(*unixSocket) == "" {
+				return 2, errors.New("--trusted-proxy requires --unix-socket")
+			}
+			cfg.UnixSocket = strings.TrimSpace(*unixSocket)
+			cfg.TrustedProxy = *trustedProxy
 			if *host != "" {
 				cfg.Host = *host
 			}

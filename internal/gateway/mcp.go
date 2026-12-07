@@ -286,6 +286,12 @@ func (s *Server) authenticated(r *http.Request) (string, error) {
 }
 
 func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if s.cfg.TrustedProxy {
+		if p := strings.TrimSpace(r.Header.Get("X-Harness-Principal")); p != "" {
+			return p, true
+		}
+		return "hub", true
+	}
 	principal, err := s.authenticated(r)
 	if err != nil {
 		http.Error(w, "Authentication unavailable", http.StatusServiceUnavailable)
