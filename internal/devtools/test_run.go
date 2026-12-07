@@ -18,10 +18,11 @@ import (
 // TestRunOptions configures structured test execution.
 type TestRunOptions struct {
 	RepoPath   string
-	Runner     string // auto, go, pytest, cargo, npm
+	Runner     string // auto, go, pytest, unittest, cargo, npm
 	Target     string // optional package/file/test target
 	Filter     string // optional test name filter (-run / -k / --filter)
 	TimeoutSec int
+	HostMode   bool
 }
 
 // TestRunResult summarizes a test run with compact failure diagnostics.
@@ -52,7 +53,7 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 	if rel == "" {
 		rel = "."
 	}
-	dir, err := hostpath.Resolve(workspaceRoot, rel, false)
+	dir, err := hostpath.Resolve(workspaceRoot, rel, opts.HostMode)
 	if err != nil {
 		return TestRunResult{}, err
 	}
@@ -128,7 +129,23 @@ func detectTestRunner(dir string) string {
 	}
 	for _, c := range checks {
 		if _, err := os.Stat(filepath.Join(dir, c.file)); err == nil {
+			if c.runner == "pytest" {
+				if _, pErr := exec.LookPath("pytest"); pErr != nil {
+					return "unittest"
+				}
+			}
 			return c.runner
+		}
+	}
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			n := e.Name()
+			if strings.HasPrefix(n, "test_") && strings.HasSuffix(n, ".py") || strings.HasSuffix(n, "_test.py") {
+				if _, pErr := exec.LookPath("pytest"); pErr == nil {
+					return "pytest"
+				}
+				return "unittest"
+			}
 		}
 	}
 	return ""
@@ -155,7 +172,16 @@ func buildTestCommand(runner, target, filter string) (string, []string, error) {
 	case "pytest":
 		bin, err := exec.LookPath("pytest")
 		if err != nil {
-			return "", nil, errors.New("pytest binary not found in PATH")
+			// Fall back cleanly to python3 -m unittest when pytest is unavailable.
+			pyBin, pyErr := exec.LookPath("python3")
+			if pyErr != nil {
+				return "", nil, errors.New("neither pytest nor python3 found in PATH")
+			}
+			args := []string{"-m", "unittest", "discover", "-v"}
+			if filter != "" {
+				args = append(args, "-k", filter)
+			}
+			return pyBin, args, nil
 		}
 		args := []string{"-q", "--tb=short"}
 		if filter != "" {
@@ -165,6 +191,16 @@ func buildTestCommand(runner, target, filter string) (string, []string, error) {
 			args = append(args, target)
 		}
 		return bin, args, nil
+	case "unittest":
+		pyBin, err := exec.LookPath("python3")
+		if err != nil {
+			return "", nil, errors.New("python3 binary not found in PATH")
+		}
+		args := []string{"-m", "unittest", "discover", "-v"}
+		if filter != "" {
+			args = append(args, "-k", filter)
+		}
+		return pyBin, args, nil
 	case "cargo":
 		bin, err := exec.LookPath("cargo")
 		if err != nil {

@@ -146,6 +146,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.pty.SetHostMode(isHostMode)
 	app.lsp.SetHostMode(isHostMode)
 	app.cdp.SetHostMode(isHostMode)
+	app.search.SetHostMode(isHostMode)
 	if cfg.EnableSwarm {
 		app.swarm, err = swarm.New(cfg.WorkspaceRoot)
 		if err != nil {
@@ -531,7 +532,8 @@ func (app *application) callGitOps(ctx context.Context, name string, args map[st
 	if strings.TrimSpace(repoPath) == "" {
 		repoPath = "."
 	}
-	repoRoot, err := hostpath.Resolve(app.currentConfig().WorkspaceRoot, repoPath, false)
+	cfg := app.currentConfig()
+	repoRoot, err := hostpath.Resolve(cfg.WorkspaceRoot, repoPath, cfg.ExecutionMode == "host")
 	if err != nil {
 		return nil, err
 	}
@@ -661,6 +663,7 @@ func (app *application) callConfigReload(_ context.Context, _ string, _ map[stri
 
 func (app *application) callDevTools(ctx context.Context, name string, args map[string]any) (any, error) {
 	cfg := app.currentConfig()
+	isHost := cfg.ExecutionMode == "host"
 	switch name {
 	case "repo_map":
 		return devtools.BuildRepoMap(cfg.WorkspaceRoot, devtools.RepoMapOptions{
@@ -668,6 +671,7 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 			MaxDepth: intValue(args["max_depth"]),
 			MaxFiles: intValue(args["max_files"]),
 			MaxChars: intValue(args["max_chars"]),
+			HostMode: isHost,
 		})
 	case "multi_edit":
 		rawEdits, _ := args["edits"].([]any)
@@ -685,7 +689,7 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 			})
 		}
 		dryRun := boolValue(args["dry_run"])
-		res, err := devtools.ApplyMultiEdit(cfg.WorkspaceRoot, specs, dryRun)
+		res, err := devtools.ApplyMultiEdit(cfg.WorkspaceRoot, specs, dryRun, isHost)
 		if err != nil {
 			return nil, err
 		}
@@ -726,6 +730,7 @@ func (app *application) callDevTools(ctx context.Context, name string, args map[
 			Target:     stringValue(args["target"]),
 			Filter:     stringValue(args["filter"]),
 			TimeoutSec: intValue(args["timeout_sec"]),
+			HostMode:   isHost,
 		})
 	case "web_fetch":
 		return devtools.FetchURL(ctx, devtools.WebFetchOptions{
@@ -953,7 +958,7 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 	if jobsRes, err := app.callJobs(ctx, "job_inspect", jobArgs); err == nil {
 		handoff["jobs"] = firstRows(jobsRes, "jobs", 20)
 	}
-	if repoRoot, err := hostpath.Resolve(cfg.WorkspaceRoot, repoPath, false); err == nil {
+	if repoRoot, err := hostpath.Resolve(cfg.WorkspaceRoot, repoPath, cfg.ExecutionMode == "host"); err == nil {
 		if repo, err := gitops.New(repoRoot); err == nil {
 			gitSummary := map[string]any{"repo_path": repoPath}
 			if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {

@@ -40,7 +40,7 @@ func TestMultiEditAtomicAndRejectsMissing(t *testing.T) {
 	_, err := ApplyMultiEdit(dir, []EditSpec{
 		{Path: "a.txt", OldText: "hello", NewText: "hi"},
 		{Path: "b.txt", OldText: "NOPE", NewText: "baz"},
-	}, false)
+	}, false, false)
 	if err == nil {
 		t.Fatal("expected error on missing old_text")
 	}
@@ -53,7 +53,7 @@ func TestMultiEditAtomicAndRejectsMissing(t *testing.T) {
 	res, err := ApplyMultiEdit(dir, []EditSpec{
 		{Path: "a.txt", OldText: "hello", NewText: "hi"},
 		{Path: "b.txt", OldText: "bar", NewText: "baz"},
-	}, false)
+	}, false, false)
 	if err != nil || !res.OK || res.Count != 2 {
 		t.Fatalf("unexpected multi_edit result: %v %+v", err, res)
 	}

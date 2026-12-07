@@ -44,7 +44,7 @@ type editFilePlan struct {
 }
 
 // ApplyMultiEdit validates all edits in memory and applies them atomically with rollback on write failure.
-func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun bool) (MultiEditResult, error) {
+func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode bool) (MultiEditResult, error) {
 	if len(edits) == 0 {
 		return MultiEditResult{}, errors.New("multi_edit: edits array must be non-empty")
 	}
@@ -62,7 +62,7 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun bool) (MultiE
 		if ed.OldText == "" {
 			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s) old_text must be non-empty", i+1, ed.Path)
 		}
-		abs, err := hostpath.Resolve(workspaceRoot, ed.Path, false)
+		abs, err := hostpath.Resolve(workspaceRoot, ed.Path, hostMode)
 		if err != nil {
 			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %w", i+1, ed.Path, err)
 		}

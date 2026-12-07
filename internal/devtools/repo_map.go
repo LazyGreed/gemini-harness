@@ -41,10 +41,11 @@ var sigRegexByExt = map[string]*regexp.Regexp{
 
 // RepoMapOptions controls compressed codebase outline generation.
 type RepoMapOptions struct {
-	Path      string
-	MaxDepth  int
-	MaxFiles  int
-	MaxChars  int
+	Path     string
+	MaxDepth int
+	MaxFiles int
+	MaxChars int
+	HostMode bool
 }
 
 // RepoMapResult holds the bounded repository map.
@@ -62,7 +63,7 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 	if relPath == "" {
 		relPath = "."
 	}
-	root, err := hostpath.Resolve(workspaceRoot, relPath, false)
+	root, err := hostpath.Resolve(workspaceRoot, relPath, opts.HostMode)
 	if err != nil {
 		return RepoMapResult{}, err
 	}

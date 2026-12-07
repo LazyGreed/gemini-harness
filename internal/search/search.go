@@ -92,6 +92,12 @@ type Searcher struct {
 	maxResults   int
 	maxFileBytes int64
 	maxFiles     int
+	hostMode     func() bool
+}
+
+// SetHostMode registers a dynamic check for execution_mode == "host".
+func (s *Searcher) SetHostMode(fn func() bool) {
+	s.hostMode = fn
 }
 
 // New creates a Searcher rooted at workspaceRoot.
@@ -266,9 +272,16 @@ func (s *Searcher) resolveSearchPath(raw string) (string, string, error) {
 	if raw == "" || raw == "." {
 		return s.root, ".", nil
 	}
-	resolved, err := hostpath.Resolve(s.root, raw, false)
+	isHost := s.hostMode != nil && s.hostMode()
+	resolved, err := hostpath.Resolve(s.root, raw, isHost)
 	if err != nil {
 		return "", "", fmt.Errorf("path %q: %w", raw, err)
+	}
+	if isHost {
+		if rel, rErr := filepath.Rel(s.root, resolved); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return resolved, rel, nil
+		}
+		return resolved, resolved, nil
 	}
 	rel, err := filepath.Rel(s.root, resolved)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
