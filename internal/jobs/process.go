@@ -92,6 +92,40 @@ func (p proc) view() map[string]any {
 	return map[string]any{"pid": p.PID, "state": p.state, "rss_kb": p.rssKB, "threads": p.threads}
 }
 
+// processGroupRSSKB sums resident set size (in KiB) across all live processes
+// in pgid so shell-wrapped jobs (e.g. `sh -c "python bench.py"`) report their
+// worker tree memory instead of only the shell leader's RSS.
+func processGroupRSSKB(pgid int, fallback *int) *int {
+	if pgid <= 1 {
+		return fallback
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return fallback
+	}
+	total := 0
+	found := false
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		info, err := processInfo(pid)
+		if err != nil || !info.alive() || info.Group != pgid || info.rssKB == nil {
+			continue
+		}
+		total += *info.rssKB
+		found = true
+	}
+	if !found {
+		return fallback
+	}
+	return &total
+}
+
 func syscallPIDFD(number uintptr) uintptr {
 	switch runtime.GOARCH {
 	case "mips", "mipsle":

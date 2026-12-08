@@ -390,8 +390,34 @@ func (e *Engine) fileSearch(ctx context.Context, rel string, a *arguments) (any,
 	if a.values["glob"] != nil {
 		globResult = glob
 	}
-	return map[string]any{"root": rel, "pattern": pattern, "regex": regex, "glob": globResult,
-		"count": len(matches), "truncated": truncated, "matches": matches}, nil
+	res := map[string]any{"root": rel, "pattern": pattern, "regex": regex, "glob": globResult,
+		"count": len(matches), "truncated": truncated, "matches": matches}
+	if !regex && len(matches) == 0 && looksLikeRegex(pattern) {
+		res["hint"] = "0 literal matches; pattern contains regex metacharacters — retry with regex: true"
+	}
+	return res, nil
+}
+
+// looksLikeRegex returns true when a literal search pattern contains common
+// regular expression syntax that users often pass expecting ripgrep-style matching.
+func looksLikeRegex(pattern string) bool {
+	if strings.ContainsAny(pattern, "|") {
+		return true
+	}
+	for _, token := range []string{".*", ".+", ".?", `\d`, `\w`, `\s`, `\b`, `\D`, `\W`, `\S`, "(?:", "(?=", "(?!"} {
+		if strings.Contains(pattern, token) {
+			return true
+		}
+	}
+	if len(pattern) > 1 && (pattern[0] == '^' || pattern[len(pattern)-1] == '$') {
+		return true
+	}
+	if open := strings.IndexByte(pattern, '['); open >= 0 {
+		if close := strings.IndexByte(pattern[open+1:], ']'); close > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func matchGlob(glob, path string) bool {

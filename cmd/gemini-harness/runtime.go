@@ -31,6 +31,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/idempotency"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/locks"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
@@ -45,6 +46,7 @@ type application struct {
 	compute        *compute.Engine
 	desktop        *desktop.Manager
 	jobs           *jobs.Manager
+	locks          *locks.Manager
 	workflow       *workflow.Manager
 	pty            *pty.Manager
 	lsp            *lsp.Manager
@@ -105,6 +107,11 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
+	app.locks, err = locks.New(cfg.WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	app.locks.SetJobActiveChecker(app.jobs.IsJobActive)
 	app.workflow, err = workflow.New(cfg.WorkspaceRoot, app.runWorkflow)
 	if err != nil {
 		return nil, err
@@ -210,7 +217,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.codemode.SetHostMode(isHostMode)
 	app.dispatch = newDispatcher(ops, published, map[string]callBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
-		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
+		"jobs": app.callJobs, "locks": app.locks.Call, "workflow": app.callWorkflow, "desktop": app.callDesktop,
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.callPiExt,
@@ -1007,6 +1014,11 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 			}
 			state["running_jobs"] = running
 		}
+		if app.locks != nil {
+			if active := app.locks.ActiveLeases(); len(active) > 0 {
+				state["active_locks"] = active
+			}
+		}
 	}
 	return result, nil
 }
@@ -1040,6 +1052,11 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 	}
 	if jobsRes, err := app.callJobs(ctx, "job_inspect", jobArgs); err == nil {
 		handoff["jobs"] = firstRows(jobsRes, "jobs", 20)
+	}
+	if app.locks != nil {
+		if active := app.locks.ActiveLeases(); len(active) > 0 {
+			handoff["active_locks"] = active
+		}
 	}
 	if repoRoot, err := hostpath.Resolve(cfg.WorkspaceRoot, repoPath, cfg.ExecutionMode == "host"); err == nil {
 		if repo, err := gitops.New(repoRoot); err == nil {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"strings"
@@ -293,6 +294,7 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 				view["index_error"] = indexErr.Error()
 			}
 			view["proc_stats"] = procView(stats)
+			view["elapsed_sec"] = elapsedSec(j.record, time.Now().UTC())
 			view["tail"], view["total_lines"] = strings.Join(log.lines, "\n"), log.total
 			if cursor == nil {
 				view["tail_lines"] = log.lines
@@ -316,6 +318,125 @@ func procView(stats *proc) any {
 		return nil
 	}
 	return stats.view()
+}
+
+func elapsedSec(r record, now time.Time) float64 {
+	if r.StartedAt == nil {
+		return 0
+	}
+	end := now
+	if r.FinishedAt != nil {
+		end = *r.FinishedAt
+	}
+	d := end.Sub(*r.StartedAt).Seconds()
+	if d < 0 {
+		return 0
+	}
+	return math.Round(d*10) / 10
+}
+
+// progress returns a compact, low-token snapshot of a single job:
+// status, elapsed_sec, process-group RSS, optional cached GPU VRAM/util,
+// latest metrics, and the last N log lines (without duplicating tail text).
+func (m *Manager) progress(ctx context.Context, owner string, args map[string]any) (any, error) {
+	id, err := stringArg(args, "job_id", "", 64)
+	if err != nil {
+		return nil, err
+	}
+	if id == "" {
+		return nil, errors.New("job_id is required")
+	}
+	project, err := stringArg(args, "project_id", "", 256)
+	if err != nil {
+		return nil, err
+	}
+	tail, err := numberArg(args, "tail_lines", 15, 100, true)
+	if err != nil {
+		return nil, err
+	}
+	includeGPU := true
+	if args["include_gpu"] != nil {
+		includeGPU, err = boolArg(args, "include_gpu")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	m.mu.Lock()
+	j, err := m.findProject(owner, id, project)
+	var stats *proc
+	now := time.Now().UTC()
+	if err == nil {
+		stats, err = m.refresh(j, now)
+	}
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	r := j.record
+	log, err := m.store.inspectLog(r, nil, int(tail))
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	var blocker string
+	if r.Status == queued {
+		blocker = m.blockingJobID(owner, &r)
+	}
+	latestMetrics := cloneMetrics(j.record.LatestMetrics)
+	if len(log.metrics) > 0 {
+		if latestMetrics == nil {
+			latestMetrics = map[string]any{}
+		}
+		for k, v := range log.metrics {
+			latestMetrics[k] = v
+		}
+	}
+	m.mu.Unlock()
+
+	out := map[string]any{
+		"id":          r.ID,
+		"name":        r.Name,
+		"status":      r.Status,
+		"elapsed_sec": elapsedSec(r, now),
+		"tail_lines":  log.lines,
+		"log_size":    log.size,
+		"next_cursor": log.nextCursor,
+	}
+	if log.truncated {
+		out["log_truncated"] = true
+	}
+	if r.ExitCode != nil {
+		out["exit_code"] = *r.ExitCode
+	}
+	if r.Error != "" {
+		out["error"] = r.Error
+	}
+	if blocker != "" {
+		out["blocked_by"] = blocker
+	}
+	if stats != nil {
+		out["pid"] = stats.PID
+		out["threads"] = stats.threads
+		if rssKB := processGroupRSSKB(stats.Group, stats.rssKB); rssKB != nil {
+			out["rss_kb"] = *rssKB
+			out["rss_mb"] = math.Round(float64(*rssKB)*10/1024) / 10
+		}
+	}
+	if len(latestMetrics) > 0 {
+		out["latest_metrics"] = latestMetrics
+	}
+	if includeGPU {
+		if gpus, gpuErr := m.queryGPU(ctx); gpuErr == nil && len(gpus) > 0 {
+			out["vram_used_mb"] = gpus[0]["memory_used_mb"]
+			out["vram_total_mb"] = gpus[0]["memory_total_mb"]
+			out["gpu_util_pct"] = gpus[0]["utilization_gpu_pct"]
+			if len(gpus) > 1 {
+				out["gpus"] = gpus
+			}
+		}
+	}
+	return out, nil
 }
 
 func (m *Manager) list(owner, project string) (any, error) {

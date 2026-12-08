@@ -55,7 +55,7 @@ func (app *application) applyProjectRouting(ctx context.Context, opName string, 
 	// Workflow, jobs, bootstrap, handoff, skills, and browser_cdp handle project_id natively.
 	switch opName {
 	case "project_manage", "task_manage", "worker_manage", "workspace_bootstrap", "session_handoff",
-		"skill_list", "skill_manage", "job_inspect", "browser_cdp":
+		"skill_list", "skill_manage", "job_inspect", "job_progress", "resource_lock", "browser_cdp":
 		return args, nil
 	}
 

@@ -460,6 +460,8 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 		return m.start(ctx, owner, args)
 	case "job_inspect":
 		return m.inspect(ctx, owner, args)
+	case "job_progress":
+		return m.progress(ctx, owner, args)
 	case "job_control":
 		return m.control(ctx, owner, args)
 	case "job_stop":

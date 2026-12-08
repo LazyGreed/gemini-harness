@@ -355,6 +355,26 @@ func (m *Manager) findProject(owner, id, project string) (*entry, error) {
 	return job, nil
 }
 
+// IsJobActive reports whether jobID exists and is still queued, starting, or running.
+func (m *Manager) IsJobActive(jobID string) bool {
+	if jobID == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	j := m.jobs[jobID]
+	if j == nil {
+		return false
+	}
+	if j.monitoring() {
+		_, _ = m.refresh(j, time.Now().UTC())
+	}
+	return j.active()
+}
+
 func (m *Manager) loop() {
 	defer close(m.done)
 	ticker := time.NewTicker(pollEvery)

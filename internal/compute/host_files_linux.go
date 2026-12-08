@@ -290,8 +290,12 @@ func (e *Engine) hostFileSearch(ctx context.Context, abs string, a *arguments) (
 	if a.values["glob"] != nil {
 		globResult = glob
 	}
-	return map[string]any{"root": abs, "pattern": pattern, "regex": regex, "glob": globResult,
-		"count": len(matches), "truncated": truncated, "matches": matches}, nil
+	res := map[string]any{"root": abs, "pattern": pattern, "regex": regex, "glob": globResult,
+		"count": len(matches), "truncated": truncated, "matches": matches}
+	if !regex && len(matches) == 0 && looksLikeRegex(pattern) {
+		res["hint"] = "0 literal matches; pattern contains regex metacharacters — retry with regex: true"
+	}
+	return res, nil
 }
 
 func (e *Engine) hostFileChange(ctx context.Context, name, abs string, a *arguments) (any, error) {
