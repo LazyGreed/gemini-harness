@@ -29,8 +29,7 @@ User `systemd-run` scopes enforce `memory_max`, `cpu_quota`, and `tasks_max` in 
 
 - **Isolated Pi Extensions (`pi_extensions`, opt-in via `enable_pi_extensions = true`):** Sidecar processes run with an allowlisted environment (no inherited harness secrets), per-extension server-mapped bearer tokens (preventing cross-extension permission spoofing), `O_NOFOLLOW` single-fd read/write confinement, and `.harness`/`.git` tmpfs masking inside Bubblewrap sandboxes.
 - **Codemode (`codemode`):** Each invocation spins up an ephemeral `127.0.0.1:0` HTTP RPC bridge authenticated by a fresh 256-bit random `X-Codemode-Token`. Nested `codemode` calls are blocked, tool invocations are capped (`max_tool_calls`), and every RPC call executes through the main dispatcher (subject to audit logging and emergency stop).
-- **Subagents & `/swarm` (`swarm_manage`):** Confines working directories to the workspace, enforces read-only tool presets (`read,grep,find,ls`) on `vera`/`nora`/`iris` roles, runs in isolated process groups, and cancels all active subagents on emergency stop.
-- **Interactive PTY (`pty_session`):** Confines `cwd` to the workspace (blocking `.harness`), bounds output buffers, and terminates all active sessions on emergency stop.
+- **Interactive PTY (`pty_session`):** Confines `cwd` to the workspace in `sandbox` mode (blocking `.harness`), bounds output buffers, and terminates all active sessions on emergency stop.
 - **LSP (`lsp_query`):** Confines document sync, `rename`, and `format` edits strictly inside the workspace root.
 - **Chrome CDP (`browser_cdp`):** Enforces loopback-only `cdp_url` (`127.0.0.1` / `::1` / `localhost`) to prevent SSRF to remote hosts. Only attach to a browser profile intended for development.
 
@@ -42,7 +41,7 @@ When enabled (`disable_desktop = false`), the isolated browser runs in its own B
 
 ### Protect operator credentials
 
-Keep `.harness/private/` owned by the operator with mode `0700`. It stores OAuth grants (SHA-256 digests of tokens/codes, PBKDF2-HMAC-SHA-256 passphrase hashes), local credentials, Cloudflare Tunnel config, swarm sessions, and checkpoints.
+Keep `.harness/private/` owned by the operator with mode `0700`. It stores OAuth grants (SHA-256 digests of tokens/codes, PBKDF2-HMAC-SHA-256 passphrase hashes), local credentials, Cloudflare Tunnel config, and checkpoints.
 
 `gemini-harness update` verifies release `SHA256SUMS` before replacing the binary and refuses group- or world-writable install directories.
 

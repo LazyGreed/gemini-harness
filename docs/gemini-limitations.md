@@ -11,17 +11,17 @@
 
 Verify native Gemini Web linking, tool calls, OAuth refresh, and Mobile reuse against your live daemon using the checklist below. For a personal app, leave Gemini's confirmations enabled so you can review requests to write or run commands. Google's public Connected Apps Registry restricts generic command dispatch and operation discovery. [Connected Apps policy](https://developers.google.com/connected-apps/connected-apps-policy)
 
-## v0.2.8 Live Gemini Web Acceptance Checklist
+## v0.2.9 Live Gemini Web Acceptance Checklist
 
-Run these checks in a live Gemini Web chat connected to your `v0.2.8` MCP app:
+Run these checks in a live Gemini Web chat connected to your `v0.2.9` MCP app:
 
-1. **Version & Health:** Confirm `gemini-harness version` returns `v0.2.8` and `GET /healthz` reports `ok: true` plus your expected `execution_mode`, `desktop_enabled`, `swarm_enabled`, and `pi_extensions_enabled` flags.
-2. **Dynamic Catalog Pruning:** Call `describe` (`compact: true`) and confirm disabled subsystems (`cua_*`/`desktop_manage`, `swarm_manage`, `pi_extensions`) are hidden while `repo_map`, `multi_edit`, `test_run`, `monitor`, `git_ops`, and `symbol_search` are advertised.
-3. **Code, Git & Condition Waits:** Run `repo_map`, `test_run` (auto-detect or custom `command`), `git_ops` (`status`, `log`, `diff`), `symbol_search`, and `monitor` (`http`, `tcp`, `file`, `log`, or `pid`).
-4. **Auto-Launch CDP & Custom LSP:** Call `browser_cdp` (`eval` or `navigate`) with Chrome stopped and confirm headless Chromium auto-launches on `127.0.0.1:9222` (`close` cleans it up); test `lsp_query` with defaults or `server_cmd`.
-5. **Pi Extensions (if enabled):** Call `pi_extensions` (`status`, then `reload` after adding a Tier 1 tool or command in `.pi/extensions/`), invoke `pi:<tool>` directly, and confirm Tier 3 hooks fail cleanly.
-6. **Cancellation & Reconnect:** Cancel a long-running `shell_exec` or `codemode` turn mid-flight in Gemini Web and verify zero orphan child processes remain; verify `pty_session` and `browser_cdp` reattach cleanly after reconnect.
-7. **OAuth Refresh & Mobile Reuse:** Wait >1 hour (access token expiry) and run a read-only call to confirm automatic OAuth refresh; test the same linked app from Gemini Mobile.
+1. **Version & Health:** Confirm `gemini-harness version` returns `v0.2.9` and `GET /healthz` reports `ok: true` with `execution_mode`, `desktop_enabled`, and `pi_extensions_enabled` (and no `swarm_enabled`).
+2. **Six Entrypoints & Lean Discovery:** Confirm `describe(compact: true)` excludes `swarm_manage`, `memory_manage`, and disabled `cua_*`/`desktop_manage`; confirm default `workspace_bootstrap` returns lean `runtime` counts without full telemetry bloat.
+3. **Multi-Project Isolation:** Register 2+ projects via `project_manage` and run `file_write` + `repo_map` with explicit `project_id`; confirm zero cross-project leakage and unknown `project_id` rejection.
+4. **Idempotency & Job Deduplication:** Call `act` with the same `idempotency_key` twice and confirm the second returns `replayed: true` without re-mutating; call `job_start` twice with the same `dedupe_key` while active and confirm `deduplicated: true`.
+5. **Pi Package Runtime:** Run `pi_extensions` with `pkg_install` (local/git/npm), `pkg_list`, `pkg_update`, and `pkg_remove`, confirming hot reload without Pi CLI installed.
+6. **Per-Project CDP & Responsive Resize:** Run `browser_cdp` with `project_id`, `resize` (e.g. `390x844`, `mobile: true`), `navigate`/`eval`, `screenshot`, and `close_project`.
+7. **Cancellation, Reconnect & OAuth Refresh:** Cancel a long-running command mid-flight and confirm zero orphan processes; verify detached jobs survive reconnect and OAuth refreshes automatically after 1 hour.
 
 ## Tool schemas and transport
 

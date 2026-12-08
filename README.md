@@ -55,13 +55,15 @@ Open **`http://127.0.0.1:8766/`** for the local Control Center. To connect Gemin
 
 | Area | Operations | What it does |
 | :--- | :--- | :--- |
-| **Lean Discovery** | `describe`, `workspace_bootstrap`, `session_handoff` | Prunes disabled subsystems, supports `query` and `compact=true` filtering, surfaces `.pi` skills/tools as `{name, description}`, and builds one-shot resume snapshots for fresh chats. |
+| **Lean Discovery** | `describe`, `workspace_bootstrap`, `session_handoff` | Prunes disabled subsystems, supports `query` and `compact=true` filtering, defaults `workspace_bootstrap` to minimal summary (`full=true` opt-in), surfaces `.pi` skills/tools as `{name, description}`, and compacts execution receipts. |
+| **Multi-Project** | `project_id` on file, Git, search, test, PTY, LSP, CDP, & job ops | Explicit per-call `project_id` routing across concurrent independent projects with no global active project and optional `.wt/` worktrees. |
+| **Execution Reliability** | `idempotency_key` (`act`), `dedupe_key` (`job_start`) | TTL+LRU idempotency cache with in-flight coalescing prevents duplicate mutations on retry; active job deduplication prevents duplicate background runs. |
 | **Code & Editing** | `repo_map`, `multi_edit`, `file_edit`, `apply_patch`, `test_run` | Multi-language codebase map (with custom `pattern`), multi-file edits with unpredictable temp files and rollback error reporting, inline LSP `diagnostics: true`, and sandboxed test execution (auto-detect or custom `command`). |
 | **Git & Search** | `git_ops`, `symbol_search` | Structured `status`, `diff`, `log`, `branch`, `commit`, `fetch`, `pull`, `push` (blocks force-push), `tag`, and `stash` with nested `repo_path`; Go AST + ripgrep symbol search. |
-| **Pi Extensions (`.pi`)** | `pi_extensions`, `pi:<tool>` | Runs `.pi` packages and extensions in an isolated Node/Bun sidecar with live Tier 2 `tool_call`/`tool_result` hooks, direct `pi:<tool>` dispatch, and hot `reload`. |
+| **Pi Extensions (`.pi`)** | `pi_extensions`, `pi:<tool>` | Installs, updates, lists, and removes npm, Git, and local packages in `.pi/packages/` with no Pi CLI required; runs isolated Node/Bun sidecars with live Tier 2 hooks, direct `pi:<tool>` dispatch, and hot `reload`. |
 | **Declarative Hooks** | `.harness/hooks.toml` | Runs sandboxed `[[on_edit]]` (glob-filtered, automatic file rollback on `block_on_fail`) and `[[on_commit]]` shell gates without writing JS extensions. |
-| **Dev Runtime** | `pty_session`, `lsp_query`, `browser_cdp`, `monitor`, `web_fetch`, `job_start` | Persistent `/dev/ptmx` terminals, stdio LSP for any installed server (`server_cmd` or defaults), auto-launching headless Chrome CDP, bounded condition waiter (`http`/`tcp`/`file`/`log`/`pid`), loopback-safe HTTP fetch, and priority GPU/CPU job queues. |
-| **Live Policy** | `config_reload`, `checkpoint_manage`, Control Center | Hot-reload `.harness/config.toml` from chat or via `SIGHUP`, SHA-256 file rollback checkpoints, and instant Emergency Stop. |
+| **Dev Runtime** | `pty_session`, `lsp_query`, `browser_cdp`, `monitor`, `web_fetch`, `job_start` | Persistent `/dev/ptmx` terminals, stdio LSP for any installed server (`server_cmd` or defaults), per-project auto-launching headless Chrome CDP (`resize`, `close_project`, idle reaper), bounded condition waiter (`http`/`tcp`/`file`/`log`/`pid`), loopback-safe HTTP fetch, and priority GPU/CPU job queues. |
+| **Live Policy** | `config_reload`, `checkpoint_manage`, Control Center | Hot-reload `.harness/config.toml` from chat or via `SIGHUP`, SHA-256 file rollback checkpoints, lean loopback Control Center, and instant Emergency Stop. |
 
 ## Host vs Sandbox
 
@@ -84,7 +86,6 @@ allow_network = true
 allow_gpu = true
 disable_desktop = true
 enable_pi_extensions = true
-enable_swarm = false
 ```
 
 ## Multi-User Hub & Tailscale

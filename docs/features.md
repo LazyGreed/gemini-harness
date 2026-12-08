@@ -1,14 +1,14 @@
-# Features Guide (`v0.2.8`)
+# Features Guide (`v0.2.9`)
 
-Usage reference for Gemini Harness operations. Call read-only operations through `inspect` (or `batch_read`) and mutating operations through `act` (or `batch`).
+Usage reference for Gemini Harness operations. Call read-only operations through `inspect` (or `batch_read`) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
 
 ---
 
 ## Lean Discovery & Continuity
 
 - **`describe`:** Filter the catalog with `query` (e.g. `{"query": "git"}`) or set `compact: true` to return only `{name, description, read_only}`. Pass `name` for one operation's full JSON Schema, including loaded Pi tools (`{"name": "pi:<tool>"}`).
-- **`workspace_bootstrap`:** Returns `AGENTS.md`, active tasks, GPU telemetry, loaded `.pi` skills/tools/commands as `{name, description}`, LSP server status, active PTYs, CDP status, and a compact `usage_hints` routing map.
-- **`session_handoff`:** Pass optional `repo_path` and `project_id` to get a single-call resume snapshot (projects, tasks, jobs, Git status/diff/recent commits, PTYs, checkpoints, Pi extensions, LSP, CDP) when starting a fresh Gemini Web chat.
+- **`workspace_bootstrap`:** Returns minimal project/workspace state by default (execution mode, active tasks, loaded `.pi` tools/commands/skills as `{name, description}`, and compact runtime counts). Pass `full: true` for verbose GPU/desktop/LSP/PTY/CDP snapshots and full `AGENTS.md`.
+- **`session_handoff`:** Pass optional `repo_path` and `project_id` to get a single-call resume snapshot when starting a fresh Gemini Web chat.
 - **`config_reload`:** Hot-reloads mutable policy flags (`execution_mode`, `allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) from `.harness/config.toml` directly from chat.
 
 ## Code Navigation, Editing & Testing
@@ -48,24 +48,23 @@ block_on_fail = true
 
 `on_edit` runs after `file_write`, `file_edit`, `multi_edit`, and `apply_patch` (skipped on `dry_run`). When `block_on_fail = true` fails, modified files are rolled back to their pre-edit snapshots before returning the error. `on_commit` runs before `git_ops commit` and blocks the commit on non-zero exit by default.
 
-## Isolated Pi Extensions (`.pi`)
+## Isolated Pi Extensions & Package Manager (`.pi`)
 
-Enable with `enable_pi_extensions = true` in `.harness/config.toml`.
+Enable with `enable_pi_extensions = true` in `.harness/config.toml`. Requires `node` or `bun` (no Pi CLI required).
 
-- Discovers `~/.pi/agent/extensions/`, `.pi/extensions/`, `~/.pi/agent/skills/`, `.pi/skills/`, and `.pi/packages/*/package.json`.
-- Actions on `pi_extensions`: `status`, `reload`, `call_tool`, `call_command`.
+- Discovers `~/.pi/agent/extensions/`, `.pi/extensions/`, `~/.pi/agent/skills/`, `.pi/skills/`, and `.pi/packages/` (including scoped `@scope/pkg` directories).
+- Actions on `pi_extensions`: `status`, `reload`, `call_tool`, `call_command`, `pkg_install` (npm, Git URL, or local path via `source` + optional `name`), `pkg_list`, `pkg_update`, and `pkg_remove`.
 - Direct dispatch: invoke loaded Pi tools directly via `act` with `name: "pi:<tool>"` or inspect schemas via `describe(name: "pi:<tool>")`.
 - Live Tier 2 `tool_call` (block/mutate) and `tool_result` (redact/replace) hooks execute in the main dispatcher. See [Pi Compatibility Matrix](pi-compatibility-matrix.md).
 
 ## Dev Runtime: PTY, LSP, CDP, Jobs & Codemode
 
-- **`pty_session`:** Persistent Linux `/dev/ptmx` terminals (`open`, `write`, `read`, `resize`, `close`, `list`) with `expect_regex` and `settle_ms`.
+- **`pty_session`:** Persistent Linux `/dev/ptmx` terminals (`open`, `write`, `read`, `resize`, `close`, `list`) with `project_id`, `expect_regex`, and `settle_ms`.
 - **`lsp_query`:** Lazy stdio LSP clients auto-detecting `gopls`, `ruff`, `rust-analyzer`, `typescript-language-server`, and `clangd`, or pass `server_cmd` (e.g. `"basedpyright-langserver --stdio"`, `"zls"`, `"jdtls"`) to run any installed language server (`servers`, `definition`, `references`, `hover`, `symbols`, `diagnostics`, `rename`, `format`, `stop`).
-- **`browser_cdp`:** Persistent Chrome DevTools Protocol client. Mutating actions (`navigate`, `eval`, `click`, `type`, `screenshot`) auto-launch headless Chromium on `127.0.0.1:9222` when offline; `targets` remains read-only and returns a launch hint when offline. Explicit `launch` and `close` are also supported.
-- **`job_start` / `job_inspect` / `job_control` / `job_stop`:** Detached background jobs with `priority` queuing, `project_id` filtering, `metric_regex` extraction, and `gpu_status` telemetry.
+- **`browser_cdp`:** Persistent Chrome DevTools Protocol client with per-project `BrowserContext` isolation (`project_id`, `close_project`), responsive viewport `resize` (`width`, `height`, `device_scale_factor`, `mobile`), automatic idle headless Chromium cleanup (`10m` default), and auto-launch on mutating actions (`navigate`, `eval`, `click`, `type`, `screenshot`, `resize`). `targets` remains read-only and returns a launch hint when offline.
+- **`job_start` / `job_inspect` / `job_control` / `job_stop`:** Detached background jobs with `dedupe_key` (prevents duplicate active runs), `priority` queuing, `project_id` routing and filtering, `metric_regex` extraction, and `gpu_status` telemetry.
 - **`codemode`:** Run a single JavaScript (`node`) or Python script orchestrating `tools.<op>(args)` over an ephemeral authenticated loopback RPC bridge.
-- **`checkpoint_manage`:** Create, list, restore, or delete SHA-256 file rollback checkpoints.
-- **`swarm_manage` (opt-in):** Disabled by default (`enable_swarm = false`); when enabled, spawns local `pi`/`claude`/`codex` CLI subagents.
+- **`checkpoint_manage`:** Create, list, restore, or delete SHA-256 file rollback checkpoints (supports `project_id`).
 
 ## Multi-User Hub & Tailscale
 

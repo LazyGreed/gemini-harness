@@ -10,8 +10,7 @@ flowchart TD
     B[Gemini Web] --> T[Cloudflare HTTPS Tunnel] --> G
     G --> C["Compute & Files<br/>host CLI or Bubblewrap · apply_patch"]
     G --> CM["Codemode<br/>Loopback RPC · JS/Python"]
-    G --> SW["/swarm & Subagents<br/>Pi · Claude · Codex · Mailbox"]
-    G --> DEV["Dev Tools<br/>PTY · LSP · Chrome CDP · Jobs · Checkpoints"]
+    G --> DEV["Dev Tools<br/>PTY · LSP · Chrome CDP · monitor · Jobs"]
     G --> WF["Quintet Workflow v2<br/>Worktrees · Adaptive Gates · Recovery"]
     G --> D["Optional Isolated Desktop<br/>Xvfb · Cua Driver"]
     UI["Control Center :8766 (SSE)"] -.-> G
@@ -19,7 +18,7 @@ flowchart TD
 
 ## Gateway and tool dispatch
 
-- **`cmd/gemini-harness`** serves stateless Streamable HTTP at `POST /mcp` (default `127.0.0.1:8765`), negotiates MCP `2025-11-25`, dynamically prunes disabled subsystems (`cua_*`/`desktop_manage`, `swarm_manage`, `pi_extensions`) from `describe`, propagates MCP `notifications/cancelled` and HTTP disconnects into active process groups, and exposes `/healthz` (reporting `execution_mode`, `desktop_enabled`, `swarm_enabled`, `pi_extensions_enabled`, active PTYs, running LSPs, sandbox readiness, and uptime).
+- **`cmd/gemini-harness`** serves stateless Streamable HTTP at `POST /mcp` (default `127.0.0.1:8765`), negotiates MCP `2025-11-25`, dynamically prunes disabled subsystems (`cua_*`/`desktop_manage`, `pi_extensions`) from `describe`, enforces `idempotency_key` deduplication and explicit `project_id` routing, propagates MCP `notifications/cancelled` and HTTP disconnects into active process groups, and exposes `/healthz` (reporting `execution_mode`, `desktop_enabled`, `pi_extensions_enabled`, active PTYs, running LSPs, sandbox readiness, and uptime).
 - **`internal/gateway`** handles MCP initialization, discovery, resources, and OAuth 2.1 authorization-code grants with PKCE S256. Access tokens expire after 1 hour; refresh tokens rotate access tokens automatically.
 - **Control Center (`cmd/gemini-harness/dashboard.go`)** binds strictly to `127.0.0.1:8766`, streams live state over SSE (`GET /api/events`), serves external JS at `/app.js` under `script-src 'self'`, and exposes CSRF-protected POST endpoints for live policy updates, `config.toml` reload, PTY control, subagent fleet control, job logs, project refresh, and checkpoint rollback.
 - **Live Reload (`SIGHUP`):** `serve` traps `SIGHUP` to reload mutable policy (`execution_mode`, `allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) live via `compute.Engine.SetPolicy` without restarting the daemon.
@@ -57,7 +56,7 @@ flowchart TD
 - **`internal/lsp`:** JSON-RPC 2.0 stdio clients (auto-detecting `gopls`, `ruff server`, `rust-analyzer`, `typescript-language-server`, `clangd`, or arbitrary `server_cmd`), confined `rename`/`format` edits.
 - **`internal/cdp`:** loopback-only (`127.0.0.1` / `localhost`) HTTP + RFC 6455 WebSocket client with persistent per-target console/network capture and auto-launching headless Chromium on mutating actions.
 - **`internal/codemode`:** ephemeral loopback HTTP RPC server (`127.0.0.1:0`) with a per-call 256-bit bearer token, routing every `tools.*` call through the main dispatcher with `max_tool_calls` and timeout caps.
-- **`internal/swarm`:** runs local `pi`/`claude`/`codex` subagents with Quintet role prompts, concurrency semaphore (default 5), process-group cancellation, peer mailbox, and optional git worktree isolation (delegating to `worktree_manage` when `task_id` is supplied).
+- **`internal/idempotency`:** bounded TTL+LRU cache with in-flight request coalescing for mutating `act` retries (`idempotency_key`).
 
 ### Optional Isolated Desktop
 
@@ -72,7 +71,6 @@ All paths are relative to the workspace root:
 | Operator configuration | `.harness/config.toml` |
 | OAuth credentials and grants | `.harness/private/go-oauth/` |
 | Job records, exit receipts, and logs | `.harness/private/jobs-go/` |
-| Subagent sessions & transcripts | `.harness/private/swarm/` |
 | File rollback checkpoints | `.harness/private/checkpoints/` |
 | Workflow, tasks, V2 evidence, and recovery ledger | `.harness/state/workflow-go-v1/state.json` |
 | Tool audit log | `.harness/go-app/tool-audit.jsonl` |
