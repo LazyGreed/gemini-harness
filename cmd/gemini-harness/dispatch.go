@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/idempotency"
 )
 
 const (
@@ -36,6 +37,8 @@ type dispatcher struct {
 	stopOnce      sync.Once
 	stopped       chan struct{}
 	audit         *auditLog
+	idempotency   *idempotency.Store
+	projectRouter func(context.Context, string, map[string]any) (map[string]any, error)
 	beforeTool    func(context.Context, string, map[string]any) (map[string]any, error)
 	afterTool     func(context.Context, string, any) (any, error)
 	describeExtra func() map[string]any
@@ -147,6 +150,28 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 		}
 		if (tool == "inspect") != call.readOnly {
 			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.op.Name, routeFor(call.readOnly))
+		}
+		if tool == "act" && d.idempotency != nil {
+			if rawKey, _ := args["idempotency_key"].(string); strings.TrimSpace(rawKey) != "" {
+				key := idempotency.Key(gateway.Principal(ctx), call.op.Name, rawKey)
+				val, replayed, execErr := d.idempotency.Execute(ctx, key, func() (any, error) {
+					return d.execute(ctx, call, true)
+				})
+				if execErr != nil {
+					return nil, execErr
+				}
+				if replayed {
+					if m, ok := val.(map[string]any); ok {
+						cp := make(map[string]any, len(m)+1)
+						for k, v := range m {
+							cp[k] = v
+						}
+						cp["replayed"] = true
+						return cp, nil
+					}
+				}
+				return val, nil
+			}
 		}
 		return d.execute(ctx, call, true)
 	case "batch_read", "batch":
@@ -354,6 +379,15 @@ func (d *dispatcher) execute(ctx context.Context, call preparedCall, audit bool)
 		return nil, fmt.Errorf("%s is unavailable", call.op.Name)
 	}
 	callArgs := call.args
+	if d.projectRouter != nil {
+		routed, routeErr := d.projectRouter(ctx, call.op.Name, callArgs)
+		if routeErr != nil {
+			return nil, routeErr
+		}
+		if routed != nil {
+			callArgs = routed
+		}
+	}
 	if call.op.backend != "piext" && d.beforeTool != nil {
 		mutated, hookErr := d.beforeTool(ctx, call.op.Name, callArgs)
 		if hookErr != nil {
@@ -370,10 +404,10 @@ func (d *dispatcher) execute(ctx context.Context, call preparedCall, audit bool)
 	if call.op.backend != "piext" && d.afterTool != nil {
 		modified, hookErr := d.afterTool(ctx, call.op.Name, res)
 		if hookErr == nil && modified != nil {
-			return modified, nil
+			res = modified
 		}
 	}
-	return res, nil
+	return compactToolReceipt(call.op.Name, res), nil
 }
 
 func callSucceeded(value any, err error) bool {

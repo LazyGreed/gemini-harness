@@ -29,12 +29,12 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/gitops"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/idempotency"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
 	"github.com/LazyGreed/gemini-harness/internal/search"
-	"github.com/LazyGreed/gemini-harness/internal/swarm"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
@@ -52,8 +52,8 @@ type application struct {
 	cdp            *cdp.Client
 	checkpoint     *checkpoint.Manager
 	codemode       *codemode.Runner
-	swarm          *swarm.Manager
 	piext          *piext.Manager
+	idempotency    *idempotency.Store
 	dispatch       *dispatcher
 	gateway        *gateway.Server
 	started        time.Time
@@ -147,34 +147,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.lsp.SetHostMode(isHostMode)
 	app.cdp.SetHostMode(isHostMode)
 	app.search.SetHostMode(isHostMode)
-	if cfg.EnableSwarm {
-		app.swarm, err = swarm.New(cfg.WorkspaceRoot)
-		if err != nil {
-			return nil, err
-		}
-		app.swarm.SetHostMode(isHostMode)
-		app.swarm.SetWorktreeCreator(func(ctx context.Context, repoPath, taskID, streamID string) (string, error) {
-			res, err := app.workflow.Call(ctx, "worktree_manage", map[string]any{
-				"action":    "create",
-				"repo_path": repoPath,
-				"task_id":   taskID,
-				"stream_id": streamID,
-				"kind":      "stream",
-			})
-			if err != nil {
-				return "", err
-			}
-			if m, ok := res.(map[string]any); ok {
-				if wt, ok := m["worktree_path"].(string); ok && wt != "" {
-					return wt, nil
-				}
-				if wt, ok := m["path"].(string); ok && wt != "" {
-					return wt, nil
-				}
-			}
-			return "", errors.New("worktree_manage did not return a worktree path")
-		})
-	}
+	app.idempotency = idempotency.New(0, 0)
 	app.workflow.SetWorktreeRootValidator(app.compute.CheckWorktreeRoot)
 	app.workflow.SetProjectMetadataEnroller(app.compute.EnrollProjectMetadata)
 	if app.desktop != nil {
@@ -239,11 +212,13 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "workflow": app.callWorkflow, "desktop": app.callDesktop,
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
-		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call, "swarm": app.callSwarm,
+		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.callPiExt,
 		"piext_direct": app.callPiExtDirect, "config_reload": app.callConfigReload,
 		"handoff": app.callSessionHandoff, "devtools": app.callDevTools,
 	}, newAuditLog(cfg), app.stop)
+	app.dispatch.idempotency = app.idempotency
+	app.dispatch.projectRouter = app.applyProjectRouting
 	if app.piext != nil {
 		app.dispatch.beforeTool = func(ctx context.Context, tool string, args map[string]any) (map[string]any, error) {
 			decision, err := app.piext.InterceptToolCall(ctx, tool, args)
@@ -356,9 +331,6 @@ func (app *application) close() error {
 	if app.cdp != nil {
 		errs = append(errs, app.cdp.Close())
 	}
-	if app.swarm != nil {
-		errs = append(errs, app.swarm.Close())
-	}
 	if app.piext != nil {
 		errs = append(errs, app.piext.Close())
 	}
@@ -381,9 +353,6 @@ func (app *application) stop() {
 	app.compute.Stop()
 	if app.pty != nil {
 		app.pty.Stop()
-	}
-	if app.swarm != nil {
-		app.swarm.Stop()
 	}
 	var stopping sync.WaitGroup
 	stopping.Go(func() {
@@ -543,13 +512,6 @@ func editedPathsForDiagnostics(name string, args, res map[string]any) []string {
 	return nil
 }
 
-func (app *application) callSwarm(ctx context.Context, name string, args map[string]any) (any, error) {
-	if app.swarm == nil {
-		return nil, errors.New("swarm is disabled; set enable_swarm = true in config.toml")
-	}
-	return app.swarm.Call(ctx, name, args)
-}
-
 func (app *application) callJobs(ctx context.Context, name string, args map[string]any) (any, error) {
 	if name == "job_start" {
 		cfg := app.currentConfig()
@@ -646,6 +608,29 @@ func (app *application) callPiExt(ctx context.Context, name string, args map[str
 			return nil, err
 		}
 		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
+	case "pkg_list":
+		pkgs, err := app.piext.ListPackages()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "packages": pkgs, "count": len(pkgs)}, nil
+	case "pkg_install":
+		pkg, err := app.piext.InstallPackage(ctx, stringValue(args["source"]), stringValue(args["name"]))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "package": pkg}, nil
+	case "pkg_remove":
+		if err := app.piext.RemovePackage(ctx, stringValue(args["name"])); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "removed": stringValue(args["name"])}, nil
+	case "pkg_update":
+		pkgs, err := app.piext.UpdatePackage(ctx, stringValue(args["name"]))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "updated": pkgs, "count": len(pkgs)}, nil
 	case "call_tool", "call_command":
 		target, _ := args["name"].(string)
 		if strings.TrimSpace(target) == "" {
@@ -939,48 +924,77 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 	if !ok {
 		return value, nil
 	}
-	result["public_url"] = cfg.PublicURL
-	result["gpu"], _ = app.callJobs(ctx, "gpu_status", nil)
-	result["desktop"], _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
+	full := boolValue(args["full"])
+	result["execution_mode"] = cfg.ExecutionMode
 	if app.piext != nil {
 		st := app.piext.Status()
-		skills := make([]map[string]string, 0, len(st.Skills))
-		for _, sk := range st.Skills {
-			skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
+		pi := map[string]any{}
+		if len(st.Tools) > 0 {
+			tools := make([]map[string]string, 0, len(st.Tools))
+			for _, t := range st.Tools {
+				tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+			}
+			pi["tools"] = tools
 		}
-		tools := make([]map[string]string, 0, len(st.Tools))
-		for _, t := range st.Tools {
-			tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+		if len(st.Commands) > 0 {
+			cmds := make([]map[string]string, 0, len(st.Commands))
+			for _, c := range st.Commands {
+				cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+			}
+			pi["commands"] = cmds
 		}
-		cmds := make([]map[string]string, 0, len(st.Commands))
-		for _, c := range st.Commands {
-			cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+		if len(st.Skills) > 0 {
+			skills := make([]map[string]string, 0, len(st.Skills))
+			for _, sk := range st.Skills {
+				skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
+			}
+			pi["skills"] = skills
 		}
-		result["pi_extensions"] = map[string]any{
-			"tools":    tools,
-			"commands": cmds,
-			"skills":   skills,
+		if len(pi) > 0 {
+			result["pi_extensions"] = pi
 		}
 	}
-	result["usage_hints"] = map[string]string{
-		"orient":        "Use repo_map for fast codebase overview; session_handoff to resume a fresh chat.",
-		"edit":          "Use multi_edit (atomic multi-file) or file_edit/apply_patch with diagnostics=true for inline LSP checks.",
-		"verify":        "Use test_run for structured pass/fail test summaries.",
-		"git":           "Use git_ops with repo_path for status/diff/log/branch/commit/fetch/pull/push/tag/stash.",
-		"pi_extensions": "Call loaded Pi tools via act(name='pi:<tool>') or describe(name='pi:<tool>'); load .pi skills lazily via skill_manage.",
-		"describe":      "Use describe(query='...') or describe(compact=true) for lean tool discovery.",
-		"hooks":         "Configure declarative .harness/hooks.toml ([[on_edit]] / [[on_commit]]) for deterministic checks.",
-	}
-	if app.lsp != nil {
-		result["lsp_servers"] = app.lsp.Snapshot()
-	}
-	if app.pty != nil {
-		result["pty_sessions"] = app.pty.Snapshot()
-	}
-	if app.cdp != nil {
-		cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-		result["cdp"] = app.cdp.Snapshot(cdpCtx)
-		cancel()
+	if full {
+		result["public_url"] = cfg.PublicURL
+		result["gpu"], _ = app.callJobs(ctx, "gpu_status", nil)
+		result["desktop"], _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
+		if app.lsp != nil {
+			result["lsp_servers"] = app.lsp.Snapshot()
+		}
+		if app.pty != nil {
+			result["pty_sessions"] = app.pty.Snapshot()
+		}
+		if app.cdp != nil {
+			cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+			result["cdp"] = app.cdp.Snapshot(cdpCtx)
+			cancel()
+		}
+	} else {
+		lspRunning := 0
+		if app.lsp != nil {
+			for _, s := range app.lsp.Snapshot() {
+				if s.Running {
+					lspRunning++
+				}
+			}
+		}
+		ptyActive := 0
+		if app.pty != nil {
+			for _, s := range app.pty.Snapshot() {
+				if s.Running {
+					ptyActive++
+				}
+			}
+		}
+		result["runtime"] = map[string]any{
+			"desktop_enabled": app.desktop != nil,
+			"lsp_running":     lspRunning,
+			"pty_active":      ptyActive,
+		}
+		if inst, ok := result["instructions"].(string); ok && len(inst) > 400 {
+			result["instructions_bytes"] = len(inst)
+			delete(result, "instructions")
+		}
 	}
 	if state, ok := result["state"].(map[string]any); ok {
 		jobList, jobErr := app.callJobs(ctx, "job_inspect", map[string]any{"tail_lines": 0})
@@ -1269,7 +1283,7 @@ func (app *application) health(context.Context) (any, error) {
 		"sandbox":         map[string]bool{"bwrap": bwrapErr == nil},
 		"pty_active":      ptyActive,
 		"lsp_running":     lspRunning,
-		"desktop_enabled": app.desktop != nil, "swarm_enabled": app.swarm != nil, "pi_extensions_enabled": app.piext != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
+		"desktop_enabled": app.desktop != nil, "pi_extensions_enabled": app.piext != nil, "emergency_stop": app.dispatch.latch.Err() != nil,
 		"uptime_sec": time.Since(app.started).Seconds(),
 	}, nil
 }

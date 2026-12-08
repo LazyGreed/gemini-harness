@@ -54,8 +54,6 @@ allow_git = false
 
 # Disable Xvfb and Cua Driver when using host Chrome CDP (browser_cdp) exclusively.
 disable_desktop = false
-# Enable optional external agent CLI orchestration (swarm_manage).
-enable_swarm = false
 # Load Pi packages/extensions in isolated Node/Bun sidecars (pi_extensions).
 enable_pi_extensions = false
 # Extra extension files or directories (workspace-relative or absolute).

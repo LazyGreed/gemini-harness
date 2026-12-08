@@ -321,26 +321,6 @@ func (app *application) dashboardData(ctx context.Context) dashboardData {
 	if data.ExecutionMode == "" {
 		data.ExecutionMode = "sandbox"
 	}
-	if app.pty != nil {
-		data.PTYSessions = app.pty.Snapshot()
-	}
-	if app.lsp != nil {
-		data.LSPServers = app.lsp.Snapshot()
-	}
-	if app.cdp != nil {
-		cdpCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-		data.CDP = app.cdp.Snapshot(cdpCtx)
-		cancel()
-	}
-	if app.checkpoint != nil {
-		if cps, err := app.checkpoint.List(); err == nil {
-			data.Checkpoints = cps
-		}
-	}
-	if app.swarm != nil {
-		data.SwarmAgents = app.swarm.Snapshot("")
-		data.SwarmMailbox = app.swarm.ReadMailbox("", "", 15)
-	}
 	if app.piext != nil {
 		data.PiExt = app.piext.Status()
 	}
@@ -410,21 +390,6 @@ func (app *application) dashboardData(ctx context.Context) dashboardData {
 	data.Sections = append(data.Sections, app.permissionSection())
 	gpu, gpuErr := app.jobs.Call(ctx, "gpu_status", nil)
 	data.GPU, data.GPUState = gpuMetrics(gpu, gpuErr)
-	logs, err := app.dispatch.audit.recent(60)
-	data.AuditErr = err != nil
-	for _, row := range logs {
-		switch row.Event {
-		case "tool_request", "operation":
-			if _, known := app.dispatch.catalog[row.Tool]; !known {
-				if _, known := app.dispatch.published[row.Tool]; !known {
-					row.Tool = ""
-				}
-			}
-			data.Audit = append(data.Audit, row)
-		case "server_start", "server_shutdown", "desktop_unavailable", "emergency_stop", "stop_error", "job_stop_error", "config_reload", "config_reload_error", "policy_update":
-			data.Events = append(data.Events, row)
-		}
-	}
 	return data
 }
 
@@ -432,56 +397,11 @@ func (app *application) dashboardActions() *dashboardActions {
 	return &dashboardActions{
 		updatePolicy: app.updatePolicy,
 		reloadConfig: app.reloadConfig,
-		ptyOpen: func(ctx context.Context, command, cwd, name string) (any, error) {
-			return app.pty.Call(ctx, "pty_session", map[string]any{"action": "open", "command": command, "cwd": cwd, "name": name})
-		},
-		ptyWrite: func(ctx context.Context, id, input, signal string, newline bool) (any, error) {
-			args := map[string]any{"action": "write", "session_id": id, "input": input, "append_newline": newline}
-			if signal != "" {
-				args["signal"] = signal
-			}
-			return app.pty.Call(ctx, "pty_session", args)
-		},
-		ptyTail: func(id string) (string, any, error) {
-			text, info, err := app.pty.ReadTail(id, 32768, true)
-			return text, info, err
-		},
-		ptyClose: func(ctx context.Context, id string) (any, error) {
-			return app.pty.Call(ctx, "pty_session", map[string]any{"action": "close", "session_id": id})
-		},
-		lspStop: func(lang string) int {
-			return app.lsp.StopLanguage(lang)
-		},
-		cdpNavigate: func(ctx context.Context, targetID, targetURL string) (any, error) {
-			return app.cdp.Call(ctx, "browser_cdp", map[string]any{"action": "navigate", "target_id": targetID, "url": targetURL})
-		},
 		jobControl: func(ctx context.Context, jobID, action string) (any, error) {
 			return app.jobs.Call(ctx, "job_control", map[string]any{"job_id": jobID, "action": action})
 		},
 		jobLog: func(ctx context.Context, jobID string) (any, error) {
 			return app.jobs.Call(ctx, "job_inspect", map[string]any{"job_id": jobID, "tail_lines": 120})
-		},
-		checkpointRestore: func(ctx context.Context, id string) (any, error) {
-			return app.checkpoint.Call(ctx, "checkpoint_manage", map[string]any{"action": "restore", "checkpoint_id": id})
-		},
-		checkpointDelete: func(ctx context.Context, id string) (any, error) {
-			return app.checkpoint.Call(ctx, "checkpoint_manage", map[string]any{"action": "delete", "checkpoint_id": id})
-		},
-		swarmSpawn: func(ctx context.Context, role, prompt, cwd string) (any, error) {
-			return app.callSwarm(ctx, "swarm_manage", map[string]any{"action": "spawn", "role": role, "prompt": prompt, "cwd": cwd})
-		},
-		swarmOutput: func(id string) (any, error) {
-			if app.swarm == nil {
-				return nil, errors.New("swarm is disabled; set enable_swarm = true in config.toml")
-			}
-			out, errOut, info, err := app.swarm.OutputOf(id)
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{"ok": true, "agent": info, "output": out, "stderr": errOut}, nil
-		},
-		swarmStop: func(ctx context.Context, id string) (any, error) {
-			return app.callSwarm(ctx, "swarm_manage", map[string]any{"action": "stop", "agent_id": id})
 		},
 		projectRefresh: func(ctx context.Context, projectID string) (any, error) {
 			return app.callWorkflow(ctx, "project_manage", map[string]any{"action": "refresh", "project_id": projectID})
@@ -505,18 +425,6 @@ func (app *application) dashboardLightState() map[string]any {
 	if mode == "" {
 		mode = "sandbox"
 	}
-	ptyCount := 0
-	if app.pty != nil {
-		ptyCount = len(app.pty.Snapshot())
-	}
-	swarmRunning := 0
-	if app.swarm != nil {
-		for _, a := range app.swarm.Snapshot("") {
-			if a.Status == "running" || a.Status == "queued" {
-				swarmRunning++
-			}
-		}
-	}
 	jobsRunning := 0
 	if app.jobs != nil {
 		if jobList, err := app.jobs.Call(context.Background(), "job_inspect", map[string]any{"tail_lines": 0}); err == nil {
@@ -530,8 +438,6 @@ func (app *application) dashboardLightState() map[string]any {
 	return map[string]any{
 		"execution_mode": mode,
 		"uptime_sec":     int(time.Since(app.started).Seconds()),
-		"pty_count":      ptyCount,
-		"swarm_running":  swarmRunning,
 		"jobs_running":   jobsRunning,
 		"stopped":        app.dispatch != nil && app.dispatch.latch.Err() != nil,
 	}

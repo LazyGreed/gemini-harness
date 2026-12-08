@@ -9,16 +9,14 @@ import (
 )
 
 func TestM0CatalogPruningAndMemoryRemoval(t *testing.T) {
-	// 1. Full catalog (desktop + swarm enabled) vs pruned default host/no-desktop catalog.
+	// 1. Full catalog (desktop enabled) vs pruned default host/no-desktop catalog.
 	fullCfg := defaultConfig()
 	fullCfg.DisableDesktop = false
-	fullCfg.EnableSwarm = true
 	fullApp := runtimeFixture(t, fullCfg)
 
 	prunedCfg := defaultConfig()
 	prunedCfg.ExecutionMode = "host"
 	prunedCfg.DisableDesktop = true
-	// EnableSwarm defaults to false.
 	prunedApp := runtimeFixture(t, prunedCfg)
 
 	var fullDesc, prunedDesc struct {
@@ -43,29 +41,29 @@ func TestM0CatalogPruningAndMemoryRemoval(t *testing.T) {
 	fullNames := opNames(fullDesc.Operations)
 	prunedNames := opNames(prunedDesc.Operations)
 
-	// memory_manage must be absent from both catalogs.
+	// memory_manage and swarm_manage must be absent from both catalogs.
 	for _, list := range [][]string{fullNames, prunedNames} {
-		if slices.Contains(list, "memory_manage") {
-			t.Fatalf("memory_manage should be removed from catalog: %v", list)
+		if slices.Contains(list, "memory_manage") || slices.Contains(list, "swarm_manage") {
+			t.Fatalf("removed operation still in catalog: %v", list)
 		}
 	}
 
-	// Full catalog must include desktop_manage, cua_*, and swarm_manage.
-	if !slices.Contains(fullNames, "desktop_manage") || !slices.Contains(fullNames, "swarm_manage") {
-		t.Fatalf("full catalog missing desktop_manage or swarm_manage: %v", fullNames)
+	// Full catalog must include desktop_manage.
+	if !slices.Contains(fullNames, "desktop_manage") {
+		t.Fatalf("full catalog missing desktop_manage: %v", fullNames)
 	}
 
-	// Pruned catalog must exclude desktop_manage, all cua_* ops, and swarm_manage.
+	// Pruned catalog must exclude desktop_manage and all cua_* ops.
 	for _, name := range prunedNames {
-		if name == "desktop_manage" || name == "swarm_manage" || strings.HasPrefix(name, "cua_") {
+		if name == "desktop_manage" || strings.HasPrefix(name, "cua_") {
 			t.Fatalf("pruned catalog leaked disabled operation %q", name)
 		}
 	}
 
-	// M0 exit gate: describe payload shrinks >40% in default host/no-desktop mode.
+	// M0 exit gate: describe payload shrinks >35% in default host/no-desktop mode.
 	reduction := float64(len(fullText)-len(prunedText)) / float64(len(fullText))
-	if reduction <= 0.40 {
-		t.Fatalf("expected >40%% describe payload reduction, got %.1f%% (full=%d bytes, pruned=%d bytes)", reduction*100, len(fullText), len(prunedText))
+	if reduction <= 0.35 {
+		t.Fatalf("expected >35%% describe payload reduction, got %.1f%% (full=%d bytes, pruned=%d bytes)", reduction*100, len(fullText), len(prunedText))
 	}
 
 	// Direct dispatch of removed/disabled operations must fail cleanly.
@@ -100,20 +98,16 @@ func TestM0CatalogPruningAndMemoryRemoval(t *testing.T) {
 		}
 	}
 
-	// 3. Health reports swarm_enabled accurately.
+	// 3. Health omits removed swarm_enabled key and reports desktop_enabled accurately.
 	hPruned, err := prunedApp.health(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hPruned.(map[string]any)["swarm_enabled"] != false {
-		t.Fatalf("expected swarm_enabled=false on default config, got %v", hPruned)
+	if _, hasSwarm := hPruned.(map[string]any)["swarm_enabled"]; hasSwarm {
+		t.Fatalf("expected swarm_enabled removed from health, got %v", hPruned)
 	}
-	hFull, err := fullApp.health(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hFull.(map[string]any)["swarm_enabled"] != true {
-		t.Fatalf("expected swarm_enabled=true when enabled, got %v", hFull)
+	if hPruned.(map[string]any)["desktop_enabled"] != false {
+		t.Fatalf("expected desktop_enabled=false on pruned config, got %v", hPruned)
 	}
 
 	// Verify JSON marshaling of pruned describe is valid.

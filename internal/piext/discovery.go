@@ -81,19 +81,8 @@ func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
 		scanPackageOrFiles(dir, source, addExt, &warnings)
 	}
 	scanPackages := func(root, source string) {
-		entries, err := os.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			return
-		}
-		if err != nil {
-			warnings = append(warnings, HookWarning{Event: "discovery", Message: err.Error()})
-			return
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			scanPackageOrFiles(filepath.Join(root, entry.Name()), source, addExt, &warnings)
+		for _, pkgDir := range listPackageDirs(root, &warnings) {
+			scanPackageOrFiles(pkgDir.path, source, addExt, &warnings)
 		}
 	}
 
@@ -381,6 +370,98 @@ func (m *Manager) resolvePermissions(ext discoveredExtension) Permissions {
 	return perms
 }
 
+type packageDirEntry struct {
+	name string
+	path string
+}
+
+// listPackageDirs lists installed package directories under root, supporting
+// both top-level packages (<root>/<pkg>) and scoped packages (<root>/@scope/<pkg>).
+// Hidden entries (starting with '.') are ignored.
+func listPackageDirs(root string, warnings *[]HookWarning) []packageDirEntry {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		if warnings != nil {
+			*warnings = append(*warnings, HookWarning{Event: "discovery", Message: err.Error()})
+		}
+		return nil
+	}
+	var out []packageDirEntry
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		child := filepath.Join(root, entry.Name())
+		if strings.HasPrefix(entry.Name(), "@") {
+			scoped, err := os.ReadDir(child)
+			if err != nil {
+				if warnings != nil {
+					*warnings = append(*warnings, HookWarning{Event: "discovery", Message: err.Error()})
+				}
+				continue
+			}
+			for _, sub := range scoped {
+				if !sub.IsDir() || strings.HasPrefix(sub.Name(), ".") {
+					continue
+				}
+				out = append(out, packageDirEntry{
+					name: entry.Name() + "/" + sub.Name(),
+					path: filepath.Join(child, sub.Name()),
+				})
+			}
+			continue
+		}
+		out = append(out, packageDirEntry{
+			name: entry.Name(),
+			path: child,
+		})
+	}
+	return out
+}
+
+func discoverPackageExtensions(pkgDir, source string) ([]discoveredExtension, []HookWarning) {
+	var found []discoveredExtension
+	var warnings []HookWarning
+	scanPackageOrFiles(pkgDir, source, func(ext discoveredExtension) {
+		found = append(found, ext)
+	}, &warnings)
+	return found, warnings
+}
+
+func discoverPackageSkills(pkgDir, scope string) []SkillInfo {
+	var out []SkillInfo
+	rootSkill := filepath.Join(pkgDir, "SKILL.md")
+	if info, err := os.Stat(rootSkill); err == nil && info.Mode().IsRegular() {
+		name, description := skillFrontmatter(rootSkill)
+		if name == "" {
+			name = filepath.Base(pkgDir)
+		}
+		out = append(out, SkillInfo{Name: name, Description: description, Scope: scope, Path: rootSkill})
+	}
+	skillsDir := filepath.Join(pkgDir, "skills")
+	entries, err := os.ReadDir(skillsDir)
+	if err == nil {
+		for i, entry := range entries {
+			if i >= maxSkillEntries || !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			path := filepath.Join(skillsDir, entry.Name(), "SKILL.md")
+			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			name, description := skillFrontmatter(path)
+			if name == "" {
+				name = entry.Name()
+			}
+			out = append(out, SkillInfo{Name: name, Description: description, Scope: scope, Path: path})
+		}
+	}
+	return out
+}
+
 func (m *Manager) discoverSkills() []SkillInfo {
 	home, err := m.userHome()
 	if err != nil {
@@ -395,6 +476,14 @@ func (m *Manager) discoverSkills() []SkillInfo {
 		{dir: filepath.Join(m.cfg.WorkspaceRoot, ".pi", "skills"), scope: "project"},
 	}
 	out := []SkillInfo{}
+	seenPath := map[string]bool{}
+	addSkill := func(skill SkillInfo) {
+		if len(out) >= maxSkillEntries || seenPath[skill.Path] {
+			return
+		}
+		seenPath[skill.Path] = true
+		out = append(out, skill)
+	}
 	for _, root := range roots {
 		entries, err := os.ReadDir(root.dir)
 		if err != nil {
@@ -409,7 +498,19 @@ func (m *Manager) discoverSkills() []SkillInfo {
 			if name == "" {
 				name = entry.Name()
 			}
-			out = append(out, SkillInfo{Name: name, Description: description, Scope: root.scope, Path: path})
+			addSkill(SkillInfo{Name: name, Description: description, Scope: root.scope, Path: path})
+		}
+	}
+	pkgRoots := []string{
+		filepath.Join(home, ".pi", "agent", "packages"),
+		filepath.Join(home, ".pi", "packages"),
+		filepath.Join(m.cfg.WorkspaceRoot, ".pi", "packages"),
+	}
+	for _, pkgRoot := range pkgRoots {
+		for _, pkgDir := range listPackageDirs(pkgRoot, nil) {
+			for _, skill := range discoverPackageSkills(pkgDir.path, "package") {
+				addSkill(skill)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

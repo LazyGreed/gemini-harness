@@ -75,6 +75,7 @@ type record struct {
 	CheckpointPaths  []string       `json:"checkpoint_paths"`
 	Priority         int            `json:"priority"`
 	ProjectID        string         `json:"project_id,omitempty"`
+	DedupeKey        string         `json:"dedupe_key,omitempty"`
 	ArtifactIndex    []pathIndex    `json:"artifact_index,omitempty"`
 	CheckpointIndex  []pathIndex    `json:"checkpoint_index,omitempty"`
 	LatestMetrics    map[string]any `json:"latest_metrics,omitempty"`
@@ -179,7 +180,7 @@ func (r *record) view() map[string]any {
 	return map[string]any{
 		"id": r.ID, "name": r.Name, "command": r.Command, "cwd": r.CWD,
 		"owner": r.Owner, "task_id": r.TaskID, "env_profile": r.EnvProfile, "project_id": r.ProjectID,
-		"priority": r.Priority, "status": r.Status,
+		"dedupe_key": r.DedupeKey, "priority": r.Priority, "status": r.Status,
 		"pid": pid, "pgid": group, "exit_code": code, "error": r.Error,
 		"allow_gpu": r.AllowGPU, "allow_network": r.AllowNetwork, "timeout_sec": r.TimeoutSec,
 		"metric_regex": r.MetricRegex, "log_path": filepath.Join(storePath, r.ID+".log"),
@@ -498,6 +499,26 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if r.DedupeKey != "" {
+		now := time.Now().UTC()
+		for _, j := range m.order {
+			if j.Owner != owner || j.ProjectID != r.ProjectID || j.DedupeKey != r.DedupeKey {
+				continue
+			}
+			if j.monitoring() {
+				m.refresh(j, now)
+			}
+			if !j.active() {
+				continue
+			}
+			view := j.view()
+			view["deduplicated"] = true
+			if blocker := m.blockingJobID(owner, &j.record); blocker != "" {
+				view["blocked_by"] = blocker
+			}
+			return view, nil
+		}
 	}
 	pending := 0
 	for _, j := range m.order {

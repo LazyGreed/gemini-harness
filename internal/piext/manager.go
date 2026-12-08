@@ -35,6 +35,7 @@ type Manager struct {
 	unixListener net.Listener
 	httpServer   *http.Server
 
+	pkgMu    sync.Mutex
 	reloadMu sync.Mutex
 	mu       sync.RWMutex
 	sides    map[string]*sidecar

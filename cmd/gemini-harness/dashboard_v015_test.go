@@ -54,7 +54,7 @@ func TestDashboardLivePolicyReloadAndSecurity(t *testing.T) {
 		t.Fatalf("unexpected dashboard page %d", page.Code)
 	}
 	js := doReq(http.MethodGet, "/app.js", "", "")
-	if js.Code != 200 || !strings.Contains(js.Body.String(), "pollPTY") {
+	if js.Code != 200 || !strings.Contains(js.Body.String(), "EventSource") {
 		t.Fatalf("unexpected /app.js response %d", js.Code)
 	}
 

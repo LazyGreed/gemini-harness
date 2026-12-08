@@ -141,7 +141,7 @@ func (m *Manager) startRequest(args map[string]any) (*record, error) {
 		field *string
 		limit int
 	}{
-		{"name", &r.Name, 256}, {"task_id", &r.TaskID, 256}, {"env_profile", &r.EnvProfile, 256}, {"project_id", &r.ProjectID, 256}, {"metric_regex", &r.MetricRegex, 2048},
+		{"name", &r.Name, 256}, {"task_id", &r.TaskID, 256}, {"env_profile", &r.EnvProfile, 256}, {"project_id", &r.ProjectID, 256}, {"dedupe_key", &r.DedupeKey, 256}, {"metric_regex", &r.MetricRegex, 2048},
 	} {
 		*entry.field, err = stringArg(args, entry.key, "", entry.limit)
 		if err != nil {
@@ -211,6 +211,10 @@ func (m *Manager) startRequest(args map[string]any) (*record, error) {
 
 func validProjectID(id string) bool {
 	return len(id) <= 256 && !strings.ContainsRune(id, 0)
+}
+
+func validDedupeKey(key string) bool {
+	return len(key) <= 256 && !strings.ContainsRune(key, 0)
 }
 
 func scalar(value string) any {

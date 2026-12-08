@@ -190,7 +190,7 @@ func (s *store) load() ([]*record, error) {
 		if err := json.Unmarshal(data, &record); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", filename, err)
 		}
-		if record.ID != id || record.Version != 1 || !record.validStatus() || !validOwner(record.Owner) || record.Priority < 0 || !validProjectID(record.ProjectID) {
+		if record.ID != id || record.Version != 1 || !record.validStatus() || !validOwner(record.Owner) || record.Priority < 0 || !validProjectID(record.ProjectID) || !validDedupeKey(record.DedupeKey) {
 			return nil, fmt.Errorf("invalid job record %q", filename)
 		}
 		records = append(records, &record)

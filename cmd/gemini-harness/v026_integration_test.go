@@ -139,10 +139,10 @@ block_on_fail = true
 			}
 		}
 
-		// 2. workspace_bootstrap includes usage_hints
+		// 2. workspace_bootstrap returns lean runtime summary by default
 		boot := v020Call(t, app, "inspect", "workspace_bootstrap", map[string]any{})
-		if _, ok := boot["usage_hints"]; !ok {
-			t.Fatalf("workspace_bootstrap missing usage_hints: %+v", boot)
+		if _, ok := boot["runtime"]; !ok {
+			t.Fatalf("workspace_bootstrap missing lean runtime summary: %+v", boot)
 		}
 
 		// 3. on_edit hook executes on file_write

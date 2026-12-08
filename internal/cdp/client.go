@@ -26,7 +26,10 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
-const maxCapturedEvents = 200
+const (
+	maxCapturedEvents  = 200
+	defaultIdleTimeout = 10 * time.Minute
+)
 
 var errSessionClosed = errors.New("cdp session closed")
 
@@ -68,15 +71,24 @@ type Snapshot struct {
 // Client connects to a loopback Chrome/Chromium remote debugging endpoint and
 // maintains persistent per-target sessions for console/network event capture.
 type Client struct {
-	root       string
-	mu         sync.RWMutex
-	launchMu   sync.Mutex
-	cdpURL     string
-	hostMode   func() bool
-	http       *http.Client
-	sessions   map[string]*targetSession
-	managedCmd *exec.Cmd
-	managedDir string
+	root            string
+	mu              sync.RWMutex
+	launchMu        sync.Mutex
+	projectMu       sync.Mutex
+	cdpURL          string
+	hostMode        func() bool
+	http            *http.Client
+	sessions        map[string]*targetSession
+	browserSess     *targetSession
+	projectContexts map[string]string // project_id -> browserContextId
+	projectTargets  map[string]string // project_id -> targetId
+	managedCmd      *exec.Cmd
+	managedDir      string
+	lastUsed        time.Time
+	idleTimeout     time.Duration
+	reaperStop      chan struct{}
+	reaperDone      chan struct{}
+	reaperWG        sync.WaitGroup
 }
 
 // SetHostMode registers a dynamic check for execution_mode == "host".
@@ -84,6 +96,114 @@ func (c *Client) SetHostMode(fn func() bool) {
 	c.mu.Lock()
 	c.hostMode = fn
 	c.mu.Unlock()
+}
+
+// SetIdleTimeout configures how long an idle managed headless Chromium may run
+// without CDP calls before being automatically reaped. A non-positive duration
+// disables idle reaping.
+func (c *Client) SetIdleTimeout(d time.Duration) {
+	c.stopReaper()
+	c.mu.Lock()
+	c.idleTimeout = d
+	hasManaged := c.managedCmd != nil
+	c.mu.Unlock()
+	if hasManaged && d > 0 {
+		c.startReaper()
+	}
+}
+
+func (c *Client) touch() {
+	c.mu.Lock()
+	c.lastUsed = time.Now()
+	c.mu.Unlock()
+}
+
+func (c *Client) startReaper() {
+	c.mu.Lock()
+	if c.reaperStop != nil || c.managedCmd == nil || c.idleTimeout <= 0 {
+		c.mu.Unlock()
+		return
+	}
+	timeout := c.idleTimeout
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	c.reaperStop = stop
+	c.reaperDone = done
+	c.reaperWG.Add(1)
+	c.mu.Unlock()
+
+	interval := timeout / 2
+	if interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	if interval < 5*time.Millisecond {
+		interval = 5 * time.Millisecond
+	}
+
+	go func() {
+		defer c.reaperWG.Done()
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				c.mu.Lock()
+				if c.reaperStop != stop {
+					c.mu.Unlock()
+					return
+				}
+				if c.managedCmd == nil || c.idleTimeout <= 0 {
+					c.reaperStop = nil
+					c.reaperDone = nil
+					c.mu.Unlock()
+					return
+				}
+				if time.Since(c.lastUsed) < c.idleTimeout {
+					c.mu.Unlock()
+					continue
+				}
+				// Idle timeout reached: detach reaper & reap managed browser.
+				c.reaperStop = nil
+				c.reaperDone = nil
+				sessions := c.sessions
+				c.sessions = make(map[string]*targetSession)
+				browserSess := c.browserSess
+				c.browserSess = nil
+				c.projectContexts = make(map[string]string)
+				c.projectTargets = make(map[string]string)
+				cmd := c.managedCmd
+				dir := c.managedDir
+				c.managedCmd = nil
+				c.managedDir = ""
+				c.mu.Unlock()
+
+				for _, s := range sessions {
+					s.close()
+				}
+				if browserSess != nil {
+					browserSess.close()
+				}
+				stopManagedBrowser(cmd, dir)
+				return
+			}
+		}
+	}()
+}
+
+func (c *Client) stopReaper() {
+	c.mu.Lock()
+	stop := c.reaperStop
+	done := c.reaperDone
+	c.reaperStop = nil
+	c.reaperDone = nil
+	c.mu.Unlock()
+	if stop != nil {
+		close(stop)
+		<-done
+	}
 }
 
 // New creates a CDP client targeting cdpURL (defaults to http://127.0.0.1:9222).
@@ -95,18 +215,27 @@ func New(workspaceRoot, cdpURL string) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		root:     workspaceRoot,
-		cdpURL:   strings.TrimRight(cdpURL, "/"),
-		http:     &http.Client{Timeout: 4 * time.Second},
-		sessions: make(map[string]*targetSession),
+		root:            workspaceRoot,
+		cdpURL:          strings.TrimRight(cdpURL, "/"),
+		http:            &http.Client{Timeout: 4 * time.Second},
+		sessions:        make(map[string]*targetSession),
+		projectContexts: make(map[string]string),
+		projectTargets:  make(map[string]string),
+		lastUsed:        time.Now(),
+		idleTimeout:     defaultIdleTimeout,
 	}, nil
 }
 
 // Close closes all persistent target WebSocket sessions and stops any managed browser.
 func (c *Client) Close() error {
+	c.stopReaper()
 	c.mu.Lock()
 	sessions := c.sessions
 	c.sessions = make(map[string]*targetSession)
+	browserSess := c.browserSess
+	c.browserSess = nil
+	c.projectContexts = make(map[string]string)
+	c.projectTargets = make(map[string]string)
 	cmd := c.managedCmd
 	dir := c.managedDir
 	c.managedCmd = nil
@@ -115,7 +244,11 @@ func (c *Client) Close() error {
 	for _, s := range sessions {
 		s.close()
 	}
+	if browserSess != nil {
+		browserSess.close()
+	}
 	stopManagedBrowser(cmd, dir)
+	c.reaperWG.Wait()
 	return nil
 }
 
@@ -128,15 +261,23 @@ func (c *Client) SetURL(cdpURL string) error {
 		return err
 	}
 	var toClose map[string]*targetSession
+	var browserToClose *targetSession
 	c.mu.Lock()
 	if c.cdpURL != strings.TrimRight(cdpURL, "/") {
 		toClose = c.sessions
 		c.sessions = make(map[string]*targetSession)
+		browserToClose = c.browserSess
+		c.browserSess = nil
+		c.projectContexts = make(map[string]string)
+		c.projectTargets = make(map[string]string)
 	}
 	c.cdpURL = strings.TrimRight(cdpURL, "/")
 	c.mu.Unlock()
 	for _, s := range toClose {
 		s.close()
+	}
+	if browserToClose != nil {
+		browserToClose.close()
 	}
 	return nil
 }
@@ -189,7 +330,10 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 	if name != "browser_cdp" {
 		return nil, fmt.Errorf("unknown cdp tool %q", name)
 	}
+	c.touch()
 	action := argutil.Str(args, "action", "targets")
+	projectID := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	targetID := strings.TrimSpace(argutil.Str(args, "target_id", ""))
 	switch action {
 	case "targets":
 		snap := c.Snapshot(ctx)
@@ -199,21 +343,59 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 				"url":       snap.URL,
 				"connected": false,
 				"error":     snap.Error,
-				"hint":      "CDP endpoint offline; call browser_cdp with action: \"launch\" (or navigate/eval/click/type/screenshot, which auto-launch headless Chromium).",
+				"hint":      "CDP endpoint offline; call browser_cdp with action: \"launch\" (or navigate/eval/click/type/screenshot/resize, which auto-launch headless Chromium).",
 			}, nil
+		}
+		if projectID != "" {
+			tid, err := c.ensureProjectTarget(ctx, projectID)
+			if err != nil {
+				return nil, err
+			}
+			targets, err := c.listTargets(ctx, snap.URL)
+			if err != nil {
+				return nil, err
+			}
+			filtered := make([]Target, 0, 1)
+			for _, t := range targets {
+				if t.ID == tid {
+					filtered = append(filtered, t)
+					break
+				}
+			}
+			out := map[string]any{
+				"ok":         true,
+				"url":        snap.URL,
+				"connected":  true,
+				"browser":    snap.Browser,
+				"project_id": projectID,
+				"target_id":  tid,
+				"targets":    filtered,
+			}
+			if ctxID := c.projectContextID(projectID); ctxID != "" {
+				out["browser_context_id"] = ctxID
+			}
+			return out, nil
 		}
 		return map[string]any{"ok": true, "url": snap.URL, "connected": true, "browser": snap.Browser, "targets": snap.Targets}, nil
 	case "console":
-		sess, target, err := c.sessionFor(ctx, argutil.Str(args, "target_id", ""))
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
+		if err != nil {
+			return nil, err
+		}
+		sess, target, err := c.sessionFor(ctx, tid)
 		if err != nil {
 			return nil, err
 		}
 		limit := argutil.Int(args, "limit", 50, 1, maxCapturedEvents)
 		clear := argutil.Bool(args, "clear", false)
 		events := sess.readConsole(limit, clear)
-		return map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, nil
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, projectID), nil
 	case "network":
-		sess, target, err := c.sessionFor(ctx, argutil.Str(args, "target_id", ""))
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
+		if err != nil {
+			return nil, err
+		}
+		sess, target, err := c.sessionFor(ctx, tid)
 		if err != nil {
 			return nil, err
 		}
@@ -221,7 +403,7 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		clear := argutil.Bool(args, "clear", false)
 		errorsOnly := argutil.Bool(args, "errors_only", false)
 		events := sess.readNetwork(limit, clear, errorsOnly)
-		return map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, nil
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, projectID), nil
 	case "navigate":
 		targetURL := strings.TrimSpace(argutil.Str(args, "url", ""))
 		if targetURL == "" {
@@ -230,11 +412,15 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if err := c.ensureConnected(ctx); err != nil {
 			return nil, err
 		}
-		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Page.navigate", map[string]any{"url": targetURL})
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "target_id": target.ID, "url": targetURL, "result": res}, nil
+		res, target, err := c.callSession(ctx, tid, "Page.navigate", map[string]any{"url": targetURL})
+		if err != nil {
+			return nil, err
+		}
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "url": targetURL, "result": res}, projectID), nil
 	case "eval":
 		expr := argutil.Str(args, "expression", "")
 		if strings.TrimSpace(expr) == "" {
@@ -243,7 +429,11 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if err := c.ensureConnected(ctx); err != nil {
 			return nil, err
 		}
-		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
+		if err != nil {
+			return nil, err
+		}
+		res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{
 			"expression":    expr,
 			"returnByValue": true,
 			"awaitPromise":  true,
@@ -251,9 +441,13 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "target_id": target.ID, "result": res}, nil
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "result": res}, projectID), nil
 	case "dom_snapshot":
 		maxChars := argutil.Int(args, "max_chars", 8000, 500, 32000)
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
+		if err != nil {
+			return nil, err
+		}
 		script := fmt.Sprintf(`(() => {
   const clip = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const headings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 20).map(e => ({tag: e.tagName, text: clip(e.innerText, 120)}));
@@ -263,11 +457,11 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
   }));
   return {title: document.title, url: location.href, headings, links, controls, text: clip(document.body ? document.body.innerText : '', %d)};
 })()`, maxChars)
-		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "target_id": target.ID, "snapshot": extractValue(res)}, nil
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "snapshot": extractValue(res)}, projectID), nil
 	case "click":
 		sel := argutil.Str(args, "selector", "")
 		if strings.TrimSpace(sel) == "" {
@@ -276,13 +470,17 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if err := c.ensureConnected(ctx); err != nil {
 			return nil, err
 		}
-		selJSON, _ := json.Marshal(sel)
-		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {clicked: false, error: 'not found'}; el.click(); return {clicked: true, tag: el.tagName}; })()`, string(selJSON))
-		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, nil
+		selJSON, _ := json.Marshal(sel)
+		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {clicked: false, error: 'not found'}; el.click(); return {clicked: true, tag: el.tagName}; })()`, string(selJSON))
+		res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		if err != nil {
+			return nil, err
+		}
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, projectID), nil
 	case "type":
 		sel := argutil.Str(args, "selector", "")
 		text := argutil.Str(args, "text", "")
@@ -292,14 +490,18 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if err := c.ensureConnected(ctx); err != nil {
 			return nil, err
 		}
-		selJSON, _ := json.Marshal(sel)
-		txtJSON, _ := json.Marshal(text)
-		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {typed: false, error: 'not found'}; el.focus(); el.value = %s; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return {typed: true}; })()`, string(selJSON), string(txtJSON))
-		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, nil
+		selJSON, _ := json.Marshal(sel)
+		txtJSON, _ := json.Marshal(text)
+		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {typed: false, error: 'not found'}; el.focus(); el.value = %s; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return {typed: true}; })()`, string(selJSON), string(txtJSON))
+		res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		if err != nil {
+			return nil, err
+		}
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, projectID), nil
 	case "screenshot":
 		outPath := strings.TrimSpace(argutil.Str(args, "path", ""))
 		var fullPath, displayPath string
@@ -321,7 +523,11 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		if err := c.ensureConnected(ctx); err != nil {
 			return nil, err
 		}
-		res, target, err := c.callSession(ctx, argutil.Str(args, "target_id", ""), "Page.captureScreenshot", map[string]any{"format": "png"})
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
+		if err != nil {
+			return nil, err
+		}
+		res, target, err := c.callSession(ctx, tid, "Page.captureScreenshot", map[string]any{"format": "png"})
 		if err != nil {
 			return nil, err
 		}
@@ -337,16 +543,84 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 			if err := os.WriteFile(fullPath, raw, 0o644); err != nil {
 				return nil, err
 			}
-			return map[string]any{"ok": true, "target_id": target.ID, "path": displayPath, "bytes": len(raw)}, nil
+			return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "path": displayPath, "bytes": len(raw)}, projectID), nil
 		}
-		return map[string]any{"ok": true, "target_id": target.ID, "bytes": len(raw)}, nil
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "bytes": len(raw)}, projectID), nil
+	case "resize":
+		width := argutil.Int(args, "width", 1280, 1, 16384)
+		height := argutil.Int(args, "height", 720, 1, 16384)
+		dsf := argFloat(args, "device_scale_factor", 1)
+		if dsf <= 0 {
+			dsf = 1
+		}
+		mobile := argutil.Bool(args, "mobile", false)
+		if err := c.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
+		tid, err := c.resolveTargetID(ctx, targetID, projectID)
+		if err != nil {
+			return nil, err
+		}
+		_, target, err := c.callSession(ctx, tid, "Emulation.setDeviceMetricsOverride", map[string]any{
+			"width":             width,
+			"height":            height,
+			"deviceScaleFactor": dsf,
+			"mobile":            mobile,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return withProjectID(map[string]any{
+			"ok":                  true,
+			"target_id":           target.ID,
+			"width":               width,
+			"height":              height,
+			"device_scale_factor": dsf,
+			"mobile":              mobile,
+		}, projectID), nil
 	case "launch":
 		return c.launchBrowser(ctx)
+	case "close_project":
+		if projectID == "" {
+			return nil, errors.New("project_id is required for close_project")
+		}
+		return c.closeProject(ctx, projectID)
 	case "close":
+		if projectID != "" {
+			return c.closeProject(ctx, projectID)
+		}
 		return c.closeBrowser()
 	default:
 		return nil, fmt.Errorf("unsupported browser_cdp action %q", action)
 	}
+}
+
+func withProjectID(m map[string]any, projectID string) map[string]any {
+	if projectID != "" {
+		m["project_id"] = projectID
+	}
+	return m
+}
+
+func argFloat(args map[string]any, key string, def float64) float64 {
+	if args == nil {
+		return def
+	}
+	switch v := args[key].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f
+		}
+	}
+	return def
 }
 
 func findChromiumBinary() (string, error) {
@@ -441,10 +715,12 @@ func (c *Client) launchBrowser(ctx context.Context) (any, error) {
 	oldCmd, oldDir := c.managedCmd, c.managedDir
 	c.managedCmd = cmd
 	c.managedDir = userDataDir
+	c.lastUsed = time.Now()
 	c.mu.Unlock()
 	if oldCmd != nil || oldDir != "" {
 		stopManagedBrowser(oldCmd, oldDir)
 	}
+	c.startReaper()
 
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
@@ -475,6 +751,257 @@ func (c *Client) closeBrowser() (any, error) {
 	c.mu.Unlock()
 	_ = c.Close()
 	return map[string]any{"ok": true, "closed": true, "stopped_managed": hadManaged}, nil
+}
+
+func (c *Client) projectContextID(projectID string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.projectContexts[projectID]
+}
+
+func (c *Client) resolveTargetID(ctx context.Context, targetID, projectID string) (string, error) {
+	if targetID != "" || projectID == "" {
+		return targetID, nil
+	}
+	return c.ensureProjectTarget(ctx, projectID)
+}
+
+func (c *Client) ensureProjectTarget(ctx context.Context, projectID string) (string, error) {
+	c.projectMu.Lock()
+	defer c.projectMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	c.mu.RLock()
+	existingTID := c.projectTargets[projectID]
+	c.mu.RUnlock()
+
+	targets, err := c.listTargets(ctx, c.URL())
+	if err != nil {
+		return "", err
+	}
+	if existingTID != "" {
+		for _, t := range targets {
+			if t.ID == existingTID {
+				return existingTID, nil
+			}
+		}
+		c.mu.Lock()
+		delete(c.projectTargets, projectID)
+		delete(c.projectContexts, projectID)
+		c.mu.Unlock()
+	}
+
+	// Primary path: browser-level incognito BrowserContext + dedicated target.
+	if ctxID, tid, err := c.createIsolatedProjectTarget(ctx); err == nil && tid != "" {
+		c.mu.Lock()
+		c.projectContexts[projectID] = ctxID
+		c.projectTargets[projectID] = tid
+		c.mu.Unlock()
+		return tid, nil
+	}
+
+	// Fallback path 1: HTTP /json/new?about:blank for a dedicated target.
+	if tid, err := c.createTargetHTTP(ctx, c.URL()); err == nil && tid != "" {
+		c.mu.Lock()
+		c.projectTargets[projectID] = tid
+		c.mu.Unlock()
+		return tid, nil
+	}
+
+	// Fallback path 2: pick an unassigned existing target (or targets[0]).
+	if len(targets) == 0 {
+		return "", errors.New("no inspectable Chrome page targets found")
+	}
+	c.mu.RLock()
+	assigned := make(map[string]bool, len(c.projectTargets))
+	for _, tid := range c.projectTargets {
+		assigned[tid] = true
+	}
+	c.mu.RUnlock()
+	chosen := targets[0].ID
+	for _, t := range targets {
+		if !assigned[t.ID] {
+			chosen = t.ID
+			break
+		}
+	}
+	c.mu.Lock()
+	c.projectTargets[projectID] = chosen
+	c.mu.Unlock()
+	return chosen, nil
+}
+
+func (c *Client) createIsolatedProjectTarget(ctx context.Context) (string, string, error) {
+	ctxRes, err := c.callBrowser(ctx, "Target.createBrowserContext", nil)
+	if err != nil {
+		return "", "", err
+	}
+	ctxID, _ := ctxRes["browserContextId"].(string)
+	if ctxID == "" {
+		return "", "", errors.New("Target.createBrowserContext returned empty browserContextId")
+	}
+	tgtRes, err := c.callBrowser(ctx, "Target.createTarget", map[string]any{
+		"url":              "about:blank",
+		"browserContextId": ctxID,
+	})
+	if err != nil {
+		_, _ = c.callBrowser(ctx, "Target.disposeBrowserContext", map[string]any{"browserContextId": ctxID})
+		return "", "", err
+	}
+	tid, _ := tgtRes["targetId"].(string)
+	if tid == "" {
+		_, _ = c.callBrowser(ctx, "Target.disposeBrowserContext", map[string]any{"browserContextId": ctxID})
+		return "", "", errors.New("Target.createTarget returned empty targetId")
+	}
+	return ctxID, tid, nil
+}
+
+func (c *Client) createTargetHTTP(ctx context.Context, base string) (string, error) {
+	for _, method := range []string{http.MethodPut, http.MethodGet} {
+		req, err := http.NewRequestWithContext(ctx, method, base+"/json/new?about:blank", nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return "", err
+		}
+		var t Target
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&t)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && decErr == nil && t.ID != "" {
+			return t.ID, nil
+		}
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			break
+		}
+	}
+	return "", errors.New("cdp /json/new unavailable")
+}
+
+func (c *Client) browserSession(ctx context.Context) (*targetSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	existing := c.browserSess
+	c.mu.RUnlock()
+	if existing != nil && !existing.isClosed() {
+		return existing, nil
+	}
+	ver, err := c.fetchVersion(ctx, c.URL())
+	if err != nil {
+		return nil, err
+	}
+	wsURL := strings.TrimSpace(ver["webSocketDebuggerUrl"])
+	if wsURL == "" {
+		return nil, errors.New("cdp /json/version did not expose webSocketDebuggerUrl")
+	}
+	ws, err := dialWS(ctx, wsURL)
+	if err != nil {
+		return nil, err
+	}
+	sess := newTargetSession(ws, func(closed *targetSession) {
+		c.mu.Lock()
+		if c.browserSess == closed {
+			c.browserSess = nil
+		}
+		c.mu.Unlock()
+	})
+	c.mu.Lock()
+	if prev := c.browserSess; prev != nil && !prev.isClosed() {
+		c.mu.Unlock()
+		sess.close()
+		return prev, nil
+	}
+	c.browserSess = sess
+	c.mu.Unlock()
+	return sess, nil
+}
+
+func (c *Client) callBrowser(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sess, err := c.browserSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := sess.call(ctx, method, params)
+	if err != nil && isRetryableSessionErr(ctx, err) {
+		c.mu.Lock()
+		if c.browserSess == sess {
+			c.browserSess = nil
+		}
+		c.mu.Unlock()
+		sess.close()
+		sess, err = c.browserSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		res, err = sess.call(ctx, method, params)
+	}
+	return res, err
+}
+
+func (c *Client) closeProject(ctx context.Context, projectID string) (any, error) {
+	c.projectMu.Lock()
+	defer c.projectMu.Unlock()
+
+	c.mu.Lock()
+	ctxID := c.projectContexts[projectID]
+	targetID := c.projectTargets[projectID]
+	delete(c.projectContexts, projectID)
+	delete(c.projectTargets, projectID)
+	var sess *targetSession
+	if targetID != "" {
+		sess = c.sessions[targetID]
+		delete(c.sessions, targetID)
+	}
+	c.mu.Unlock()
+
+	if sess != nil {
+		sess.close()
+	}
+
+	disposed := false
+	if ctxID != "" {
+		if _, err := c.callBrowser(ctx, "Target.disposeBrowserContext", map[string]any{
+			"browserContextId": ctxID,
+		}); err == nil {
+			disposed = true
+		}
+	} else if targetID != "" {
+		if _, err := c.callBrowser(ctx, "Target.closeTarget", map[string]any{
+			"targetId": targetID,
+		}); err == nil {
+			disposed = true
+		} else if req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL()+"/json/close/"+url.PathEscape(targetID), nil); err == nil {
+			if resp, err := c.http.Do(req); err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					disposed = true
+				}
+			}
+		}
+	}
+
+	out := map[string]any{
+		"ok":             true,
+		"closed_project": projectID,
+		"found":          ctxID != "" || targetID != "",
+		"disposed":       disposed,
+	}
+	if ctxID != "" {
+		out["browser_context_id"] = ctxID
+	}
+	if targetID != "" {
+		out["target_id"] = targetID
+	}
+	return out, nil
 }
 
 func extractValue(res map[string]any) any {
