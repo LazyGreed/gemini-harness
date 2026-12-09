@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin"><meta name="color-scheme" content="light dark">
+<title>Control Center · Gemini Harness</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,monospace;--bg:#f5f5f0;--panel:#fff;--sub:#eef0ea;--ink:#1a211c;--muted:#4e5b52;--rule:#d8ddd5;--ctrl:#7e8a80;--ok:#1d5c42;--ok-bg:#e5f1eb;--warn:#9a5b13;--warn-bg:#fdf3e4;--bad:#9a2b25;--bad-bg:#fbeae7;--bad-ink:#fff;--term-bg:#111613;--term-ink:#dce8de;--gap:1rem;--pad:.85rem}
+@media(prefers-color-scheme:dark){:root{--bg:#121714;--panel:#1a211d;--sub:#222c26;--ink:#edf0ea;--muted:#aebbb0;--rule:#313d35;--ctrl:#66796b;--ok:#7fd4a4;--ok-bg:#1f3328;--warn:#f0b868;--warn-bg:#332717;--bad:#f29d94;--bad-bg:#382220;--bad-ink:#271210;--term-bg:#0b0f0d;--term-ink:#d5e6d8}}
+*,*::before,*::after{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);line-height:1.45;overflow-wrap:anywhere}
+h1,h2,p,ul,dl,dd,pre{margin:0}h1{font-size:1.55rem;font-weight:720}h2{font-size:.94rem;font-weight:680}code,pre,.mv{font-family:var(--mono)}a[href],button{cursor:pointer}
+.frame{max-inline-size:78rem;margin-inline:auto;padding-inline:clamp(1rem,3vw,2rem)}.top{background:var(--panel);border-block-start:3px solid var(--ok);border-block-end:1px solid var(--rule)}
+.top-in,.ov,.head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.55rem}.top-in{padding-block:.65rem}
+.brand{color:var(--ok);font-weight:740;display:flex;align-items:center;gap:.45rem}.pills,.btns,.checks{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}
+.pill{padding:.16rem .52rem;border-radius:999px;font-size:.75rem;font-weight:650;border:1px solid var(--rule);background:var(--sub);color:var(--muted)}
+.pill.ok{border-color:var(--ok);background:var(--ok-bg);color:var(--ok)}.pill.warn{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}.pill.bad{border-color:var(--bad);background:var(--bad-bg);color:var(--bad)}
+main{padding-block:1rem 2.25rem}.ov{margin-block-end:var(--gap)}.meta,.note,.sub{color:var(--muted);font-size:.82rem}.sub{display:block;font-size:.75rem}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-block-size:2rem;padding:.25rem .7rem;border:1px solid var(--ctrl);border-radius:.35rem;background:var(--panel);color:var(--ink);font:inherit;font-size:.8rem;font-weight:620;text-decoration:none}
+.btn:hover{background:var(--ok-bg);border-color:var(--ok);color:var(--ok)}.btn.pri{background:var(--ok);border-color:var(--ok);color:var(--panel)}.btn.sm{min-block-size:1.7rem;padding:.15rem .48rem;font-size:.75rem}
+.btn.bad{border-color:var(--bad);color:var(--bad)}.btn.bad:hover{background:var(--bad-bg)}.btn.stop{background:var(--bad);border-color:var(--bad);color:var(--bad-ink)}
+.stop-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.75rem;padding:var(--pad);background:var(--panel);border:1px solid var(--rule);border-inline-start:4px solid var(--bad);border-radius:.45rem}
+.stop-bar.on{background:var(--bad-bg)}.stop-bar h2,.fail{color:var(--bad)}
+.g2{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:var(--gap);margin-block-start:var(--gap)}
+.panel{min-inline-size:0;border:1px solid var(--rule);border-radius:.45rem;background:var(--panel);font-size:.86rem;overflow:hidden}
+.head{padding:.6rem var(--pad);border-block-end:1px solid var(--rule);background:var(--sub)}.body{padding:var(--pad)}.note{padding:.6rem var(--pad)}
+.rows{padding:0;list-style:none}.rows>*{display:grid;gap:.2rem .65rem;padding:.5rem var(--pad);align-items:center}.rows>*+*{border-block-start:1px solid var(--rule)}
+.row{grid-template-columns:minmax(0,1fr) auto}.name,.perm dt{font-weight:620}.stat{color:var(--muted);font-size:.8rem;display:flex;align-items:center;gap:.35rem;justify-content:flex-end}
+.perm{grid-template-columns:min(6rem,32%) minmax(0,1fr)}.perm dd{color:var(--muted);font-size:.82rem}
+.pform{display:flex;flex-wrap:wrap;gap:.65rem .9rem;align-items:flex-end}.fld{display:flex;flex-direction:column;gap:.2rem;font-size:.76rem;color:var(--muted)}
+.fld input[type="text"],.fld select{padding:.35rem .55rem;border:1px solid var(--ctrl);border-radius:.3rem;background:var(--bg);color:var(--ink);font:inherit;font-size:.82rem}
+.checks label{display:inline-flex;align-items:center;gap:.3rem;font-size:.82rem;font-weight:560;cursor:pointer}
+.term{background:var(--term-bg);color:var(--term-ink);padding:.65rem;border-radius:.35rem;font-size:.76rem;line-height:1.4;max-block-size:15rem;min-block-size:5rem;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.ml{display:flex;justify-content:space-between;gap:.5rem}.mv{color:var(--ok);font-size:.8rem}meter{display:block;inline-size:100%;block-size:.55rem}
+@media(min-width:52rem){.g2{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body data-token="{{.Token}}">
+<header class="top"><div class="frame top-in">
+  <div class="brand"><span>Gemini Harness</span>{{if .Version}}<span class="pill">v{{.Version}}</span>{{end}}</div>
+  <div class="pills">
+    {{if eq .ExecutionMode "host"}}<span class="pill warn">MODE: HOST CLI</span>{{else}}<span class="pill ok">MODE: SANDBOX</span>{{end}}
+    {{if .AllowGit}}<span class="pill ok">GIT: ON</span>{{end}}{{if .AllowNetwork}}<span class="pill ok">NET: ON</span>{{end}}{{if .AllowGPU}}<span class="pill ok">GPU: ON</span>{{end}}
+    {{if .CDPURL}}<span class="pill">CDP: {{.CDPURL}}</span>{{end}}
+    {{if .UptimeSec}}<span class="pill" id="pill-uptime">UP: {{uptime .UptimeSec}}</span>{{end}}
+    <span class="pill" id="sse-pill">SSE: connecting</span>
+    {{if .Stopped}}<span class="pill bad">STOPPED</span>{{end}}
+  </div>
+</div></header>
+
+<main class="frame">
+  <div class="ov">
+    <div><h1>Control Center</h1>{{if .WorkspaceRoot}}<p class="meta"><code>{{.WorkspaceRoot}}</code></p>{{end}}</div>
+    <div class="btns">
+      {{if .HasActions}}<form method="post" action="/action/reload"><input type="hidden" name="token" value="{{.Token}}"><button class="btn" type="submit">Reload config.toml</button></form>{{end}}
+      <a class="btn" href="/">Refresh</a>
+    </div>
+  </div>
+
+  <section class="stop-bar{{if .Stopped}} on{{end}}" aria-labelledby="es-h">
+    <div>
+      <h2 id="es-h">{{if .Stopped}}Emergency stop engaged{{else}}Emergency stop{{end}}</h2>
+      <p class="meta">{{if .Stopped}}{{if .Stopping}}Stopping active operations. {{end}}Mutating tools stay disabled until restart.{{else}}Cancel active compute, PTY terminals, jobs, and desktop actions immediately.{{end}}</p>
+      {{if .JobsStopFailed}}<p class="fail"><strong>Job cancellation failed.</strong> One or more jobs may still be running.</p>{{end}}
+    </div>
+    {{if not .Stopped}}<form method="post" action="/emergency-stop"><input type="hidden" name="token" value="{{.Token}}"><button class="btn stop" type="submit">Engage emergency stop</button></form>{{end}}
+  </section>
+
+  {{if .HasActions}}
+  <section class="panel" style="margin-block-start:var(--gap)">
+    <div class="head"><h2>Live Execution Policy (Hot-Reload — No Restart)</h2><span class="pill">SIGHUP supported</span></div>
+    <div class="body"><form class="pform" method="post" action="/action/policy">
+      <input type="hidden" name="token" value="{{.Token}}">
+      <label class="fld"><span>Execution Mode</span><select name="execution_mode">
+        <option value="sandbox"{{if ne .ExecutionMode "host"}} selected{{end}}>sandbox (Bubblewrap)</option>
+        <option value="host"{{if eq .ExecutionMode "host"}} selected{{end}}>host (local CLI)</option>
+      </select></label>
+      <label class="fld" style="flex:1 1 13rem"><span>Chrome CDP URL (loopback)</span><input type="text" name="cdp_url" value="{{.CDPURL}}" placeholder="http://127.0.0.1:9222"></label>
+      <div class="checks">
+        <label><input type="checkbox" name="allow_git" value="1"{{if .AllowGit}} checked{{end}}> Allow Git</label>
+        <label><input type="checkbox" name="allow_network" value="1"{{if .AllowNetwork}} checked{{end}}> Allow Network</label>
+        <label><input type="checkbox" name="allow_gpu" value="1"{{if .AllowGPU}} checked{{end}}> Allow GPU</label>
+        <label><input type="checkbox" name="persist" value="1"> Save to config.toml</label>
+      </div>
+      <button class="btn pri" type="submit">Apply Live</button>
+    </form></div>
+  </section>
+  {{end}}
+
+  {{if .PiExtensionsEnabled}}
+  <section class="panel" style="margin-block-start:var(--gap)">
+    <div class="head">
+      <h2>Pi Extensions ({{len .PiExt.Extensions}})</h2>
+      <div class="btns">
+        <span class="pill">{{.PiExt.ExecutionMode}} · {{.PiExt.Runtime}}</span>
+        {{if .HasActions}}<form method="post" action="/action/piext/reload"><input type="hidden" name="token" value="{{.Token}}"><button class="btn sm" type="submit">Reload</button></form>{{end}}
+      </div>
+    </div>
+    {{if .PiExt.Extensions}}<ul class="rows" role="list">{{range .PiExt.Extensions}}
+      <li class="row">
+        <div><span class="name">{{.Name}}</span><span class="sub">{{.Source}} · {{len .Tools}} tool(s) · {{len .Commands}} cmd(s){{if .Hooks}} · {{len .Hooks}} hook(s){{end}}</span></div>
+        <div class="stat"><span class="pill{{if eq .Status "loaded"}} ok{{else}} bad{{end}}">{{.Status}}</span></div>
+      </li>
+    {{end}}</ul>{{else}}<p class="note">No Pi extensions loaded.</p>{{end}}
+    {{if .PiExt.Warnings}}<p class="note">{{len .PiExt.Warnings}} warning(s) from discovery or registration.</p>{{end}}
+  </section>
+  {{end}}
+
+  <div class="g2">
+    <section class="panel">
+      <div class="head"><h2>Active Projects ({{len .Projects}})</h2></div>
+      {{if .Projects}}<ul class="rows" role="list">{{range .Projects}}
+        <li class="row">
+          <div><span class="name">{{.Name}}</span><span class="sub"><code>{{.RootPath}}</code>{{if .RepoURL}} · {{.RepoURL}}{{end}}</span></div>
+          <div class="stat">{{if and $.HasActions .RepoURL}}<form method="post" action="/action/project/refresh"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="project_id" value="{{.ID}}"><button class="btn sm" type="submit">Refresh</button></form>{{end}}</div>
+        </li>
+      {{end}}</ul>{{else}}<p class="note">No registered projects.</p>{{end}}
+    </section>
+
+    <section class="panel">
+      <div class="head"><h2>Jobs ({{len .Jobs}})</h2></div>
+      {{if .Jobs}}<ul class="rows" role="list">{{range .Jobs}}
+        <li class="row">
+          <div><span class="name">{{if .Name}}{{.Name}}{{else}}<code>{{.ID}}</code>{{end}}</span><span class="sub"><code>{{.ID}}</code>{{if .PID}} · PID {{.PID}}{{end}}</span></div>
+          <div class="stat">
+            <span class="pill{{if eq .Status "running"}} ok{{end}}">{{.Status}}</span>
+            {{if $.HasActions}}<button class="btn sm js-job-log" type="button" data-id="{{.ID}}">Log</button>{{end}}
+            {{if and $.HasActions (eq .Status "running")}}<form method="post" action="/action/job/control" style="display:inline"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="job_id" value="{{.ID}}"><input type="hidden" name="action" value="stop"><button class="btn sm bad" type="submit">Stop</button></form>{{end}}
+          </div>
+        </li>
+      {{end}}</ul>
+      {{if .HasActions}}<div class="body" id="job-log-drawer" style="display:none;border-block-start:1px solid var(--rule)">
+        <div class="head" style="padding:0 0 .4rem;background:none;border:0"><strong id="job-log-title" style="font-size:.82rem">Job Log</strong><button class="btn sm" id="job-log-close" type="button">Close</button></div>
+        <pre id="job-log-output" class="term"></pre>
+      </div>{{end}}
+      {{else}}<p class="note">No background jobs.</p>{{end}}
+    </section>
+  </div>
+
+  <div class="g2">
+    <section class="panel">
+      <div class="head"><h2>Resources &amp; GPU Telemetry</h2></div>
+      {{if .GPUState}}<p class="note">{{.GPUState}}</p>{{end}}
+      {{if .GPU}}<ul class="rows" role="list">{{range $i, $m := .GPU}}
+        <li><div class="ml"><label for="gpu-{{$i}}">{{$m.Name}}</label><span class="mv">{{$m.Text}}</span></div><meter id="gpu-{{$i}}" min="0" max="{{$m.Max}}" value="{{$m.Value}}" aria-valuetext="{{$m.Text}}">{{$m.Text}}</meter></li>
+      {{end}}</ul>{{end}}
+    </section>
+
+    {{range .Sections}}
+    <section class="panel">
+      <div class="head"><h2>{{.Title}}</h2></div>
+      {{if .State}}<p class="note">{{.State}}</p>{{end}}
+      {{if .Rows}}{{if eq .Title "Permissions"}}<dl class="rows">{{range .Rows}}<div class="perm"><dt>{{.Title}}</dt><dd>{{.Detail}}</dd></div>{{end}}</dl>{{else}}<ul class="rows" role="list">{{range .Rows}}<li class="row"><span class="name">{{.Title}}</span>{{if .Detail}}<span class="stat">{{.Detail}}</span>{{end}}</li>{{end}}</ul>{{end}}{{end}}
+    </section>
+    {{end}}
+  </div>
+</main>
+<script src="/app.js" defer></script>
+</body>
+</html>

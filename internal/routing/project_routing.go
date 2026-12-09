@@ -1,0 +1,193 @@
+// Package routing resolves per-project workspace paths and compacts tool receipts.
+package routing
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+)
+
+// ProjectResolver resolves an explicit project_id to its registered root path.
+type ProjectResolver func(ctx context.Context, projectID string) (string, error)
+
+// ResolveProjectRoot looks up an explicitly registered project_id and returns its root_path.
+// Unknown project_ids fail explicitly without global active-project fallback.
+func ResolveProjectRoot(ctx context.Context, listProjects func(context.Context) (any, error), projectID string) (string, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return "", nil
+	}
+	res, err := listProjects(ctx)
+	if err != nil {
+		return "", fmt.Errorf("project lookup failed for %q: %w", projectID, err)
+	}
+	for _, row := range FirstRows(res, "projects", 500) {
+		if strings.TrimSpace(argutil.Str(row, "project_id", "")) == projectID {
+			root := strings.TrimSpace(argutil.Str(row, "root_path", ""))
+			if root == "" {
+				return "", fmt.Errorf("project %q has no root_path", projectID)
+			}
+			return root, nil
+		}
+	}
+	return "", fmt.Errorf("unknown project_id %q (register via project_manage first)", projectID)
+}
+
+// JoinProjectPath joins a project-relative path onto projectRoot unless raw is already absolute or home-relative.
+func JoinProjectPath(projectRoot, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "." {
+		return projectRoot
+	}
+	if filepath.IsAbs(raw) || strings.HasPrefix(raw, "~/") || raw == "~" {
+		return raw
+	}
+	return filepath.Join(projectRoot, raw)
+}
+
+// ApplyProjectRouting rewrites relative paths in tool arguments against an explicitly
+// supplied project_id's root_path, isolating concurrent multi-project operations.
+func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any, resolve ProjectResolver) (map[string]any, error) {
+	if args == nil || resolve == nil {
+		return args, nil
+	}
+	pid := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	if pid == "" {
+		return args, nil
+	}
+	// Workflow, jobs, bootstrap, handoff, skills, and browser_cdp handle project_id natively.
+	switch opName {
+	case "project_manage", "task_manage", "worker_manage", "workspace_bootstrap", "session_handoff",
+		"skill_list", "skill_manage", "job_inspect", "job_progress", "resource_lock", "browser_cdp":
+		return args, nil
+	}
+
+	projectRoot, err := resolve(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		out[k] = v
+	}
+
+	switch opName {
+	case "file_read", "file_search", "file_tree", "file_write", "file_edit", "repo_map", "symbol_search":
+		out["path"] = JoinProjectPath(projectRoot, argutil.Str(out, "path", ""))
+		delete(out, "project_id")
+	case "git_ops", "test_run":
+		out["repo_path"] = JoinProjectPath(projectRoot, argutil.Str(out, "repo_path", ""))
+		delete(out, "project_id")
+	case "shell_exec", "pty_session", "code_run":
+		out["cwd"] = JoinProjectPath(projectRoot, argutil.Str(out, "cwd", ""))
+		delete(out, "project_id")
+	case "job_start":
+		// Keep project_id for job metadata filtering while routing cwd to the project root.
+		out["cwd"] = JoinProjectPath(projectRoot, argutil.Str(out, "cwd", ""))
+	case "lsp_query":
+		if p := strings.TrimSpace(argutil.Str(out, "path", "")); p != "" {
+			out["path"] = JoinProjectPath(projectRoot, p)
+		}
+		if r := strings.TrimSpace(argutil.Str(out, "root", "")); r != "" {
+			out["root"] = JoinProjectPath(projectRoot, r)
+		} else if strings.TrimSpace(argutil.Str(out, "path", "")) == "" {
+			out["root"] = projectRoot
+		}
+		delete(out, "project_id")
+	case "monitor":
+		kind := strings.ToLower(strings.TrimSpace(argutil.Str(out, "kind", "")))
+		if kind == "file" || kind == "log" {
+			out["target"] = JoinProjectPath(projectRoot, argutil.Str(out, "target", ""))
+		}
+		delete(out, "project_id")
+	case "multi_edit":
+		if rawEdits, ok := out["edits"].([]any); ok {
+			rewritten := make([]any, len(rawEdits))
+			for i, item := range rawEdits {
+				if m, ok := item.(map[string]any); ok {
+					cp := make(map[string]any, len(m))
+					for k, v := range m {
+						cp[k] = v
+					}
+					cp["path"] = JoinProjectPath(projectRoot, argutil.Str(cp, "path", ""))
+					rewritten[i] = cp
+				} else {
+					rewritten[i] = item
+				}
+			}
+			out["edits"] = rewritten
+		}
+		delete(out, "project_id")
+	case "checkpoint_manage":
+		if paths := StringValues(out["paths"]); len(paths) > 0 {
+			rewritten := make([]any, len(paths))
+			for i, p := range paths {
+				rewritten[i] = JoinProjectPath(projectRoot, p)
+			}
+			out["paths"] = rewritten
+		}
+		delete(out, "project_id")
+	case "apply_patch":
+		if patch := argutil.Str(out, "patch", ""); patch != "" && projectRoot != "." {
+			out["patch"] = PrefixPatchPaths(patch, projectRoot)
+		}
+		delete(out, "project_id")
+	}
+	return out, nil
+}
+
+// PrefixPatchPaths prefixes unified-diff header paths with projectRoot.
+func PrefixPatchPaths(patch, projectRoot string) string {
+	lines := strings.Split(patch, "\n")
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "--- a/"):
+			lines[i] = "--- a/" + filepath.ToSlash(JoinProjectPath(projectRoot, strings.TrimPrefix(line, "--- a/")))
+		case strings.HasPrefix(line, "+++ b/"):
+			lines[i] = "+++ b/" + filepath.ToSlash(JoinProjectPath(projectRoot, strings.TrimPrefix(line, "+++ b/")))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// FirstRows extracts up to maxRows object rows from result[key].
+func FirstRows(result any, key string, maxRows int) []map[string]any {
+	object, _ := result.(map[string]any)
+	switch rows := object[key].(type) {
+	case []map[string]any:
+		return rows[:min(maxRows, len(rows))]
+	case []any:
+		limit := min(maxRows, len(rows))
+		out := make([]map[string]any, 0, limit)
+		for _, row := range rows[:limit] {
+			if item, ok := row.(map[string]any); ok {
+				out = append(out, item)
+			}
+		}
+		return out
+	default:
+		return []map[string]any{}
+	}
+}
+
+// StringValues extracts string elements from []any or []string.
+func StringValues(raw any) []string {
+	switch values := raw.(type) {
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, value := range values {
+			if text, ok := value.(string); ok {
+				out = append(out, text)
+			}
+		}
+		return out
+	case []string:
+		return values
+	default:
+		return nil
+	}
+}

@@ -1,0 +1,287 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/desktop"
+	"github.com/LazyGreed/gemini-harness/internal/dispatch"
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/routing"
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
+)
+
+// WorkspaceResources lists the MCP resources exposed by the harness.
+var WorkspaceResources = []gateway.Resource{
+	{URI: "harness://workspace/agents", Name: "Workspace instructions", MIMEType: "text/markdown"},
+	{URI: "harness://workflow/v2", Name: "Quintet Workflow v2 contract (adaptive low-ceremony)", MIMEType: "text/markdown"},
+	{URI: "harness://tasks", Name: "Workspace projects, tasks and jobs", MIMEType: "application/json"},
+}
+
+// ReadResource reads one of the built-in MCP workspace resources.
+func (app *Application) ReadResource(ctx context.Context, uri string) (string, error) {
+	if uri == "harness://workflow/v2" {
+		return workflow.QuintetV2Workflow, nil
+	}
+	if uri == "harness://tasks" {
+		projects, projectErr := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
+		tasks, taskErr := app.workflow.Call(ctx, "task_manage", map[string]any{"action": "list"})
+		jobs, jobErr := app.callJobs(ctx, "job_inspect", map[string]any{"tail_lines": 0})
+		if err := errors.Join(projectErr, taskErr, jobErr); err != nil {
+			return "", err
+		}
+		body, err := json.Marshal(map[string]any{
+			"projects": routing.FirstRows(projects, "projects", 50),
+			"tasks":    routing.FirstRows(tasks, "tasks", 50),
+			"jobs":     routing.FirstRows(jobs, "jobs", 30),
+		})
+		return string(body), err
+	}
+	filename := map[string]string{
+		"harness://workspace/agents": "AGENTS.md",
+	}[uri]
+	if filename == "" {
+		return "", errors.New("unknown resource")
+	}
+	root, err := os.OpenRoot(app.Config().WorkspaceRoot)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	file, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("workspace resource must be a regular file")
+	}
+	const maxResource = 256 << 10
+	content, err := io.ReadAll(io.LimitReader(file, maxResource+1))
+	if len(content) > maxResource {
+		return "", errors.New("workspace resource exceeds 256 KiB")
+	}
+	return string(content), err
+}
+
+// GatewayHosts returns the allowed Host header patterns for the MCP gateway.
+func GatewayHosts(cfg config.Config) []string {
+	hosts := []string{"127.0.0.1:*", "localhost:*", "[::1]:*"}
+	if cfg.Host != "0.0.0.0" && cfg.Host != "::" {
+		hosts = append(hosts, net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port)))
+	}
+	return hosts
+}
+
+// LocalURL returns the local HTTP base URL for the configured MCP listener.
+func LocalURL(cfg config.Config) string {
+	host := cfg.Host
+	switch host {
+	case "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, fmt.Sprint(cfg.Port))
+}
+
+// Serve starts the MCP gateway and loopback dashboard HTTP servers until ctx is canceled or an HTTP error occurs.
+func Serve(ctx context.Context, cfg config.Config, configPath, version string, noDesktop, resetJobStop bool, level string, out io.Writer, ready *os.File) (err error) {
+	gatewayListener, cleanupSocket, err := listenMCP(cfg)
+	if err != nil {
+		return err
+	}
+	defer gatewayListener.Close()
+	if cleanupSocket != nil {
+		defer cleanupSocket()
+	}
+
+	dashboardListener, err := listenDashboard(cfg)
+	if err != nil {
+		return err
+	}
+	defer dashboardListener.Close()
+
+	if noDesktop {
+		cfg.DisableDesktop = true
+	}
+	app, err := New(cfg, noDesktop)
+	if err != nil {
+		return err
+	}
+	app.SetConfigPath(configPath)
+	if version != "" {
+		app.SetVersion(version)
+	}
+	defer func() { err = errors.Join(err, app.Close()) }()
+
+	dashboardAddr := dashboardListener.Addr().String()
+	dash, err := app.NewDashboard(dashboardAddr, true)
+	if err != nil {
+		return err
+	}
+	if resetJobStop {
+		if err := app.jobs.ResetStop(); err != nil {
+			return fmt.Errorf("reset job admission: %w", err)
+		}
+	}
+
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopWatch := watchSIGHUP(base, app, level)
+	defer stopWatch()
+
+	mcpHTTP := httpServer(base, app.gateway)
+	localHTTP := httpServer(base, dash)
+	errs := make(chan error, 2)
+	go func() { errs <- mcpHTTP.Serve(gatewayListener) }()
+	go func() { errs <- localHTTP.Serve(dashboardListener) }()
+
+	if err := notifySupervisorReady(ready); err != nil {
+		return errors.Join(err, mcpHTTP.Close(), localHTTP.Close())
+	}
+	app.dispatch.Record("server_start", "", true, app.started)
+	if level == "info" || level == "debug" {
+		fmt.Fprintf(out, "MCP %s/mcp\nDashboard http://%s/\n", LocalURL(cfg), dashboardAddr)
+	}
+
+	desktopStartup := startDesktopAsync(base, app, level)
+	select {
+	case <-ctx.Done():
+	case err = <-errs:
+	}
+	cancel()
+	<-desktopStartup
+	shutdown, release := context.WithTimeout(context.Background(), 10*time.Second)
+	defer release()
+	app.dispatch.Record("server_shutdown", "", true, time.Now())
+	return errors.Join(err, mcpHTTP.Shutdown(shutdown), localHTTP.Shutdown(shutdown))
+}
+
+func listenMCP(cfg config.Config) (net.Listener, func(), error) {
+	if cfg.UnixSocket == "" {
+		l, err := net.Listen("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
+		if err != nil {
+			return nil, nil, fmt.Errorf("listen for MCP: %w", err)
+		}
+		return l, nil, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.UnixSocket), 0o750); err != nil {
+		return nil, nil, fmt.Errorf("create unix socket dir: %w", err)
+	}
+	_ = os.Remove(cfg.UnixSocket)
+	l, err := net.Listen("unix", cfg.UnixSocket)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen for MCP on unix socket: %w", err)
+	}
+	if chmodErr := os.Chmod(cfg.UnixSocket, 0o660); chmodErr != nil {
+		l.Close()
+		_ = os.Remove(cfg.UnixSocket)
+		return nil, nil, fmt.Errorf("chmod unix socket: %w", chmodErr)
+	}
+	return l, func() { _ = os.Remove(cfg.UnixSocket) }, nil
+}
+
+func listenDashboard(cfg config.Config) (net.Listener, error) {
+	dashboardPort := cfg.DashboardPort
+	if cfg.UnixSocket != "" {
+		dashboardPort = 0
+	}
+	l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(dashboardPort)))
+	if err != nil {
+		return nil, fmt.Errorf("listen for loopback dashboard: %w", err)
+	}
+	return l, nil
+}
+
+func watchSIGHUP(base context.Context, app *Application, level string) func() {
+	sighup := make(chan os.Signal, 2)
+	signal.Notify(sighup, syscall.SIGHUP)
+	go func() {
+		for {
+			select {
+			case <-base.Done():
+				return
+			case <-sighup:
+				if rErr := app.ReloadConfig(); rErr != nil && (level == "debug" || level == "info" || level == "warning") {
+					log.Printf("config reload failed: %v", rErr)
+				} else if level == "debug" || level == "info" {
+					log.Printf("reloaded config live (execution_mode=%s)", app.Config().ExecutionMode)
+				}
+			}
+		}
+	}()
+	return func() { signal.Stop(sighup) }
+}
+
+func notifySupervisorReady(ready *os.File) error {
+	if ready == nil {
+		return nil
+	}
+	_, writeErr := io.WriteString(ready, "ready\n")
+	if err := errors.Join(writeErr, ready.Close()); err != nil {
+		return fmt.Errorf("notify supervisor: %w", err)
+	}
+	return nil
+}
+
+func startDesktopAsync(base context.Context, app *Application, level string) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if app.desktop == nil {
+			return
+		}
+		started := time.Now()
+		call, err := app.dispatch.Prepare("desktop_manage", map[string]any{"action": "start"})
+		if err == nil {
+			var value any
+			value, err = app.dispatch.Execute(base, call, false)
+			if !errors.Is(err, desktop.ErrDriverUnavailable) {
+				app.dispatch.Record("operation", call.Op.Name, dispatch.CallSucceeded(value, err), started)
+			}
+		}
+		if err != nil && base.Err() == nil && !app.dispatch.IsStopped() {
+			logEnabled := level == "debug" || level == "info" || level == "warning"
+			if errors.Is(err, desktop.ErrDriverUnavailable) {
+				if logEnabled {
+					log.Printf("optional desktop skipped: %v", err)
+				}
+				return
+			}
+			app.dispatch.Record("desktop_unavailable", "", false, started)
+			if logEnabled {
+				log.Printf("desktop startup failed: %v", err)
+			}
+		}
+	}()
+	return done
+}
+
+func httpServer(base context.Context, handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    16 << 10,
+		BaseContext:       func(net.Listener) context.Context { return base },
+	}
+}

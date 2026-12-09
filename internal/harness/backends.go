@@ -1,0 +1,601 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"os/exec"
+	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/internal/desktop"
+	"github.com/LazyGreed/gemini-harness/internal/devtools"
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/gitops"
+	"github.com/LazyGreed/gemini-harness/internal/hooks"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/routing"
+)
+
+func (app *Application) runComputeCommand(ctx context.Context, cwd, command string, timeoutSec int) (int, string, error) {
+	if timeoutSec <= 0 {
+		timeoutSec = 15
+	}
+	if timeoutSec > 600 {
+		timeoutSec = 600
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = "."
+	}
+	res, err := app.compute.Call(ctx, "shell_exec", map[string]any{
+		"command":     command,
+		"cwd":         cwd,
+		"timeout_sec": timeoutSec,
+		"allow_gpu":   false,
+	})
+	if err != nil {
+		return 1, "", err
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		return 1, "", errors.New("unexpected shell_exec result type")
+	}
+	code := argutil.Int(m, "exit_code", 0, math.MinInt, math.MaxInt)
+	stdout := argutil.Str(m, "stdout", "")
+	stderr := argutil.Str(m, "stderr", "")
+	combined := stdout
+	if stderr != "" {
+		if combined != "" && !strings.HasSuffix(combined, "\n") {
+			combined += "\n"
+		}
+		combined += stderr
+	}
+	return code, combined, nil
+}
+
+func (app *Application) lspDiagnosticsFunc() hooks.DiagnosticsFunc {
+	if app.lsp == nil {
+		return nil
+	}
+	return func(ctx context.Context, path string) (any, error) {
+		return app.lsp.DiagnosticsForFile(ctx, path)
+	}
+}
+
+func (app *Application) callCompute(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name == "shell_exec" || name == "code_run" {
+		if !app.projectImport.TryRLock() {
+			return nil, errProjectImportBusy
+		}
+		defer app.projectImport.RUnlock()
+	}
+	wantDiag := argutil.Bool(args, "diagnostics", false)
+	forwardArgs := args
+	if _, hasDiag := args["diagnostics"]; hasDiag && (name == "file_write" || name == "file_edit" || name == "apply_patch") {
+		forwardArgs = make(map[string]any, len(args))
+		for k, v := range args {
+			if k != "diagnostics" {
+				forwardArgs[k] = v
+			}
+		}
+	}
+	isEditOp := name == "file_write" || name == "file_edit" || name == "apply_patch"
+	if !isEditOp {
+		return app.compute.Call(ctx, name, forwardArgs)
+	}
+	dryRun := name == "apply_patch" && argutil.Bool(forwardArgs, "dry_run", false)
+	cfg := app.Config()
+	var rawRes any
+	out, err := hooks.RunWithEditMiddleware(ctx, hooks.EditMiddlewareOptions{
+		WorkspaceRoot:   cfg.WorkspaceRoot,
+		HostMode:        app.ExecutionMode().IsHost(),
+		DryRun:          dryRun,
+		WantDiagnostics: wantDiag,
+		PreEditPaths:    preEditPathsForOp(name, forwardArgs),
+		RunCommand:      app.runComputeCommand,
+		Diagnostics:     app.lspDiagnosticsFunc(),
+	}, func() (map[string]any, []string, error) {
+		res, callErr := app.compute.Call(ctx, name, forwardArgs)
+		rawRes = res
+		if callErr != nil {
+			return nil, nil, callErr
+		}
+		m, ok := res.(map[string]any)
+		if !ok {
+			return nil, nil, nil
+		}
+		return m, EditedPaths(name, forwardArgs, m, 0), nil
+	})
+	if err != nil {
+		return rawRes, err
+	}
+	if out != nil {
+		return out, nil
+	}
+	return rawRes, nil
+}
+
+func preEditPathsForOp(name string, args map[string]any) []string {
+	switch name {
+	case "file_write", "file_edit":
+		if p := strings.TrimSpace(argutil.Str(args, "path", "")); p != "" {
+			return []string{p}
+		}
+	case "apply_patch":
+		patch := argutil.Str(args, "patch", "")
+		var paths []string
+		for _, line := range strings.Split(patch, "\n") {
+			if strings.HasPrefix(line, "+++ ") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+				p = strings.TrimPrefix(p, "b/")
+				if p != "" && p != "/dev/null" {
+					paths = append(paths, p)
+				}
+			} else if strings.HasPrefix(line, "--- ") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "--- "))
+				p = strings.TrimPrefix(p, "a/")
+				if p != "" && p != "/dev/null" {
+					paths = append(paths, p)
+				}
+			}
+		}
+		return paths
+	}
+	return nil
+}
+
+// EditedPathsForDiagnostics returns up to 5 edited paths for inline LSP diagnostics.
+func EditedPathsForDiagnostics(name string, args, res map[string]any) []string {
+	return EditedPaths(name, args, res, 5)
+}
+
+// EditedPaths extracts edited file paths from compute edit operation inputs/results.
+func EditedPaths(name string, args, res map[string]any, limit int) []string {
+	switch name {
+	case "file_write", "file_edit":
+		if p := strings.TrimSpace(argutil.Str(args, "path", "")); p != "" {
+			return []string{p}
+		}
+	case "apply_patch":
+		rawFiles, ok := res["files"].([]any)
+		if !ok {
+			if typed, ok2 := res["files"].([]map[string]any); ok2 {
+				capHint := len(typed)
+				if limit > 0 && capHint > limit {
+					capHint = limit
+				}
+				out := make([]string, 0, capHint)
+				for _, f := range typed {
+					if argutil.Bool(f, "deleted", false) {
+						continue
+					}
+					if p := strings.TrimSpace(argutil.Str(f, "path", "")); p != "" {
+						out = append(out, p)
+						if limit > 0 && len(out) >= limit {
+							break
+						}
+					}
+				}
+				return out
+			}
+			return nil
+		}
+		capHint := len(rawFiles)
+		if limit > 0 && capHint > limit {
+			capHint = limit
+		}
+		out := make([]string, 0, capHint)
+		for _, item := range rawFiles {
+			f, ok := item.(map[string]any)
+			if !ok || argutil.Bool(f, "deleted", false) {
+				continue
+			}
+			if p := strings.TrimSpace(argutil.Str(f, "path", "")); p != "" {
+				out = append(out, p)
+				if limit > 0 && len(out) >= limit {
+					break
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func (app *Application) callJobs(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name == "job_start" {
+		cfg := app.Config()
+		if timeout, present := args["timeout_sec"].(int); present && (timeout < 0 || timeout > cfg.MaxTimeoutSec) {
+			return nil, fmt.Errorf("job timeout_sec must be between 0 and %d", cfg.MaxTimeoutSec)
+		}
+		if !app.projectImport.TryRLock() {
+			return nil, errProjectImportBusy
+		}
+		defer app.projectImport.RUnlock()
+	}
+	return app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
+}
+
+func (app *Application) callGitOps(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name != "git_ops" {
+		return nil, fmt.Errorf("unknown gitops tool %q", name)
+	}
+	repoPath := argutil.Str(args, "repo_path", "")
+	if strings.TrimSpace(repoPath) == "" {
+		repoPath = "."
+	}
+	cfg := app.Config()
+	mode := app.ExecutionMode()
+	repoRoot, err := hostpath.Resolve(cfg.WorkspaceRoot, repoPath, mode.IsHost())
+	if err != nil {
+		return nil, err
+	}
+	repo, err := gitops.New(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	action, _ := args["action"].(string)
+	paths := routing.StringValues(args["paths"])
+	switch action {
+	case "status":
+		return repo.Status(ctx, gitops.StatusOptions{Paths: paths})
+	case "diff":
+		return repo.Diff(ctx, gitops.DiffOptions{
+			Staged: argutil.Bool(args, "staged", false), Ref: argutil.Str(args, "ref", ""), Paths: paths,
+			Context: argutil.Int(args, "context", 0, 0, math.MaxInt), Stat: argutil.Bool(args, "stat", false),
+		})
+	case "log":
+		return repo.Log(ctx, gitops.LogOptions{
+			Ref: argutil.Str(args, "ref", ""), Paths: paths,
+			MaxCount: argutil.Int(args, "max_count", 0, 0, math.MaxInt),
+		})
+	case "branch":
+		return repo.Branch(ctx, gitops.BranchOptions{
+			Action: argutil.Str(args, "branch_action", ""), Name: argutil.Str(args, "name", ""), Start: argutil.Str(args, "start", ""),
+		})
+	case "commit":
+		if _, hookErr := hooks.RunOnCommit(ctx, cfg.WorkspaceRoot, repoRoot, mode, app.runComputeCommand); hookErr != nil {
+			return nil, hookErr
+		}
+		return repo.Commit(ctx, gitops.CommitOptions{
+			Message: argutil.Str(args, "message", ""), Paths: paths, IncludeUntracked: argutil.Bool(args, "include_untracked", false),
+			Amend: argutil.Bool(args, "amend", false), AllowEmpty: argutil.Bool(args, "allow_empty", false), NoVerify: argutil.Bool(args, "no_verify", false),
+		})
+	case "fetch":
+		return repo.Fetch(ctx, gitops.FetchOptions{
+			Remote: argutil.Str(args, "remote", ""), Prune: argutil.Bool(args, "prune", false), Tags: argutil.Bool(args, "tags", false),
+		})
+	case "pull":
+		return repo.Pull(ctx, gitops.PullOptions{
+			Remote: argutil.Str(args, "remote", ""), Branch: argutil.Str(args, "name", ""), Rebase: argutil.Bool(args, "rebase", false),
+		})
+	case "push":
+		return repo.Push(ctx, gitops.PushOptions{
+			Remote: argutil.Str(args, "remote", ""), Refspecs: routing.StringValues(args["refspecs"]), SetUpstream: argutil.Bool(args, "set_upstream", false),
+		})
+	case "tag":
+		return repo.Tag(ctx, gitops.TagOptions{
+			Action: argutil.Str(args, "tag_action", ""), Name: argutil.Str(args, "name", ""), Ref: argutil.Str(args, "ref", ""), Message: argutil.Str(args, "message", ""),
+		})
+	case "stash":
+		return repo.Stash(ctx, gitops.StashOptions{
+			Action: argutil.Str(args, "stash_action", ""), Message: argutil.Str(args, "message", ""), StashRef: argutil.Str(args, "stash_ref", ""), IncludeUntracked: argutil.Bool(args, "include_untracked", false),
+		})
+	default:
+		return nil, fmt.Errorf("unknown git_ops action %q", action)
+	}
+}
+
+func (app *Application) interceptPiToolCall(ctx context.Context, tool string, args map[string]any) (map[string]any, error) {
+	decision, err := app.piext.InterceptToolCall(ctx, tool, args)
+	if err != nil {
+		log.Printf("piext tool_call hook failed for %s: %v", tool, err)
+		return nil, fmt.Errorf("pi_extensions: tool_call hook failed for %s: %w", tool, err)
+	}
+	if decision.Block {
+		reason := strings.TrimSpace(decision.Reason)
+		if reason == "" {
+			reason = "blocked by pi extension"
+		}
+		return nil, fmt.Errorf("pi_extensions: %s blocked: %s", tool, reason)
+	}
+	if decision.Args != nil {
+		return decision.Args, nil
+	}
+	return args, nil
+}
+
+func (app *Application) processPiToolResult(ctx context.Context, tool string, args map[string]any, result any) (any, error) {
+	decision, err := app.piext.ProcessToolResultWithArgs(ctx, tool, args, result)
+	if err != nil {
+		log.Printf("piext tool_result hook failed for %s: %v", tool, err)
+		return nil, fmt.Errorf("pi_extensions: tool_result hook failed for %s: %w", tool, err)
+	}
+	if !decision.Modified {
+		return result, nil
+	}
+	return decision.Result, nil
+}
+
+// CallPiExt handles the pi_extensions multiplexed management and invocation operation.
+func (app *Application) CallPiExt(ctx context.Context, name string, args map[string]any) (any, error) {
+	if app.piext == nil {
+		return nil, errors.New("pi extensions are disabled; set enable_pi_extensions = true in config.toml")
+	}
+	if name != "pi_extensions" {
+		return nil, fmt.Errorf("unknown piext tool %q", name)
+	}
+	action, _ := args["action"].(string)
+	switch action {
+	case "status":
+		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
+	case "reload":
+		if err := app.piext.Reload(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
+	case "pkg_list":
+		pkgs, err := app.piext.ListPackages()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "packages": pkgs, "count": len(pkgs)}, nil
+	case "pkg_install":
+		pkg, err := app.piext.InstallPackage(ctx, argutil.Str(args, "source", ""), argutil.Str(args, "name", ""))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "package": pkg}, nil
+	case "pkg_remove":
+		if err := app.piext.RemovePackage(ctx, argutil.Str(args, "name", "")); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "removed": argutil.Str(args, "name", "")}, nil
+	case "pkg_update":
+		pkgs, err := app.piext.UpdatePackage(ctx, argutil.Str(args, "name", ""))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "updated": pkgs, "count": len(pkgs)}, nil
+	case "call_tool", "call_command":
+		target, _ := args["name"].(string)
+		if strings.TrimSpace(target) == "" {
+			return nil, fmt.Errorf("pi_extensions: name is required for %s", action)
+		}
+		callArgs, _ := args["args"].(map[string]any)
+		if callArgs == nil {
+			callArgs = map[string]any{}
+		}
+		var value any
+		var err error
+		if action == "call_tool" {
+			callArgs, err = app.interceptPiToolCall(ctx, target, callArgs)
+			if err != nil {
+				return nil, err
+			}
+			value, err = app.piext.CallTool(ctx, target, callArgs)
+			if err == nil {
+				value, err = app.processPiToolResult(ctx, target, callArgs, value)
+			}
+		} else {
+			value, err = app.piext.CallCommand(ctx, target, callArgs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "result": value}, nil
+	default:
+		return nil, fmt.Errorf("unknown pi_extensions action %q", action)
+	}
+}
+
+func (app *Application) callPiExtDirect(ctx context.Context, name string, args map[string]any) (any, error) {
+	if app.piext == nil {
+		return nil, errors.New("pi extensions are disabled")
+	}
+	toolName := strings.TrimPrefix(name, "pi:")
+	if args == nil {
+		args = map[string]any{}
+	}
+	val, err := app.piext.CallTool(ctx, toolName, args)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "tool": toolName, "result": val}, nil
+}
+
+func (app *Application) callConfigReload(_ context.Context, _ string, _ map[string]any) (any, error) {
+	if err := app.ReloadConfig(); err != nil {
+		return nil, err
+	}
+	cfg := app.Config()
+	return map[string]any{
+		"ok":             true,
+		"execution_mode": string(cfg.ExecutionMode),
+		"allow_git":      cfg.AllowGit,
+		"allow_network":  cfg.AllowNetwork,
+		"allow_gpu":      cfg.AllowGPU,
+		"cdp_url":        cfg.CDPURL,
+	}, nil
+}
+
+func (app *Application) callDevTools(ctx context.Context, name string, args map[string]any) (any, error) {
+	cfg := app.Config()
+	isHost := app.ExecutionMode().IsHost()
+	switch name {
+	case "repo_map":
+		return devtools.BuildRepoMap(cfg.WorkspaceRoot, devtools.RepoMapOptions{
+			Path:     argutil.Str(args, "path", ""),
+			MaxDepth: argutil.Int(args, "max_depth", 0, 0, math.MaxInt),
+			MaxFiles: argutil.Int(args, "max_files", 0, 0, math.MaxInt),
+			MaxChars: argutil.Int(args, "max_chars", 0, 0, math.MaxInt),
+			Pattern:  argutil.Str(args, "pattern", ""),
+			HostMode: isHost,
+		})
+	case "multi_edit":
+		return app.callMultiEdit(ctx, cfg.WorkspaceRoot, isHost, args)
+	case "test_run":
+		return devtools.RunTests(ctx, cfg.WorkspaceRoot, devtools.TestRunOptions{
+			RepoPath:   argutil.Str(args, "repo_path", ""),
+			Runner:     argutil.Str(args, "runner", ""),
+			Command:    argutil.Str(args, "command", ""),
+			Target:     argutil.Str(args, "target", ""),
+			Filter:     argutil.Str(args, "filter", ""),
+			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
+			HostMode:   isHost,
+			Executor:   app.runComputeCommand,
+		})
+	case "web_fetch":
+		return devtools.FetchURL(ctx, devtools.WebFetchOptions{
+			URL:        argutil.Str(args, "url", ""),
+			MaxChars:   argutil.Int(args, "max_chars", 0, 0, math.MaxInt),
+			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
+		})
+	case "monitor":
+		return devtools.Monitor(ctx, cfg.WorkspaceRoot, devtools.MonitorOptions{
+			Kind:       argutil.Str(args, "kind", ""),
+			Target:     argutil.Str(args, "target", ""),
+			Pattern:    argutil.Str(args, "pattern", ""),
+			StatusCode: argutil.Int(args, "status_code", 0, 0, math.MaxInt),
+			Invert:     argutil.Bool(args, "invert", false),
+			FromStart:  argutil.Bool(args, "from_start", false),
+			OnChange:   argutil.Bool(args, "on_change", false),
+			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
+			IntervalMs: argutil.Int(args, "interval_ms", 0, 0, math.MaxInt),
+			HostMode:   isHost,
+		})
+	default:
+		return nil, fmt.Errorf("unknown devtools operation %q", name)
+	}
+}
+
+func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string, isHost bool, args map[string]any) (any, error) {
+	rawEdits, _ := args["edits"].([]any)
+	specs := make([]devtools.EditSpec, 0, len(rawEdits))
+	prePaths := make([]string, 0, len(rawEdits))
+	for _, item := range rawEdits {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, errors.New("multi_edit: each edit must be an object")
+		}
+		path := argutil.Str(m, "path", "")
+		prePaths = append(prePaths, path)
+		specs = append(specs, devtools.EditSpec{
+			Path:       path,
+			OldText:    argutil.Str(m, "old_text", ""),
+			NewText:    argutil.Str(m, "new_text", ""),
+			ReplaceAll: argutil.Bool(m, "replace_all", false),
+		})
+	}
+	dryRun := argutil.Bool(args, "dry_run", false)
+	return hooks.RunWithEditMiddleware(ctx, hooks.EditMiddlewareOptions{
+		WorkspaceRoot:   workspaceRoot,
+		HostMode:        isHost,
+		DryRun:          dryRun,
+		WantDiagnostics: argutil.Bool(args, "diagnostics", false),
+		PreEditPaths:    prePaths,
+		RunCommand:      app.runComputeCommand,
+		Diagnostics:     app.lspDiagnosticsFunc(),
+	}, func() (map[string]any, []string, error) {
+		res, err := devtools.ApplyMultiEdit(workspaceRoot, specs, dryRun, isHost)
+		if err != nil {
+			return nil, nil, err
+		}
+		out := map[string]any{"ok": res.OK, "dry_run": res.DryRun, "count": res.Count, "files": res.Files}
+		edited := make([]string, 0, len(res.Files))
+		for _, f := range res.Files {
+			edited = append(edited, f.Path)
+		}
+		return out, edited, nil
+	})
+}
+
+func (app *Application) jobCommand(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
+	command, _ := args["command"].(string)
+	cwd, _ := args["cwd"].(string)
+	profile, _ := args["env_profile"].(string)
+	if profile == "" {
+		profile, _ = args["credential_profile"].(string)
+	}
+	gpu, _ := args["allow_gpu"].(bool)
+	return app.compute.Command(ctx, compute.Request{
+		Command: command, CWD: cwd, EnvProfile: profile, AllowGPU: gpu, Detached: true,
+	})
+}
+
+func (app *Application) readFile(ctx context.Context, _ string, args map[string]any) (any, error) {
+	start, exists := args["StartLine"].(int)
+	if !exists {
+		start = 1
+	}
+	converted := map[string]any{"path": args["Path"], "start_line": start}
+	if end, exists := args["EndLine"].(int); exists {
+		if start < 1 || end < start || end > 1<<30 || end-start >= 10000 {
+			return nil, errors.New("read_file requires 1 ≤ StartLine ≤ EndLine ≤ 1073741824 and at most 10,000 lines")
+		}
+		converted["max_lines"] = end - start + 1
+	}
+	return app.compute.Call(ctx, "file_read", converted)
+}
+
+// DesktopResult adapts desktop.Result to gateway.ToolResponse and dispatcher failure detection.
+type DesktopResult struct{ desktop.Result }
+
+// ToolFailed reports whether the desktop operation returned an error result.
+func (r DesktopResult) ToolFailed() bool { return r.IsError }
+
+// MCPToolResponse converts DesktopResult into an MCP gateway.ToolResponse.
+func (r DesktopResult) MCPToolResponse() gateway.ToolResponse {
+	content := r.Content
+	if content == nil {
+		content = []desktop.Content{}
+	}
+	result := gateway.ToolResponse{Content: content, IsError: r.IsError}
+	if r.StructuredContent != nil {
+		result.StructuredContent = r.StructuredContent
+		return result
+	}
+	var text []string
+	for _, block := range content {
+		if block.Type == "text" && block.Text != "" {
+			text = append(text, block.Text)
+		}
+	}
+	if len(text) == 1 {
+		jsonText := json.RawMessage(text[0])
+		if strings.HasPrefix(strings.TrimSpace(text[0]), "{") && json.Valid(jsonText) {
+			result.StructuredContent = jsonText
+			return result
+		}
+	}
+	if len(text) != 0 {
+		result.StructuredContent = map[string]string{"result": strings.Join(text, "\n")}
+	}
+	return result
+}
+
+func (app *Application) callDesktop(ctx context.Context, name string, args map[string]any) (any, error) {
+	if app.desktop == nil {
+		if name == "desktop_manage" && args["action"] == "status" {
+			return map[string]any{"ok": true, "running": false, "enabled": false}, nil
+		}
+		return nil, errors.New("desktop is disabled")
+	}
+	if taskID, _ := args["task_id"].(string); taskID != "" && strings.HasPrefix(name, "cua_") {
+		if _, err := app.workflow.Call(ctx, "task_manage", map[string]any{"action": "get", "task_id": taskID}); err != nil {
+			return nil, err
+		}
+		ctx = desktop.WithTaskID(ctx, taskID)
+		delete(args, "task_id")
+	}
+	value, err := app.desktop.Call(ctx, name, args)
+	if result, ok := value.(desktop.Result); ok {
+		return DesktopResult{result}, err
+	}
+	return value, err
+}

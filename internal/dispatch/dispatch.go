@@ -1,0 +1,703 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/audit"
+	"github.com/LazyGreed/gemini-harness/internal/cua"
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/idempotency"
+	"github.com/LazyGreed/gemini-harness/internal/routing"
+)
+
+const (
+	// MaxBatchCalls caps the number of calls in a single batch/batch_read invocation.
+	MaxBatchCalls = 16
+	// MaxParallelReads caps concurrent read operations inside batch_read or parallel batch.
+	MaxParallelReads = 4
+	// MaxArgumentJSON caps serialized JSON size for packed/native arguments.
+	MaxArgumentJSON = 256 << 10
+	// MaxBatchResult caps serialized JSON size for a single batch item result.
+	MaxBatchResult = 256 << 10
+)
+
+// ErrEmergencyStop is returned for mutating calls after emergency stop has been engaged.
+var ErrEmergencyStop = errors.New("emergency stop is engaged; mutating tools are disabled until restart")
+
+// CallBackend handles execution of one backend family.
+type CallBackend func(context.Context, string, map[string]any) (any, error)
+
+// Dispatcher validates, routes, audits, and executes MCP operations.
+type Dispatcher struct {
+	catalog       map[string]Operation
+	published     map[string]Operation
+	routes        map[string]CallBackend
+	reads         chan struct{}
+	latch         context.Context
+	trip          context.CancelFunc
+	stop          func()
+	stopOnce      sync.Once
+	stopped       chan struct{}
+	audit         *audit.Log
+	idempotency   *idempotency.Store
+	projectRouter func(context.Context, string, map[string]any) (map[string]any, error)
+	beforeTool    func(context.Context, string, map[string]any) (map[string]any, error)
+	afterTool     func(context.Context, string, map[string]any, any) (any, error)
+	describeExtra func() map[string]any
+	piextLookup   func(toolName string) (Operation, bool)
+}
+
+// New creates a Dispatcher over the given operation catalog, published tools, routes, audit log, and stop hook.
+func New(operations, published []Operation, routes map[string]CallBackend, auditLog *audit.Log, stop func()) *Dispatcher {
+	latch, trip := context.WithCancel(context.Background())
+	d := &Dispatcher{
+		catalog:   make(map[string]Operation, len(operations)),
+		published: make(map[string]Operation, len(published)),
+		routes:    routes,
+		reads:     make(chan struct{}, MaxParallelReads),
+		latch:     latch,
+		trip:      trip,
+		stop:      stop,
+		stopped:   make(chan struct{}),
+		audit:     auditLog,
+	}
+	for _, op := range operations {
+		d.catalog[op.Name] = op
+	}
+	for _, op := range published {
+		d.published[op.Name] = op
+	}
+	return d
+}
+
+// SetRoute installs or overrides a backend route handler.
+func (d *Dispatcher) SetRoute(backend string, fn CallBackend) {
+	if d.routes == nil {
+		d.routes = make(map[string]CallBackend)
+	}
+	d.routes[backend] = fn
+}
+
+// SetIdempotency configures the idempotency store used by act.
+func (d *Dispatcher) SetIdempotency(store *idempotency.Store) {
+	d.idempotency = store
+}
+
+// SetProjectRouter configures per-project argument path rewriting.
+func (d *Dispatcher) SetProjectRouter(fn func(context.Context, string, map[string]any) (map[string]any, error)) {
+	d.projectRouter = fn
+}
+
+// SetBeforeTool configures a pre-execution tool interception hook.
+func (d *Dispatcher) SetBeforeTool(fn func(context.Context, string, map[string]any) (map[string]any, error)) {
+	d.beforeTool = fn
+}
+
+// SetAfterTool configures a post-execution result transformation hook.
+func (d *Dispatcher) SetAfterTool(fn func(context.Context, string, map[string]any, any) (any, error)) {
+	d.afterTool = fn
+}
+
+// SetDescribeExtra configures extra metadata merged into full describe responses.
+func (d *Dispatcher) SetDescribeExtra(fn func() map[string]any) {
+	d.describeExtra = fn
+}
+
+// SetPiExtLookup configures dynamic lookup for pi:<tool> direct operations.
+func (d *Dispatcher) SetPiExtLookup(fn func(toolName string) (Operation, bool)) {
+	d.piextLookup = fn
+}
+
+// CatalogOperation looks up an operation in the internal catalog.
+func (d *Dispatcher) CatalogOperation(name string) (Operation, bool) {
+	op, ok := d.catalog[name]
+	return op, ok
+}
+
+// PublishedCount returns the number of top-level published MCP tools.
+func (d *Dispatcher) PublishedCount() int {
+	return len(d.published)
+}
+
+// EmergencyStop cancels mutating calls and triggers the stop callback once.
+func (d *Dispatcher) EmergencyStop() {
+	d.stopOnce.Do(func() {
+		started := time.Now()
+		d.trip()
+		d.Record("emergency_stop", "", true, started)
+		go func() {
+			defer close(d.stopped)
+			if d.stop != nil {
+				d.stop()
+			}
+		}()
+	})
+}
+
+// IsStopped reports whether EmergencyStop has been triggered.
+func (d *Dispatcher) IsStopped() bool {
+	return d.latch.Err() != nil
+}
+
+// StoppedChan is closed once the stop callback finishes after EmergencyStop.
+func (d *Dispatcher) StoppedChan() <-chan struct{} {
+	return d.stopped
+}
+
+// Record writes a simple audit event without a response payload.
+func (d *Dispatcher) Record(event, tool string, ok bool, started time.Time) {
+	d.RecordValue(event, tool, ok, started, nil)
+}
+
+// RecordValue writes an audit event recording the marshaled response size.
+func (d *Dispatcher) RecordValue(event, tool string, ok bool, started time.Time, value any) {
+	if d.audit != nil {
+		respBytes := 0
+		if value != nil {
+			if raw, err := json.Marshal(value); err == nil {
+				respBytes = len(raw)
+			}
+		}
+		if err := d.audit.Write(event, tool, ok, started, respBytes); err != nil {
+			log.Print("could not write tool audit")
+		}
+	}
+}
+
+// Call dispatches a published MCP tool invocation.
+func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) (value any, err error) {
+	started := time.Now()
+	auditName := ""
+	defer func() { d.RecordValue("tool_request", auditName, CallSucceeded(value, err), started, value) }()
+	op, published := d.published[tool]
+	if !published {
+		return nil, errors.New("unknown tool")
+	}
+	auditName = op.Name
+	args, readOnly, err := op.Bind(raw)
+	if err != nil {
+		return nil, err
+	}
+	if op.backend != "gateway" {
+		return d.Execute(ctx, PreparedCall{Op: op, Args: args, ReadOnly: readOnly}, false)
+	}
+	switch tool {
+	case "describe":
+		return d.handleDescribe(args)
+	case "inspect", "act":
+		opName, ok := args["name"].(string)
+		if !ok || opName == "" {
+			return nil, errors.New("operation name must be a nonempty string")
+		}
+		inner, _ := args["args"].(map[string]any)
+		call, err := d.Prepare(opName, inner)
+		if err != nil {
+			return nil, err
+		}
+		if tool == "inspect" && !call.ReadOnly {
+			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.Op.Name, routeFor(call.ReadOnly))
+		}
+		if tool == "act" && call.ReadOnly && len(call.Op.Actions) == 0 {
+			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.Op.Name, routeFor(call.ReadOnly))
+		}
+		if tool == "act" && d.idempotency != nil {
+			if rawKey, _ := args["idempotency_key"].(string); strings.TrimSpace(rawKey) != "" {
+				return d.executeIdempotent(ctx, rawKey, call)
+			}
+		}
+		return d.Execute(ctx, call, true)
+	case "batch_read", "batch":
+		parallel := tool == "batch_read" || args["parallel"] == true
+		stopOnError := !parallel
+		if override, given := args["stop_on_error"]; given {
+			if parallel {
+				return nil, errors.New("stop_on_error applies to sequential batch calls only")
+			}
+			b, ok := override.(bool)
+			if !ok {
+				return nil, errors.New("stop_on_error must be boolean")
+			}
+			stopOnError = b
+		}
+		calls, ok := args["calls"].([]any)
+		if !ok {
+			return nil, errors.New("calls must be an array")
+		}
+		return d.batch(ctx, calls, parallel, stopOnError)
+	default:
+		return nil, errors.New("unregistered gateway operation")
+	}
+}
+
+func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
+	if name, _ := args["name"].(string); name != "" {
+		if described, known := d.catalog[name]; known {
+			return described.DescriptionSummary(true), nil
+		}
+		if described, known := d.published[name]; known {
+			return described.DescriptionSummary(true), nil
+		}
+		if strings.HasPrefix(name, "pi:") && d.piextLookup != nil {
+			if piOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
+				return piOp.DescriptionSummary(true), nil
+			}
+		}
+		return nil, d.UnknownOperationError(name)
+	}
+	items := make([]Operation, 0, len(d.catalog))
+	includeSchemas := args["include_schemas"] == true
+	compact := args["compact"] == true
+	query := strings.ToLower(strings.TrimSpace(argutil.Str(args, "query", "")))
+	for _, item := range SortedOperations(d.catalog) {
+		if item.hideFromDescribe {
+			continue
+		}
+		if query != "" && !strings.Contains(strings.ToLower(item.Name), query) &&
+			!strings.Contains(strings.ToLower(item.Description), query) &&
+			!strings.Contains(strings.ToLower(item.backend), query) {
+			continue
+		}
+		if compact {
+			items = append(items, Operation{
+				Name:        item.Name,
+				Description: item.Description,
+				ReadOnly:    item.ReadOnly,
+			})
+			continue
+		}
+		items = append(items, item.DescriptionSummary(includeSchemas))
+	}
+	resp := map[string]any{"ok": true, "operations": items}
+	if d.describeExtra != nil {
+		for k, v := range d.describeExtra() {
+			resp[k] = v
+		}
+	}
+	return resp, nil
+}
+
+func (d *Dispatcher) executeIdempotent(ctx context.Context, rawKey string, call PreparedCall) (any, error) {
+	key := idempotency.Key(gateway.Principal(ctx), "", rawKey)
+	reqHash := idempotency.RequestHash(call.Op.Name, call.Args)
+	val, replayed, execErr := d.idempotency.ExecuteWithHash(ctx, key, reqHash, func() (any, error) {
+		return d.Execute(ctx, call, true)
+	})
+	if execErr != nil {
+		return nil, execErr
+	}
+	if replayed {
+		if m, ok := val.(map[string]any); ok {
+			cp := make(map[string]any, len(m)+1)
+			for k, v := range m {
+				cp[k] = v
+			}
+			cp["replayed"] = true
+			return cp, nil
+		}
+	}
+	return val, nil
+}
+
+func routeFor(readOnly bool) string {
+	if readOnly {
+		return "inspect"
+	}
+	return "act"
+}
+
+// PreparedCall holds a validated operation ready for Execute.
+type PreparedCall struct {
+	Op       Operation
+	Args     map[string]any
+	ReadOnly bool
+}
+
+// Prepare binds and validates arguments for operation name.
+func (d *Dispatcher) Prepare(name string, args map[string]any) (PreparedCall, error) {
+	if strings.HasPrefix(name, "pi:") && d.piextLookup != nil {
+		toolName := strings.TrimPrefix(name, "pi:")
+		if strings.TrimSpace(toolName) == "" {
+			return PreparedCall{}, fmt.Errorf("%s: missing Pi tool name", name)
+		}
+		if piOp, ok := d.piextLookup(toolName); ok {
+			if args == nil {
+				args = map[string]any{}
+			}
+			if err := checkNativeArgument(args); err != nil {
+				return PreparedCall{}, fmt.Errorf("%s: %w", piOp.Name, err)
+			}
+			if len(piOp.piSchema) > 0 {
+				if err := cua.ArgumentShape(piOp.piSchema).Check(piOp.Name, args); err != nil {
+					return PreparedCall{}, err
+				}
+			}
+			return PreparedCall{Op: piOp, Args: args, ReadOnly: false}, nil
+		}
+	}
+	op, known := d.catalog[name]
+	if name == "code_run" {
+		op, known = d.published[name]
+	}
+	if !known {
+		return PreparedCall{}, d.UnknownOperationError(name)
+	}
+	bound, readOnly, err := op.Bind(args)
+	return PreparedCall{Op: op, Args: bound, ReadOnly: readOnly}, err
+}
+
+// UnknownOperationError returns an error with close operation name suggestions.
+func (d *Dispatcher) UnknownOperationError(name string) error {
+	suggestions := d.suggestOperations(name, 4)
+	if len(suggestions) == 0 {
+		return fmt.Errorf("unknown operation %q", name)
+	}
+	return fmt.Errorf("unknown operation %q (did you mean: %s)", name, strings.Join(suggestions, ", "))
+}
+
+func (d *Dispatcher) suggestOperations(query string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(d.catalog)+1)
+	names := make([]string, 0, len(d.catalog)+1)
+	for opName, op := range d.catalog {
+		if op.hideFromDescribe {
+			continue
+		}
+		seen[opName] = struct{}{}
+		names = append(names, opName)
+	}
+	if _, ok := d.published["code_run"]; ok {
+		if _, exists := seen["code_run"]; !exists {
+			names = append(names, "code_run")
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	qTokens := splitOpTokens(q)
+	type candidate struct {
+		name   string
+		tier   int
+		shared int
+		dist   int
+	}
+	ranked := make([]candidate, 0, len(names))
+	for _, n := range names {
+		c := strings.ToLower(n)
+		dist := editDistance(q, c)
+		shared := countSharedTokens(qTokens, splitOpTokens(c))
+		tier := 3
+		switch {
+		case q != "" && (strings.HasPrefix(c, q) || strings.HasPrefix(q, c)):
+			tier = 0
+		case q != "" && (strings.Contains(c, q) || strings.Contains(q, c)):
+			tier = 1
+		case shared > 0:
+			tier = 2
+		}
+		ranked = append(ranked, candidate{name: n, tier: tier, shared: shared, dist: dist})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].tier != ranked[j].tier {
+			return ranked[i].tier < ranked[j].tier
+		}
+		if ranked[i].tier == 2 && ranked[i].shared != ranked[j].shared {
+			return ranked[i].shared > ranked[j].shared
+		}
+		if ranked[i].dist != ranked[j].dist {
+			return ranked[i].dist < ranked[j].dist
+		}
+		return ranked[i].name < ranked[j].name
+	})
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	out := make([]string, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.name
+	}
+	return out
+}
+
+func splitOpTokens(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == '_' || r == '-' || r == '.' || r == ' '
+	})
+}
+
+func countSharedTokens(a, b []string) int {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	set := make(map[string]struct{}, len(b))
+	for _, tok := range b {
+		set[tok] = struct{}{}
+	}
+	count := 0
+	counted := make(map[string]struct{}, len(a))
+	for _, tok := range a {
+		if _, dup := counted[tok]; dup {
+			continue
+		}
+		if _, ok := set[tok]; ok {
+			counted[tok] = struct{}{}
+			count++
+		}
+	}
+	return count
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
+}
+
+// Execute runs a PreparedCall through project routing, tool hooks, backend dispatch, and receipt compaction.
+func (d *Dispatcher) Execute(ctx context.Context, call PreparedCall, auditCall bool) (value any, err error) {
+	if auditCall {
+		started := time.Now()
+		defer func() { d.RecordValue("operation", call.Op.Name, CallSucceeded(value, err), started, value) }()
+	}
+	if !call.ReadOnly {
+		if d.latch.Err() != nil {
+			return nil, ErrEmergencyStop
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		detach := context.AfterFunc(d.latch, cancel)
+		defer cancel()
+		defer detach()
+		if d.latch.Err() != nil {
+			return nil, ErrEmergencyStop
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	backend, exists := d.routes[call.Op.backend]
+	if !exists {
+		return nil, fmt.Errorf("%s is unavailable", call.Op.Name)
+	}
+	callArgs := call.Args
+	if d.projectRouter != nil {
+		routed, routeErr := d.projectRouter(ctx, call.Op.Name, callArgs)
+		if routeErr != nil {
+			return nil, routeErr
+		}
+		if routed != nil {
+			callArgs = routed
+		}
+	}
+	if call.Op.backend != "piext" && d.beforeTool != nil {
+		mutated, hookErr := d.beforeTool(ctx, call.Op.Name, callArgs)
+		if hookErr != nil {
+			return nil, hookErr
+		}
+		if mutated != nil {
+			callArgs = mutated
+		}
+	}
+	res, err := backend(ctx, call.Op.Name, callArgs)
+	if err != nil {
+		return res, err
+	}
+	if call.Op.backend != "piext" && d.afterTool != nil {
+		modified, hookErr := d.afterTool(ctx, call.Op.Name, callArgs, res)
+		if hookErr != nil {
+			return nil, hookErr
+		}
+		if modified != nil {
+			res = modified
+		}
+	}
+	return routing.CompactToolReceipt(call.Op.Name, res), nil
+}
+
+// CallSucceeded reports whether a tool execution result represents success.
+func CallSucceeded(value any, err error) bool {
+	if err != nil {
+		return false
+	}
+	if result, ok := value.(map[string]any); ok {
+		if ok, exists := result["ok"].(bool); exists {
+			return ok
+		}
+	}
+	if result, ok := value.(BatchResponse); ok {
+		return result.OK
+	}
+	if result, ok := value.(interface{ ToolFailed() bool }); ok {
+		return !result.ToolFailed()
+	}
+	return true
+}
+
+// BatchItem represents a single operation outcome in a batch response.
+type BatchItem struct {
+	Name   string          `json:"name"`
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+	Skip   bool            `json:"skipped,omitempty"`
+}
+
+// BatchResponse summarizes the outcomes of a batch or batch_read call.
+type BatchResponse struct {
+	OK             bool        `json:"ok"`
+	SucceededCount int         `json:"succeeded_count"`
+	FailedCount    int         `json:"failed_count"`
+	PartialOK      bool        `json:"partial_ok,omitempty"`
+	Results        []BatchItem `json:"results"`
+}
+
+func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnError bool) (BatchResponse, error) {
+	calls := make([]PreparedCall, len(entries))
+	for i, entry := range entries {
+		object, err := asObject(entry)
+		if err != nil {
+			return BatchResponse{}, fmt.Errorf("call %d: %w", i+1, err)
+		}
+		for key := range object {
+			if key != "name" && key != "args" {
+				return BatchResponse{}, fmt.Errorf("call %d: unknown field %q", i+1, key)
+			}
+		}
+		name, ok := object["name"].(string)
+		if !ok || name == "" {
+			return BatchResponse{}, fmt.Errorf("call %d: name must be a nonempty string", i+1)
+		}
+		var args map[string]any
+		if value, present := object["args"]; present {
+			args, err = asObject(value)
+			if err != nil {
+				return BatchResponse{}, fmt.Errorf("call %d args: %w", i+1, err)
+			}
+		}
+		calls[i], err = d.Prepare(name, args)
+		if err != nil {
+			return BatchResponse{}, fmt.Errorf("call %d: %w", i+1, err)
+		}
+		if parallel && !calls[i].ReadOnly {
+			return BatchResponse{}, fmt.Errorf("call %d: parallel batches require read-only operations", i+1)
+		}
+	}
+	results := make([]BatchItem, len(calls))
+	if parallel {
+		var workers sync.WaitGroup
+		for worker := 0; worker < min(len(calls), MaxParallelReads); worker++ {
+			workers.Go(func() {
+				for i := worker; i < len(calls); i += min(len(calls), MaxParallelReads) {
+					select {
+					case d.reads <- struct{}{}:
+						results[i] = d.batchResult(ctx, calls[i])
+						<-d.reads
+					case <-ctx.Done():
+						results[i] = BatchItem{Name: calls[i].Op.Name, Error: ctx.Err().Error(), Skip: true}
+					}
+				}
+			})
+		}
+		workers.Wait()
+	} else {
+		failed := false
+		for i, call := range calls {
+			if (failed && stopOnError) || ctx.Err() != nil {
+				results[i] = BatchItem{Name: call.Op.Name, Skip: true}
+				continue
+			}
+			results[i] = d.batchResult(ctx, call)
+			failed = failed || !results[i].OK
+		}
+	}
+	response := BatchResponse{OK: true, Results: results}
+	for _, result := range results {
+		response.OK = response.OK && result.OK
+		if result.OK {
+			response.SucceededCount++
+		} else {
+			response.FailedCount++
+		}
+	}
+	if response.SucceededCount > 0 && response.FailedCount > 0 {
+		response.PartialOK = true
+	}
+	return response, nil
+}
+
+func (d *Dispatcher) batchResult(ctx context.Context, call PreparedCall) BatchItem {
+	value, err := d.Execute(ctx, call, true)
+	item := BatchItem{Name: call.Op.Name, OK: CallSucceeded(value, err)}
+	if err == nil {
+		item.Result, err = json.Marshal(value)
+		if len(item.Result) > MaxBatchResult {
+			item.Result = nil
+			err = errors.New("result exceeds batch output limit; call the operation individually")
+		}
+	}
+	if err != nil {
+		item.OK = false
+		item.Error = err.Error()
+		if len(item.Error) > 2048 {
+			item.Error = item.Error[:2048]
+		}
+	}
+	return item
+}
+
+func asObject(value any) (map[string]any, error) {
+	if object, ok := value.(map[string]any); ok {
+		return object, nil
+	}
+	return nil, errors.New("expected a JSON object")
+}
+
+func checkNativeArgument(value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	if len(encoded) > MaxArgumentJSON {
+		return fmt.Errorf("exceeds %d bytes", MaxArgumentJSON)
+	}
+	return nil
+}
+
+func decodeArgumentJSON(input string) (any, error) {
+	if len(input) > MaxArgumentJSON {
+		return nil, fmt.Errorf("exceeds %d bytes", MaxArgumentJSON)
+	}
+	return gateway.DecodeJSON(strings.NewReader(input), 32)
+}

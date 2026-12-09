@@ -1,0 +1,501 @@
+package harness
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/dispatch"
+	"github.com/LazyGreed/gemini-harness/internal/gitops"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/internal/routing"
+)
+
+// RunWorkflow executes a workflow command inside a confined sandboxed checkout.
+func (app *Application) RunWorkflow(ctx context.Context, worktree, command string, readOnly bool) (any, error) {
+	appCfg := app.Config()
+	path, err := filepath.EvalSymlinks(worktree)
+	if err != nil || path != filepath.Clean(worktree) {
+		return nil, errors.New("workflow checkout no longer resolves to its validated path")
+	}
+	rel, err := filepath.Rel(appCfg.WorkspaceRoot, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, errors.New("workflow checkout is outside the workspace")
+	}
+	for _, component := range strings.Split(rel, string(filepath.Separator)) {
+		if component == ".harness" || component == ".git" {
+			return nil, errors.New("workflow checkout overlaps protected state")
+		}
+	}
+	cfg := computeConfig(appCfg, path)
+	cfg.ExecutionMode = string(config.ModeSandbox)
+	cfg.AllowGPU = false
+	cfg.AllowGit = false
+	engine, err := compute.NewScoped(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer engine.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	args := map[string]any{
+		"command": command, "cwd": ".", "read_only": readOnly, "allow_gpu": false,
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		args["timeout_sec"] = WorkflowTimeoutSeconds(time.Until(deadline), cfg.MaxTimeoutSec)
+	}
+	value, err := engine.Call(ctx, "shell_exec", args)
+	if err == nil && !dispatch.CallSucceeded(value, nil) {
+		var exit any
+		if result, ok := value.(map[string]any); ok {
+			exit = result["exit_code"]
+		}
+		err = fmt.Errorf("sandboxed workflow command failed (exit code %v)", exit)
+	}
+	return value, err
+}
+
+// WorkflowTimeoutSeconds converts a remaining context budget into a bounded integer timeout.
+func WorkflowTimeoutSeconds(remaining time.Duration, maximum int) int {
+	if remaining <= 0 {
+		return 1
+	}
+	// Round up so the integer timeout does not shorten the context deadline.
+	return min(1+int((remaining-1)/time.Second), maximum)
+}
+
+// CallWorkflow dispatches workflow operations with project-import locks, session-poll translation,
+// and workspace_bootstrap enrichment.
+func (app *Application) CallWorkflow(ctx context.Context, name string, args map[string]any) (any, error) {
+	if release, err := app.guardProjectImport(name, args); err != nil {
+		return nil, err
+	} else if release != nil {
+		defer release()
+	}
+	if name == "task_manage" && args["action"] == "session" {
+		return app.translateSessionLookup(ctx, name, args)
+	}
+	value, err := app.workflow.Call(ctx, name, args)
+	if name != "workspace_bootstrap" || err != nil {
+		return value, err
+	}
+	result, ok := value.(map[string]any)
+	if !ok {
+		return value, nil
+	}
+	app.enrichWorkspaceBootstrap(ctx, result, argutil.Bool(args, "full", false))
+	return result, nil
+}
+
+func (app *Application) guardProjectImport(name string, args map[string]any) (func(), error) {
+	isImport := name == "project_manage" && ((args["action"] == "upsert" && args["repo_url"] != nil) || args["action"] == "refresh")
+	if !isImport {
+		return nil, nil
+	}
+	if !app.projectImport.TryLock() {
+		return nil, errors.New("workspace shell, code or job admission is active, or another GitHub project import is in progress; retry when it finishes")
+	}
+	if err := app.jobs.CheckIdle(); err != nil {
+		app.projectImport.Unlock()
+		return nil, err
+	}
+	return app.projectImport.Unlock, nil
+}
+
+func (app *Application) translateSessionLookup(ctx context.Context, name string, args map[string]any) (any, error) {
+	id, _ := args["session_id"].(string)
+	if id == "" {
+		return nil, errors.New("session_id is required for a session lookup")
+	}
+	value, err := app.workflow.Call(ctx, name, map[string]any{"action": "poll", "session_id": id, "task_id": args["task_id"], "limit": 1})
+	if result, ok := value.(map[string]any); ok && err == nil {
+		return map[string]any{"ok": true, "session": result["session"], "independent_verification": false}, nil
+	}
+	return value, err
+}
+
+func (app *Application) enrichWorkspaceBootstrap(ctx context.Context, result map[string]any, full bool) {
+	cfg := app.Config()
+	result["execution_mode"] = string(cfg.ExecutionMode)
+	if app.piext != nil {
+		if pi := app.bootstrapPiSummary(full); len(pi) > 0 {
+			result["pi_extensions"] = pi
+		}
+	}
+	if full {
+		app.bootstrapFullRuntimeSnapshot(ctx, cfg, result)
+	} else {
+		app.bootstrapLeanRuntimeSnapshot(result)
+	}
+	app.bootstrapStateMetadata(ctx, result)
+}
+
+func (app *Application) bootstrapPiSummary(full bool) map[string]any {
+	st := app.piext.Status()
+	pi := map[string]any{}
+	if !full {
+		if len(st.Tools) > 0 {
+			names := make([]string, 0, len(st.Tools))
+			for _, t := range st.Tools {
+				names = append(names, "pi:"+t.Name)
+			}
+			pi["tool_count"] = len(names)
+			pi["tool_names"] = names
+		}
+		if len(st.Commands) > 0 {
+			names := make([]string, 0, len(st.Commands))
+			for _, c := range st.Commands {
+				names = append(names, c.Name)
+			}
+			pi["command_count"] = len(names)
+			pi["command_names"] = names
+		}
+		if len(st.Skills) > 0 {
+			names := make([]string, 0, len(st.Skills))
+			for _, sk := range st.Skills {
+				names = append(names, sk.Name)
+			}
+			pi["skill_count"] = len(names)
+			pi["skill_names"] = names
+		}
+		return pi
+	}
+	if len(st.Tools) > 0 {
+		tools := make([]map[string]string, 0, len(st.Tools))
+		for _, t := range st.Tools {
+			tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+		}
+		pi["tools"] = tools
+	}
+	if len(st.Commands) > 0 {
+		cmds := make([]map[string]string, 0, len(st.Commands))
+		for _, c := range st.Commands {
+			cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+		}
+		pi["commands"] = cmds
+	}
+	if len(st.Skills) > 0 {
+		skills := make([]map[string]string, 0, len(st.Skills))
+		for _, sk := range st.Skills {
+			skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
+		}
+		pi["skills"] = skills
+	}
+	return pi
+}
+
+func (app *Application) bootstrapFullRuntimeSnapshot(ctx context.Context, cfg config.Config, result map[string]any) {
+	result["public_url"] = cfg.PublicURL
+	var (
+		gpuRes     any
+		desktopRes any
+		lspSnap    any
+		ptySnap    any
+		cdpSnap    any
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		gpuCtx, cancel := context.WithTimeout(ctx, 3000*time.Millisecond)
+		defer cancel()
+		gpuRes, _ = app.callJobs(gpuCtx, "gpu_status", nil)
+	}()
+	go func() {
+		defer wg.Done()
+		desktopRes, _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
+	}()
+	if app.lsp != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lspSnap = app.lsp.Snapshot()
+		}()
+	}
+	if app.pty != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ptySnap = app.pty.Snapshot()
+		}()
+	}
+	if app.cdp != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cdpCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			defer cancel()
+			cdpSnap = app.cdp.Snapshot(cdpCtx)
+		}()
+	}
+	wg.Wait()
+	result["gpu"] = gpuRes
+	result["desktop"] = desktopRes
+	if app.lsp != nil {
+		result["lsp_servers"] = lspSnap
+	}
+	if app.pty != nil {
+		result["pty_sessions"] = ptySnap
+	}
+	if app.cdp != nil {
+		result["cdp"] = cdpSnap
+	}
+}
+
+func (app *Application) bootstrapLeanRuntimeSnapshot(result map[string]any) {
+	lspRunning := 0
+	if app.lsp != nil {
+		for _, s := range app.lsp.Snapshot() {
+			if s.Running {
+				lspRunning++
+			}
+		}
+	}
+	ptyActive := 0
+	if app.pty != nil {
+		for _, s := range app.pty.Snapshot() {
+			if s.Running {
+				ptyActive++
+			}
+		}
+	}
+	result["runtime"] = map[string]any{
+		"desktop_enabled": app.desktop != nil,
+		"lsp_running":     lspRunning,
+		"pty_active":      ptyActive,
+	}
+	if inst, ok := result["instructions"].(string); ok && len(inst) > 400 {
+		result["instructions_bytes"] = len(inst)
+		delete(result, "instructions")
+	}
+}
+
+func (app *Application) bootstrapStateMetadata(ctx context.Context, result map[string]any) {
+	state, ok := result["state"].(map[string]any)
+	if !ok {
+		return
+	}
+	if jobList, jobErr := app.callJobs(ctx, "job_inspect", map[string]any{"tail_lines": 0}); jobErr == nil {
+		running := make([]map[string]any, 0)
+		for _, job := range routing.FirstRows(jobList, "jobs", 30) {
+			if job["status"] == "running" && len(running) < 20 {
+				running = append(running, map[string]any{"id": job["id"], "name": job["name"], "task_id": job["task_id"], "status": job["status"], "pid": job["pid"]})
+			}
+		}
+		state["running_jobs"] = running
+	}
+	if app.locks != nil {
+		if active := app.locks.ActiveLeases(); len(active) > 0 {
+			state["active_locks"] = active
+		}
+	}
+}
+
+// CallSessionHandoff builds a compact one-shot session handoff snapshot for fresh-chat continuity.
+func (app *Application) CallSessionHandoff(ctx context.Context, _ string, args map[string]any) (any, error) {
+	cfg := app.Config()
+	projectID := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	repoPath := strings.TrimSpace(argutil.Str(args, "repo_path", ""))
+	if repoPath == "" {
+		repoPath = "."
+	}
+	handoff := map[string]any{
+		"ok":             true,
+		"generated_at":   time.Now().UTC().Format(time.RFC3339),
+		"workspace_root": cfg.WorkspaceRoot,
+		"execution_mode": string(cfg.ExecutionMode),
+	}
+	projectRows := app.handoffWorkflowAndJobs(ctx, projectID, handoff)
+	app.handoffGitSummary(ctx, cfg.WorkspaceRoot, projectID, repoPath, projectRows, handoff)
+	app.handoffRuntimeSubsystems(ctx, handoff)
+	return handoff, nil
+}
+
+func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID string, handoff map[string]any) []map[string]any {
+	var projectRows []map[string]any
+	if projects, err := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"}); err == nil {
+		projectRows = routing.FirstRows(projects, "projects", 30)
+		handoff["projects"] = projectRows
+	}
+	taskArgs := map[string]any{"action": "list"}
+	if projectID != "" {
+		taskArgs["project_id"] = projectID
+	}
+	if tasks, err := app.workflow.Call(ctx, "task_manage", taskArgs); err == nil {
+		handoff["tasks"] = routing.FirstRows(tasks, "tasks", 30)
+	}
+	jobArgs := map[string]any{"tail_lines": 0}
+	if projectID != "" {
+		jobArgs["project_id"] = projectID
+	}
+	if jobsRes, err := app.callJobs(ctx, "job_inspect", jobArgs); err == nil {
+		handoff["jobs"] = CompactHandoffJobs(routing.FirstRows(jobsRes, "jobs", 200))
+	}
+	if app.locks != nil {
+		if active := app.locks.ActiveLeases(); len(active) > 0 {
+			handoff["active_locks"] = active
+		}
+	}
+	return projectRows
+}
+
+func (app *Application) handoffGitSummary(ctx context.Context, workspaceRoot, projectID, repoPath string, projectRows []map[string]any, handoff map[string]any) {
+	isHost := app.ExecutionMode().IsHost()
+	if repoRoot, err := hostpath.Resolve(workspaceRoot, repoPath, isHost); err == nil {
+		if repo, err := gitops.New(repoRoot); err == nil {
+			gitSummary := map[string]any{"repo_path": repoPath}
+			if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
+				if st.Entries == nil {
+					st.Entries = []gitops.StatusEntry{}
+				}
+				gitSummary["status"] = st
+			}
+			if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil {
+				gitSummary["diff_files"] = diff.Files
+			}
+			if logRes, err := repo.Log(ctx, gitops.LogOptions{MaxCount: 5}); err == nil {
+				gitSummary["recent_commits"] = logRes.Entries
+			}
+			handoff["git"] = gitSummary
+		}
+	}
+	if _, hasGit := handoff["git"]; !hasGit && projectID == "" && repoPath == "." && len(projectRows) > 0 {
+		if projectGit := app.handoffProjectGitFallbacks(ctx, workspaceRoot, isHost, projectRows); len(projectGit) > 0 {
+			handoff["git"] = map[string]any{"projects": projectGit}
+		}
+	}
+}
+
+func (app *Application) handoffProjectGitFallbacks(ctx context.Context, workspaceRoot string, isHost bool, projectRows []map[string]any) []map[string]any {
+	projectGit := make([]map[string]any, 0, 5)
+	for _, proj := range projectRows {
+		if len(projectGit) >= 5 {
+			break
+		}
+		pRoot := strings.TrimSpace(argutil.Str(proj, "root_path", ""))
+		if pRoot == "" {
+			continue
+		}
+		resolved, err := hostpath.Resolve(workspaceRoot, pRoot, isHost)
+		if err != nil {
+			continue
+		}
+		repo, err := gitops.New(resolved)
+		if err != nil {
+			continue
+		}
+		entry := map[string]any{"repo_path": pRoot}
+		if pid := strings.TrimSpace(argutil.Str(proj, "project_id", "")); pid != "" {
+			entry["project_id"] = pid
+		}
+		if pname := strings.TrimSpace(argutil.Str(proj, "name", "")); pname != "" {
+			entry["name"] = pname
+		}
+		if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
+			if st.Entries == nil {
+				st.Entries = []gitops.StatusEntry{}
+			}
+			entry["status"] = st
+		}
+		if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil && len(diff.Files) > 0 {
+			entry["diff_files"] = diff.Files
+		}
+		projectGit = append(projectGit, entry)
+	}
+	return projectGit
+}
+
+func (app *Application) handoffRuntimeSubsystems(ctx context.Context, handoff map[string]any) {
+	if app.pty != nil {
+		handoff["pty_sessions"] = app.pty.Snapshot()
+	}
+	if app.checkpoint != nil {
+		if cps, err := app.checkpoint.Call(ctx, "checkpoint_manage", map[string]any{"action": "list"}); err == nil {
+			handoff["checkpoints"] = cps
+		}
+	}
+	if app.piext != nil {
+		st := app.piext.Status()
+		pi := map[string]any{}
+		if len(st.Extensions) > 0 {
+			pi["extensions"] = st.Extensions
+		}
+		if len(st.Tools) > 0 {
+			pi["tools"] = st.Tools
+		}
+		if len(st.Commands) > 0 {
+			pi["commands"] = st.Commands
+		}
+		if len(st.Skills) > 0 {
+			names := make([]string, 0, len(st.Skills))
+			for _, sk := range st.Skills {
+				names = append(names, sk.Name)
+			}
+			pi["skill_count"] = len(names)
+			pi["skill_names"] = names
+		}
+		if len(pi) > 0 {
+			handoff["pi_extensions"] = pi
+		}
+	}
+	if app.lsp != nil {
+		all := app.lsp.Snapshot()
+		active := make([]lsp.ServerStatus, 0, len(all))
+		for _, srv := range all {
+			if srv.Running || srv.Available {
+				active = append(active, srv)
+			}
+		}
+		handoff["lsp_servers"] = active
+	}
+	if app.cdp != nil {
+		cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+		snap := app.cdp.Snapshot(cdpCtx)
+		cancel()
+		if snap.Connected {
+			handoff["cdp"] = snap
+		} else {
+			handoff["cdp"] = map[string]any{"connected": false}
+		}
+	}
+}
+
+// CompactHandoffJobs keeps all active jobs and at most 5 terminal jobs with compact metadata fields.
+func CompactHandoffJobs(rows []map[string]any) []map[string]any {
+	active := make([]map[string]any, 0)
+	terminal := make([]map[string]any, 0, 5)
+	for _, job := range rows {
+		status := strings.TrimSpace(argutil.Str(job, "status", ""))
+		isActive := status == "running" || status == "starting" || status == "queued"
+		if !isActive && len(terminal) >= 5 {
+			continue
+		}
+		compact := make(map[string]any, 7)
+		for _, key := range []string{"id", "name", "status", "project_id", "started_at", "ended_at"} {
+			if val := strings.TrimSpace(argutil.Str(job, key, "")); val != "" {
+				compact[key] = val
+			}
+		}
+		if !isActive {
+			if ec, exists := job["exit_code"]; exists && ec != nil {
+				compact["exit_code"] = ec
+			}
+			terminal = append(terminal, compact)
+		} else {
+			active = append(active, compact)
+		}
+	}
+	out := make([]map[string]any, 0, len(active)+len(terminal))
+	out = append(out, active...)
+	out = append(out, terminal...)
+	return out
+}
