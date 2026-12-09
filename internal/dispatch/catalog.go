@@ -232,7 +232,7 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 	r := func(name string) arg { return required(name, "string") }
 	d := defaulted
 	return []Operation{
-		signature("workflow", "workspace_bootstrap", "Read lean workspace/project bootstrap state (active tasks, Pi skills/tools/commands, counts). Pass full=true for verbose telemetry and AGENTS.md.", true, s("project_id"), d("full", false)),
+		signature("workflow", "workspace_bootstrap", "Read lean workspace/project bootstrap state (effective context including AGENTS.md/GEMINI.md, active tasks, Pi skills/tools/commands, runtime counts). Pass full=true for verbose runtime telemetry (GPU, desktop, LSP, PTY, CDP) and full Pi descriptions.", true, s("project_id"), d("full", false)),
 		signature("handoff", "session_handoff", "Build a compact one-shot session handoff snapshot (projects, tasks, git status/diff stat, running jobs, active PTYs, checkpoints, Pi extensions, LSP, CDP) for fresh-chat continuity.", true, s("repo_path"), s("project_id")),
 		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
 		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id"), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),

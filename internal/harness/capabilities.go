@@ -44,8 +44,20 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 		return map[string]any{"ok": true, "entry": entry}, nil
 	case "query":
 		rawIDs := routing.StringValues(args["entry_ids"])
+		if singleID := strings.TrimSpace(argutil.Str(args, "entry_id", "")); singleID != "" {
+			rawIDs = append(rawIDs, singleID)
+		}
+		seenIDs := make(map[string]struct{}, len(rawIDs))
 		entryIDs := make([]contextmode.EntryID, 0, len(rawIDs))
 		for _, id := range rawIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, dup := seenIDs[id]; dup {
+				continue
+			}
+			seenIDs[id] = struct{}{}
 			entryIDs = append(entryIDs, contextmode.EntryID(id))
 		}
 		req := contextmode.QueryRequest{

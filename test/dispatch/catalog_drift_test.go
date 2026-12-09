@@ -1,0 +1,134 @@
+package dispatch_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/dispatch"
+)
+
+func TestDescribeAdvertisesContextMode(t *testing.T) {
+	d := testDispatcher(t, func(_ context.Context, _ string, args map[string]any) (any, error) {
+		return args, nil
+	})
+	ctx := context.Background()
+
+	// 1. Default describe() must list context_mode.
+	rawList, err := d.Call(ctx, "describe", map[string]any{})
+	if err != nil {
+		t.Fatalf("describe() failed: %v", err)
+	}
+	listMap, ok := rawList.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected describe() type %T", rawList)
+	}
+	ops, ok := listMap["operations"].([]dispatch.Operation)
+	if !ok {
+		t.Fatalf("unexpected operations type %T", listMap["operations"])
+	}
+	var found dispatch.Operation
+	for _, op := range ops {
+		if op.Name == "context_mode" {
+			found = op
+			break
+		}
+	}
+	if found.Name != "context_mode" {
+		t.Fatalf("describe() omitted context_mode (listed %d operations)", len(ops))
+	}
+
+	// 2. describe(query="context_mode") and describe(compact=true) must include context_mode.
+	rawQuery, err := d.Call(ctx, "describe", map[string]any{"query": "context_mode", "compact": true})
+	if err != nil {
+		t.Fatalf("describe(query=context_mode) failed: %v", err)
+	}
+	queryOps := rawQuery.(map[string]any)["operations"].([]dispatch.Operation)
+	if len(queryOps) == 0 || queryOps[0].Name != "context_mode" {
+		t.Fatalf("expected context_mode in filtered describe, got %+v", queryOps)
+	}
+
+	// 3. describe(name="context_mode") must expose its JSON schema with query/read_range actions and entry_id.
+	rawSingle, err := d.Call(ctx, "describe", map[string]any{"name": "context_mode"})
+	if err != nil {
+		t.Fatalf("describe(name=context_mode) failed: %v", err)
+	}
+	single, ok := rawSingle.(dispatch.Operation)
+	if !ok {
+		t.Fatalf("unexpected describe(name=context_mode) type %T", rawSingle)
+	}
+	if len(single.InputSchema) == 0 {
+		t.Fatalf("describe(name=context_mode) missing input_schema")
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(single.InputSchema, &schema); err != nil {
+		t.Fatalf("unmarshal context_mode schema: %v", err)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, field := range []string{"action", "entry_id", "entry_ids", "query", "start_line", "end_line"} {
+		if _, exists := props[field]; !exists {
+			t.Fatalf("context_mode schema missing property %q: %+v", field, props)
+		}
+	}
+	actionProp, _ := props["action"].(map[string]any)
+	enumVals, _ := actionProp["enum"].([]any)
+	hasQuery, hasReadRange := false, false
+	for _, v := range enumVals {
+		if v == "query" {
+			hasQuery = true
+		}
+		if v == "read_range" {
+			hasReadRange = true
+		}
+	}
+	if !hasQuery || !hasReadRange {
+		t.Fatalf("context_mode action enum must include query and read_range, got %+v", enumVals)
+	}
+}
+
+func TestDescribeHasNoLegacySandboxOrExecutionModeDrift(t *testing.T) {
+	d := testDispatcher(t, func(_ context.Context, _ string, args map[string]any) (any, error) {
+		return args, nil
+	})
+	rawList, err := d.Call(context.Background(), "describe", map[string]any{"include_schemas": true})
+	if err != nil {
+		t.Fatalf("describe() failed: %v", err)
+	}
+	ops := rawList.(map[string]any)["operations"].([]dispatch.Operation)
+	forbidden := []string{"execution_mode", "bwrap", "bubblewrap", "sandbox"}
+
+	var bootstrapDesc string
+	var configReloadDesc string
+	for _, op := range ops {
+		lowerDesc := strings.ToLower(op.Description)
+		for _, bad := range forbidden {
+			if strings.Contains(lowerDesc, bad) {
+				t.Fatalf("operation %q description contains legacy drift %q: %q", op.Name, bad, op.Description)
+			}
+		}
+		if op.Name == "workspace_bootstrap" {
+			bootstrapDesc = op.Description
+		}
+		if op.Name == "config_reload" {
+			configReloadDesc = op.Description
+		}
+	}
+
+	if configReloadDesc == "" {
+		t.Fatal("config_reload missing from describe()")
+	}
+	if strings.Contains(strings.ToLower(configReloadDesc), "execution_mode") {
+		t.Fatalf("config_reload must not advertise execution_mode: %q", configReloadDesc)
+	}
+	if bootstrapDesc == "" {
+		t.Fatal("workspace_bootstrap missing from describe()")
+	}
+	// workspace_bootstrap returns AGENTS.md in lean mode (full=false); description must not claim AGENTS.md requires full=true.
+	if strings.Contains(bootstrapDesc, "full=true for verbose telemetry and AGENTS.md") {
+		t.Fatalf("workspace_bootstrap description still misstates AGENTS.md as full=true only: %q", bootstrapDesc)
+	}
+	if !strings.Contains(bootstrapDesc, "AGENTS.md") {
+		t.Fatalf("workspace_bootstrap description should note AGENTS.md is included in lean bootstrap: %q", bootstrapDesc)
+	}
+}

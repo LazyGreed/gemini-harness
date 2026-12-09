@@ -253,7 +253,11 @@ func runWorkspaceCommand(ctx context.Context, command string, rest []string, wor
 	case "doctor":
 		public := flags.Bool("public", false, "check the public HTTPS endpoint without sending credentials")
 		noDesktop := flags.Bool("no-desktop", false, "skip the desktop availability check")
+		checkPi := flags.Bool("pi", false, "run Pi extension and package compatibility pre-flight checks")
 		apply = func(cfg config.Config, _ string) (int, error) {
+			if *checkPi {
+				return harness.DoctorPi(ctx, cfg, stdout)
+			}
 			return harness.Doctor(ctx, cfg, *public, *noDesktop, stdout)
 		}
 	case "desktop":

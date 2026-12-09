@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/dashboard"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 )
 
@@ -174,6 +176,239 @@ func Doctor(ctx context.Context, cfg config.Config, public, noDesktop bool, out 
 		return 1, err
 	}
 	return CommandResult(err)
+}
+
+// PiRuntimeCheck reports available JavaScript/TypeScript runtimes for Pi extension sidecars.
+type PiRuntimeCheck struct {
+	Available bool   `json:"available"`
+	Selected  string `json:"selected,omitempty"`
+	BunPath   string `json:"bun_path,omitempty"`
+	NodePath  string `json:"node_path,omitempty"`
+}
+
+// PiTierSummary aggregates Tier 1/2/3 compatibility and extension load counts.
+type PiTierSummary struct {
+	Tier1Supported   int `json:"tier1_supported"`
+	Tier2Supported   int `json:"tier2_supported"`
+	Tier2Degraded    int `json:"tier2_degraded"`
+	Tier3Unsupported int `json:"tier3_unsupported"`
+	LoadedExtensions int `json:"loaded_extensions"`
+	FailedExtensions int `json:"failed_extensions"`
+}
+
+// PiPackageDiagnostic pairs a discovered Pi package with its static Tier 1/2/3 compatibility report.
+type PiPackageDiagnostic struct {
+	Info        piext.PackageInfo   `json:"info"`
+	Compat      *piext.CompatReport `json:"compat,omitempty"`
+	TierSummary PiTierSummary       `json:"tier_summary"`
+	Error       string              `json:"error,omitempty"`
+}
+
+// PiDoctorReport is the structured output of `gemini-harness doctor --pi`.
+type PiDoctorReport struct {
+	OK              bool                    `json:"ok"`
+	Runtime         string                  `json:"runtime,omitempty"`
+	RuntimeDetails  PiRuntimeCheck          `json:"runtime_details"`
+	WorkspaceRoot   string                  `json:"workspace_root"`
+	EnabledInConfig bool                    `json:"enabled_in_config"`
+	Packages        []PiPackageDiagnostic   `json:"packages"`
+	Extensions      []piext.ExtensionStatus `json:"extensions"`
+	Tools           []piext.ToolSpec        `json:"tools,omitempty"`
+	Commands        []piext.CommandSpec     `json:"commands,omitempty"`
+	Skills          []piext.SkillInfo       `json:"skills,omitempty"`
+	Warnings        []piext.HookWarning     `json:"warnings,omitempty"`
+	TierSummary     PiTierSummary           `json:"tier_summary"`
+	Error           string                  `json:"error,omitempty"`
+}
+
+// RunPiDoctor runs a built-in Pi extension/package compatibility pre-flight check
+// using internal/piext without requiring a running MCP server.
+func RunPiDoctor(ctx context.Context, cfg config.Config) (PiDoctorReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bunPath, _ := exec.LookPath("bun")
+	nodePath, _ := exec.LookPath("node")
+	report := PiDoctorReport{
+		WorkspaceRoot:   cfg.WorkspaceRoot,
+		EnabledInConfig: cfg.EnablePiExtensions,
+		RuntimeDetails: PiRuntimeCheck{
+			BunPath:  bunPath,
+			NodePath: nodePath,
+		},
+		Packages:   []PiPackageDiagnostic{},
+		Extensions: []piext.ExtensionStatus{},
+	}
+
+	mgr, err := piext.New(piext.Config{
+		WorkspaceRoot:  cfg.WorkspaceRoot,
+		ExtensionPaths: cfg.PiExtensionPaths,
+		ExecutionMode:  piext.ExecutionHost,
+	})
+	if err != nil {
+		return report, fmt.Errorf("init piext manager: %w", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	pkgs, err := mgr.ListPackages()
+	if err != nil {
+		return report, fmt.Errorf("list pi packages: %w", err)
+	}
+	pkgs = appendConfiguredPiPackages(pkgs, cfg.WorkspaceRoot, cfg.PiExtensionPaths)
+
+	allPackagesCompat := true
+	for _, pkg := range pkgs {
+		diag := PiPackageDiagnostic{Info: pkg}
+		compat, compatErr := piext.VerifyPackageCompat(ctx, pkg.Path)
+		if compatErr != nil {
+			diag.Error = compatErr.Error()
+			allPackagesCompat = false
+		} else {
+			diag.Compat = compat
+			diag.TierSummary = summarizeCompatTiers(compat)
+			report.TierSummary.Tier1Supported += diag.TierSummary.Tier1Supported
+			report.TierSummary.Tier2Supported += diag.TierSummary.Tier2Supported
+			report.TierSummary.Tier2Degraded += diag.TierSummary.Tier2Degraded
+			report.TierSummary.Tier3Unsupported += diag.TierSummary.Tier3Unsupported
+			if !compat.Compatible {
+				allPackagesCompat = false
+			}
+		}
+		report.Packages = append(report.Packages, diag)
+	}
+
+	reloadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if reloadErr := mgr.Reload(reloadCtx); reloadErr != nil {
+		report.Error = reloadErr.Error()
+	}
+
+	st := mgr.Status()
+	selectedRuntime := strings.TrimSpace(st.Runtime)
+	if selectedRuntime == "" {
+		switch {
+		case bunPath != "":
+			selectedRuntime = "bun"
+		case nodePath != "":
+			selectedRuntime = "node"
+		}
+	}
+	report.Runtime = selectedRuntime
+	report.RuntimeDetails.Selected = selectedRuntime
+	report.RuntimeDetails.Available = selectedRuntime != ""
+
+	if len(st.Extensions) > 0 {
+		report.Extensions = st.Extensions
+	}
+	report.Tools = st.Tools
+	report.Commands = st.Commands
+	report.Skills = st.Skills
+	report.Warnings = st.Warnings
+
+	for _, ext := range st.Extensions {
+		if ext.Status == piext.StatusLoaded {
+			report.TierSummary.LoadedExtensions++
+		} else {
+			report.TierSummary.FailedExtensions++
+		}
+	}
+	for _, w := range st.Warnings {
+		switch w.Tier {
+		case 3:
+			report.TierSummary.Tier3Unsupported++
+		case 2:
+			report.TierSummary.Tier2Degraded++
+		}
+	}
+
+	report.OK = report.RuntimeDetails.Available &&
+		report.Error == "" &&
+		report.TierSummary.FailedExtensions == 0 &&
+		allPackagesCompat
+	return report, nil
+}
+
+// DoctorPi runs the Pi compatibility pre-flight check and prints a JSON diagnostic report.
+func DoctorPi(ctx context.Context, cfg config.Config, out io.Writer) (int, error) {
+	report, err := RunPiDoctor(ctx, cfg)
+	if err != nil {
+		return 1, err
+	}
+	printErr := PrintJSON(out, report)
+	if !report.OK {
+		return 1, printErr
+	}
+	return CommandResult(printErr)
+}
+
+func summarizeCompatTiers(compat *piext.CompatReport) PiTierSummary {
+	var summary PiTierSummary
+	if compat == nil {
+		return summary
+	}
+	for _, check := range compat.Checks {
+		switch {
+		case check.Status == piext.CapabilityUnsupported || check.Tier == 3:
+			summary.Tier3Unsupported++
+		case check.Status == piext.CapabilityDegraded:
+			summary.Tier2Degraded++
+		case check.Tier == 2:
+			summary.Tier2Supported++
+		default:
+			summary.Tier1Supported++
+		}
+	}
+	return summary
+}
+
+func appendConfiguredPiPackages(existing []piext.PackageInfo, workspaceRoot string, configured []string) []piext.PackageInfo {
+	seen := make(map[string]struct{}, len(existing))
+	for _, pkg := range existing {
+		if abs, err := filepath.Abs(pkg.Path); err == nil {
+			seen[abs] = struct{}{}
+		}
+	}
+	home, _ := os.UserHomeDir()
+	out := append([]piext.PackageInfo(nil), existing...)
+	for _, raw := range configured {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, "~/") && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(workspaceRoot, p)
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			continue
+		}
+		pkgDir := abs
+		if !info.IsDir() {
+			if filepath.Base(abs) != "package.json" {
+				continue
+			}
+			pkgDir = filepath.Dir(abs)
+		}
+		if _, exists := seen[pkgDir]; exists {
+			continue
+		}
+		seen[pkgDir] = struct{}{}
+		out = append(out, piext.PackageInfo{
+			Name:   filepath.Base(pkgDir),
+			Source: raw,
+			Kind:   piext.PackageKindLocal,
+			Scope:  "config",
+			Path:   pkgDir,
+		})
+	}
+	return out
 }
 
 func probeHTTP(ctx context.Context, base, bearer string) (map[string]HTTPCheck, bool) {

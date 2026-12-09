@@ -126,7 +126,8 @@ dependencies.
 
 ## Verification
 
-- Black-box unit and integration coverage lives in `test/piext/`.
+- Operator pre-flight check: run `gemini-harness doctor --pi` (with optional `--workspace-root DIR`) to inspect discovered Pi packages and extensions, selected JS runtime (`bun`/`node`), sidecar load status, and Tier 1/2/3 compatibility diagnostics without starting the MCP server.
+- Black-box unit and integration coverage lives in `test/piext/`, `test/harness/`, and `test/cli/`.
 - Tests prove Tier 1 tool/command execution, Tier 2 `tool_call` block/mutate and
   `tool_result` redaction, hot reload, `VerifyPackageCompat` capability audits,
   and Tier 3 graceful rejection with no Pi CLI or inference installed.
