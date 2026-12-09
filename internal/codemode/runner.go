@@ -71,13 +71,20 @@ type callOptions struct {
 	timeoutSec int
 	maxCalls   int
 	maxOut     int
+	vars       map[string]any
+	selectCols []string
 }
 
 type rpcRequest struct {
-	Action string         `json:"action"`
-	Name   string         `json:"name"`
-	Query  string         `json:"query"`
-	Args   map[string]any `json:"args"`
+	Action         string         `json:"action"`
+	Name           string         `json:"name"`
+	Query          string         `json:"query"`
+	Args           map[string]any `json:"args"`
+	Paths          []string       `json:"paths"`
+	MaxConcurrency int            `json:"max_concurrency"`
+	Key            string         `json:"key"`
+	Value          any            `json:"value"`
+	Fields         []string       `json:"fields"`
 }
 
 // SetHostMode registers a dynamic check for execution_mode == "host".
@@ -97,6 +104,9 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	if name != "codemode" {
 		return nil, fmt.Errorf("unknown codemode tool %q", name)
 	}
+	if rawPlan, hasPlan := args["plan"]; hasPlan && rawPlan != nil {
+		return r.callPlan(ctx, rawPlan, args)
+	}
 	if err := r.requireHostMode(); err != nil {
 		return nil, err
 	}
@@ -113,7 +123,8 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		return nil, err
 	}
 	var callsUsed atomic.Int32
-	rpcURL, shutdownBridge, err := r.startRPCBridge(runCtx, token, opts.maxCalls, &callsUsed)
+	vars := NewVarStore(opts.vars)
+	rpcURL, shutdownBridge, err := r.startRPCBridge(runCtx, token, opts.maxCalls, &callsUsed, vars)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +141,9 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	exitCode := exitCodeFromErr(runErr)
 	outStr, outTrunc := formatOutput(stdout, opts.maxOut)
 	errStr, errTrunc := formatOutput(stderr, opts.maxOut)
+	if len(opts.selectCols) > 0 && exitCode == 0 && runErr == nil && !outTrunc {
+		outStr = projectJSONText(outStr, opts.selectCols)
+	}
 
 	return map[string]any{
 		"ok":           exitCode == 0 && runErr == nil,
@@ -141,6 +155,37 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		"stderr":       errStr,
 		"truncated":    outTrunc || errTrunc,
 	}, nil
+}
+
+func (r *Runner) callPlan(ctx context.Context, rawPlan any, args map[string]any) (any, error) {
+	plan, err := parsePlanArg(rawPlan)
+	if err != nil {
+		return nil, err
+	}
+	if plan.TimeoutSec == 0 {
+		plan.TimeoutSec = argutil.Int(args, "timeout_sec", defaultTimeoutSec, 1, maxTimeoutSec)
+	}
+	if plan.MaxToolCalls == 0 {
+		plan.MaxToolCalls = argutil.Int(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls)
+	}
+	if len(plan.Select) == 0 {
+		sel, err := argutil.ParseStrSlice(args, "select")
+		if err != nil {
+			return nil, fmt.Errorf("parse select fields: %w", err)
+		}
+		plan.Select = sel
+	}
+	if rawVars, ok := args["vars"].(map[string]any); ok && len(rawVars) > 0 {
+		if plan.Vars == nil {
+			plan.Vars = make(map[string]any, len(rawVars))
+		}
+		for k, v := range rawVars {
+			if _, exists := plan.Vars[k]; !exists {
+				plan.Vars[k] = v
+			}
+		}
+	}
+	return r.RunPlan(ctx, plan)
 }
 
 func (r *Runner) requireHostMode() error {
@@ -158,12 +203,26 @@ func parseCallOptions(args map[string]any) (callOptions, error) {
 	if strings.TrimSpace(code) == "" {
 		return callOptions{}, errors.New("code is required for codemode")
 	}
+	selectCols, err := argutil.ParseStrSlice(args, "select")
+	if err != nil {
+		return callOptions{}, fmt.Errorf("parse select fields: %w", err)
+	}
+	var initialVars map[string]any
+	if rawVars, ok := args["vars"]; ok && rawVars != nil {
+		m, isMap := rawVars.(map[string]any)
+		if !isMap {
+			return callOptions{}, errors.New("vars must be an object")
+		}
+		initialVars = m
+	}
 	rawLang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "js")))
 	opts := callOptions{
 		code:       code,
 		timeoutSec: argutil.Int(args, "timeout_sec", defaultTimeoutSec, 1, maxTimeoutSec),
 		maxCalls:   argutil.Int(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls),
 		maxOut:     argutil.Int(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput),
+		vars:       initialVars,
+		selectCols: selectCols,
 	}
 	switch rawLang {
 	case "js", "javascript", "node", "bun":
@@ -197,14 +256,14 @@ func newRPCToken() (string, error) {
 	return hex.EncodeToString(tokBytes[:]), nil
 }
 
-func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls int, callsUsed *atomic.Int32) (string, func(), error) {
+func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls int, callsUsed *atomic.Int32, vars *VarStore) (string, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", nil, fmt.Errorf("start codemode rpc bridge: %w", err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", func(w http.ResponseWriter, req *http.Request) {
-		r.handleRPC(runCtx, w, req, token, maxCalls, callsUsed)
+		r.handleRPC(runCtx, w, req, token, maxCalls, callsUsed, vars)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
@@ -216,7 +275,7 @@ func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls i
 	return "http://" + ln.Addr().String() + "/rpc", shutdown, nil
 }
 
-func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *http.Request, token string, maxCalls int, callsUsed *atomic.Int32) {
+func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *http.Request, token string, maxCalls int, callsUsed *atomic.Int32, vars *VarStore) {
 	if req.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(req.Header.Get(rpcTokenHeader)), []byte(token)) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -253,9 +312,50 @@ func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *h
 			return
 		}
 		writeRPC(w, true, res, "")
+	case "parallel_read":
+		items, err := r.executeParallelReads(runCtx, body.Paths, body.Name, body.MaxConcurrency, maxCalls, callsUsed)
+		if err != nil {
+			writeRPC(w, false, nil, err.Error())
+			return
+		}
+		writeRPC(w, true, items, "")
+	case "var_set":
+		if err := vars.Set(body.Key, body.Value); err != nil {
+			writeRPC(w, false, nil, err.Error())
+			return
+		}
+		writeRPC(w, true, body.Value, "")
+	case "var_get":
+		val, ok := vars.LookupPath(body.Key)
+		if !ok {
+			writeRPC(w, true, nil, "")
+			return
+		}
+		writeRPC(w, true, val, "")
+	case "var_all":
+		writeRPC(w, true, vars.Snapshot(), "")
+	case "select":
+		writeRPC(w, true, SelectFields(body.Value, body.Fields), "")
 	default:
 		writeRPC(w, false, nil, "unknown rpc action")
 	}
+}
+
+func projectJSONText(raw string, fields []string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(fields) == 0 {
+		return raw
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return raw
+	}
+	projected := SelectFields(parsed, fields)
+	encoded, err := json.MarshalIndent(projected, "", "  ")
+	if err != nil {
+		return raw
+	}
+	return string(encoded)
 }
 
 func (r *Runner) searchTools(query string) []ToolSpec {
@@ -405,11 +505,37 @@ async function pipeline(steps) {
   return results;
 }
 
+async function parallelRead(paths, opts = {}) {
+  const name = (opts && opts.tool) ? opts.tool : "file_read";
+  const max_concurrency = (opts && opts.maxConcurrency) ? opts.maxConcurrency : 0;
+  return rpc({ action: "parallel_read", name, paths: paths || [], max_concurrency });
+}
+const vars = {
+  async set(key, value) { return rpc({ action: "var_set", key, value }); },
+  async get(key) { return rpc({ action: "var_get", key }); },
+  async all() { return rpc({ action: "var_all" }); },
+};
+async function when(cond, fn, fallback) {
+  const ok = typeof cond === "function" ? await cond() : Boolean(cond);
+  if (ok) return typeof fn === "function" ? await fn() : fn;
+  return typeof fallback === "function" ? await fallback() : fallback;
+}
+async function selectFields(value, fields) {
+  return rpc({ action: "select", value, fields: fields || [] });
+}
+
 (async () => {
   const ALL_TOOLS = await rpc({ action: "list" });
   const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-  const fn = new AsyncFunction("tools", "text", "searchTools", "describeTool", "ALL_TOOLS", "agent", "parallel", "pipeline", USER_CODE);
-  const ret = await fn(tools, text, searchTools, describeTool, ALL_TOOLS, agent, parallel, pipeline);
+  const fn = new AsyncFunction(
+    "tools", "text", "searchTools", "describeTool", "ALL_TOOLS", "agent", "parallel", "pipeline",
+    "parallelRead", "vars", "when", "selectFields",
+    USER_CODE
+  );
+  const ret = await fn(
+    tools, text, searchTools, describeTool, ALL_TOOLS, agent, parallel, pipeline,
+    parallelRead, vars, when, selectFields
+  );
   if (ret !== undefined) text(ret);
   if (outputs.length > 0) process.stdout.write(outputs.join("\n"));
 })().catch(err => {
@@ -480,6 +606,28 @@ def pipeline(steps):
         prev = res.get("output", "") if isinstance(res, dict) and res.get("output") else ""
     return results
 
+def parallel_read(paths, max_concurrency=0, tool="file_read"):
+    return _rpc({"action": "parallel_read", "name": tool, "paths": list(paths or []), "max_concurrency": max_concurrency})
+
+class _Vars:
+    def set(self, key, value):
+        return _rpc({"action": "var_set", "key": key, "value": value})
+    def get(self, key):
+        return _rpc({"action": "var_get", "key": key})
+    def all(self):
+        return _rpc({"action": "var_all"})
+
+vars_store = _Vars()
+
+def when(cond, fn, fallback=None):
+    ok = cond() if callable(cond) else bool(cond)
+    if ok:
+        return fn() if callable(fn) else fn
+    return fallback() if callable(fallback) else fallback
+
+def select_fields(value, fields):
+    return _rpc({"action": "select", "value": value, "fields": list(fields or [])})
+
 ALL_TOOLS = _rpc({"action": "list"})
 
 ns = {
@@ -491,6 +639,10 @@ ns = {
     "agent": agent,
     "parallel": parallel,
     "pipeline": pipeline,
+    "parallel_read": parallel_read,
+    "vars": vars_store,
+    "when": when,
+    "select_fields": select_fields,
 }
 exec(compile(USER_CODE, "<codemode>", "exec"), ns)
 if _outputs:

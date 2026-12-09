@@ -1,0 +1,390 @@
+package codemode
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultReadToolName            = "file_read"
+	defaultParallelReadConcurrency = 4
+	maxParallelReadConcurrency     = 16
+)
+
+var (
+	// ErrInvalidPlan indicates a malformed structured execution plan.
+	ErrInvalidPlan = errors.New("codemode: invalid plan")
+	// ErrBudgetExceeded indicates a plan or script exceeded its tool-call budget.
+	ErrBudgetExceeded = errors.New("codemode: max_tool_calls exceeded")
+)
+
+// Condition defines a deterministic predicate evaluated against intermediate variables.
+type Condition struct {
+	Var       string `json:"var"`
+	Exists    *bool  `json:"exists,omitempty"`
+	Truthy    *bool  `json:"truthy,omitempty"`
+	Equals    any    `json:"equals,omitempty"`
+	HasEquals bool   `json:"-"`
+	NotEquals any    `json:"not_equals,omitempty"`
+	Contains  string `json:"contains,omitempty"`
+}
+
+// Evaluate tests the condition against vars.
+func (c Condition) Evaluate(vars *VarStore) bool {
+	if vars == nil {
+		return false
+	}
+	val, exists := vars.LookupPath(c.Var)
+	if c.Exists != nil {
+		if exists != *c.Exists {
+			return false
+		}
+	}
+	if c.Truthy != nil {
+		if isTruthy(val, exists) != *c.Truthy {
+			return false
+		}
+	}
+	if c.HasEquals || c.Equals != nil {
+		if !exists || !valuesEqual(val, c.Equals) {
+			return false
+		}
+	}
+	if c.NotEquals != nil {
+		if exists && valuesEqual(val, c.NotEquals) {
+			return false
+		}
+	}
+	if c.Contains != "" {
+		if !exists || !strings.Contains(fmt.Sprint(val), c.Contains) {
+			return false
+		}
+	}
+	if c.Exists == nil && c.Truthy == nil && !c.HasEquals && c.Equals == nil && c.NotEquals == nil && c.Contains == "" {
+		return isTruthy(val, exists)
+	}
+	return true
+}
+
+// ParallelReadItem records the deterministic per-path outcome of a bounded parallel read.
+type ParallelReadItem struct {
+	Path   string `json:"path"`
+	OK     bool   `json:"ok"`
+	Result any    `json:"result,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+// Step describes one operation in a structured Codemode Plan.
+type Step struct {
+	ID              string         `json:"id,omitempty"`
+	Tool            string         `json:"tool,omitempty"`
+	Args            map[string]any `json:"args,omitempty"`
+	ParallelReads   []string       `json:"parallel_reads,omitempty"`
+	ReadTool        string         `json:"read_tool,omitempty"`
+	MaxConcurrency  int            `json:"max_concurrency,omitempty"`
+	When            *Condition     `json:"when,omitempty"`
+	SaveAs          string         `json:"save_as,omitempty"`
+	Select          []string       `json:"select,omitempty"`
+	ContinueOnError bool           `json:"continue_on_error,omitempty"`
+}
+
+// Plan defines a structured multi-step Codemode workflow with budgets, variables,
+// conditional execution, bounded parallel reads, and selective output filtering.
+type Plan struct {
+	Steps        []Step         `json:"steps"`
+	Vars         map[string]any `json:"vars,omitempty"`
+	TimeoutSec   int            `json:"timeout_sec,omitempty"`
+	MaxToolCalls int            `json:"max_tool_calls,omitempty"`
+	Select       []string       `json:"select,omitempty"`
+}
+
+// StepResult captures the outcome of a single Plan step.
+type StepResult struct {
+	ID      string `json:"id"`
+	Tool    string `json:"tool,omitempty"`
+	Skipped bool   `json:"skipped,omitempty"`
+	OK      bool   `json:"ok"`
+	Result  any    `json:"result,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// PlanResult captures the final outcome of Runner.RunPlan.
+type PlanResult struct {
+	OK          bool           `json:"ok"`
+	ToolCalls   int            `json:"tool_calls"`
+	DurationSec float64        `json:"duration_sec"`
+	Steps       []StepResult   `json:"steps"`
+	Output      any            `json:"output,omitempty"`
+	Vars        map[string]any `json:"vars,omitempty"`
+	Error       string         `json:"error,omitempty"`
+}
+
+// RunPlan executes a structured Plan while enforcing timeout and call-count budgets.
+func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
+	if len(plan.Steps) == 0 {
+		return nil, fmt.Errorf("%w: at least one step is required", ErrInvalidPlan)
+	}
+	timeoutSec := clampBudget(plan.TimeoutSec, defaultTimeoutSec, 1, maxTimeoutSec)
+	maxCalls := clampBudget(plan.MaxToolCalls, defaultMaxCalls, 1, maxAllowedCalls)
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	vars := NewVarStore(plan.Vars)
+	var callsUsed atomic.Int32
+	started := time.Now()
+	results := make([]StepResult, 0, len(plan.Steps))
+
+	var (
+		lastOutput any
+		planOK     = true
+		planErrMsg string
+	)
+
+	for idx, step := range plan.Steps {
+		stepID := strings.TrimSpace(step.ID)
+		if stepID == "" {
+			stepID = fmt.Sprintf("step_%d", idx+1)
+		}
+
+		if err := runCtx.Err(); err != nil {
+			planOK = false
+			planErrMsg = err.Error()
+			results = append(results, StepResult{ID: stepID, Tool: step.Tool, OK: false, Error: err.Error()})
+			break
+		}
+
+		if step.When != nil && !step.When.Evaluate(vars) {
+			results = append(results, StepResult{ID: stepID, Tool: step.Tool, Skipped: true, OK: true})
+			continue
+		}
+
+		var (
+			stepOut any
+			stepErr error
+			tool    = strings.TrimSpace(step.Tool)
+		)
+
+		if len(step.ParallelReads) > 0 {
+			readTool := strings.TrimSpace(step.ReadTool)
+			if readTool == "" {
+				readTool = defaultReadToolName
+			}
+			tool = readTool
+			resolvedPaths := make([]string, len(step.ParallelReads))
+			for i, p := range step.ParallelReads {
+				resolved := vars.Interpolate(p)
+				if s, ok := resolved.(string); ok {
+					resolvedPaths[i] = s
+				} else {
+					resolvedPaths[i] = fmt.Sprint(resolved)
+				}
+			}
+			items, err := r.executeParallelReads(runCtx, resolvedPaths, readTool, step.MaxConcurrency, maxCalls, &callsUsed)
+			if err != nil {
+				stepErr = err
+			} else {
+				projected := make([]any, len(items))
+				for i, item := range items {
+					entry := map[string]any{
+						"path": item.Path,
+						"ok":   item.OK,
+					}
+					if item.OK {
+						entry["result"] = SelectFields(item.Result, step.Select)
+					} else {
+						entry["error"] = item.Error
+					}
+					projected[i] = entry
+				}
+				stepOut = projected
+			}
+		} else {
+			if tool == "" {
+				return nil, fmt.Errorf("%w: step %q requires tool or parallel_reads", ErrInvalidPlan, stepID)
+			}
+			if tool == "codemode" {
+				stepErr = errors.New("nested codemode calls are forbidden")
+			} else if int(callsUsed.Add(1)) > maxCalls {
+				stepErr = fmt.Errorf("%w (%d)", ErrBudgetExceeded, maxCalls)
+			} else {
+				resolvedArgs := vars.InterpolateMap(step.Args)
+				res, err := r.invoke(runCtx, tool, resolvedArgs)
+				if err != nil {
+					stepErr = err
+				} else {
+					stepOut = SelectFields(res, step.Select)
+				}
+			}
+		}
+
+		if stepErr != nil {
+			results = append(results, StepResult{
+				ID:    stepID,
+				Tool:  tool,
+				OK:    false,
+				Error: stepErr.Error(),
+			})
+			if !step.ContinueOnError {
+				planOK = false
+				planErrMsg = stepErr.Error()
+				break
+			}
+			continue
+		}
+
+		if strings.TrimSpace(step.SaveAs) != "" {
+			if err := vars.Set(step.SaveAs, stepOut); err != nil {
+				return nil, fmt.Errorf("bind variable %q: %w", step.SaveAs, err)
+			}
+		}
+		lastOutput = stepOut
+		results = append(results, StepResult{
+			ID:     stepID,
+			Tool:   tool,
+			OK:     true,
+			Result: stepOut,
+		})
+	}
+
+	finalOut := SelectFields(lastOutput, plan.Select)
+	return &PlanResult{
+		OK:          planOK,
+		ToolCalls:   int(callsUsed.Load()),
+		DurationSec: time.Since(started).Seconds(),
+		Steps:       results,
+		Output:      finalOut,
+		Vars:        vars.Snapshot(),
+		Error:       planErrMsg,
+	}, nil
+}
+
+func (r *Runner) executeParallelReads(
+	ctx context.Context,
+	paths []string,
+	toolName string,
+	maxConcurrency int,
+	maxCalls int,
+	callsUsed *atomic.Int32,
+) ([]ParallelReadItem, error) {
+	if len(paths) == 0 {
+		return []ParallelReadItem{}, nil
+	}
+	if strings.TrimSpace(toolName) == "" {
+		toolName = defaultReadToolName
+	}
+	if toolName == "codemode" {
+		return nil, errors.New("nested codemode calls are forbidden")
+	}
+
+	// Reserve budget up front so parallel reads cannot overshoot max_tool_calls.
+	needed := int32(len(paths))
+	if int(callsUsed.Add(needed)) > maxCalls {
+		callsUsed.Add(-needed)
+		return nil, fmt.Errorf("%w (%d): parallel read of %d paths exceeds remaining budget", ErrBudgetExceeded, maxCalls, len(paths))
+	}
+
+	workers := clampBudget(maxConcurrency, defaultParallelReadConcurrency, 1, maxParallelReadConcurrency)
+	if workers > len(paths) {
+		workers = len(paths)
+	}
+
+	results := make([]ParallelReadItem, len(paths))
+	jobs := make(chan int, len(paths))
+	for i := range paths {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				p := paths[idx]
+				if err := ctx.Err(); err != nil {
+					results[idx] = ParallelReadItem{Path: p, OK: false, Error: err.Error()}
+					continue
+				}
+				res, err := r.invoke(ctx, toolName, map[string]any{"path": p})
+				if err != nil {
+					results[idx] = ParallelReadItem{Path: p, OK: false, Error: err.Error()}
+					continue
+				}
+				results[idx] = ParallelReadItem{Path: p, OK: true, Result: res}
+			}
+		}()
+	}
+	wg.Wait()
+	return results, nil
+}
+
+func parsePlanArg(raw any) (Plan, error) {
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return Plan{}, fmt.Errorf("%w: encode plan: %w", ErrInvalidPlan, err)
+	}
+	var plan Plan
+	if err := json.Unmarshal(encoded, &plan); err != nil {
+		return Plan{}, fmt.Errorf("%w: decode plan: %w", ErrInvalidPlan, err)
+	}
+	return plan, nil
+}
+
+func clampBudget(val, def, lo, hi int) int {
+	if val <= 0 {
+		val = def
+	}
+	if val < lo {
+		return lo
+	}
+	if val > hi {
+		return hi
+	}
+	return val
+}
+
+func isTruthy(val any, exists bool) bool {
+	if !exists || val == nil {
+		return false
+	}
+	switch v := val.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.TrimSpace(v) != ""
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case float64:
+		return v != 0
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return len(v) > 0
+	default:
+		rv := reflect.ValueOf(val)
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Map, reflect.Array, reflect.String:
+			return rv.Len() > 0
+		default:
+			return true
+		}
+	}
+}
+
+func valuesEqual(a, b any) bool {
+	if reflect.DeepEqual(a, b) {
+		return true
+	}
+	return fmt.Sprint(a) == fmt.Sprint(b)
+}
