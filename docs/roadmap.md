@@ -73,3 +73,37 @@ Instead of reviving an in-repo `internal/eval` that a self-modifying agent can p
 - **Raw trace filesystem (zero lossy summaries)**: Capture full per-run artifacts—`tool-audit.jsonl` (including `resp_bytes`), raw MCP JSON-RPC transcripts, exit codes, and `git diff`—in an append-only archive (`~/.local/share/gemini-harness-eval/runs/<run_id>/`) that the proposer can `grep`/`cat` directly.
 - **Multi-objective acceptance gate**: Score every candidate harness patch on `(pass_rate, median_resp_bytes, tool_call_count, wall_time)`. Automatically reject patches that gain < 2% pass rate while increasing total `resp_bytes` or tool calls by > 15% (blocking retry-spam and bloat reward-hacking).
 - **Sandbox boundary**: Run candidate harness builds inside Bubblewrap/systemd-run with read-only access to the verifier harness and zero ability to alter permissions, hooks, or scoring scripts.
+
+---
+
+## 6. v0.3.0 Implementation Plan
+
+Architectural direction for v0.3.0: pivot to a native Linux runtime (`Gemini Web -> MCP -> native Linux runtime`) with deterministic, zero-inference context discipline and clean DDD package boundaries (typed domain ports, explicit infrastructure ACLs, digit-free filenames, and black-box `test/` suites).
+
+### Core Runtime & Output Invariant
+
+- **Completely remove sandbox mode, not merely disable it (Neon runtime direction):** Eliminate Bubblewrap/seccomp sandbox execution paths and `sandbox` vs `host` mode branching in favor of a single direct `Gemini Web -> MCP -> native Linux runtime` architecture while preserving path confinement (`internal/safefs`, `internal/hostpath`), process-group cancellation, emergency stop, and audit logging.
+- **Deterministic actionable-output invariant:** Gemini receives only actionable information; full output remains locally retrievable; no model-based summarization, conversation compaction, or additional inference.
+
+### Context & Output Discipline
+
+- **Context mode ([`mksglu/context-mode`](https://github.com/mksglu/context-mode)):** Index large tool outputs locally and retrieve relevant excerpts on demand through bounded, queryable local storage rather than streaming raw blobs into the MCP response.
+- **Rule-based masking:** Remove redundant logs, repetitive results, and boilerplate deterministically via explicit pattern/filter rules before responses reach Gemini.
+- **Artifact management:** Persist generated reports, screenshots, binaries, and logs under typed artifact records and retrieve them on demand by ID/handle.
+
+### Execution, Orchestration & Receipts
+
+- **Adaptive execution:** Automatically select synchronous, background (`internal/jobs`), or batched execution behind typed dispatcher policies based on expected runtime and caller constraints.
+- **Execution receipts:** Return compact, verifiable typed evidence structs covering edits, tests, failures, and uncertain execution outcomes without losing local ground-truth logs.
+- **Advanced Code Mode:** Extend `internal/codemode` with conditional execution, parallel reads, intermediate variables, and selective output filtering while enforcing timeout and call-count budgets.
+
+### Semantic Code & Browser Intelligence
+
+- **Semantic repository navigation:** Maintain an incremental symbol index, dependency graph, references, and affected-file analysis (`internal/search`, `internal/lsp`, `internal/devtools`) behind typed query contracts.
+- **Browser intelligence:** Extend the `internal/cdp` ACL with CDP accessibility snapshots, DOM diffs, console errors, and responsive viewport verification.
+
+### Compatibility, Multi-Machine Routing & Continuation
+
+- **Universal package compatibility:** Test Pi packages (`internal/piext`) against actual supported runtime APIs and report unsupported capabilities explicitly instead of failing silently.
+- **Multi-machine execution:** Extend `internal/routing` with explicit typed routing to registered local or remote Linux machines.
+- **Cross-account continuation:** Support explicit handoff between authorized Gemini accounts via typed continuation state/artifacts without conversation history transfer.
