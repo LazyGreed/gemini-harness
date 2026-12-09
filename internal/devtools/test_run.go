@@ -93,13 +93,13 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 	} else {
 		runner = strings.ToLower(strings.TrimSpace(opts.Runner))
 		if runner == "" || runner == "auto" {
-			runner = detectTestRunner(dir)
+			runner = detectTestRunner(ctx, dir)
 			if runner == "" {
 				return TestRunResult{}, fmt.Errorf("test_run: could not detect test runner in %q (pass command=... or runner=go|pytest|unittest|cargo|npm)", rel)
 			}
 		}
 		var buildErr error
-		bin, cmdArgs, buildErr = buildTestCommand(runner, opts.Target, opts.Filter)
+		bin, cmdArgs, buildErr = buildTestCommand(ctx, runner, opts.Target, opts.Filter)
 		if buildErr != nil {
 			return TestRunResult{}, buildErr
 		}
@@ -184,7 +184,24 @@ func quoteShellArg(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
-func detectTestRunner(dir string) string {
+func findPytest(ctx context.Context) (string, []string, bool) {
+	if bin, err := exec.LookPath("pytest"); err == nil {
+		return bin, nil, true
+	}
+	if pyBin, err := exec.LookPath("python3"); err == nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(checkCtx, pyBin, "-m", "pytest", "--version").Run(); err == nil {
+			return pyBin, []string{"-m", "pytest"}, true
+		}
+	}
+	return "", nil, false
+}
+
+func detectTestRunner(ctx context.Context, dir string) string {
 	checks := []struct {
 		file   string
 		runner string
@@ -198,7 +215,7 @@ func detectTestRunner(dir string) string {
 	for _, c := range checks {
 		if _, err := os.Stat(filepath.Join(dir, c.file)); err == nil {
 			if c.runner == "pytest" {
-				if _, pErr := exec.LookPath("pytest"); pErr != nil {
+				if _, _, ok := findPytest(ctx); !ok {
 					return "unittest"
 				}
 			}
@@ -209,7 +226,7 @@ func detectTestRunner(dir string) string {
 		for _, e := range entries {
 			n := e.Name()
 			if strings.HasPrefix(n, "test_") && strings.HasSuffix(n, ".py") || strings.HasSuffix(n, "_test.py") {
-				if _, pErr := exec.LookPath("pytest"); pErr == nil {
+				if _, _, ok := findPytest(ctx); ok {
 					return "pytest"
 				}
 				return "unittest"
@@ -232,7 +249,7 @@ func buildUnittestArgs(target, filter string) []string {
 	return args
 }
 
-func buildTestCommand(runner, target, filter string) (string, []string, error) {
+func buildTestCommand(ctx context.Context, runner, target, filter string) (string, []string, error) {
 	target = strings.TrimSpace(target)
 	filter = strings.TrimSpace(filter)
 	switch runner {
@@ -251,15 +268,12 @@ func buildTestCommand(runner, target, filter string) (string, []string, error) {
 		args = append(args, target)
 		return bin, args, nil
 	case "pytest":
-		bin, err := exec.LookPath("pytest")
-		if err != nil {
-			pyBin, pyErr := exec.LookPath("python3")
-			if pyErr != nil {
-				return "", nil, errors.New("neither pytest nor python3 found in PATH")
-			}
-			return pyBin, buildUnittestArgs(target, filter), nil
+		bin, prefixArgs, ok := findPytest(ctx)
+		if !ok {
+			return "", nil, errors.New("pytest not installed (neither pytest binary nor python3 -m pytest is available)")
 		}
-		args := []string{"-q", "--tb=short"}
+		args := append([]string(nil), prefixArgs...)
+		args = append(args, "-q", "--tb=short")
 		if filter != "" {
 			args = append(args, "-k", filter)
 		}

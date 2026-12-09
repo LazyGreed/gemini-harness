@@ -35,3 +35,33 @@ func TestRunDispatchesOpsCommandWithFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestVersionOutputAndBuildCommit(t *testing.T) {
+	origVer, origCommit := version, buildCommit
+	t.Cleanup(func() {
+		version, buildCommit = origVer, origCommit
+	})
+
+	for _, args := range [][]string{{"--version"}, {"version"}} {
+		var stdout, stderr bytes.Buffer
+		code, err := run(context.Background(), args, &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("run(%q) = (%d, %v), want (0, nil)", args, code, err)
+		}
+		if got := stdout.String(); got != "gemini-harness v0.2.12\n" {
+			t.Fatalf("run(%q) stdout = %q, want %q", args, got, "gemini-harness v0.2.12\n")
+		}
+	}
+
+	buildCommit = "deadbeef"
+	for _, args := range [][]string{{"--version"}, {"version"}} {
+		var stdout, stderr bytes.Buffer
+		code, err := run(context.Background(), args, &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("run(%q) with commit = (%d, %v), want (0, nil)", args, code, err)
+		}
+		if got := stdout.String(); got != "gemini-harness v0.2.12 (deadbeef)\n" {
+			t.Fatalf("run(%q) with commit stdout = %q, want %q", args, got, "gemini-harness v0.2.12 (deadbeef)\n")
+		}
+	}
+}

@@ -145,6 +145,11 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		if err != nil {
 			return nil, err
 		}
+		reloadCtx, reloadCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if rErr := app.piext.Reload(reloadCtx); rErr != nil {
+			log.Printf("piext initial reload failed: %v", rErr)
+		}
+		reloadCancel()
 	}
 	isHostMode := func() bool {
 		mode, _, _, _ := app.compute.Policy()

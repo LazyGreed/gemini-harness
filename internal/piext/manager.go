@@ -219,7 +219,13 @@ func (m *Manager) Reload(ctx context.Context) error {
 	newSides := map[string]*sidecar{}
 	newPerms := map[string]Permissions{}
 	for i, ext := range found {
-		perms := m.resolvePermissions(ext)
+		perms, permWarnings := m.resolvePermissionsWithWarnings(ext)
+		if len(permWarnings) > 0 {
+			discoveryWarnings = append(discoveryWarnings, permWarnings...)
+			for _, w := range permWarnings {
+				m.logf("[piext:%s] %s", ext.Name, w.Message)
+			}
+		}
 		newPerms[ext.Name] = perms
 		m.mu.Lock()
 		if m.livePerm == nil {
@@ -234,6 +240,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 			Source:      ext.Source,
 			Status:      statusLoaded,
 			Permissions: perms,
+			Warnings:    append([]HookWarning(nil), permWarnings...),
 			LoadedAt:    time.Now(),
 		}
 		side, startErr := m.startSidecar(ctx, ext, perms, i)
@@ -252,7 +259,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 		status.Tools = side.tools
 		status.Commands = side.commands
 		status.Hooks = side.hooks
-		status.Warnings = side.warnings
+		status.Warnings = append(status.Warnings, side.warnings...)
 		status.PID = side.cmd.Process.Pid
 		newSides[ext.Name] = side
 		statuses = append(statuses, status)
@@ -381,11 +388,16 @@ func (m *Manager) Close() error {
 func (m *Manager) Status() Status {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var lastReload *time.Time
+	if !m.lastReload.IsZero() {
+		ts := m.lastReload
+		lastReload = &ts
+	}
 	status := Status{
 		ExecutionMode: m.cfg.ExecutionMode,
 		Runtime:       m.runtimeName(),
 		Reloads:       m.reloads,
-		LastReload:    m.lastReload,
+		LastReload:    lastReload,
 		Extensions:    cloneExtensions(m.extensions),
 		Skills:        append([]SkillInfo(nil), m.skills...),
 		Warnings:      append([]HookWarning(nil), m.warnings...),
@@ -423,6 +435,10 @@ func cloneExtensions(in []ExtensionStatus) []ExtensionStatus {
 		out[i].Commands = append([]CommandSpec(nil), ext.Commands...)
 		out[i].Hooks = append([]string(nil), ext.Hooks...)
 		out[i].Warnings = append([]HookWarning(nil), ext.Warnings...)
+		if ext.LastCrash != nil {
+			ts := *ext.LastCrash
+			out[i].LastCrash = &ts
+		}
 	}
 	return out
 }
@@ -550,7 +566,8 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 				m.extensions[i].Status = statusError
 				m.extensions[i].Error = errMsg
 				m.extensions[i].Restarts = tracker.total
-				m.extensions[i].LastCrash = now
+				ts := now
+				m.extensions[i].LastCrash = &ts
 				break
 			}
 		}
@@ -591,7 +608,8 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 					m.extensions[i].Status = statusError
 					m.extensions[i].Error = startErr.Error()
 					m.extensions[i].Restarts = tracker.total
-					m.extensions[i].LastCrash = now
+					ts := now
+					m.extensions[i].LastCrash = &ts
 					break
 				}
 			}
@@ -638,7 +656,10 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 			m.extensions[i].PID = newSide.cmd.Process.Pid
 			m.extensions[i].LoadedAt = time.Now()
 			m.extensions[i].Restarts = tracker.total
-			m.extensions[i].LastCrash = tracker.lastCrash
+			if !tracker.lastCrash.IsZero() {
+				ts := tracker.lastCrash
+				m.extensions[i].LastCrash = &ts
+			}
 			m.extensions[i].Tools = newSide.tools
 			m.extensions[i].Commands = newSide.commands
 			m.extensions[i].Hooks = newSide.hooks

@@ -206,6 +206,49 @@ func TestV0212ModeAwareCatalogDescriptions(t *testing.T) {
 	if strings.Contains(hostCode, "Bubblewrap") || !strings.Contains(strings.ToLower(hostCode), "host") {
 		t.Fatalf("host code_run should mention host and not Bubblewrap: %q", hostCode)
 	}
+	for _, name := range []string{"file_read", "file_write", "file_edit", "multi_edit", "file_search", "file_tree"} {
+		sd := sandboxOps[name].Description
+		hd := hostOps[name].Description
+		if !strings.Contains(strings.ToLower(sd), "workspace") {
+			t.Fatalf("sandbox %s description should mention workspace: %q", name, sd)
+		}
+		if !strings.Contains(strings.ToLower(hd), "host mode") || !strings.Contains(strings.ToLower(hd), "outside workspace") {
+			t.Fatalf("host %s description should note host mode access outside workspace: %q", name, hd)
+		}
+	}
+}
+
+func TestV0212PiExtensionsAutoLoadOnStartup(t *testing.T) {
+	ws := t.TempDir()
+	skillDir := filepath.Join(ws, ".pi", "skills", "autoload-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skillMD := "---\nname: autoload-skill\ndescription: Loaded automatically at startup.\n---\n# Auto\n"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultConfig()
+	cfg.WorkspaceRoot = ws
+	cfg.ExecutionMode = "host"
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = true
+	app := runtimeFixture(t, cfg)
+
+	st := app.piext.Status()
+	if st.Reloads < 1 {
+		t.Fatalf("expected initial piext reload on startup, got reloads=%d", st.Reloads)
+	}
+	found := false
+	for _, sk := range st.Skills {
+		if sk.Name == "autoload-skill" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected autoload-skill discovered on startup without manual reload, got %+v", st.Skills)
+	}
 }
 
 func TestV0212WorkspaceBootstrapLeanPiExtensions(t *testing.T) {

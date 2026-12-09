@@ -366,3 +366,222 @@ func TestPersistentWALReplayExpiryAndCompaction(t *testing.T) {
 		t.Fatalf("expected compacted WAL mode 0600, got %o", infoAfter.Mode().Perm())
 	}
 }
+
+func TestRequestHashDeterminism(t *testing.T) {
+	h1 := RequestHash("file_write", map[string]any{
+		"path":    "a.txt",
+		"content": "hello",
+		"nested":  map[string]any{"z": 1, "a": 2},
+	})
+	h2 := RequestHash("file_write", map[string]any{
+		"nested":  map[string]any{"a": 2, "z": 1},
+		"content": "hello",
+		"path":    "a.txt",
+	})
+	if len(h1) != 64 {
+		t.Fatalf("expected 64-char hex SHA-256, got %q (len=%d)", h1, len(h1))
+	}
+	if h1 != h2 {
+		t.Fatalf("expected deterministic hash regardless of map order: %s != %s", h1, h2)
+	}
+	hDiffArgs := RequestHash("file_write", map[string]any{
+		"path":    "a.txt",
+		"content": "world",
+	})
+	hDiffName := RequestHash("file_edit", map[string]any{
+		"path":    "a.txt",
+		"content": "hello",
+		"nested":  map[string]any{"a": 2, "z": 1},
+	})
+	if h1 == hDiffArgs || h1 == hDiffName {
+		t.Fatalf("expected distinct hashes for different args/name: %s %s %s", h1, hDiffArgs, hDiffName)
+	}
+}
+
+func TestExecuteWithHashReplayAndConflictInMemory(t *testing.T) {
+	s := New(16, time.Minute)
+	key := Key("alice", "file_write", "hash-req-1")
+	hashA := RequestHash("file_write", map[string]any{"path": "a.txt", "content": "v1"})
+	hashB := RequestHash("file_write", map[string]any{"path": "a.txt", "content": "v2"})
+
+	var runs atomic.Int32
+	res1, rep1, err1 := s.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
+		runs.Add(1)
+		return map[string]any{"written": "v1"}, nil
+	})
+	if err1 != nil || rep1 {
+		t.Fatalf("first call failed: res=%v rep=%v err=%v", res1, rep1, err1)
+	}
+
+	// Same key + same hash replays.
+	res2, rep2, err2 := s.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
+		runs.Add(1)
+		return map[string]any{"written": "should-not-run"}, nil
+	})
+	if err2 != nil || !rep2 {
+		t.Fatalf("same hash should replay: res=%v rep=%v err=%v", res2, rep2, err2)
+	}
+	if res2.(map[string]any)["written"] != "v1" {
+		t.Fatalf("unexpected replayed result: %+v", res2)
+	}
+
+	// Same key + different hash returns ErrConflict without executing fn.
+	res3, rep3, err3 := s.ExecuteWithHash(context.Background(), key, hashB, func() (any, error) {
+		runs.Add(1)
+		return map[string]any{"written": "conflict"}, nil
+	})
+	if !errors.Is(err3, ErrConflict) || rep3 || res3 != nil {
+		t.Fatalf("different hash should return ErrConflict: res=%v rep=%v err=%v", res3, rep3, err3)
+	}
+
+	// Backwards-compatible Execute (empty hash) still replays.
+	res4, rep4, err4 := s.Execute(context.Background(), key, func() (any, error) {
+		runs.Add(1)
+		return nil, nil
+	})
+	if err4 != nil || !rep4 || res4.(map[string]any)["written"] != "v1" {
+		t.Fatalf("empty hash should remain backwards-compatible: res=%v rep=%v err=%v", res4, rep4, err4)
+	}
+
+	if runs.Load() != 1 {
+		t.Fatalf("expected fn to run once, ran %d times", runs.Load())
+	}
+}
+
+func TestExecuteWithHashInFlightConflict(t *testing.T) {
+	s := New(16, time.Minute)
+	key := Key("alice", "job_start", "inflight-hash-1")
+	hashA := RequestHash("job_start", map[string]any{"cmd": "make test"})
+	hashB := RequestHash("job_start", map[string]any{"cmd": "rm -rf /tmp/x"})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		res, rep, err := s.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
+			runs.Add(1)
+			close(started)
+			<-release
+			return "ok-a", nil
+		})
+		if err != nil || rep || res != "ok-a" {
+			leaderDone <- fmt.Errorf("leader mismatch: res=%v rep=%v err=%v", res, rep, err)
+			return
+		}
+		leaderDone <- nil
+	}()
+
+	<-started
+
+	// Concurrent call with a different hash must fail immediately with ErrConflict.
+	res, rep, err := s.ExecuteWithHash(context.Background(), key, hashB, func() (any, error) {
+		runs.Add(1)
+		return "should-not-run", nil
+	})
+	if !errors.Is(err, ErrConflict) || rep || res != nil {
+		t.Fatalf("in-flight conflict expected ErrConflict, got res=%v rep=%v err=%v", res, rep, err)
+	}
+
+	// Concurrent call with the same hash coalesces and replays once leader completes.
+	waiterDone := make(chan error, 1)
+	go func() {
+		wRes, wRep, wErr := s.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
+			runs.Add(1)
+			return "dup", nil
+		})
+		if wErr != nil || !wRep || wRes != "ok-a" {
+			waiterDone <- fmt.Errorf("waiter mismatch: res=%v rep=%v err=%v", wRes, wRep, wErr)
+			return
+		}
+		waiterDone <- nil
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+
+	if err := <-leaderDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waiterDone; err != nil {
+		t.Fatal(err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("expected fn to run once, ran %d times", runs.Load())
+	}
+}
+
+func TestExecuteWithHashWALReloadAndCompaction(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "idempotency.jsonl")
+	s1, err := NewPersistent(walPath, 4, time.Minute)
+	if err != nil {
+		t.Fatalf("NewPersistent(s1): %v", err)
+	}
+
+	key := Key("alice", "file_write", "wal-hash-1")
+	hashA := RequestHash("file_write", map[string]any{"path": "x.go", "body": "a"})
+	hashB := RequestHash("file_write", map[string]any{"path": "x.go", "body": "b"})
+
+	if _, rep, err := s1.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
+		return map[string]any{"ok": true}, nil
+	}); err != nil || rep {
+		t.Fatalf("s1 insert failed: rep=%v err=%v", rep, err)
+	}
+
+	// Reload from WAL and verify same hash replays while different hash returns ErrConflict.
+	s2, err := NewPersistent(walPath, 4, time.Minute)
+	if err != nil {
+		t.Fatalf("NewPersistent(s2): %v", err)
+	}
+
+	var runs atomic.Int32
+	res, rep, err := s2.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
+		runs.Add(1)
+		return nil, nil
+	})
+	if err != nil || !rep || res.(map[string]any)["ok"] != true {
+		t.Fatalf("WAL reload same hash should replay: res=%v rep=%v err=%v", res, rep, err)
+	}
+
+	res, rep, err = s2.ExecuteWithHash(context.Background(), key, hashB, func() (any, error) {
+		runs.Add(1)
+		return nil, nil
+	})
+	if !errors.Is(err, ErrConflict) || rep || res != nil {
+		t.Fatalf("WAL reload different hash should return ErrConflict: res=%v rep=%v err=%v", res, rep, err)
+	}
+
+	// Trigger WAL compaction (> 2*maxEntries = 8 lines) while keeping key hot in LRU, then reload again.
+	for i := 0; i < 9; i++ {
+		k := Key("alice", "file_write", fmt.Sprintf("pad-%d", i))
+		h := RequestHash("file_write", map[string]any{"i": i})
+		if _, _, err := s2.ExecuteWithHash(context.Background(), k, h, func() (any, error) {
+			return i, nil
+		}); err != nil {
+			t.Fatalf("pad %d failed: %v", i, err)
+		}
+		// Keep target key recently used so it survives LRU eviction during compaction.
+		if _, rep, err := s2.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
+			runs.Add(1)
+			return nil, nil
+		}); err != nil || !rep {
+			t.Fatalf("keep-warm %d failed: rep=%v err=%v", i, rep, err)
+		}
+	}
+
+	s3, err := NewPersistent(walPath, 4, time.Minute)
+	if err != nil {
+		t.Fatalf("NewPersistent(s3): %v", err)
+	}
+	res, rep, err = s3.ExecuteWithHash(context.Background(), key, hashB, func() (any, error) {
+		runs.Add(1)
+		return nil, nil
+	})
+	if !errors.Is(err, ErrConflict) || rep || res != nil {
+		t.Fatalf("post-compaction reload different hash should return ErrConflict: res=%v rep=%v err=%v", res, rep, err)
+	}
+	if runs.Load() != 0 {
+		t.Fatalf("expected 0 executions after WAL reload, got %d", runs.Load())
+	}
+}

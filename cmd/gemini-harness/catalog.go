@@ -139,11 +139,23 @@ func harnessCatalog(defaultTimeout int, executionMode ...string) []operation {
 	jobStartDesc := "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate."
 	verifyStreamDesc := "Verify Git stream ownership and run bounded Bubblewrap checks (supports Quintet v2 single-stream fast-path landing gate)."
 	verifyIntegrationDesc := "Verify a bound integration checkout using read-only Bubblewrap checks."
+	fileReadDesc := "Read numbered lines from a workspace file or list a directory."
+	fileWriteDesc := "Write a workspace file atomically with an optional expected SHA-256 and optional inline LSP diagnostics."
+	fileEditDesc := "Replace exact text in a workspace file with an optional expected SHA-256 and optional inline LSP diagnostics."
+	multiEditDesc := "Apply multiple exact-text workspace file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics."
+	fileSearchDesc := "Find matching lines in workspace files."
+	fileTreeDesc := "List files and directories in a bounded workspace tree."
 	if hostMode {
 		shellExecDesc = "Run a foreground shell command directly on the host."
 		jobStartDesc = "Start a background job directly on the host and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate."
 		verifyStreamDesc = "Verify Git stream ownership and run bounded host checks (supports Quintet v2 single-stream fast-path landing gate)."
 		verifyIntegrationDesc = "Verify a bound integration checkout using read-only host checks."
+		fileReadDesc = "Read numbered lines from a file or list a directory (host mode allows paths outside workspace root)."
+		fileWriteDesc = "Write a file atomically with an optional expected SHA-256 and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
+		fileEditDesc = "Replace exact text in a file with an optional expected SHA-256 and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
+		multiEditDesc = "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
+		fileSearchDesc = "Find matching lines in files relative to workspace (host mode allows paths outside workspace root)."
+		fileTreeDesc = "List files and directories in a bounded tree relative to workspace (host mode allows paths outside workspace root)."
 	}
 	s := func(name string) arg { return optional(name, "string") }
 	i := func(name string) arg { return optional(name, "integer") }
@@ -154,13 +166,13 @@ func harnessCatalog(defaultTimeout int, executionMode ...string) []operation {
 		signature("handoff", "session_handoff", "Build a compact one-shot session handoff snapshot (projects, tasks, git status/diff stat, running jobs, active PTYs, checkpoints, Pi extensions, LSP, CDP) for fresh-chat continuity.", true, s("repo_path"), s("project_id")),
 		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (execution_mode, allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
 		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id"), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),
-		signature("devtools", "multi_edit", "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)),
+		signature("devtools", "multi_edit", multiEditDesc, false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)),
 		signature("devtools", "test_run", "Run project tests inside the active execution boundary (auto-detect go/pytest/unittest/cargo/npm or pass custom command) with structured pass/fail counts and failure tail.", false, d("repo_path", "."), s("project_id"), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "custom"), s("command"), s("target"), s("filter"), d("timeout_sec", 120)),
 		signature("devtools", "web_fetch", "Fetch an HTTP(S) URL (including local loopback dev servers) and return readable stripped text or pretty JSON.", true, r("url"), d("max_chars", 12000), d("timeout_sec", 15)),
 		signature("devtools", "monitor", "Wait until a condition is met (http, tcp, file, log regex, or pid exit) with bounded polling and early return on match.", true, r("kind").choices("", "http", "tcp", "file", "log", "pid"), r("target"), s("project_id"), s("pattern"), d("status_code", 0), d("invert", false), d("from_start", false), d("on_change", false), d("timeout_sec", 20), d("interval_ms", 250)),
-		signature("compute", "file_read", "Read numbered lines from a workspace file or list a directory.", true, r("path"), s("project_id"), d("start_line", 1), i("end_line"), i("max_lines")),
-		signature("compute", "file_search", "Find matching lines in workspace files.", true, r("pattern"), d("path", "."), s("project_id"), d("regex", false), s("glob"), d("max_results", 50)),
-		signature("compute", "file_tree", "List files and directories in a bounded workspace tree.", true, d("path", "."), s("project_id"), d("max_depth", 3), d("max_entries", 200)),
+		signature("compute", "file_read", fileReadDesc, true, r("path"), s("project_id"), d("start_line", 1), i("end_line"), i("max_lines")),
+		signature("compute", "file_search", fileSearchDesc, true, r("pattern"), d("path", "."), s("project_id"), d("regex", false), s("glob"), d("max_results", 50)),
+		signature("compute", "file_tree", fileTreeDesc, true, d("path", "."), s("project_id"), d("max_depth", 3), d("max_entries", 200)),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
 		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), s("project_id")),
 		signature("jobs", "job_progress", "Read a compact, low-token progress snapshot for one job (status, elapsed_sec, process-group RSS, cached GPU VRAM/util, latest metrics, and last N log lines).", true, r("job_id"), d("tail_lines", 15), d("include_gpu", true), s("project_id")),
@@ -170,9 +182,9 @@ func harnessCatalog(defaultTimeout int, executionMode ...string) []operation {
 		signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")),
 		actions(signature("workflow", "skill_manage", "Read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
 			d("action", "read"), s("name"), s("source"), s("project_id"), s("path")), "read read_file", "install_local install_git remove"),
-		signature("compute", "file_write", "Write a workspace file atomically with an optional expected SHA-256 and optional inline LSP diagnostics.", false,
+		signature("compute", "file_write", fileWriteDesc, false,
 			r("path"), r("content"), s("project_id"), s("expected_sha256"), d("create_parents", true), d("diagnostics", false)),
-		signature("compute", "file_edit", "Replace exact text in a workspace file with an optional expected SHA-256 and optional inline LSP diagnostics.", false,
+		signature("compute", "file_edit", fileEditDesc, false,
 			r("path"), r("old_text"), r("new_text"), s("project_id"), d("replace_all", false), s("expected_sha256"), d("diagnostics", false)),
 		signature("compute", "shell_exec", shellExecDesc, false,
 			r("command"), d("cwd", "."), s("project_id"), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile").described(profileDescription)),

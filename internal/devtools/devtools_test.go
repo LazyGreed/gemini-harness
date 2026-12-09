@@ -147,3 +147,114 @@ func TestSSRFHostAndDialControlHardening(t *testing.T) {
 		}
 	}
 }
+
+func writeStubPython3(t *testing.T, binDir, script string) {
+	t.Helper()
+	path := filepath.Join(binDir, "python3")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunTestsExplicitPytestFailsWhenAbsent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[tool.pytest.ini_options]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "test_sample.py"), []byte("def test_ok():\n    assert True\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := t.TempDir()
+	writeStubPython3(t, fakeBin, `#!/bin/sh
+if [ "$1" = "-m" ] && [ "$2" = "pytest" ]; then
+  echo "No module named pytest" >&2
+  exit 1
+fi
+echo "test_ok (test_sample.TestSample) ... ok"
+echo "Ran 1 test in 0.001s"
+echo "OK"
+exit 0
+`)
+	t.Setenv("PATH", fakeBin)
+
+	_, err := RunTests(context.Background(), dir, TestRunOptions{Runner: "pytest"})
+	if err == nil {
+		t.Fatal("expected error when explicit runner=pytest and pytest is unavailable")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "pytest not installed") {
+		t.Fatalf("expected 'pytest not installed' error, got: %v", err)
+	}
+}
+
+func TestRunTestsAutoFallsBackToUnittestAndReportsTrueRunner(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[tool.pytest.ini_options]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "test_sample.py"), []byte("import unittest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := t.TempDir()
+	writeStubPython3(t, fakeBin, `#!/bin/sh
+if [ "$1" = "-m" ] && [ "$2" = "pytest" ]; then
+  echo "No module named pytest" >&2
+  exit 1
+fi
+if [ "$1" = "-m" ] && [ "$2" = "unittest" ]; then
+  echo "test_ok (test_sample.TestSample) ... ok"
+  echo "Ran 1 test in 0.001s"
+  echo "OK"
+  exit 0
+fi
+exit 2
+`)
+	t.Setenv("PATH", fakeBin)
+
+	res, err := RunTests(context.Background(), dir, TestRunOptions{Runner: "auto"})
+	if err != nil {
+		t.Fatalf("unexpected error for runner=auto fallback: %v", err)
+	}
+	if !res.OK {
+		t.Fatalf("expected OK=true, got %+v", res)
+	}
+	if res.Runner != "unittest" {
+		t.Fatalf("expected reported runner to be unittest, got %q (command=%q)", res.Runner, res.Command)
+	}
+	if !strings.Contains(res.Command, "unittest") {
+		t.Fatalf("expected command to invoke unittest, got %q", res.Command)
+	}
+	if res.Passed != 1 || res.Failed != 0 {
+		t.Fatalf("expected 1 passed / 0 failed, got %+v", res)
+	}
+}
+
+func TestRunTestsExplicitPytestUsesPythonModuleWhenBinaryAbsent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "test_sample.py"), []byte("def test_ok():\n    assert True\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := t.TempDir()
+	writeStubPython3(t, fakeBin, `#!/bin/sh
+if [ "$1" = "-m" ] && [ "$2" = "pytest" ] && [ "$3" = "--version" ]; then
+  echo "pytest 8.3.0"
+  exit 0
+fi
+if [ "$1" = "-m" ] && [ "$2" = "pytest" ]; then
+  echo "1 passed in 0.01s"
+  exit 0
+fi
+exit 2
+`)
+	t.Setenv("PATH", fakeBin)
+
+	res, err := RunTests(context.Background(), dir, TestRunOptions{Runner: "pytest"})
+	if err != nil {
+		t.Fatalf("expected python3 -m pytest to succeed, got: %v", err)
+	}
+	if !res.OK || res.Runner != "pytest" || res.Passed != 1 || !strings.Contains(res.Command, "-m pytest") {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}

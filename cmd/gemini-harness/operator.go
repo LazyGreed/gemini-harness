@@ -19,7 +19,6 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
-	"github.com/LazyGreed/gemini-harness/internal/release"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
@@ -308,7 +307,7 @@ func (app *application) dashboardData(ctx context.Context) dashboardData {
 	cfg := app.currentConfig()
 	data := dashboardData{
 		JobsStopFailed:      app.jobsStopFailed.Load(),
-		Version:             release.Version,
+		Version:             strings.TrimPrefix(version, "v"),
 		WorkspaceRoot:       cfg.WorkspaceRoot,
 		ExecutionMode:       cfg.ExecutionMode,
 		AllowGit:            cfg.AllowGit,

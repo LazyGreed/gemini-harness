@@ -20,6 +20,24 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/release"
 )
 
+var (
+	version     = "v0.2.12"
+	buildCommit = ""
+)
+
+func formattedVersion() string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		v = "v" + strings.TrimPrefix(release.Version, "v")
+	} else if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if c := strings.TrimSpace(buildCommit); c != "" {
+		return fmt.Sprintf("gemini-harness %s (%s)", v, c)
+	}
+	return fmt.Sprintf("gemini-harness %s", v)
+}
+
 func main() {
 	if exit, handled := desktopEntrypoint(os.Args[1:]); handled {
 		os.Exit(exit)
@@ -50,7 +68,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 		return flagError(err)
 	}
 	if *showVersion {
-		fmt.Fprintf(stdout, "gemini-harness v%s\n", release.Version)
+		fmt.Fprintln(stdout, formattedVersion())
 		return 0, nil
 	}
 	if global.NArg() == 0 {
@@ -168,7 +186,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 			}
 			return 2, fmt.Errorf("unexpected argument %q", rest[0])
 		}
-		fmt.Fprintf(stdout, "gemini-harness v%s\n", release.Version)
+		fmt.Fprintln(stdout, formattedVersion())
 		return 0, nil
 	}
 

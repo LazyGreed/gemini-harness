@@ -241,6 +241,69 @@ func (r *record) view() map[string]any {
 	return out
 }
 
+func (r *record) listView(now time.Time, includeCommand bool) map[string]any {
+	out := map[string]any{
+		"id":         r.ID,
+		"status":     r.Status,
+		"created_at": r.CreatedAt.UTC().Format(time.RFC3339),
+	}
+	if r.Name != "" {
+		out["name"] = r.Name
+	}
+	if includeCommand {
+		out["command"] = truncateListCommand(r.Command, maxListCommandChars)
+	}
+	if r.CWD != "" && r.CWD != "." {
+		out["cwd"] = r.CWD
+	}
+	if r.AllowGPU {
+		out["allow_gpu"] = true
+	}
+	if r.AllowNetwork {
+		out["allow_network"] = true
+	}
+	if r.Owner != "" {
+		out["owner"] = r.Owner
+	}
+	if r.TaskID != "" {
+		out["task_id"] = r.TaskID
+	}
+	if r.ProjectID != "" {
+		out["project_id"] = r.ProjectID
+	}
+	if r.DedupeKey != "" {
+		out["dedupe_key"] = r.DedupeKey
+	}
+	if r.Priority != 0 {
+		out["priority"] = r.Priority
+	}
+	if r.active() && r.Leader.PID != 0 {
+		out["pid"] = r.Leader.PID
+	}
+	if r.StartedAt != nil {
+		out["elapsed_sec"] = elapsedSec(*r, now)
+	}
+	if r.ExitCode != nil {
+		out["exit_code"] = *r.ExitCode
+	}
+	if r.Error != "" {
+		out["error"] = r.Error
+	}
+	if r.StopReason != "" {
+		out["stop_reason"] = r.StopReason
+	}
+	if len(r.ArtifactIndex) > 0 {
+		out["artifacts"] = pathIndexViews(r.ArtifactIndex)
+	}
+	if len(r.CheckpointIndex) > 0 {
+		out["checkpoints"] = pathIndexViews(r.CheckpointIndex)
+	}
+	if len(r.LatestMetrics) > 0 {
+		out["latest_metrics"] = cloneMetrics(r.LatestMetrics)
+	}
+	return out
+}
+
 // Manager owns admission and monitoring for one workspace. Its private store
 // is locked exclusively until Close. Every state transition is journaled.
 type Manager struct {
@@ -626,14 +689,17 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 			return view, nil
 		}
 	}
-	pending := 0
+	active, pending := 0, 0
 	for _, j := range m.order {
-		if j.Status == queued {
+		switch j.Status {
+		case queued:
 			pending++
+		case starting, running:
+			active++
 		}
 	}
 	if pending >= m.options.MaxQueued {
-		return nil, errors.New("job queue is full")
+		return nil, fmt.Errorf("queue_full: job queue is full (active=%d, queued=%d, max_queued=%d); wait for active jobs or retry later", active, pending, m.options.MaxQueued)
 	}
 	for _, path := range append(append([]string{}, r.ArtifactPaths...), r.CheckpointPaths...) {
 		if _, err := m.store.artifact(path); err != nil {

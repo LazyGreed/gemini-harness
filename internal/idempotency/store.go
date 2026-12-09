@@ -6,7 +6,10 @@ import (
 	"bufio"
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +25,9 @@ const (
 	DefaultTTL = 15 * time.Minute
 )
 
+// ErrConflict is returned when an idempotency key is reused with different arguments.
+var ErrConflict = errors.New("idempotency_key reused with different arguments")
+
 // Key builds a collision-free composite cache key from (principal, toolName, idempotencyKey).
 // If idempotencyKey is empty, Key returns "" so Execute bypasses the cache.
 func Key(principal, toolName, idempotencyKey string) string {
@@ -35,22 +41,43 @@ func Key(principal, toolName, idempotencyKey string) string {
 	)
 }
 
+// RequestHash deterministically serializes (name, args) using canonical JSON
+// (encoding/json sorts map keys) and returns its hex-encoded SHA-256 digest.
+func RequestHash(name string, args any) string {
+	payload := struct {
+		Name string `json:"name"`
+		Args any    `json:"args"`
+	}{
+		Name: name,
+		Args: args,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		raw = []byte(fmt.Sprintf("%s\x00%#v", name, args))
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 type cacheEntry struct {
-	key       string
-	result    any
-	expiresAt time.Time
+	key         string
+	result      any
+	requestHash string
+	expiresAt   time.Time
 }
 
 type inflightCall struct {
-	done   chan struct{}
-	result any
-	err    error
+	done        chan struct{}
+	requestHash string
+	result      any
+	err         error
 }
 
 type walRecord struct {
-	Key       string    `json:"key"`
-	Result    any       `json:"result"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Key         string    `json:"key"`
+	Result      any       `json:"result"`
+	RequestHash string    `json:"request_hash,omitempty"`
+	ExpiresAt   time.Time `json:"expires_at"`
 }
 
 // Store is a thread-safe bounded TTL + LRU cache with in-flight coalescing
@@ -139,7 +166,7 @@ func (s *Store) replayWAL() error {
 		if !now.Before(rec.ExpiresAt) {
 			continue
 		}
-		s.putAtLocked(rec.Key, rec.Result, rec.ExpiresAt)
+		s.putAtLocked(rec.Key, rec.Result, rec.RequestHash, rec.ExpiresAt)
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("read idempotency wal: %w", err)
@@ -165,6 +192,14 @@ func (s *Store) Len() int {
 // non-expired cached successful results. If key is empty, fn runs directly with
 // replayed=false. Only successful (err == nil) results are cached.
 func (s *Store) Execute(ctx context.Context, key string, fn func() (any, error)) (result any, replayed bool, err error) {
+	return s.ExecuteWithHash(ctx, key, "", fn)
+}
+
+// ExecuteWithHash runs fn for key with request-hash conflict validation.
+// When an unexpired cached entry or in-flight call exists for key with a
+// different non-empty request hash, ExecuteWithHash returns ErrConflict without
+// executing fn.
+func (s *Store) ExecuteWithHash(ctx context.Context, key, reqHash string, fn func() (any, error)) (result any, replayed bool, err error) {
 	if s == nil || key == "" {
 		res, err := fn()
 		return res, false, err
@@ -178,6 +213,10 @@ func (s *Store) Execute(ctx context.Context, key string, fn func() (any, error))
 	if elem, ok := s.entries[key]; ok {
 		entry := elem.Value.(*cacheEntry)
 		if now.Before(entry.expiresAt) {
+			if entry.requestHash != "" && reqHash != "" && entry.requestHash != reqHash {
+				s.mu.Unlock()
+				return nil, false, ErrConflict
+			}
 			s.lru.MoveToFront(elem)
 			res := entry.result
 			s.mu.Unlock()
@@ -187,6 +226,10 @@ func (s *Store) Execute(ctx context.Context, key string, fn func() (any, error))
 		delete(s.entries, key)
 	}
 	if call, ok := s.inflight[key]; ok {
+		if call.requestHash != "" && reqHash != "" && call.requestHash != reqHash {
+			s.mu.Unlock()
+			return nil, false, ErrConflict
+		}
 		s.mu.Unlock()
 		select {
 		case <-call.done:
@@ -195,7 +238,10 @@ func (s *Store) Execute(ctx context.Context, key string, fn func() (any, error))
 			return nil, false, ctx.Err()
 		}
 	}
-	call := &inflightCall{done: make(chan struct{})}
+	call := &inflightCall{
+		done:        make(chan struct{}),
+		requestHash: reqHash,
+	}
 	s.inflight[key] = call
 	s.mu.Unlock()
 
@@ -221,9 +267,9 @@ func (s *Store) Execute(ctx context.Context, key string, fn func() (any, error))
 	if fnErr == nil {
 		now := s.now()
 		expiresAt := now.Add(s.ttl)
-		s.putAtLocked(key, res, expiresAt)
+		s.putAtLocked(key, res, reqHash, expiresAt)
 		if s.walPath != "" {
-			s.persistLocked(key, res, expiresAt, now)
+			s.persistLocked(key, res, reqHash, expiresAt, now)
 		}
 	}
 	s.mu.Unlock()
@@ -235,14 +281,15 @@ func (s *Store) Execute(ctx context.Context, key string, fn func() (any, error))
 	return res, false, fnErr
 }
 
-func (s *Store) putLocked(key string, res any, now time.Time) {
-	s.putAtLocked(key, res, now.Add(s.ttl))
+func (s *Store) putLocked(key string, res any, reqHash string, now time.Time) {
+	s.putAtLocked(key, res, reqHash, now.Add(s.ttl))
 }
 
-func (s *Store) putAtLocked(key string, res any, expiresAt time.Time) {
+func (s *Store) putAtLocked(key string, res any, reqHash string, expiresAt time.Time) {
 	if elem, ok := s.entries[key]; ok {
 		entry := elem.Value.(*cacheEntry)
 		entry.result = res
+		entry.requestHash = reqHash
 		entry.expiresAt = expiresAt
 		s.lru.MoveToFront(elem)
 		return
@@ -257,18 +304,20 @@ func (s *Store) putAtLocked(key string, res any, expiresAt time.Time) {
 		delete(s.entries, evicted.key)
 	}
 	elem := s.lru.PushFront(&cacheEntry{
-		key:       key,
-		result:    res,
-		expiresAt: expiresAt,
+		key:         key,
+		result:      res,
+		requestHash: reqHash,
+		expiresAt:   expiresAt,
 	})
 	s.entries[key] = elem
 }
 
-func (s *Store) persistLocked(key string, res any, expiresAt, now time.Time) {
+func (s *Store) persistLocked(key string, res any, reqHash string, expiresAt, now time.Time) {
 	raw, err := json.Marshal(walRecord{
-		Key:       key,
-		Result:    res,
-		ExpiresAt: expiresAt,
+		Key:         key,
+		Result:      res,
+		RequestHash: reqHash,
+		ExpiresAt:   expiresAt,
 	})
 	if err != nil {
 		return
@@ -320,9 +369,10 @@ func (s *Store) compactLocked(now time.Time) error {
 			continue
 		}
 		raw, err := json.Marshal(walRecord{
-			Key:       entry.key,
-			Result:    entry.result,
-			ExpiresAt: entry.expiresAt,
+			Key:         entry.key,
+			Result:      entry.result,
+			RequestHash: entry.requestHash,
+			ExpiresAt:   entry.expiresAt,
 		})
 		if err == nil {
 			if _, err := tmp.Write(append(raw, '\n')); err != nil {

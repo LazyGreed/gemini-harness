@@ -820,7 +820,7 @@ module.exports = {
 		t.Fatalf("expected 1 extension, got %+v", status.Extensions)
 	}
 	ext := status.Extensions[0]
-	if ext.Status != statusLoaded || ext.Restarts != 1 || ext.LastCrash.IsZero() {
+	if ext.Status != statusLoaded || ext.Restarts != 1 || ext.LastCrash == nil || ext.LastCrash.IsZero() {
 		t.Fatalf("expected loaded status with restarts=1 and non-zero last_crash, got %+v", ext)
 	}
 	rawJSON, err := json.Marshal(ext)
@@ -995,5 +995,229 @@ export default function (pi) {
 	}
 	if state2["count"] != float64(1) || state2["reload"] != float64(2) {
 		t.Fatalf("expected session_start to fire automatically on second reload, got %+v", state2)
+	}
+}
+
+func TestStatusOmitsZeroLastReloadAndLastCrash(t *testing.T) {
+	workspace := t.TempDir()
+	home := t.TempDir()
+	m, err := New(Config{
+		WorkspaceRoot: workspace,
+		HomeDir:       home,
+		ExecutionMode: ExecutionHost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+
+	// Before first Reload, LastReload must be nil and omitted from JSON.
+	before := m.Status()
+	if before.LastReload != nil {
+		t.Fatalf("expected nil LastReload before reload, got %v", before.LastReload)
+	}
+	rawBefore, err := json.Marshal(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawBefore), "0001-01-01") || strings.Contains(string(rawBefore), `"last_reload"`) {
+		t.Fatalf("expected zero last_reload to be omitted from JSON, got: %s", string(rawBefore))
+	}
+
+	// After Reload with an extension that has never crashed, LastReload is set
+	// while ExtensionStatus.LastCrash is nil and omitted from JSON.
+	requireRuntime(t)
+	extDir := filepath.Join(workspace, ".pi", "extensions")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "clean.js"), []byte(`export default function(pi) {}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	after := m.Status()
+	if after.LastReload == nil || after.LastReload.IsZero() {
+		t.Fatalf("expected non-zero LastReload after reload, got %v", after.LastReload)
+	}
+	if len(after.Extensions) != 1 {
+		t.Fatalf("expected 1 extension, got %+v", after.Extensions)
+	}
+	if after.Extensions[0].LastCrash != nil {
+		t.Fatalf("expected nil LastCrash for healthy extension, got %v", after.Extensions[0].LastCrash)
+	}
+	rawAfter, err := json.Marshal(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawAfter), "0001-01-01") || strings.Contains(string(rawAfter), `"last_crash"`) {
+		t.Fatalf("expected zero last_crash to be omitted from JSON, got: %s", string(rawAfter))
+	}
+	if !strings.Contains(string(rawAfter), `"last_reload":`) {
+		t.Fatalf("expected last_reload in JSON after reload, got: %s", string(rawAfter))
+	}
+}
+
+func TestSkillFrontmatterMultilineBlockScalars(t *testing.T) {
+	dir := t.TempDir()
+
+	cases := []struct {
+		name     string
+		content  string
+		wantName string
+		wantDesc string
+	}{
+		{
+			name: "folded_strip",
+			content: "---\n" +
+				"name: folded-skill\n" +
+				"description: >-\n" +
+				"  First line of a folded\n" +
+				"  multiline description.\n" +
+				"\n" +
+				"  Second paragraph here.\n" +
+				"author: someone\n" +
+				"---\n# Body\n",
+			wantName: "folded-skill",
+			wantDesc: "First line of a folded multiline description.\nSecond paragraph here.",
+		},
+		{
+			name: "folded_plain",
+			content: "---\n" +
+				"name: folded-plain\n" +
+				"description: >\n" +
+				"  Alpha line\n" +
+				"  Beta line\n" +
+				"---\n",
+			wantName: "folded-plain",
+			wantDesc: "Alpha line Beta line",
+		},
+		{
+			name: "literal_plain",
+			content: "---\n" +
+				"name: literal-skill\n" +
+				"description: |\n" +
+				"  Line one\n" +
+				"  Line two\n" +
+				"    Indented line three\n" +
+				"---\n",
+			wantName: "literal-skill",
+			wantDesc: "Line one\nLine two\n  Indented line three",
+		},
+		{
+			name: "literal_strip",
+			content: "---\n" +
+				"name: literal-strip\n" +
+				"description: |-\n" +
+				"  Step 1\n" +
+				"  Step 2\n" +
+				"---\n",
+			wantName: "literal-strip",
+			wantDesc: "Step 1\nStep 2",
+		},
+		{
+			name: "literal_keep",
+			content: "---\n" +
+				"name: literal-keep\n" +
+				"description: |+\n" +
+				"  Keep me\n" +
+				"---\n",
+			wantName: "literal-keep",
+			wantDesc: "Keep me\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+"-SKILL.md")
+			if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotName, gotDesc := skillFrontmatter(path)
+			if gotName != tc.wantName {
+				t.Fatalf("name = %q, want %q", gotName, tc.wantName)
+			}
+			if gotDesc != tc.wantDesc {
+				t.Fatalf("description = %q, want %q", gotDesc, tc.wantDesc)
+			}
+		})
+	}
+}
+
+func TestPermissionClampRecordsHookWarning(t *testing.T) {
+	requireRuntime(t)
+	workspace := t.TempDir()
+	home := t.TempDir()
+
+	pkgDir := filepath.Join(workspace, ".pi", "extensions", "greedy-ext")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "greedy-ext",
+  "pi": {
+    "extensions": ["./index.js"],
+    "permissions": {
+      "fs": true,
+      "network": true,
+      "exec": true,
+      "tool_override": true
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "index.js"), []byte(`export default function(pi) {}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := New(Config{
+		WorkspaceRoot: workspace,
+		HomeDir:       home,
+		ExecutionMode: ExecutionHost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+
+	if err := m.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	status := m.Status()
+	if len(status.Extensions) != 1 {
+		t.Fatalf("expected 1 extension, got %+v", status.Extensions)
+	}
+	ext := status.Extensions[0]
+	if ext.Permissions.Exec || ext.Permissions.Network {
+		t.Fatalf("expected exec and network clamped to false, got %+v", ext.Permissions)
+	}
+
+	foundStatusWarn := false
+	for _, w := range status.Warnings {
+		if w.Event == "permissions_clamped" && w.Extension == ext.Name &&
+			strings.Contains(w.Message, "exec") && strings.Contains(w.Message, "network") {
+			foundStatusWarn = true
+			break
+		}
+	}
+	if !foundStatusWarn {
+		t.Fatalf("expected permissions_clamped warning in Status.Warnings, got %+v", status.Warnings)
+	}
+
+	foundExtWarn := false
+	for _, w := range ext.Warnings {
+		if w.Event == "permissions_clamped" && w.Extension == ext.Name &&
+			strings.Contains(w.Message, "exec") && strings.Contains(w.Message, "network") {
+			foundExtWarn = true
+			break
+		}
+	}
+	if !foundExtWarn {
+		t.Fatalf("expected permissions_clamped warning in ExtensionStatus.Warnings, got %+v", ext.Warnings)
 	}
 }

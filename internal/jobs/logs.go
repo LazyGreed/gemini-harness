@@ -18,11 +18,14 @@ import (
 )
 
 const (
-	maxLogRead       = 256 << 10
-	maxLineBytes     = 16 << 10
-	maxTail          = 200
-	maxMetricHistory = 128
-	maxMetricKeys    = 128
+	maxLogRead          = 256 << 10
+	maxLineBytes        = 16 << 10
+	maxTail             = 200
+	maxMetricHistory    = 128
+	maxMetricKeys       = 128
+	defaultListLimit    = 10
+	maxListLimit        = 100
+	maxListCommandChars = 240
 )
 
 type logView struct {
@@ -214,7 +217,16 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 		return nil, err
 	}
 	if id == "" {
-		return m.list(owner, project)
+		limitArg, err := numberArg(args, "limit", defaultListLimit, 1<<53-1, true)
+		if err != nil {
+			return nil, err
+		}
+		limit := min(int(limitArg), maxListLimit)
+		includeCommand, err := boolArg(args, "include_command")
+		if err != nil {
+			return nil, err
+		}
+		return m.list(owner, project, limit, includeCommand)
 	}
 	tail, err := numberArg(args, "tail_lines", 80, maxTail, true)
 	if err != nil {
@@ -452,14 +464,32 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 	return out, nil
 }
 
-func (m *Manager) list(owner, project string) (any, error) {
+func truncateListCommand(command string, limit int) string {
+	runes := []rune(command)
+	if len(runes) <= limit {
+		return command
+	}
+	if limit <= 3 {
+		return string(runes[:limit])
+	}
+	return string(runes[:limit-3]) + "..."
+}
+
+func (m *Manager) list(owner, project string, limit int, includeCommand bool) (any, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New("job manager is closed")
 	}
-	items := make([]map[string]any, 0, min(len(m.order), 30))
-	for index := len(m.order) - 1; index >= 0 && len(items) < 30; index-- {
+	type listCandidate struct {
+		entry *entry
+		stats *proc
+		err   error
+	}
+	now := time.Now().UTC()
+	var activeCandidates, terminalCandidates []listCandidate
+	total := 0
+	for index := len(m.order) - 1; index >= 0; index-- {
 		j := m.order[index]
 		if !j.visibleTo(owner) {
 			continue
@@ -467,25 +497,55 @@ func (m *Manager) list(owner, project string) (any, error) {
 		if project != "" && j.ProjectID != project {
 			continue
 		}
-		stats, err := m.refresh(j, time.Now().UTC())
-		view := j.view()
+		total++
+		var stats *proc
+		var err error
+		if j.monitoring() {
+			stats, err = m.refresh(j, now)
+			if err != nil && owner != "" {
+				return nil, err
+			}
+		}
+		if j.active() {
+			activeCandidates = append(activeCandidates, listCandidate{entry: j, stats: stats, err: err})
+		} else if len(terminalCandidates) < limit {
+			terminalCandidates = append(terminalCandidates, listCandidate{entry: j, stats: stats, err: err})
+		}
+	}
+	selected := make([]listCandidate, 0, min(limit, len(activeCandidates)+len(terminalCandidates)))
+	for _, c := range activeCandidates {
+		if len(selected) >= limit {
+			break
+		}
+		selected = append(selected, c)
+	}
+	for _, c := range terminalCandidates {
+		if len(selected) >= limit {
+			break
+		}
+		selected = append(selected, c)
+	}
+	items := make([]map[string]any, 0, len(selected))
+	for _, c := range selected {
+		j := c.entry
+		view := j.listView(now, includeCommand)
 		if j.Status == queued {
 			if blocker := m.blockingJobID(owner, &j.record); blocker != "" {
 				view["blocked_by"] = blocker
 			}
 		}
-		if err != nil {
-			if owner != "" {
-				return nil, err
-			}
-			view["refresh_error"] = err.Error()
+		if c.err != nil {
+			view["refresh_error"] = c.err.Error()
 		}
-		if stats != nil {
-			view["proc_stats"] = stats.view()
+		if c.stats != nil {
+			view["proc_stats"] = c.stats.view()
 		}
 		items = append(items, view)
 	}
 	view := map[string]any{"jobs": items, "count": len(items)}
+	if total > len(items) {
+		view["total"] = total
+	}
 	if project != "" {
 		view["project_id"] = project
 	}

@@ -4,6 +4,8 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -220,4 +222,106 @@ func TestGB10UnifiedMemoryFallback(t *testing.T) {
 			t.Fatalf("discrete GPU should not set unified_memory: %+v", devices[0])
 		}
 	})
+}
+
+func TestCompactJobInspectListMode(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 4, MaxQueued: 32})
+
+	longPayload := strings.Repeat("x", 3000)
+	// Start 24 short terminal jobs with multi-KB commands.
+	terminalIDs := make([]string, 0, 24)
+	for i := range 24 {
+		cmd := fmt.Sprintf("true # job-%02d %s", i, longPayload)
+		id := enqueue(t, m, cmd)
+		terminalIDs = append(terminalIDs, id)
+	}
+	for _, id := range terminalIDs {
+		waitFor(t, m, id, completed)
+	}
+
+	// Start 2 active jobs with multi-KB commands (older than? No, newer, and we also test older active jobs below).
+	active1 := enqueue(t, m, fmt.Sprintf("sleep 30 # active-1 %s", longPayload))
+	waitFor(t, m, active1, running)
+
+	// Complete one more terminal job AFTER active1 so active1 is NOT the newest job in m.order.
+	newestTerminal := enqueue(t, m, fmt.Sprintf("true # newest-terminal %s", longPayload))
+	waitFor(t, m, newestTerminal, completed)
+
+	active2 := enqueue(t, m, fmt.Sprintf("sleep 30 # active-2 %s", longPayload))
+	waitFor(t, m, active2, running)
+
+	// Default job_inspect({}) with 27 total jobs.
+	listed := call(t, m, "job_inspect", map[string]any{})
+	encoded, err := json.Marshal(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) >= 2500 {
+		t.Fatalf("job_inspect({}) payload too large: %d bytes (want < 2500): %s", len(encoded), string(encoded))
+	}
+	jobsList := listed["jobs"].([]map[string]any)
+	if len(jobsList) != 10 || listed["count"] != 10 {
+		t.Fatalf("expected default list cap of 10 jobs, got len=%d count=%v", len(jobsList), listed["count"])
+	}
+	if listed["total"] != 27 {
+		t.Fatalf("expected total=27, got %v", listed["total"])
+	}
+	// Active jobs must appear first (even though newestTerminal was created after active1).
+	if jobsList[0]["id"] != active2 || jobsList[1]["id"] != active1 {
+		t.Fatalf("expected active jobs first [%s, %s], got [%v, %v]", active2, active1, jobsList[0]["id"], jobsList[1]["id"])
+	}
+	if jobsList[2]["id"] != newestTerminal {
+		t.Fatalf("expected newest terminal job third (%s), got %v", newestTerminal, jobsList[2]["id"])
+	}
+	// Command must be omitted by default in list mode.
+	for i, item := range jobsList {
+		if _, exists := item["command"]; exists {
+			t.Fatalf("job_inspect({}) item %d unexpectedly included command", i)
+		}
+	}
+
+	// Explicit limit and include_command=true truncates long commands to <= 240 chars.
+	withCmd := call(t, m, "job_inspect", map[string]any{"limit": 15, "include_command": true})
+	withCmdJobs := withCmd["jobs"].([]map[string]any)
+	if len(withCmdJobs) != 15 || withCmd["count"] != 15 {
+		t.Fatalf("expected limit=15 jobs, got len=%d count=%v", len(withCmdJobs), withCmd["count"])
+	}
+	for i, item := range withCmdJobs {
+		cmd, ok := item["command"].(string)
+		if !ok || cmd == "" {
+			t.Fatalf("item %d missing command when include_command=true: %+v", i, item)
+		}
+		if len([]rune(cmd)) > 240 || !strings.HasSuffix(cmd, "...") {
+			t.Fatalf("item %d command not truncated to <=240 chars: len=%d", i, len([]rune(cmd)))
+		}
+	}
+
+	// Single-job inspect keeps full command intact.
+	single := call(t, m, "job_inspect", map[string]any{"job_id": newestTerminal})
+	if singleCmd, _ := single["command"].(string); !strings.Contains(singleCmd, longPayload) {
+		t.Fatalf("single-job inspect truncated command: len=%d", len(singleCmd))
+	}
+}
+
+func TestJobQueueFullBackpressureError(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1, MaxQueued: 2})
+
+	active := enqueue(t, m, "sleep 30")
+	waitFor(t, m, active, running)
+
+	_ = enqueue(t, m, "sleep 30")
+	_ = enqueue(t, m, "sleep 30")
+
+	_, err := m.Call(context.Background(), "job_start", map[string]any{"command": "true"})
+	if err == nil {
+		t.Fatal("expected queue_full error when queue is saturated")
+	}
+	msg := err.Error()
+	for _, want := range []string{"queue_full:", "active=1", "queued=2", "max_queued=2"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("queue saturation error missing %q: %s", want, msg)
+		}
+	}
 }

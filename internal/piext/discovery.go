@@ -354,6 +354,11 @@ func withinRoot(root, path string) bool {
 }
 
 func (m *Manager) resolvePermissions(ext discoveredExtension) Permissions {
+	perms, _ := m.resolvePermissionsWithWarnings(ext)
+	return perms
+}
+
+func (m *Manager) resolvePermissionsWithWarnings(ext discoveredExtension) (Permissions, []HookWarning) {
 	perms := DefaultPermissions()
 	if m.cfg.DefaultPermissions != nil {
 		perms = *m.cfg.DefaultPermissions
@@ -371,7 +376,30 @@ func (m *Manager) resolvePermissions(ext discoveredExtension) Permissions {
 	if override, ok := m.cfg.PermissionOverrides[ext.Path]; ok {
 		perms = override
 	}
-	return perms
+	var warnings []HookWarning
+	if ext.Permissions != nil {
+		var clamped []string
+		if ext.Permissions.FS && !perms.FS {
+			clamped = append(clamped, "fs")
+		}
+		if ext.Permissions.Network && !perms.Network {
+			clamped = append(clamped, "network")
+		}
+		if ext.Permissions.Exec && !perms.Exec {
+			clamped = append(clamped, "exec")
+		}
+		if ext.Permissions.ToolOverride && !perms.ToolOverride {
+			clamped = append(clamped, "tool_override")
+		}
+		if len(clamped) > 0 {
+			warnings = append(warnings, HookWarning{
+				Extension: ext.Name,
+				Event:     "permissions_clamped",
+				Message:   fmt.Sprintf("manifest requested permissions clamped to false by policy: %s", strings.Join(clamped, ", ")),
+			})
+		}
+	}
+	return perms, warnings
 }
 
 type packageDirEntry struct {
@@ -534,21 +562,53 @@ func skillFrontmatter(path string) (string, string) {
 	defer f.Close()
 	buf := make([]byte, maxSkillFrontmatter)
 	n, _ := f.Read(buf)
-	lines := strings.Split(strings.ReplaceAll(string(buf[:n]), "\r\n", "\n"), "\n")
-	if len(lines) == 0 || lines[0] != "---" {
+	return parseSkillFrontmatter(string(buf[:n]))
+}
+
+func parseSkillFrontmatter(raw string) (string, string) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
 		return "", ""
 	}
 	var name, description string
-	for _, line := range lines[1:] {
-		if line == "---" {
+	for i := 1; i < len(lines); i++ {
+		line := lines[i]
+		if line == "---" || line == "..." {
 			break
 		}
-		key, value, ok := strings.Cut(line, ":")
+		if line == "" || line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		key, rawVal, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
-		value = strings.Trim(strings.TrimSpace(value), "\"'")
-		switch strings.TrimSpace(key) {
+		trimmedKey := strings.TrimSpace(key)
+		trimmedVal := strings.TrimSpace(rawVal)
+		var value string
+		if style, chomp, isBlock := parseYAMLBlockScalarHeader(trimmedVal); isBlock {
+			var blockLines []string
+			j := i + 1
+			for ; j < len(lines); j++ {
+				next := lines[j]
+				if next == "---" || next == "..." {
+					break
+				}
+				if strings.TrimSpace(next) == "" {
+					blockLines = append(blockLines, "")
+					continue
+				}
+				if next[0] != ' ' && next[0] != '\t' {
+					break
+				}
+				blockLines = append(blockLines, next)
+			}
+			i = j - 1
+			value = decodeYAMLBlockScalar(blockLines, style, chomp)
+		} else {
+			value = strings.Trim(trimmedVal, "\"'")
+		}
+		switch trimmedKey {
 		case "name":
 			name = value
 		case "description":
@@ -556,4 +616,117 @@ func skillFrontmatter(path string) (string, string) {
 		}
 	}
 	return name, description
+}
+
+func parseYAMLBlockScalarHeader(val string) (style byte, chomp byte, ok bool) {
+	if idx := strings.Index(val, " #"); idx >= 0 {
+		val = strings.TrimSpace(val[:idx])
+	}
+	if len(val) == 0 || (val[0] != '>' && val[0] != '|') {
+		return 0, 0, false
+	}
+	style = val[0]
+	rest := val[1:]
+	if len(rest) > 2 {
+		return 0, 0, false
+	}
+	hasChomp := false
+	hasIndent := false
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		switch {
+		case (c == '-' || c == '+') && !hasChomp:
+			chomp = c
+			hasChomp = true
+		case c >= '1' && c <= '9' && !hasIndent:
+			hasIndent = true
+		default:
+			return 0, 0, false
+		}
+	}
+	return style, chomp, true
+}
+
+func decodeYAMLBlockScalar(rawLines []string, style, chomp byte) string {
+	minIndent := -1
+	for _, line := range rawLines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		indent := 0
+		for indent < len(line) && (line[indent] == ' ' || line[indent] == '\t') {
+			indent++
+		}
+		if minIndent < 0 || indent < minIndent {
+			minIndent = indent
+		}
+	}
+	if minIndent < 0 {
+		return ""
+	}
+
+	dedented := make([]string, len(rawLines))
+	for i, line := range rawLines {
+		if strings.TrimSpace(line) == "" {
+			dedented[i] = ""
+			continue
+		}
+		if len(line) >= minIndent {
+			dedented[i] = line[minIndent:]
+		} else {
+			dedented[i] = strings.TrimLeft(line, " \t")
+		}
+	}
+
+	trailingBlanks := 0
+	for len(dedented) > 0 && dedented[len(dedented)-1] == "" {
+		dedented = dedented[:len(dedented)-1]
+		trailingBlanks++
+	}
+	if len(dedented) == 0 {
+		return ""
+	}
+
+	var out string
+	if style == '|' {
+		out = strings.Join(dedented, "\n")
+	} else {
+		// Folded scalar ('>'): join consecutive non-empty normal lines with spaces,
+		// preserve blank-line paragraph breaks and more-indented lines.
+		var b strings.Builder
+		blankRun := 0
+		prevMoreIndented := false
+		hasContent := false
+		for _, line := range dedented {
+			if line == "" {
+				blankRun++
+				continue
+			}
+			moreIndented := line[0] == ' ' || line[0] == '\t'
+			if hasContent {
+				if blankRun > 0 {
+					for k := 0; k < blankRun; k++ {
+						b.WriteByte('\n')
+					}
+					if prevMoreIndented || moreIndented {
+						b.WriteByte('\n')
+					}
+				} else if prevMoreIndented || moreIndented {
+					b.WriteByte('\n')
+				} else {
+					b.WriteByte(' ')
+				}
+			}
+			b.WriteString(line)
+			hasContent = true
+			blankRun = 0
+			prevMoreIndented = moreIndented
+		}
+		out = b.String()
+	}
+
+	if chomp == '+' {
+		out += strings.Repeat("\n", trailingBlanks+1)
+	}
+	return out
 }

@@ -119,7 +119,7 @@ type ExtensionStatus struct {
 	PID         int           `json:"pid,omitempty"`
 	LoadedAt    time.Time     `json:"loaded_at,omitempty"`
 	Restarts    int           `json:"restarts,omitempty"`
-	LastCrash   time.Time     `json:"last_crash,omitempty"`
+	LastCrash   *time.Time    `json:"last_crash,omitempty"`
 }
 
 // Status is the Manager snapshot consumed by the Control Center and the
@@ -128,7 +128,7 @@ type Status struct {
 	ExecutionMode string            `json:"execution_mode"`
 	Runtime       string            `json:"runtime"`
 	Reloads       int               `json:"reloads"`
-	LastReload    time.Time         `json:"last_reload,omitempty"`
+	LastReload    *time.Time        `json:"last_reload,omitempty"`
 	Extensions    []ExtensionStatus `json:"extensions"`
 	Tools         []ToolSpec        `json:"tools"`
 	Commands      []CommandSpec     `json:"commands"`

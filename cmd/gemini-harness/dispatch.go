@@ -163,8 +163,9 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 		}
 		if tool == "act" && d.idempotency != nil {
 			if rawKey, _ := args["idempotency_key"].(string); strings.TrimSpace(rawKey) != "" {
-				key := idempotency.Key(gateway.Principal(ctx), call.op.Name, rawKey)
-				val, replayed, execErr := d.idempotency.Execute(ctx, key, func() (any, error) {
+				key := idempotency.Key(gateway.Principal(ctx), "", rawKey)
+				reqHash := idempotency.RequestHash(call.op.Name, call.args)
+				val, replayed, execErr := d.idempotency.ExecuteWithHash(ctx, key, reqHash, func() (any, error) {
 					return d.execute(ctx, call, true)
 				})
 				if execErr != nil {
