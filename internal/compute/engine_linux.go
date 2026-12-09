@@ -1,4 +1,4 @@
-// Package compute provides workspace file tools and Bubblewrap execution on Linux.
+// Package compute provides workspace file tools and native Linux command execution.
 package compute
 
 import (
@@ -21,27 +21,35 @@ import (
 // Config is trusted server configuration. Each Engine has one workspace root.
 type Config struct {
 	Root              string
-	ExecutionMode     string
 	AllowGPU          bool
 	AllowNetwork      bool
 	AllowGit          bool
 	DefaultTimeoutSec int
 	MaxTimeoutSec     int
 	MaxOutputChars    int
-	TasksMax          int
-	MemoryMax         string
-	TmpSize           string
-	TmpHostPath       string
-	CPUQuota          string
 	// RepositoryRoots lists trusted nested primary repositories, relative to Root.
 	// Managed worktrees may be created only under the startup-reserved .wt
-	// directories. Drain full-workspace sandboxes before adding repositories.
+	// directories.
 	RepositoryRoots []string
-	// RequireAggregateLimits rejects execution when a systemd scope is unavailable.
-	RequireAggregateLimits bool
 	// StagedCheckoutPrefix overrides the trusted relative prefix under .harness/state/
 	// accepted by EnrollProjectMetadata for staged project clones.
 	StagedCheckoutPrefix string
+
+	// Deprecated: ignored in the native Linux runtime; retained until Wave B removes
+	// these fields from internal/config and internal/harness.
+	ExecutionMode string
+	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
+	TasksMax int
+	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
+	MemoryMax string
+	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
+	TmpSize string
+	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
+	TmpHostPath string
+	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
+	CPUQuota string
+	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
+	RequireAggregateLimits bool
 }
 
 // Request describes a shell command. A zero TimeoutSec leaves Command's
@@ -53,28 +61,19 @@ type Request struct {
 	ReadOnly   bool
 	AllowGPU   bool
 	LoginShell bool
-	// Detached is for trusted job managers that supervise the sandbox lifetime.
+	// Detached is for trusted job managers that supervise the command lifetime.
 	Detached   bool
 	TimeoutSec int
 }
 
 var workspaceSetupMu sync.Mutex
 
+// Engine executes native Linux commands and workspace file operations.
 type Engine struct {
 	cfg             Config
 	root            *os.File
 	mount           string
-	bwrap           string
-	systemd         string
-	prlimit         string
-	memory          uint64
-	tmpSize         uint64
-	tmpHost         *os.File
-	hostEnv             []string
-	socketFilter        *os.File
-	socketFilterOffline *os.File
-	socketFilterOnline  *os.File
-	scoped              bool
+	scoped          bool
 	worktreeDirs    map[string]os.FileInfo
 	metadataMu      sync.RWMutex
 	startupMetadata map[string]bool
@@ -91,84 +90,40 @@ func (e *Engine) Root() string {
 	return e.cfg.Root
 }
 
-// BwrapPath returns the Bubblewrap binary path discovered or configured for this Engine.
-func (e *Engine) BwrapPath() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.bwrap
-}
-
-// SetBwrapPath overrides the Bubblewrap binary path used for sandbox execution.
-func (e *Engine) SetBwrapPath(path string) {
-	e.mu.Lock()
-	e.bwrap = path
-	e.mu.Unlock()
-}
-
-// UsesSystemdScope reports whether sandbox execution currently wraps commands in a systemd user scope.
-func (e *Engine) UsesSystemdScope() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.systemd != ""
-}
-
-// DisableSystemdScope disables systemd-run wrapping so commands fall back to prlimit.
-func (e *Engine) DisableSystemdScope() {
-	e.mu.Lock()
-	e.systemd = ""
-	e.mu.Unlock()
-}
-
-// TmpSizeBytes returns the configured sandbox tmpfs size limit in bytes.
-func (e *Engine) TmpSizeBytes() uint64 { return e.tmpSize }
-
-// HasTmpHost reports whether a host-backed /tmp directory is bound into the sandbox.
-func (e *Engine) HasTmpHost() bool { return e.tmpHost != nil }
-
 // Policy returns the current live compute execution policy.
+// ExecutionMode is always "host" in the native Linux runtime.
 func (e *Engine) Policy() (executionMode string, allowNetwork, allowGPU, allowGit bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.cfg.ExecutionMode, e.cfg.AllowNetwork, e.cfg.AllowGPU, e.cfg.AllowGit
+	return "host", e.cfg.AllowNetwork, e.cfg.AllowGPU, e.cfg.AllowGit
 }
 
 // SetPolicy updates mutable execution policy live (for SIGHUP reload and dashboard toggles).
-// Scoped engines always remain locked to sandbox mode with GPU and Git disabled.
-func (e *Engine) SetPolicy(executionMode string, allowNetwork, allowGPU, allowGit bool) error {
+// Scoped engines cannot change policy after construction.
+func (e *Engine) SetPolicy(_ string, allowNetwork, allowGPU, allowGit bool) error {
 	if e.scoped {
 		return errors.New("cannot change policy on a scoped compute engine")
 	}
-	if executionMode == "" {
-		executionMode = "sandbox"
-	}
-	if executionMode != "sandbox" && executionMode != "host" {
-		return errors.New("execution_mode must be sandbox or host")
-	}
 	e.mu.Lock()
-	e.cfg.ExecutionMode = executionMode
+	e.cfg.ExecutionMode = "host"
 	e.cfg.AllowNetwork = allowNetwork
 	e.cfg.AllowGPU = allowGPU
 	e.cfg.AllowGit = allowGit
-	if e.bwrap != "" {
-		if allowNetwork {
-			e.socketFilter = e.socketFilterOnline
-		} else {
-			e.socketFilter = e.socketFilterOffline
-		}
-	}
 	e.mu.Unlock()
 	return nil
 }
 
+// New opens a native Linux compute engine rooted at cfg.Root.
 func New(cfg Config) (*Engine, error) {
 	return newEngine(cfg, false)
 }
 
 // NewScoped opens one canonical checkout under .wt for the trusted workflow
-// runner. It mounts only that checkout and creates no host runtime directories.
-// The caller must validate the checkout against its workspace and plan first.
+// runner. It confines execution to that checkout and creates no host runtime
+// directories. The caller must validate the checkout against its workspace and
+// plan first.
 func NewScoped(cfg Config) (*Engine, error) {
-	cfg.ExecutionMode = "sandbox"
+	cfg.ExecutionMode = "host"
 	cfg.AllowGPU = false
 	cfg.AllowGit = false
 	return newEngine(cfg, true)
@@ -190,19 +145,11 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 		return nil, errors.New("scoped checkout requires a canonical absolute path")
 	}
 	cfg.Root = canonical
+	cfg.ExecutionMode = "host"
 	workspaceSetupMu.Lock()
 	defer workspaceSetupMu.Unlock()
 	if err = validateRoot(cfg.Root, scoped, accountHomeDir()); err != nil {
 		return nil, err
-	}
-	if cfg.ExecutionMode == "" {
-		cfg.ExecutionMode = "sandbox"
-	}
-	if cfg.ExecutionMode != "sandbox" && cfg.ExecutionMode != "host" {
-		return nil, errors.New("execution_mode must be sandbox or host")
-	}
-	if scoped && cfg.ExecutionMode != "sandbox" {
-		return nil, errors.New("scoped checkouts require sandbox execution mode")
 	}
 	if cfg.MaxTimeoutSec <= 0 {
 		cfg.MaxTimeoutSec = 1800
@@ -216,69 +163,32 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 		cfg.MaxOutputChars = 12000
 	}
 	cfg.MaxOutputChars = min(cfg.MaxOutputChars, 1<<20)
-	if cfg.TasksMax <= 0 {
-		cfg.TasksMax = 512
-	}
-	if cfg.MemoryMax == "" {
-		cfg.MemoryMax = "8G"
-	}
-	if cfg.TmpSize == "" {
-		cfg.TmpSize = "1G"
-	}
-	if cfg.CPUQuota == "" {
-		cfg.CPUQuota = "800%"
-	}
-	if err := validateQuota(cfg.CPUQuota); err != nil {
-		return nil, err
-	}
-	memory, err := memoryBytes(cfg.MemoryMax)
-	if err != nil {
-		return nil, err
-	}
-	tmpSize, err := memoryBytes(cfg.TmpSize)
-	if err != nil {
-		return nil, fmt.Errorf("invalid tmp_size: %w", err)
-	}
-	var tmpHost *os.File
-	if cfg.TmpHostPath != "" {
-		tmpHost, cfg.TmpHostPath, err = openTmpHost(cfg.TmpHostPath, cfg.Root, accountHomeDir())
-		if err != nil {
-			return nil, err
-		}
-	}
+
 	fd, err := syscall.Open(cfg.Root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		if tmpHost != nil {
-			tmpHost.Close()
-		}
 		return nil, fmt.Errorf("open workspace directory: %w", err)
 	}
 	root := os.NewFile(uintptr(fd), cfg.Root)
 	mount, err := mountID(root)
 	if err != nil {
 		root.Close()
-		if tmpHost != nil {
-			tmpHost.Close()
-		}
 		return nil, err
 	}
 	e := &Engine{
-		cfg: cfg, root: root, mount: mount, memory: memory, tmpSize: tmpSize, tmpHost: tmpHost, scoped: scoped,
-		bwrap: trustedTool("bwrap"), prlimit: trustedTool("prlimit"),
-		hostEnv: []string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + fmt.Sprintf("/run/user/%d", os.Getuid())},
-		active:  make(map[*context.CancelFunc]struct{}),
+		cfg:    cfg,
+		root:   root,
+		mount:  mount,
+		scoped: scoped,
+		active: make(map[*context.CancelFunc]struct{}),
 	}
 	if err = e.checkSubmounts(); err == nil {
-		switch {
-		case !scoped:
+		if !scoped {
 			var dir *os.File
 			dir, err = e.openDir(".harness", true)
 			if err == nil {
 				dir.Close()
 			}
-		case e.bwrap == "":
-			err = errors.New("Bubblewrap is required for a scoped checkout")
-		default:
+		} else {
 			var metadata *os.File
 			metadata, _, err = e.openPath(".git")
 			if err == nil {
@@ -294,89 +204,17 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 	}
 	if err != nil {
 		root.Close()
-		if tmpHost != nil {
-			tmpHost.Close()
-		}
 		return nil, fmt.Errorf("prepare workspace: %w", err)
-	}
-	if e.bwrap != "" {
-		e.socketFilterOffline, err = newSocketFilter(false)
-		if err != nil {
-			root.Close()
-			if tmpHost != nil {
-				tmpHost.Close()
-			}
-			return nil, fmt.Errorf("prepare offline socket isolation: %w", err)
-		}
-		e.socketFilterOnline, err = newSocketFilter(true)
-		if err != nil {
-			e.socketFilterOffline.Close()
-			root.Close()
-			if tmpHost != nil {
-				tmpHost.Close()
-			}
-			return nil, fmt.Errorf("prepare online socket isolation: %w", err)
-		}
-		if cfg.AllowNetwork {
-			e.socketFilter = e.socketFilterOnline
-		} else {
-			e.socketFilter = e.socketFilterOffline
-		}
-		e.systemd = e.probeSystemd()
 	}
 	return e, nil
 }
 
-// Close releases the engine after its calls have returned and any commands
-// built with Command have started or been discarded.
+// Close releases the engine after its calls have returned.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.closeErr = e.root.Close()
-		if e.tmpHost != nil {
-			e.closeErr = errors.Join(e.closeErr, e.tmpHost.Close())
-		}
-		if e.socketFilterOffline != nil {
-			e.closeErr = errors.Join(e.closeErr, e.socketFilterOffline.Close())
-		}
-		if e.socketFilterOnline != nil {
-			e.closeErr = errors.Join(e.closeErr, e.socketFilterOnline.Close())
-		}
 	})
 	return e.closeErr
-}
-
-func openTmpHost(raw, workspaceRoot, accountHome string) (*os.File, string, error) {
-	if !filepath.IsAbs(raw) || strings.ContainsRune(raw, 0) {
-		return nil, "", errors.New("tmp_host_path must be an absolute path")
-	}
-	clean := filepath.Clean(raw)
-	if err := os.MkdirAll(clean, 0o700); err != nil {
-		return nil, "", fmt.Errorf("prepare tmp_host_path: %w", err)
-	}
-	canonical, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return nil, "", fmt.Errorf("resolve tmp_host_path: %w", err)
-	}
-	if canonical == "/" || canonical == workspaceRoot || strings.HasPrefix(canonical, workspaceRoot+"/") || strings.HasPrefix(workspaceRoot, canonical+"/") {
-		return nil, "", errors.New("tmp_host_path must not overlap the filesystem root or workspace")
-	}
-	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/dev", "/proc", "/sys", "/run"} {
-		if canonical == dir || strings.HasPrefix(canonical, dir+"/") {
-			return nil, "", errors.New("tmp_host_path overlaps a sandbox system directory")
-		}
-	}
-	accountHome = canonicalHomeDir(accountHome)
-	envHome, _ := os.UserHomeDir()
-	for _, home := range []string{accountHome, canonicalHomeDir(envHome)} {
-		if home != "" && (canonical == home || strings.HasPrefix(home, canonical+"/")) {
-			return nil, "", errors.New("tmp_host_path would expose the host home directory")
-		}
-	}
-	fd, err := syscall.Open(canonical, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, "", fmt.Errorf("open tmp_host_path: %w", err)
-	}
-	return os.NewFile(uintptr(fd), canonical), canonical, nil
 }
 
 // ValidateRoot verifies that root is safe to use as a workspace or scoped checkout root.
@@ -391,7 +229,7 @@ func validateRoot(root string, scoped bool, accountHome string) error {
 	}
 	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/dev", "/proc", "/sys", "/run"} {
 		if root == dir || strings.HasPrefix(root, dir+"/") {
-			return errors.New("workspace root overlaps a sandbox system directory")
+			return errors.New("workspace root overlaps a system directory")
 		}
 	}
 	accountHome = canonicalHomeDir(accountHome)
@@ -492,12 +330,12 @@ func (e *Engine) Call(ctx context.Context, name string, args map[string]any) (an
 		return e.run(ctx, name, &input)
 	case "file_read", "file_search", "file_tree", "file_write", "file_edit":
 		if e.scoped {
-			return nil, errors.New("scoped checkout only supports sandboxed execution")
+			return nil, errors.New("scoped checkout only supports command execution")
 		}
 		return e.fileCall(ctx, name, &input)
 	case "apply_patch":
 		if e.scoped {
-			return nil, errors.New("scoped checkout only supports sandboxed execution")
+			return nil, errors.New("scoped checkout only supports command execution")
 		}
 		return e.applyPatch(&input)
 	default:

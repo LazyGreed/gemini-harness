@@ -85,7 +85,8 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 
 func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) {
 	var literalAbs string
-	if e.isHostMode() && e.isOutsideWorkspace(target) {
+	outside := e.isOutsideWorkspace(target)
+	if outside {
 		literalAbs = filepath.Clean(target)
 		if strings.HasPrefix(literalAbs, "~/") {
 			if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
@@ -103,22 +104,14 @@ func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) 
 			return "", "", fmt.Errorf("patch path %q: %w", target, err)
 		}
 		literalAbs = filepath.Join(e.cfg.Root, rel)
-		if !e.isHostMode() {
-			resolved, rErr := hostpath.Resolve(e.cfg.Root, rel, false)
-			if rErr != nil {
-				return "", "", fmt.Errorf("patch path %q: %w", target, rErr)
-			}
-			abs = resolved
-		} else {
-			resolved, rErr := e.resolveHostPath(rel)
-			if rErr != nil {
-				return "", "", fmt.Errorf("patch path %q: %w", target, rErr)
-			}
-			abs = resolved
+		resolved, rErr := hostpath.Resolve(e.cfg.Root, rel, false)
+		if rErr != nil {
+			return "", "", fmt.Errorf("patch path %q: %w", target, rErr)
 		}
+		abs = resolved
 	}
 	// Enforce protected-path rules canonically after symlink resolution.
-	if !e.isHostMode() {
+	if !outside {
 		canonRel, rErr := filepath.Rel(e.cfg.Root, abs)
 		if rErr != nil || !filepath.IsLocal(canonRel) || protected(canonRel) {
 			return "", "", fmt.Errorf("patch cannot modify protected path %q", target)

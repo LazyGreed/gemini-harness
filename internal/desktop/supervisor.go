@@ -18,59 +18,91 @@ import (
 	"time"
 )
 
-// RunInternal dispatches the sandbox supervisor before normal CLI initialization.
+// RunInternal dispatches the native desktop supervisor before normal CLI initialization.
 // Pass os.Args[1:] and exit after handling a recognized command.
 func RunInternal(args []string) (bool, error) {
 	if len(args) == 0 || args[0] != innerEntry {
 		return false, nil
 	}
-	if len(args) != 4 || !isSandboxSupervisor() || !displayPattern.MatchString(args[1]) || !socketPattern.MatchString(args[3]) || args[3] == controlName {
-		return true, errors.New("invalid isolated desktop supervisor invocation")
+	if len(args) != 4 || !displayPattern.MatchString(args[1]) || !socketPattern.MatchString(args[3]) || args[3] == controlName {
+		return true, errors.New("invalid desktop supervisor invocation")
 	}
 	width, height, err := resolution(args[2])
 	if err != nil {
 		return true, err
 	}
-	token, err := os.ReadFile(innerKey)
+	runtimeDir := os.Getenv(envRuntimeDir)
+	ipcDir := os.Getenv(envIPCDir)
+	driverPath := os.Getenv(envDriverPath)
+	tokenPath := os.Getenv(envControlKeyPath)
+	fixturesDir := os.Getenv(envFixturesDir)
+	for _, p := range []string{runtimeDir, ipcDir, driverPath, tokenPath, fixturesDir} {
+		if !filepath.IsAbs(p) {
+			return true, errors.New("desktop supervisor paths must be absolute")
+		}
+	}
+	token, err := os.ReadFile(tokenPath)
 	if err != nil || len(token) != 32 {
-		return true, errors.New("isolated desktop control key unavailable")
+		return true, errors.New("desktop control key unavailable")
 	}
 	s := &supervisor{
-		display: args[1], width: width, height: height, token: string(token),
-		socket: filepath.Join(innerIPC, args[3]), services: make(map[string]*desktopProcess),
+		display:     args[1],
+		width:       width,
+		height:      height,
+		token:       string(token),
+		runtimeDir:  runtimeDir,
+		ipcDir:      ipcDir,
+		driverPath:  driverPath,
+		fixturesDir: fixturesDir,
+		socket:      filepath.Join(ipcDir, args[3]),
+		services:    make(map[string]*desktopProcess),
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	return true, s.run(ctx)
 }
 
-func isSandboxSupervisor() bool {
-	const tmpfs = 0x01021994
-	var etc syscall.Statfs_t
-	self, err := os.Readlink("/proc/self/exe")
-	return err == nil && self == innerBinary && os.Getppid() == 1 && os.Geteuid() == 0 &&
-		syscall.Statfs("/etc", &etc) == nil && etc.Type == tmpfs
-}
-
 type supervisor struct {
 	display       string
 	width, height int
-	token, socket string
+	token         string
+	runtimeDir    string
+	ipcDir        string
+	driverPath    string
+	fixturesDir   string
+	socket        string
 	services      map[string]*desktopProcess
 	wmDone        chan error
 	listener      *net.UnixListener
 	browserURL    string
 }
 
-const bus = "/tmp/desktop-dbus.sock"
+func (s *supervisor) dbusSocket() string {
+	return filepath.Join(s.runtimeDir, "dbus.sock")
+}
+
+func (s *supervisor) pidFile() string {
+	return filepath.Join(s.runtimeDir, "cua.pid")
+}
 
 func (s *supervisor) env() []string {
 	return []string{
-		"HOME=/desktop/home", "XDG_CONFIG_HOME=/desktop/config", "XDG_DATA_HOME=/desktop/data", "XDG_CACHE_HOME=/desktop/cache",
-		"XDG_RUNTIME_DIR=/tmp/desktop-runtime", "XDG_DATA_DIRS=/usr/share", "DISPLAY=" + s.display,
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + bus, "ATSPI_DBUS_IMPLEMENTATION=dbus-daemon",
-		"CUA_DRIVER_RS_HOME=/desktop/cua-driver", "GTK_A11Y=atk", "ACCESSIBILITY_ENABLED=1", "NO_AT_BRIDGE=0",
-		"PATH=/usr/bin:/bin", "TMPDIR=/tmp", "LANG=C.UTF-8",
+		"HOME=" + filepath.Join(s.runtimeDir, "home"),
+		"XDG_CONFIG_HOME=" + filepath.Join(s.runtimeDir, "config"),
+		"XDG_DATA_HOME=" + filepath.Join(s.runtimeDir, "data"),
+		"XDG_CACHE_HOME=" + filepath.Join(s.runtimeDir, "cache"),
+		"XDG_RUNTIME_DIR=" + filepath.Join(s.runtimeDir, "xdg-runtime"),
+		"XDG_DATA_DIRS=/usr/share",
+		"DISPLAY=" + s.display,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + s.dbusSocket(),
+		"ATSPI_DBUS_IMPLEMENTATION=dbus-daemon",
+		"CUA_DRIVER_RS_HOME=" + filepath.Join(s.runtimeDir, "cua-driver"),
+		"GTK_A11Y=atk",
+		"ACCESSIBILITY_ENABLED=1",
+		"NO_AT_BRIDGE=0",
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"TMPDIR=" + filepath.Join(s.runtimeDir, "tmp"),
+		"LANG=C.UTF-8",
 	}
 }
 
@@ -80,24 +112,14 @@ func (s *supervisor) run(ctx context.Context) error {
 		cancel()
 		s.shutdown()
 	}()
-	for _, dir := range []string{"/tmp/desktop-runtime", "/desktop/home", "/desktop/config", "/desktop/data", "/desktop/cache", "/desktop/browser-profile", "/desktop/cua-driver"} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
+	for _, sub := range []string{"xdg-runtime", "tmp", "home", "config", "data", "cache", "browser-profile", "cua-driver"} {
+		dir, err := privateDir(filepath.Join(s.runtimeDir, sub), true)
+		if err != nil {
 			return err
 		}
+		dir.Close()
 	}
-	for name, contents := range map[string]string{
-		"/etc/passwd":        "root:x:0:0:Desktop:/desktop/home:/bin/sh\n",
-		"/etc/group":         "root:x:0:\n",
-		"/etc/nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
-	} {
-		if err := os.WriteFile(name, []byte(contents), 0644); err != nil {
-			return err
-		}
-	}
-	if err := os.Mkdir("/tmp/.X11-unix", 0700); err != nil {
-		return err
-	}
-	fixtures, err := serveFixtures()
+	fixtures, err := serveFixtures(s.fixturesDir)
 	if err != nil {
 		return err
 	}
@@ -107,7 +129,7 @@ func (s *supervisor) run(ctx context.Context) error {
 	if err := s.startServices(start, ctx); err != nil {
 		return err
 	}
-	controlPath := filepath.Join(innerIPC, controlName)
+	controlPath := filepath.Join(s.ipcDir, controlName)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: controlPath, Net: "unix"})
 	if err != nil {
 		return err
@@ -154,8 +176,12 @@ func (s *supervisor) run(ctx context.Context) error {
 }
 
 func (s *supervisor) startServices(start, run context.Context) error {
+	xvfb, err := systemFile("/usr/bin/Xvfb", "/bin/Xvfb")
+	if err != nil {
+		return err
+	}
 	dimensions := fmt.Sprintf("%dx%dx24", s.width, s.height)
-	if err := s.startService(start, "xvfb", []string{"/usr/bin/Xvfb", s.display, "-screen", "0", dimensions, "-nolisten", "tcp", "-ac", "+extension", "XTEST", "+extension", "RANDR", "+extension", "COMPOSITE", "-extension", "GLX"}, func(ctx context.Context) error {
+	if err := s.startService(start, "xvfb", []string{xvfb, s.display, "-screen", "0", dimensions, "-nolisten", "tcp", "-ac", "+extension", "XTEST", "+extension", "RANDR", "+extension", "COMPOSITE", "-extension", "GLX"}, func(ctx context.Context) error {
 		return socketReady(ctx, xSocket(s.display))
 	}); err != nil {
 		return err
@@ -171,7 +197,12 @@ func (s *supervisor) startServices(start, run context.Context) error {
 	case <-start.Done():
 		return start.Err()
 	}
-	if err := s.startService(start, "dbus", []string{"/usr/bin/dbus-daemon", "--session", "--address=unix:path=" + bus, "--nofork", "--nopidfile"}, func(ctx context.Context) error {
+	dbus, err := systemFile("/usr/bin/dbus-daemon", "/bin/dbus-daemon")
+	if err != nil {
+		return err
+	}
+	bus := s.dbusSocket()
+	if err := s.startService(start, "dbus", []string{dbus, "--session", "--address=unix:path=" + bus, "--nofork", "--nopidfile"}, func(ctx context.Context) error {
 		return socketReady(ctx, bus)
 	}); err != nil {
 		return err
@@ -180,14 +211,18 @@ func (s *supervisor) startServices(start, run context.Context) error {
 	if err != nil {
 		return err
 	}
+	gdbus, err := systemFile("/usr/bin/gdbus", "/bin/gdbus")
+	if err != nil {
+		return err
+	}
 	if err := s.startService(start, "atspi", []string{atspi, "--launch-immediately"}, func(ctx context.Context) error {
-		cmd := exec.CommandContext(ctx, "/usr/bin/gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress")
+		cmd := exec.CommandContext(ctx, gdbus, "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress")
 		cmd.Env = s.env()
 		return cmd.Run()
 	}); err != nil {
 		return err
 	}
-	err = s.startService(start, "cua_driver", []string{innerDriver, "serve", "--embedded", "--socket", s.socket, "--pid-file", "/tmp/cua.pid", "--no-overlay", "--grant", "existing-profile"}, func(ctx context.Context) error {
+	err = s.startService(start, "cua_driver", []string{s.driverPath, "serve", "--embedded", "--socket", s.socket, "--pid-file", s.pidFile(), "--no-overlay", "--grant", "existing-profile"}, func(ctx context.Context) error {
 		var metadata struct {
 			Version  string `json:"driver_version"`
 			Embedded bool   `json:"embedded"`
@@ -222,7 +257,7 @@ func (s *supervisor) startService(ctx context.Context, name string, argv []strin
 }
 
 func (s *supervisor) spawnService(name string, argv []string) error {
-	dir, err := privateDir(innerDesktop, false)
+	dir, err := privateDir(s.runtimeDir, false)
 	if err != nil {
 		return err
 	}
@@ -294,7 +329,7 @@ func (s *supervisor) status() map[string]any {
 func (s *supervisor) doctor(ctx context.Context) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, innerDriver, "doctor", "--json")
+	cmd := exec.CommandContext(ctx, s.driverPath, "doctor", "--json")
 	cmd.Env = s.env()
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
@@ -324,7 +359,7 @@ func (s *supervisor) normalizeDoctorReport(fields map[string]any) {
 	NormalizeDoctorReport(fields, xvfbRunning)
 }
 
-// NormalizeDoctorReport normalizes expected sandbox doctor probe statuses.
+// NormalizeDoctorReport normalizes expected desktop doctor probe statuses.
 func NormalizeDoctorReport(fields map[string]any, xvfbRunning bool) {
 	probes, ok := fields["probes"].([]any)
 	if !ok {
@@ -363,11 +398,12 @@ func (s *supervisor) browser(ctx context.Context, target string) (map[string]any
 	proc := s.services["chromium"]
 	alreadyRunning := proc != nil && proc.running()
 	if !alreadyRunning {
-		if _, err := systemFile(innerBrowser); err != nil {
+		browserBin, err := findBrowser()
+		if err != nil {
 			return nil, err
 		}
 		argv := []string{
-			innerBrowser, "--user-data-dir=/desktop/browser-profile", "--no-sandbox", "--disable-dev-shm-usage",
+			browserBin, "--user-data-dir=" + filepath.Join(s.runtimeDir, "browser-profile"), "--disable-dev-shm-usage",
 			"--disable-gpu", "--no-first-run", "--no-default-browser-check", "--password-store=basic",
 			"--disable-background-networking", "--force-renderer-accessibility", "--remote-debugging-port=9222",
 			fmt.Sprintf("--window-size=%d,%d", s.width, s.height), "--", target,
@@ -450,7 +486,9 @@ func (s *supervisor) shutdown() {
 		}
 	}
 	_ = os.Remove(s.socket)
+	_ = os.Remove(s.dbusSocket())
+	_ = os.Remove(s.pidFile())
 	if s.listener != nil {
-		_ = os.Remove(filepath.Join(innerIPC, controlName))
+		_ = os.Remove(filepath.Join(s.ipcDir, controlName))
 	}
 }

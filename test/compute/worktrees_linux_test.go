@@ -3,18 +3,15 @@ package compute_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/compute"
-	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
-func TestManagedWorktreesStayMaskedAfterLaunch(t *testing.T) {
+func TestManagedWorktreesProtectedInFileTools(t *testing.T) {
 	root := t.TempDir()
 	nested := filepath.Join(root, "project")
 	if err := os.Mkdir(nested, 0o755); err != nil {
@@ -47,59 +44,12 @@ func TestManagedWorktreesStayMaskedAfterLaunch(t *testing.T) {
 		t.Fatal("unreserved project accepted for managed worktree creation")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd, err := e.Command(ctx, compute.Request{Detached: true, TimeoutSec: 8, Command: `
-set -eu
-[ -z "$(ls -A .wt)" ] && [ -z "$(ls -A project/.wt)" ]
-! mkdir .wt/sandbox 2>/dev/null
-! mv .wt moved 2>/dev/null
-! mv project moved 2>/dev/null
-touch ready
-until test -f host-created-worktrees; do sleep .05; done
-[ -z "$(ls -A .wt)" ] && [ -z "$(ls -A project/.wt)" ]
-[ ! -e alias/tracked ] && [ ! -e project/alias/tracked ]
-printf isolated
-`})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("sandbox command: %q", cmd.Args)
-	cmd.Stderr = sandboxTestStderr(t)
-	output, err := cmd.StdoutPipe()
-	if err != nil {
-		compute.ReleaseCommandFiles(cmd)
-		t.Fatal(err)
-	}
-	err = cmd.Start()
-	compute.ReleaseCommandFiles(cmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waited := false
-	defer func() {
-		if !waited {
-			cancel()
-			_ = cmd.Wait()
-		}
-	}()
-	testutil.WaitForFile(t, filepath.Join(root, "ready"), 5*time.Second)
 	for _, repo := range []string{root, nested} {
 		checkout := filepath.Join(repo, ".wt/task/future")
 		git(t, repo, "worktree", "add", "--detach", "-q", checkout)
-		if err := os.Symlink(".wt/task/future", filepath.Join(repo, "alias")); err != nil {
-			t.Fatal(err)
-		}
 		if data, err := os.ReadFile(filepath.Join(checkout, "tracked")); err != nil || string(data) != "checkout content\n" {
 			t.Fatalf("host could not read newly managed checkout: %q, %v", data, err)
 		}
-	}
-	writeFixture(t, filepath.Join(root, "host-created-worktrees"), "")
-	text, readErr := io.ReadAll(output)
-	err = cmd.Wait()
-	waited = true
-	if err != nil || readErr != nil || string(text) != "isolated" {
-		t.Fatalf("running job exposed worktree data: %q, %v, %v", text, readErr, err)
 	}
 	for _, path := range []string{".wt/task/future/tracked", "project/.wt/task/future/tracked"} {
 		failCall(t, e, "file_read", map[string]any{"path": path})
@@ -112,10 +62,9 @@ printf isolated
 		t.Fatal(err)
 	}
 	failCall(t, e, "file_read", map[string]any{"path": "worktree-hardlink"})
-	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
 }
 
-func TestReservedNameStubsDoNotConsumeMountBudget(t *testing.T) {
+func TestReservedNameStubsDoNotConsumeMetadataInventory(t *testing.T) {
 	e := engine(t, func(cfg *compute.Config) {
 		for i := range 515 {
 			dir := filepath.Join(cfg.Root, fmt.Sprintf("fixture-%03d", i))
@@ -143,7 +92,7 @@ func TestReservedNameStubsDoNotConsumeMountBudget(t *testing.T) {
 	defer reopened.Close()
 	masks, err := reopened.MetadataMaskPaths(context.Background())
 	if err != nil || len(masks) != 3 {
-		t.Fatalf("expected only the three reserved root mounts: %v, %v", masks, err)
+		t.Fatalf("expected only the three reserved root metadata paths: %v, %v", masks, err)
 	}
 	r := call(t, reopened, "shell_exec", map[string]any{"command": "printf available"})
 	if r["exit_code"] != 0 || r["stdout"] != "available" {

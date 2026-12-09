@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -108,7 +107,7 @@ func TestFileTools(t *testing.T) {
 		t.Fatal(w)
 	}
 	r := call(t, e, "file_read", map[string]any{"path": filepath.Join(e.Root(), "src/app.py"), "max_lines": json.Number("2")})
-	if r["content"] != "1: alpha\n2: beta" || r["total_lines"] != 4 || r["next_start_line"] != 3 || r["sha256"] != w["sha256"] {
+	if r["lines"] != nil || r["content"] != "1: alpha\n2: beta" || r["total_lines"] != 4 || r["next_start_line"] != 3 || r["sha256"] != w["sha256"] {
 		t.Fatal(r)
 	}
 	failCall(t, e, "file_write", map[string]any{"path": "src/app.py", "content": "changed", "expected_sha256": "bad"})
@@ -162,76 +161,14 @@ func TestFileBoundaries(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(e.Root(), "fifo"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{outside, "../outside", "escape", "inroot", "alias/auth.db", "local/new", "hardlink", "fifo", ".harness/private/auth.json", "nested/.harness/state/auth.db", ".git/config", "nested/.git/config"} {
+	for _, path := range []string{"escape", "inroot", "alias/auth.db", "local/new", "hardlink", "fifo", ".harness/private/auth.json", "nested/.harness/state/auth.db", ".git/config", "nested/.git/config"} {
 		failCall(t, e, "file_read", map[string]any{"path": path})
 		failCall(t, e, "file_write", map[string]any{"path": path, "content": "changed"})
 	}
 	failCall(t, e, "file_read", map[string]any{"path": ".", "root": filepath.Dir(outside)})
 	failCall(t, e, "shell_exec", map[string]any{"command": ":", "cwd": "local"})
-	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
-	if err := os.Remove(filepath.Join(e.Root(), "hardlink")); err != nil {
-		t.Fatal(err)
-	}
-	r := call(t, e, "shell_exec", map[string]any{"command": "test ! -e .harness/state/auth.db", "cwd": "nested"})
-	if r["exit_code"] != 0 {
-		t.Fatal(r)
-	}
 	if data, err := os.ReadFile(outside); err != nil || string(data) != "outside" {
 		t.Fatalf("external file changed: %q %v", data, err)
-	}
-}
-
-func TestBubblewrapIsolationAndReadOnly(t *testing.T) {
-	e := engine(t, nil)
-	outside := filepath.Join(t.TempDir(), "host-marker")
-	writeFixture(t, outside, "host")
-	for _, rel := range []string{".harness/private/auth-credentials.json", ".harness/state/harness.sqlite3", ".harness/desktop/profile", ".harness/config.toml"} {
-		writeFixture(t, filepath.Join(e.Root(), rel), "protected")
-	}
-	if err := os.Symlink(".harness/private/auth-credentials.json", filepath.Join(e.Root(), "alias")); err != nil {
-		t.Fatal(err)
-	}
-	hostNetwork, err := os.Readlink("/proc/self/ns/net")
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostHome, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOST_ONLY_SECRET", "host-secret")
-	r := call(t, e, "shell_exec", map[string]any{"command": fmt.Sprintf(`set -eu
-[ ! -e %q ] && [ ! -e %q ] && [ ! -e /etc/shadow ] && [ ! -e /run/user/%d/bus ]
-[ ! -e alias ] && [ -z "$(ls -A .harness)" ]
-! mkdir .harness/try 2>/dev/null
-! mv .harness renamed 2>/dev/null
-[ "${HOST_ONLY_SECRET-}" = '' ] && [ "$HOME" = /tmp/compute-home ]
-[ "$(readlink /proc/self/ns/net)" != %q ]
-[ ! -e /dev/nvidia0 ] && [ ! -e /dev/dri ]
-printf sandbox > normal.txt
-printf 'isolated\n'`, outside, hostHome, os.Getuid(), hostNetwork)})
-	if r["exit_code"] != 0 || r["stdout"] != "isolated\n" || r["allow_gpu"] != false {
-		t.Fatal(r)
-	}
-	r = call(t, e, "shell_exec", map[string]any{"command": "printf blocked > normal.txt", "read_only": true})
-	if r["exit_code"] == 0 || r["ok"] != false {
-		t.Fatal(r)
-	}
-	if data, err := os.ReadFile(filepath.Join(e.Root(), "normal.txt")); err != nil || string(data) != "sandbox" {
-		t.Fatalf("workspace file = %q, %v", data, err)
-	}
-	online, err := compute.New(compute.Config{Root: e.Root(), AllowNetwork: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { online.Close() })
-	r = call(t, online, "shell_exec", map[string]any{"read_only": true, "command": fmt.Sprintf(`set -eu
-[ "$(readlink /proc/self/ns/net)" = %q ]
-[ "${HOST_ONLY_SECRET-}" = "" ] && [ ! -e alias ] && [ ! -e %q ]
-! touch normal.txt 2>/dev/null
-`, hostNetwork, outside)})
-	if r["exit_code"] != 0 || r["allow_network"] != true {
-		t.Fatal(r)
 	}
 }
 
@@ -257,17 +194,6 @@ func TestCodeAndScopedEnvironment(t *testing.T) {
 		t.Fatal(r)
 	}
 	failCall(t, e, "code_run", map[string]any{"code": ":", "stdin": strings.Repeat("x", compute.MaxInputSize+1)})
-	marker := filepath.Join(e.Root(), "should-not-exist")
-	for _, unavailable := range []string{"", "/dev/null"} {
-		e.SetBwrapPath(unavailable)
-		result, err := e.Call(context.Background(), "code_run", map[string]any{"code": "touch should-not-exist"})
-		if err == nil && result.(map[string]any)["ok"] == true {
-			t.Fatal("executed without Bubblewrap")
-		}
-		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("code ran outside Bubblewrap: %v", err)
-		}
-	}
 }
 
 func TestBoundedOutputTimeoutAndStop(t *testing.T) {
@@ -298,9 +224,9 @@ func TestBoundedOutputTimeoutAndStop(t *testing.T) {
 			t.Fatal(got)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("Stop did not terminate the sandbox")
+		t.Fatal("Stop did not terminate the command")
 	}
-	testutil.AssertNever(t, 500*time.Millisecond, "sandbox descendant survived Stop", func() bool {
+	testutil.AssertNever(t, 500*time.Millisecond, "descendant survived Stop", func() bool {
 		_, err := os.Stat(filepath.Join(e.Root(), "survived"))
 		return !errors.Is(err, os.ErrNotExist)
 	})
@@ -311,174 +237,8 @@ func waitForFile(t *testing.T, name string) {
 	testutil.WaitForFile(t, name, 3*time.Second)
 }
 
-func sandboxTestStderr(t *testing.T) *os.File {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "sandbox-stderr")
-	file, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		file.Close()
-		if t.Failed() {
-			if data, err := os.ReadFile(path); err != nil {
-				t.Logf("read sandbox stderr: %v", err)
-			} else if len(data) != 0 {
-				t.Logf("sandbox stderr: %s", data)
-			}
-		}
-	})
-	return file
-}
-
-func TestCommandRenameAndGPU(t *testing.T) {
-	e := engine(t, func(c *compute.Config) { c.AllowGPU = true })
-	writeFixture(t, filepath.Join(e.Root(), "cwd/marker"), "original")
-	cmd, err := e.Command(context.Background(), compute.Request{Command: "cat marker", CWD: "cwd"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(e.Root(), "cwd"), filepath.Join(e.Root(), "other")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("other", filepath.Join(e.Root(), "cwd")); err != nil {
-		t.Fatal(err)
-	}
-	var status *exec.ExitError
-	defer compute.ReleaseCommandFiles(cmd)
-	if data, err := cmd.CombinedOutput(); !errors.As(err, &status) || status.ExitCode() != 125 || len(data) != 0 {
-		t.Fatalf("renamed working directory result %q: %v", data, err)
-	}
-	t.Run("NVIDIA", func(t *testing.T) {
-		if _, err := exec.LookPath("nvidia-smi"); err != nil {
-			t.Skip("NVIDIA tooling unavailable")
-		}
-		if _, err := os.Stat("/dev/nvidia0"); err != nil {
-			t.Skip("NVIDIA device unavailable")
-		}
-		r := call(t, e, "shell_exec", map[string]any{"command": "nvidia-smi -L", "allow_gpu": true})
-		if r["exit_code"] != 0 || !strings.Contains(r["stdout"].(string), "GPU 0:") {
-			t.Fatal(r)
-		}
-	})
-}
-
-func TestCommandAndResourceLimits(t *testing.T) {
-	e := engine(t, func(c *compute.Config) {
-		c.MemoryMax, c.CPUQuota, c.TasksMax = "256M", "50%", 32
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cmd, err := e.Command(ctx, compute.Request{Command: "touch ready; sleep 30"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = cmd.Start()
-	compute.ReleaseCommandFiles(cmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waited := false
-	t.Cleanup(func() {
-		if !waited {
-			cancel()
-			cmd.Wait()
-		}
-	})
-	waitForFile(t, filepath.Join(e.Root(), "ready"))
-	if e.UsesSystemdScope() {
-		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", cmd.Process.Pid))
-		if err != nil {
-			t.Fatal(err)
-		}
-		path, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "0::")
-		if !ok {
-			t.Fatalf("expected a cgroup v2 scope, got %q", data)
-		}
-		for file, want := range map[string]string{"memory.max": "268435456", "pids.max": "32", "cpu.max": "50000 100000"} {
-			data, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", path, file))
-			if err != nil || strings.TrimSpace(string(data)) != want {
-				t.Fatalf("%s = %q, %v", file, data, err)
-			}
-		}
-	} else {
-		t.Log("systemd user scopes unavailable")
-	}
-	cancel()
-	var status *exec.ExitError
-	err = cmd.Wait()
-	waited = true
-	if !errors.As(err, &status) {
-		t.Fatalf("expected canceled command exit, got %v", err)
-	}
-
-	// The fallback still runs Bubblewrap and enforces a hard address-space limit.
-	e.DisableSystemdScope()
-	r := call(t, e, "shell_exec", map[string]any{"command": "ulimit -v; exit 23"})
-	if r["exit_code"] != 23 || r["used_systemd_scope"] != false || r["stdout"] != "262144\n" {
-		t.Fatal(r)
-	}
-}
-
-func TestTmpConfigurationAndCompactPayloads(t *testing.T) {
+func TestNativeExecutionMode(t *testing.T) {
 	root := t.TempDir()
-	if _, err := compute.New(compute.Config{Root: root, TmpSize: "invalid"}); err == nil {
-		t.Fatal("expected invalid tmp_size to fail")
-	}
-	if _, err := compute.New(compute.Config{Root: root, TmpHostPath: "relative/tmp"}); err == nil {
-		t.Fatal("expected relative tmp_host_path to fail")
-	}
-	if _, err := compute.New(compute.Config{Root: root, TmpHostPath: "/etc"}); err == nil {
-		t.Fatal("expected system tmp_host_path to fail")
-	}
-	if _, err := compute.New(compute.Config{Root: root, TmpHostPath: filepath.Join(root, "sub")}); err == nil {
-		t.Fatal("expected workspace-overlapping tmp_host_path to fail")
-	}
-
-	hostTmp := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, TmpSize: "512M", TmpHostPath: hostTmp})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	if e.TmpSizeBytes() != 512<<20 || !e.HasTmpHost() {
-		t.Fatalf("unexpected tmp configuration: size=%d host=%v", e.TmpSizeBytes(), e.HasTmpHost())
-	}
-	writeFixture(t, filepath.Join(root, "hello.txt"), "one\ntwo\n")
-	read := call(t, e, "file_read", map[string]any{"path": "hello.txt"})
-	if read["lines"] != nil || read["content"] != "1: one\n2: two" {
-		t.Fatalf("unexpected file_read payload: %v", read)
-	}
-
-	// AllowGit leaves .git unmasked in bwrap args while keeping .harness masked.
-	gitRoot := t.TempDir()
-	if err := os.Mkdir(filepath.Join(gitRoot, ".git"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	ge, err := compute.New(compute.Config{Root: gitRoot, AllowGit: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ge.Close()
-	cmd, err := ge.Command(context.Background(), compute.Request{Command: "true"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	compute.ReleaseCommandFiles(cmd)
-	joined := strings.Join(cmd.Args, " ")
-	if strings.Contains(joined, filepath.Join(gitRoot, ".git")) {
-		t.Fatalf("expected .git to be unmasked when AllowGit=true: %s", joined)
-	}
-	if !strings.Contains(joined, filepath.Join(gitRoot, ".harness")) {
-		t.Fatalf("expected .harness to remain masked when AllowGit=true: %s", joined)
-	}
-}
-
-func TestHostExecutionMode(t *testing.T) {
-	root := t.TempDir()
-	if _, err := compute.New(compute.Config{Root: root, ExecutionMode: "invalid"}); err == nil {
-		t.Fatal("expected invalid execution_mode to fail")
-	}
 	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -487,45 +247,47 @@ func TestHostExecutionMode(t *testing.T) {
 	}
 	writeFixture(t, filepath.Join(root, ".harness", "private", "scoped_env.json"), `{"demo":{"DEMO_SECRET":"ok-secret"},"bad":{"LD_PRELOAD":"/tmp/x"}}`)
 
-	t.Setenv("HOST_MODE_TEST_VAR", "from-host")
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host", DefaultTimeoutSec: 5, MaxTimeoutSec: 10})
+	t.Setenv("NATIVE_MODE_TEST_VAR", "from-host")
+	e, err := compute.New(compute.Config{Root: root, DefaultTimeoutSec: 5, MaxTimeoutSec: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	// Host mode runs without Bubblewrap.
-	e.SetBwrapPath("")
+
+	if mode, _, _, _ := e.Policy(); mode != "host" {
+		t.Fatalf("expected Policy() mode=host, got %q", mode)
+	}
 
 	// 1. shell_exec inherits host env, runs in workspace root, reports honest flags.
 	r := call(t, e, "shell_exec", map[string]any{
-		"command":   `printf '%s:%s' "$HOST_MODE_TEST_VAR" "$PWD"`,
+		"command":   `printf '%s:%s' "$NATIVE_MODE_TEST_VAR" "$PWD"`,
 		"read_only": true,
 	})
-	if r["exit_code"] != 0 || r["stdout"] != "from-host:"+e.Root() || r["used_systemd_scope"] != false ||
+	if r["exit_code"] != 0 || r["stdout"] != "from-host:"+e.Root() ||
 		r["read_only"] != false || r["allow_network"] != true || r["allow_gpu"] != true {
-		t.Fatalf("unexpected host shell_exec result: %v", r)
+		t.Fatalf("unexpected native shell_exec result: %v", r)
 	}
 
-	// 2. Subdirectory cwd and outside-workspace absolute host paths work in host mode; .harness remains blocked.
+	// 2. Subdirectory cwd and outside-workspace absolute host paths work; .harness remains blocked.
 	subRes := call(t, e, "shell_exec", map[string]any{"command": "pwd", "cwd": "sub"})
 	if subRes["exit_code"] != 0 || strings.TrimSpace(subRes["stdout"].(string)) != filepath.Join(e.Root(), "sub") {
-		t.Fatalf("unexpected host cwd result: %v", subRes)
+		t.Fatalf("unexpected cwd result: %v", subRes)
 	}
 	outsideDir := t.TempDir()
 	outsideFile := filepath.Join(outsideDir, "note.txt")
-	wRes := call(t, e, "file_write", map[string]any{"path": outsideFile, "content": "hello host\n"})
+	wRes := call(t, e, "file_write", map[string]any{"path": outsideFile, "content": "hello native\n"})
 	if wRes["created"] != true {
-		t.Fatalf("expected outside file_write to succeed in host mode: %v", wRes)
+		t.Fatalf("expected outside file_write to succeed: %v", wRes)
 	}
 	rRes := call(t, e, "file_read", map[string]any{"path": outsideFile})
-	if rRes["content"] != "1: hello host" {
+	if rRes["content"] != "1: hello native" {
 		t.Fatalf("unexpected outside file_read result: %v", rRes)
 	}
 	eRes := call(t, e, "file_edit", map[string]any{"path": outsideFile, "old_text": "hello", "new_text": "hi"})
 	if eRes["replacements"] != 1 {
 		t.Fatalf("unexpected outside file_edit result: %v", eRes)
 	}
-	sRes := call(t, e, "file_search", map[string]any{"path": outsideDir, "pattern": "hi host"})
+	sRes := call(t, e, "file_search", map[string]any{"path": outsideDir, "pattern": "hi native"})
 	if sRes["count"] != 1 {
 		t.Fatalf("unexpected outside file_search result: %v", sRes)
 	}
@@ -565,47 +327,37 @@ func TestHostExecutionMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": hostFIFO}); err == nil {
-		t.Fatal("expected host file_read on FIFO to fail")
+		t.Fatal("expected file_read on FIFO to fail")
 	}
-	// .harness remains strictly protected even in host mode.
+	// .harness remains strictly protected.
 	for _, bad := range []string{".harness", filepath.Join(e.Root(), ".harness")} {
 		if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "pwd", "cwd": bad}); err == nil {
-			t.Fatalf("expected %q to be rejected in host mode", bad)
+			t.Fatalf("expected %q to be rejected", bad)
 		}
 		if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": bad}); err == nil {
-			t.Fatalf("expected file_read %q to be rejected in host mode", bad)
+			t.Fatalf("expected file_read %q to be rejected", bad)
 		}
 	}
-	// Flipping live back to sandbox immediately re-jails outside paths.
-	if err := e.SetPolicy("sandbox", false, false, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": outsideFile}); err == nil {
-		t.Fatal("expected outside file_read to be rejected after live flip to sandbox")
-	}
-	if err := e.SetPolicy("host", true, true, true); err != nil {
-		t.Fatal(err)
-	}
 
-	// 3. code_run works without bwrap and still enforces clean-env/login_shell guards.
-	cr := call(t, e, "code_run", map[string]any{"language": "python3", "code": `import os; print(os.environ.get("HOST_MODE_TEST_VAR", ""))`})
+	// 3. code_run enforces clean-env/login_shell guards.
+	cr := call(t, e, "code_run", map[string]any{"language": "python3", "code": `import os; print(os.environ.get("NATIVE_MODE_TEST_VAR", ""))`})
 	if cr["exit_code"] != 0 || cr["stdout"] != "from-host\n" {
-		t.Fatalf("unexpected host code_run result: %v", cr)
+		t.Fatalf("unexpected code_run result: %v", cr)
 	}
 	if _, err := e.Call(context.Background(), "code_run", map[string]any{"language": "sh", "code": "true", "env_profile": "demo"}); err == nil {
-		t.Fatal("expected code_run env_profile to fail in host mode")
+		t.Fatal("expected code_run env_profile to fail")
 	}
 	if _, err := e.Call(context.Background(), "code_run", map[string]any{"language": "sh", "code": "true", "login_shell": true}); err == nil {
-		t.Fatal("expected code_run login_shell to fail in host mode")
+		t.Fatal("expected code_run login_shell to fail")
 	}
 
 	// 4. Scoped credential profile injection & forbidden variable rejection.
 	profRes := call(t, e, "shell_exec", map[string]any{"command": `printf '%s' "$DEMO_SECRET"`, "credential_profile": "demo"})
 	if profRes["exit_code"] != 0 || profRes["stdout"] != "ok-secret" {
-		t.Fatalf("unexpected host credential_profile result: %v", profRes)
+		t.Fatalf("unexpected credential_profile result: %v", profRes)
 	}
 	if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "true", "credential_profile": "bad"}); err == nil {
-		t.Fatal("expected forbidden credential_profile variable to fail in host mode")
+		t.Fatal("expected forbidden credential_profile variable to fail")
 	}
 
 	// 5. Timeout kills entire process group including background descendants.
@@ -619,15 +371,13 @@ func TestHostExecutionMode(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(pidFile); err == nil {
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
-			time.Sleep(50 * time.Millisecond)
-			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-				t.Fatalf("timeout left descendant pid %d alive (kill err=%v)", pid, err)
-			}
+			testutil.WaitUntil(t, time.Second, fmt.Sprintf("timeout descendant %d exit", pid), func() bool {
+				return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+			})
 		}
 	}
 
-	// 6. Emergency Stop cancels active host execution and kills its process group.
+	// 6. Emergency Stop cancels active execution and kills its process group.
 	stopPidFile := filepath.Join(root, "stop_child.pid")
 	done := make(chan map[string]any, 1)
 	go func() {
@@ -636,13 +386,7 @@ func TestHostExecutionMode(t *testing.T) {
 			"timeout_sec": 10,
 		})
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(stopPidFile); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	testutil.WaitForFile(t, stopPidFile, 2*time.Second)
 	e.Stop()
 	stopRes := <-done
 	if stopRes["canceled"] != true || stopRes["exit_code"] != 130 {
@@ -650,116 +394,19 @@ func TestHostExecutionMode(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(stopPidFile); err == nil {
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
-			time.Sleep(50 * time.Millisecond)
-			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-				t.Fatalf("Stop() left descendant pid %d alive (kill err=%v)", pid, err)
-			}
+			testutil.WaitUntil(t, time.Second, fmt.Sprintf("stopped descendant %d exit", pid), func() bool {
+				return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+			})
 		}
 	}
 
-	// 7. NewScoped ALWAYS forces sandbox mode even when ExecutionMode="host" is passed.
-	scopedRoot := filepath.Join(t.TempDir(), ".wt", "scoped-task")
-	if err := os.MkdirAll(scopedRoot, 0o700); err != nil {
+	// 7. SetPolicy updates live flags while preserving host execution mode.
+	if err := e.SetPolicy("host", true, true, true); err != nil {
 		t.Fatal(err)
 	}
-	writeFixture(t, filepath.Join(scopedRoot, ".git"), "gitdir: /nonexistent\n")
-	se, err := compute.NewScoped(compute.Config{Root: scopedRoot, ExecutionMode: "host"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer se.Close()
-	if mode, _, _, _ := se.Policy(); mode != "sandbox" {
-		t.Fatalf("expected NewScoped to force sandbox mode, got %q", mode)
-	}
-	se.SetBwrapPath("")
-	if _, err := se.Command(context.Background(), compute.Request{Command: "true"}); err == nil {
-		t.Fatal("expected scoped engine without bwrap to refuse execution")
-	}
-}
-
-func TestSandboxExecutionMode(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hostTmp := t.TempDir()
-
-	// 1. Default empty execution_mode resolves to "sandbox".
-	e, err := compute.New(compute.Config{Root: root, AllowNetwork: true, TmpSize: "256M"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	if mode, _, _, _ := e.Policy(); mode != "sandbox" {
-		t.Fatalf("expected default execution_mode=sandbox, got %q", mode)
-	}
-
-	// 2. Sandbox mode with missing bwrap refuses execution (never falls back to host).
-	savedBwrap := e.BwrapPath()
-	e.SetBwrapPath("")
-	if _, err := e.Command(context.Background(), compute.Request{Command: "true"}); err == nil {
-		t.Fatal("expected sandbox mode without bwrap to fail")
-	}
-	e.SetBwrapPath(savedBwrap)
-	if e.BwrapPath() == "" {
-		t.Skip("bwrap binary not installed on host")
-	}
-
-	// 3. Verify core isolation, read-only, network, detached, tmpfs size, and .git/.harness masking args.
-	cmd, err := e.Command(context.Background(), compute.Request{Command: "true", ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	compute.ReleaseCommandFiles(cmd)
-	joined := strings.Join(cmd.Args, " ")
-	for _, want := range []string{
-		"--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop ALL",
-		"--new-session", "--clearenv", "--die-with-parent", "--share-net",
-		"--ro-bind-fd 3", "--seccomp 4",
-		fmt.Sprintf("--size %d --tmpfs /tmp", 256<<20),
-		filepath.Join(e.Root(), ".harness"),
-		filepath.Join(e.Root(), ".git"),
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("sandbox args missing %q:\n%s", want, joined)
-		}
-	}
-
-	// 4. Detached sandbox omits --die-with-parent; writable uses --bind-fd 3.
-	detCmd, err := e.Command(context.Background(), compute.Request{Command: "true", Detached: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	compute.ReleaseCommandFiles(detCmd)
-	detJoined := strings.Join(detCmd.Args, " ")
-	if strings.Contains(detJoined, "--die-with-parent") {
-		t.Fatalf("detached sandbox command must omit --die-with-parent: %s", detJoined)
-	}
-	if !strings.Contains(detJoined, "--bind-fd 3") {
-		t.Fatalf("writable sandbox command missing --bind-fd 3: %s", detJoined)
-	}
-
-	// 5. TmpHostPath + AllowGit=true binds host tmp via --bind-fd and unmasks .git while keeping .harness masked.
-	he, err := compute.New(compute.Config{Root: root, TmpHostPath: hostTmp, AllowGit: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer he.Close()
-	hCmd, err := he.Command(context.Background(), compute.Request{Command: "true"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	compute.ReleaseCommandFiles(hCmd)
-	hJoined := strings.Join(hCmd.Args, " ")
-	if !strings.Contains(hJoined, "--bind-fd 5 /tmp") {
-		t.Fatalf("expected host tmp bind-fd mount: %s", hJoined)
-	}
-	if strings.Contains(hJoined, filepath.Join(he.Root(), ".git")) {
-		t.Fatalf("expected .git unmasked when AllowGit=true: %s", hJoined)
-	}
-	if !strings.Contains(hJoined, filepath.Join(he.Root(), ".harness")) {
-		t.Fatalf("expected .harness masked when AllowGit=true: %s", hJoined)
+	mode, allowNet, allowGPU, allowGit := e.Policy()
+	if mode != "host" || !allowNet || !allowGPU || !allowGit {
+		t.Fatalf("unexpected updated policy: mode=%q net=%v gpu=%v git=%v", mode, allowNet, allowGPU, allowGit)
 	}
 }
 
@@ -773,30 +420,26 @@ func TestFileReadEndLine(t *testing.T) {
 		fmt.Fprintf(&manyLines, "row%d\n", i)
 	}
 
-	t.Run("SandboxMode", func(t *testing.T) {
+	t.Run("Workspace", func(t *testing.T) {
 		e := engine(t, nil)
 		writeFixture(t, filepath.Join(e.Root(), "ten.txt"), tenLines.String())
 		writeFixture(t, filepath.Join(e.Root(), "many.txt"), manyLines.String())
 
-		// start_line + end_line range
 		r := call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "end_line": 4})
 		if r["content"] != "2: line2\n3: line3\n4: line4" || r["start_line"] != 2 || r["end_line"] != 4 || r["total_lines"] != 10 || r["next_start_line"] != 5 {
 			t.Fatalf("unexpected start_line+end_line result: %v", r)
 		}
 
-		// end_line only (start_line defaults to 1)
 		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "end_line": 3})
 		if r["content"] != "1: line1\n2: line2\n3: line3" || r["start_line"] != 1 || r["end_line"] != 3 || r["next_start_line"] != 4 {
 			t.Fatalf("unexpected end_line-only result: %v", r)
 		}
 
-		// single-line range (start_line == end_line)
 		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 5, "end_line": 5})
 		if r["content"] != "5: line5" || r["start_line"] != 5 || r["end_line"] != 5 || r["next_start_line"] != 6 {
 			t.Fatalf("unexpected single-line result: %v", r)
 		}
 
-		// both end_line and max_lines provided -> takes smaller window
 		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "end_line": 8, "max_lines": 3})
 		if r["content"] != "2: line2\n3: line3\n4: line4" || r["end_line"] != 4 || r["next_start_line"] != 5 {
 			t.Fatalf("unexpected max_lines-smaller result: %v", r)
@@ -806,19 +449,16 @@ func TestFileReadEndLine(t *testing.T) {
 			t.Fatalf("unexpected end_line-smaller result: %v", r)
 		}
 
-		// end_line > default 200 without max_lines honors end_line up to maxListEntries
 		r = call(t, e, "file_read", map[string]any{"path": "many.txt", "start_line": 1, "end_line": 250})
 		if r["start_line"] != 1 || r["end_line"] != 250 || r["total_lines"] != 260 || r["next_start_line"] != 251 {
 			t.Fatalf("unexpected >200 end_line result: start=%v end=%v total=%v next=%v", r["start_line"], r["end_line"], r["total_lines"], r["next_start_line"])
 		}
 
-		// end_line omitted preserves existing max_lines behavior
 		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "max_lines": 2})
 		if r["content"] != "2: line2\n3: line3" || r["end_line"] != 3 || r["next_start_line"] != 4 {
 			t.Fatalf("unexpected max_lines-only result: %v", r)
 		}
 
-		// end_line < start_line returns clear error
 		if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": "ten.txt", "start_line": 5, "end_line": 3}); err == nil || !strings.Contains(err.Error(), "end_line must be >= start_line") {
 			t.Fatalf("expected end_line < start_line error, got: %v", err)
 		}
@@ -826,35 +466,29 @@ func TestFileReadEndLine(t *testing.T) {
 		failCall(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 1, "end_line": "bad"})
 	})
 
-	t.Run("HostMode", func(t *testing.T) {
-		e := engine(t, func(cfg *compute.Config) {
-			cfg.ExecutionMode = "host"
-		})
+	t.Run("ExternalPath", func(t *testing.T) {
+		e := engine(t, nil)
 		outsideDir := t.TempDir()
 		outsideFile := filepath.Join(outsideDir, "ten.txt")
 		writeFixture(t, outsideFile, tenLines.String())
 
-		// start_line + end_line range on outside-workspace host file
 		r := call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 3, "end_line": 6})
 		if r["content"] != "3: line3\n4: line4\n5: line5\n6: line6" || r["start_line"] != 3 || r["end_line"] != 6 || r["total_lines"] != 10 || r["next_start_line"] != 7 {
-			t.Fatalf("unexpected host start_line+end_line result: %v", r)
+			t.Fatalf("unexpected external start_line+end_line result: %v", r)
 		}
 
-		// both end_line and max_lines provided -> takes smaller window
 		r = call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 2, "end_line": 8, "max_lines": 2})
 		if r["content"] != "2: line2\n3: line3" || r["end_line"] != 3 || r["next_start_line"] != 4 {
-			t.Fatalf("unexpected host combined window result: %v", r)
+			t.Fatalf("unexpected external combined window result: %v", r)
 		}
 
-		// end_line omitted preserves existing max_lines behavior
 		r = call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 8, "max_lines": 2})
 		if r["content"] != "8: line8\n9: line9" || r["end_line"] != 9 || r["next_start_line"] != 10 {
-			t.Fatalf("unexpected host max_lines-only result: %v", r)
+			t.Fatalf("unexpected external max_lines-only result: %v", r)
 		}
 
-		// end_line < start_line returns clear error in host mode
 		if _, err := e.Call(context.Background(), "file_read", map[string]any{"path": outsideFile, "start_line": 5, "end_line": 4}); err == nil || !strings.Contains(err.Error(), "end_line must be >= start_line") {
-			t.Fatalf("expected host end_line < start_line error, got: %v", err)
+			t.Fatalf("expected external end_line < start_line error, got: %v", err)
 		}
 	})
 }

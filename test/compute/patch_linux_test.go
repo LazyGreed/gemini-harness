@@ -15,7 +15,7 @@ import (
 
 func TestApplyPatchMultiFileAndGuards(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,9 +67,9 @@ func TestApplyPatchMultiFileAndGuards(t *testing.T) {
 	}
 }
 
-func TestApplyPatchHeaderPrefixModeAndSandboxSymlink(t *testing.T) {
+func TestApplyPatchHeaderPrefixModeAndSymlinkEscape(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,27 +124,27 @@ func TestApplyPatchHeaderPrefixModeAndSandboxSymlink(t *testing.T) {
 		t.Fatalf("expected executable mode 0755 to be preserved, got %#o", info.Mode().Perm())
 	}
 
-	// 3. Sandbox mode blocks symlink escapes in apply_patch.
+	// 3. Native mode blocks symlink escapes in apply_patch.
 	sbRoot := t.TempDir()
 	outsideDir := t.TempDir()
 	writeFixture(t, filepath.Join(outsideDir, "secret.txt"), "outside\n")
 	if err := os.Symlink(outsideDir, filepath.Join(sbRoot, "escape")); err != nil {
 		t.Fatal(err)
 	}
-	sb, err := compute.New(compute.Config{Root: sbRoot, ExecutionMode: "sandbox"})
+	sb, err := compute.New(compute.Config{Root: sbRoot})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sb.Close()
 	escapeDiff := "--- a/escape/secret.txt\n+++ b/escape/secret.txt\n@@ -1 +1 @@\n-outside\n+pwned\n"
 	if _, err := sb.Call(context.Background(), "apply_patch", map[string]any{"patch": escapeDiff}); err == nil {
-		t.Fatal("expected sandbox apply_patch symlink escape to fail")
+		t.Fatal("expected apply_patch symlink escape to fail")
 	}
 }
 
 func TestApplyPatchFuzzyContextShiftAndWhitespace(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestApplyPatchFuzzyContextShiftAndWhitespace(t *testing.T) {
 
 func TestApplyPatchAmbiguousContextRejected(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestApplyPatchAmbiguousContextRejected(t *testing.T) {
 
 func TestApplyPatchHintDisambiguatesDuplicateContext(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestApplyPatchHintDisambiguatesDuplicateContext(t *testing.T) {
 
 func TestApplyPatchRejectsContextOutsideFuzzWindow(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestApplyPatchRejectsContextOutsideFuzzWindow(t *testing.T) {
 
 func TestApplyPatchRejectsSymlinksHardlinksProtectedAndOversized(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "sandbox"})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}

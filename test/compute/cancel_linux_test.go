@@ -23,7 +23,7 @@ func assertNoOrphan(t *testing.T, name string) {
 	})
 }
 
-func TestSandboxCommandContextCancelKillsProcessGroup(t *testing.T) {
+func TestCommandContextCancelKillsProcessGroup(t *testing.T) {
 	e := engine(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -45,35 +45,9 @@ func TestSandboxCommandContextCancelKillsProcessGroup(t *testing.T) {
 	})
 	testutil.WaitForFile(t, filepath.Join(e.Root(), "ready"), 3*time.Second)
 	cancel()
-	_ = cmd.Wait()
-	waited = true
-	assertNoOrphan(t, filepath.Join(e.Root(), "orphaned"))
-}
-
-func TestHostCommandContextCancelKillsProcessGroup(t *testing.T) {
-	e := engine(t, func(c *compute.Config) { c.ExecutionMode = "host" })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	cmd, err := e.Command(ctx, compute.Request{Command: "touch ready; (sleep 0.35; touch orphaned) & wait"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waited := false
-	t.Cleanup(func() {
-		if !waited {
-			cancel()
-			_ = cmd.Wait()
-		}
-	})
-	testutil.WaitForFile(t, filepath.Join(e.Root(), "ready"), 3*time.Second)
-	cancel()
 	var exitErr *exec.ExitError
 	if err := cmd.Wait(); !errors.As(err, &exitErr) {
-		t.Fatalf("expected canceled host command exit, got %v", err)
+		t.Fatalf("expected canceled command exit, got %v", err)
 	}
 	waited = true
 	assertNoOrphan(t, filepath.Join(e.Root(), "orphaned"))

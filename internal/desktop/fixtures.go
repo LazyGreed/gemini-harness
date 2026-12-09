@@ -16,19 +16,18 @@ const (
 	// FixtureDir is the subdirectory under .harness/private holding read-only browser fixtures.
 	FixtureDir = fixtureDir
 	fixtureAddr = "127.0.0.1:8766"
-	// FixtureAddr is the in-sandbox loopback address serving desktop fixtures.
+	// FixtureAddr is the loopback address serving desktop fixtures.
 	FixtureAddr = fixtureAddr
 )
 
-// The fixture listener runs inside Bubblewrap's network namespace. Its only
-// files are the read-only fixture bind supplied by the operator at startup.
-func serveFixtures() (*http.Server, error) {
+// serveFixtures listens on loopback and serves read-only fixture files from root.
+func serveFixtures(root string) (*http.Server, error) {
 	listener, err := net.Listen("tcp4", fixtureAddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen for desktop fixtures: %w", err)
 	}
 	server := &http.Server{
-		Handler: fixtureHandler(innerFixtures), ReadHeaderTimeout: 3 * time.Second,
+		Handler: fixtureHandler(root), ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 10 * time.Second,
 	}
 	go func() { _ = server.Serve(listener) }()

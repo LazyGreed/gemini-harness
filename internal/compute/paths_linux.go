@@ -165,9 +165,8 @@ func checkLocation(file *os.File, expected string) error {
 	return nil
 }
 
-// A recursive Bubblewrap bind would include host submounts. Refuse such a
-// workspace. Host mount management and replacement of the configured root are
-// operator actions and must be serialized with sandbox startup.
+// Refuse workspaces containing nested host submounts so fd-confined workspace
+// operations stay on a single filesystem mount.
 func (e *Engine) checkSubmounts() error {
 	if err := checkLocation(e.root, e.cfg.Root); err != nil {
 		return err

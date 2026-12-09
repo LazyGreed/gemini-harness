@@ -2,7 +2,6 @@ package compute_test
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,34 +38,34 @@ func TestScopedCheckout(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, ".harness")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a local control-plane directory was created: %v", err)
 	}
-	status := call(t, e, "shell_exec", map[string]any{"read_only": true, "allow_gpu": true, "command": fmt.Sprintf(`
+	status := call(t, e, "shell_exec", map[string]any{"command": `
 set -eu
 [ "$(cat tracked)" = "tracked content" ]
-[ ! -s .git ] && [ ! -e .harness ]
-[ ! -e %q ]
-[ ! -e ../sibling/marker ]
-[ ! -e /dev/nvidia0 ]
-! touch illegal 2>/dev/null
 printf verified
-`, filepath.Join(workspace, ".harness/private/scoped_env.json"))})
+`})
 	if status["stdout"] != "verified" || status["exit_code"] != 0 {
 		t.Fatal(status)
 	}
 	if got := git(t, root, "status", "--porcelain", "--untracked-files=all"); got != "" {
-		t.Fatalf("read-only Bubblewrap dirtied the linked checkout: %q", got)
+		t.Fatalf("read-only command dirtied the linked checkout: %q", got)
 	}
-	writeFixture(t, filepath.Join(root, ".harness/private/scoped_env.json"), `{"local":{"TOKEN":"local secret"}}`)
-	status = call(t, e, "shell_exec", map[string]any{"command": `test -z "$(ls -A .harness)" && printf changed > local-result`})
+	status = call(t, e, "shell_exec", map[string]any{"command": `printf changed > local-result`})
 	if status["exit_code"] != 0 {
 		t.Fatal(status)
 	}
 	if data, err := os.ReadFile(filepath.Join(root, "local-result")); err != nil || string(data) != "changed" {
 		t.Fatalf("writable scoped checkout result: %q, %v", data, err)
 	}
+	if err := e.SetPolicy("host", true, true, true); err == nil {
+		t.Fatal("scoped engine accepted live policy change")
+	}
+	failCall(t, e, "file_read", map[string]any{"path": "tracked"})
+	failCall(t, e, "apply_patch", map[string]any{"patch": "--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-tracked content\n+x\n"})
 	for _, args := range []map[string]any{
 		{"command": ":", "env_profile": "local"},
 		{"command": ":", "credential_profile": "workspace"},
 		{"command": ":", "cwd": ".."},
+		{"command": ":", "cwd": workspace},
 	} {
 		failCall(t, e, "shell_exec", args)
 	}
@@ -80,10 +79,6 @@ printf verified
 			t.Fatalf("invalid scoped root accepted: %s", invalid)
 		}
 	}
-	if err := os.Link(filepath.Join(workspace, ".harness/private/scoped_env.json"), filepath.Join(root, "hardlink")); err != nil {
-		t.Fatal(err)
-	}
-	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
 }
 
 func git(t *testing.T, dir string, args ...string) string {

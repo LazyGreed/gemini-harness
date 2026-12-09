@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -88,7 +87,6 @@ func (e *Engine) loadStartupMetadata() error {
 
 // EnrollProjectMetadata reserves the Git metadata path of a validated top-level
 // checkout and checks a staged checkout against the full workspace scan limits.
-// The caller must exclude full-workspace sandboxes until publication.
 func (e *Engine) EnrollProjectMetadata(ctx context.Context, slug, stagedCheckout string) error {
 	if e.scoped || !filepath.IsLocal(slug) || filepath.Base(slug) != slug || slug == "." || protected(strings.ToLower(slug)) || strings.ContainsRune(slug, 0) {
 		return errors.New("project metadata requires a top-level checkout in the full workspace")
@@ -113,7 +111,7 @@ func (e *Engine) EnrollProjectMetadata(ctx context.Context, slug, stagedCheckout
 			return errors.New("project metadata requires a trusted staged checkout path")
 		}
 		if _, err := e.scanMetadataMasks(ctx, stagedCheckout, slug); err != nil {
-			return fmt.Errorf("cannot publish project within the sandbox inspection limits: %w", err)
+			return fmt.Errorf("cannot publish project within workspace inspection limits: %w", err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -201,7 +199,7 @@ func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug str
 	var walk func(*os.File, string, int) error
 	walk = func(dir *os.File, path string, depth int) error {
 		if depth > 128 {
-			return errors.New("workspace nesting exceeds sandbox inspection limit")
+			return errors.New("workspace nesting exceeds inspection limit")
 		}
 		for {
 			if err := ctx.Err(); err != nil {
@@ -216,7 +214,7 @@ func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug str
 			}
 			visited += len(entries)
 			if visited > 1000000 {
-				return errors.New("workspace exceeds sandbox inspection limit")
+				return errors.New("workspace exceeds inspection limit")
 			}
 			for _, child := range entries {
 				name := child.Name()
@@ -414,75 +412,11 @@ func (e *Engine) readMetadata(path string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return "", errors.New("metadata must be a regular file")
 	}
-	file, err := openCommandFile(ref)
+	file, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", ref.Fd()))
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
 	data, err := readBounded(file, 4096)
 	return string(data), err
-}
-
-func (e *Engine) appendMetadataMounts(ctx context.Context, args []string, files []*os.File, bind string) ([]string, []*os.File, error) {
-	masks, err := e.metadataMasks(ctx)
-	if err != nil {
-		return nil, files, err
-	}
-	_, _, _, allowGitCfg := e.Policy()
-	allowGit := allowGitCfg && !e.scoped
-	if !allowGit && !slices.ContainsFunc(masks, func(mask metadataMask) bool { return mask.path == ".git" }) {
-		return nil, files, errors.New("root .git is unavailable for masking")
-	}
-	parents := make(map[string]bool)
-	for path := range e.worktreeDirs {
-		if !slices.ContainsFunc(masks, func(mask metadataMask) bool { return mask.path == path && mask.dir }) {
-			return nil, files, errors.New("reserved .wt directory is unavailable for masking")
-		}
-	}
-	for _, mask := range masks {
-		if allowGit && filepath.Base(mask.path) == ".git" {
-			continue
-		}
-		for parent := filepath.Dir(mask.path); parent != "."; parent = filepath.Dir(parent) {
-			parents[parent] = true
-		}
-	}
-	if len(parents) > 512 {
-		return nil, files, errors.New("workspace contains too many metadata mount parents")
-	}
-	paths := make([]string, 0, len(parents))
-	for path := range parents {
-		paths = append(paths, path)
-	}
-	slices.Sort(paths)
-	// Mount each ancestor so even a writable sandbox cannot rename a
-	// directory containing a protected mount out from under another sandbox.
-	for _, path := range paths {
-		dir, err := e.openDir(path, false)
-		if err != nil {
-			return nil, files, err
-		}
-		file, err := openCommandFile(dir)
-		dir.Close()
-		if err != nil {
-			return nil, files, err
-		}
-		args = append(args, bind, strconv.Itoa(3+len(files)), filepath.Join(e.cfg.Root, path))
-		files = append(files, file)
-	}
-	for _, mask := range masks {
-		if !e.scoped && mask.path == ".harness" {
-			continue // This mountpoint is always masked, even if the scan raced.
-		}
-		if allowGit && filepath.Base(mask.path) == ".git" {
-			continue
-		}
-		path := filepath.Join(e.cfg.Root, mask.path)
-		if mask.dir {
-			args = append(args, "--tmpfs", path, "--remount-ro", path)
-		} else {
-			args = append(args, "--ro-bind", "/dev/null", path)
-		}
-	}
-	return args, files, nil
 }

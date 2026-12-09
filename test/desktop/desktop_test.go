@@ -375,10 +375,10 @@ func TestStopRecoversClosedSockets(t *testing.T) {
 	}
 }
 
-func TestBubblewrapDesktopSmoke(t *testing.T) {
+func TestNativeDesktopSmoke(t *testing.T) {
 	installed := os.Getenv("GEMINI_DESKTOP_TEST_DRIVER")
 	if installed == "" {
-		t.Skip("set GEMINI_DESKTOP_TEST_DRIVER to an installed cua-driver for a disposable Bubblewrap desktop")
+		t.Skip("set GEMINI_DESKTOP_TEST_DRIVER to an installed cua-driver for a native desktop smoke test")
 	}
 	root := testRoot(t)
 	m := newTestManager(t, desktop.Config{Root: root, Resolution: "640x480", ImageMode: "text_only"})

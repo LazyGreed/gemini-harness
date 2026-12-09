@@ -17,8 +17,8 @@ func randomID() string {
 	return hex.EncodeToString(data[:])
 }
 
-// openDir opens each component without following symlinks, including through a
-// workspace path writable by a sandbox. Callers operate on the resulting fd.
+// openDir opens each component without following symlinks. Callers operate on
+// the resulting file descriptor.
 func openDir(fullPath string, create bool) (*os.File, error) {
 	if !filepath.IsAbs(fullPath) {
 		return nil, errors.New("directory path is not absolute")
@@ -93,8 +93,8 @@ func openAt(dir *os.File, name string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-// O_PATH lets Linux connect through the opened socket inode. Pinning the inode
-// avoids following a path a sandbox process could replace with a host symlink.
+// O_PATH lets Linux connect through the opened socket inode without following
+// a replaced symlink.
 func openSocket(name string) (*os.File, error) {
 	const oPath = 0x200000
 	dir, err := openDir(filepath.Dir(name), false)

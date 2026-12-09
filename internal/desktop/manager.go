@@ -226,7 +226,7 @@ func (m *Manager) PrivateDir() string { return m.private }
 // EnsureControlToken ensures the desktop control key exists and returns it.
 func (m *Manager) EnsureControlToken() (string, error) { return m.token(true) }
 
-// WaitChild waits for the managed sandbox supervisor child to exit or ctx to expire.
+// WaitChild waits for the managed desktop supervisor child to exit or ctx to expire.
 func (m *Manager) WaitChild(ctx context.Context) error {
 	if m.child == nil {
 		return nil
@@ -321,7 +321,7 @@ func (m *Manager) change(ctx context.Context, action string, args map[string]any
 	return m.status(ctx, false)
 }
 
-// Close shuts down the sandbox started by this Manager and releases its session.
+// Close shuts down the desktop supervisor started by this Manager and releases its session.
 // A short-lived CLI can skip Close after start so the terminal can exit.
 func (m *Manager) Close() error {
 	m.gate <- struct{}{}
@@ -495,65 +495,43 @@ func (m *Manager) start(ctx context.Context) error {
 	if _, err := m.token(true); err != nil {
 		return err
 	}
-	dir, err := privateDir(m.private, false)
+	tokenPath := filepath.Join(m.private, controlKey)
+	fixturesPath := filepath.Join(m.private, fixtureDir)
+	fixtures, err := privateDir(fixturesPath, true)
 	if err != nil {
 		return err
 	}
-	token, err := openAt(dir, controlKey, os.O_RDONLY)
-	dir.Close()
+	fixtures.Close()
+	runtimePath := filepath.Join(m.private, "desktop")
+	cmd, err := m.command(runtimePath, filepath.Dir(m.cfg.SocketPath), driver.Name(), tokenPath, fixturesPath)
 	if err != nil {
 		return err
 	}
-	defer token.Close()
-	fixtures, err := privateDir(filepath.Join(m.private, fixtureDir), true)
-	if err != nil {
-		return err
-	}
-	defer fixtures.Close()
-	staged, err := m.stageDriver(driver)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(staged.Name())
-	defer staged.Close()
-	sb, err := m.command(ipc, runtimeDir, staged, token, fixtures)
-	if err != nil {
-		return err
-	}
-	defer sb.close()
 	log, err := openAt(runtimeDir, "supervisor.log", os.O_WRONLY|os.O_CREATE|os.O_APPEND)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
-	sb.cmd.Stdout, sb.cmd.Stderr = log, log
-	process, err := spawn(sb.cmd)
-	_ = sb.writeInfo.Close()
+	cmd.Stdout, cmd.Stderr = log, log
+	process, err := spawn(cmd)
 	if err != nil {
 		return err
 	}
 	m.child = process
-	namespace, err := sandboxChild(ctx, sb.readInfo)
+	ready, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err = waitReady(ready, process, "desktop supervisor", func(ctx context.Context) error {
+		_, err := m.control(ctx, controlRequest{Op: "ping"})
+		return err
+	})
 	if err == nil {
-		defer namespace.Release()
-		ready, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		err = waitReady(ready, process, "desktop sandbox", func(ctx context.Context) error {
-			_, err := m.control(ctx, controlRequest{Op: "ping"})
-			return err
-		})
-		if err == nil {
-			return nil
-		}
-		_ = namespace.Kill()
-	} else {
-		_ = process.cmd.Process.Kill()
+		return nil
 	}
-	<-process.done
+	terminate(process)
 	for _, name := range []string{filepath.Base(m.cfg.SocketPath), controlName} {
 		_ = syscall.Unlinkat(int(ipc.Fd()), name)
 	}
-	return fmt.Errorf("%w (see %s)", err, filepath.Join(m.private, "desktop", "supervisor.log"))
+	return fmt.Errorf("%w (see %s)", err, filepath.Join(runtimePath, "supervisor.log"))
 }
 
 func (m *Manager) clearStaleSockets(ctx context.Context, ipc *os.File) error {

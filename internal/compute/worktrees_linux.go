@@ -14,8 +14,6 @@ const worktreeDir = ".wt"
 
 // CheckWorktreeRoot is the admission check for trusted checkout creation.
 // Call it with the primary repository root before creating a managed checkout.
-// Hosts must leave the reserved directory and its ancestors in place for the
-// lifetime of any full-workspace sandbox, including detached jobs.
 func (e *Engine) CheckWorktreeRoot(repoRoot string) error {
 	rel, err := e.relative(repoRoot)
 	if err != nil {
@@ -87,8 +85,7 @@ func (e *Engine) excludeWorktreeDir(repo string) error {
 		if repo != "." {
 			return errors.New("configured repository must have a local .git directory")
 		}
-		// Bubblewrap needs an existing mountpoint to reserve the name in a
-		// writable workspace. An empty directory leaves host git init usable.
+		// Reserve an empty .git placeholder so host git init remains usable.
 		return syscall.Mkdirat(int(e.root.Fd()), ".git", 0700)
 	}
 	if err != nil {
