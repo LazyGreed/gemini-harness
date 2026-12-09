@@ -73,20 +73,23 @@ case "$cmd" in
         close-ready) exec 3>&- ;;
         no-ready) ;;
         *)
-          while [ ! -f "$OPS_TEST_ROOT/release-ready" ]; do /bin/sleep 0.01; done
+          while [ ! -f "$OPS_TEST_ROOT/release-ready" ]; do /bin/sleep 0.01 || :; done
           printf 'ready\n' >&3
           exec 3>&-
           ;;
       esac
     fi
     if [ "$OPS_TEST_MODE" = stdout-after-tunnel ]; then
-      while [ ! -f "$OPS_TEST_ROOT/release-app-output" ]; do /bin/sleep 0.01; done
+      while [ ! -f "$OPS_TEST_ROOT/release-app-output" ]; do /bin/sleep 0.01 || :; done
       printf 'normal application output\n'
     fi
-    /bin/sleep 20 &
-    sleeper=$!
-    wait "$sleeper"
-    exit 2
+    set +e
+    while :; do
+      /bin/sleep 20 &
+      sleeper=$!
+      wait "$sleeper"
+      if [ $? -eq 0 ]; then exit 2; fi
+    done
     ;;
   *) exit 3 ;;
 esac
@@ -132,7 +135,7 @@ if [ -n "$OPS_TEST_TUNNEL_EVENT" ]; then
 fi
 for n in 1 2 3 4 5 6 7 8 9 10; do
   if [ -f "$OPS_TEST_ROOT/fail-tunnel" ]; then exit 7; fi
-  /bin/sleep 1
+  /bin/sleep 1 || :
 done
 exit 2
 `

@@ -5,14 +5,14 @@ on:
     branches: [main]
     paths:
       - '**/*.go'
-      - cmd/gemini-harness/cua_catalog.json
+      - internal/cua/cua_catalog.json
       - go.mod
       - go.sum
       - .github/workflows/ci.yml
   pull_request:
     paths:
       - '**/*.go'
-      - cmd/gemini-harness/cua_catalog.json
+      - internal/cua/cua_catalog.json
       - go.mod
       - go.sum
       - .github/workflows/ci.yml
@@ -40,6 +40,14 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
 
       - name: Build CLI commands
         run: go build ./cmd/...

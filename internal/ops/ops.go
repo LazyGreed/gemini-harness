@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 )
 
@@ -74,17 +73,6 @@ type parsedCommand struct {
 	help    bool
 }
 
-type syncWriter struct {
-	mu sync.Mutex
-	w  io.Writer
-}
-
-func (s *syncWriter) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.w.Write(p)
-}
-
 func (o *options) flags(name string) *flag.FlagSet {
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(o.err)
@@ -95,7 +83,9 @@ func (o *options) flags(name string) *flag.FlagSet {
 	return flags
 }
 
-// Run executes an ops command and returns its exit status.
+// Run executes an ops command and returns its exit status. For tunnel and
+// Tailscale modes, stderr may receive concurrent writes from the application
+// and the tunnel status writer.
 func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr io.Writer) (int, error) {
 	if signals == nil {
 		owned := make(chan os.Signal, 2)
@@ -107,11 +97,7 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	if err != nil || cmd.help {
 		return code, err
 	}
-	safeErr := stderr
-	if cmd.name == "start" && cmd.mode != modeLocal && stderr != nil {
-		safeErr = &syncWriter{w: stderr}
-	}
-	ws, err := OpenWorkspace(cmd.opts.root, cmd.opts.config, stdout, safeErr)
+	ws, err := OpenWorkspace(cmd.opts.root, cmd.opts.config, stdout, stderr)
 	if err != nil {
 		return 1, err
 	}
@@ -121,7 +107,7 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 		}
 		return cmd.install.Run(ws, cmd.opts.self, signals)
 	}
-	return runStart(ws, cmd.opts.self, cmd.mode, signals, safeErr)
+	return runStart(ws, cmd.opts.self, cmd.mode, signals, stderr)
 }
 
 func parseOpsCommand(input Options, args []string, stdout, stderr io.Writer) (parsedCommand, int, error) {
