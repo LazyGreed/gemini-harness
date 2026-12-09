@@ -1,0 +1,526 @@
+package contextmode
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
+)
+
+const (
+	rawSuffix = ".raw"
+	idxSuffix = ".idx.json"
+)
+
+// Store persists raw tool outputs and deterministic inverted indexes under a confined state directory.
+type Store struct {
+	stateDir string
+	root     *os.Root
+	opts     IndexOptions
+	mu       sync.RWMutex
+}
+
+// NewStore opens or creates a confined contextmode store rooted at stateDir.
+func NewStore(stateDir string, opts IndexOptions) (*Store, error) {
+	if strings.ContainsRune(stateDir, 0) || strings.TrimSpace(stateDir) == "" {
+		return nil, fmt.Errorf("%w: state directory is required", ErrInvalidRequest)
+	}
+	normOpts, err := opts.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	cleanDir := filepath.Clean(stateDir)
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return nil, fmt.Errorf("contextmode: create state dir: %w", err)
+	}
+	root, err := safefs.OpenRoot(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("contextmode: open root: %w", err)
+	}
+	return &Store{
+		stateDir: cleanDir,
+		root:     root,
+		opts:     normOpts,
+	}, nil
+}
+
+// Close releases the underlying confined directory handle.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root == nil {
+		return nil
+	}
+	err := s.root.Close()
+	s.root = nil
+	if err != nil {
+		return fmt.Errorf("contextmode: close root: %w", err)
+	}
+	return nil
+}
+
+// Index splits content into bounded chunks, builds a deterministic inverted index,
+// and persists both the raw content and index atomically.
+func (s *Store) Index(ctx context.Context, source string, content string, meta map[string]string) (Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return Entry{}, fmt.Errorf("contextmode: index canceled: %w", err)
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return Entry{}, fmt.Errorf("%w: source is required", ErrInvalidRequest)
+	}
+
+	sum := sha256.Sum256([]byte(content))
+	digest := hex.EncodeToString(sum[:])
+
+	id, err := generateEntryID(digest)
+	if err != nil {
+		return Entry{}, fmt.Errorf("contextmode: generate entry id: %w", err)
+	}
+
+	spans := computeLineSpans(content)
+	chunks, inverted := buildChunks(content, spans, s.opts)
+
+	entry := Entry{
+		ID:           id,
+		Source:       source,
+		Metadata:     cloneStringMap(meta),
+		ContentBytes: len(content),
+		LineCount:    len(spans),
+		ChunkCount:   len(chunks),
+		SHA256:       digest,
+		CreatedAt:    time.Now().UTC(),
+	}
+
+	idxDoc := persistedIndex{
+		Entry:         entry,
+		LineOffsets:   lineOffsetsFromSpans(spans),
+		Chunks:        chunks,
+		InvertedIndex: inverted,
+	}
+	idxJSON, err := json.Marshal(idxDoc)
+	if err != nil {
+		return Entry{}, fmt.Errorf("contextmode: marshal index: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root == nil {
+		return Entry{}, fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+	}
+
+	rawPath := filepath.Join(s.stateDir, string(id)+rawSuffix)
+	idxPath := filepath.Join(s.stateDir, string(id)+idxSuffix)
+
+	if err := safefs.WriteFileAtomic(rawPath, []byte(content), 0o600); err != nil {
+		return Entry{}, fmt.Errorf("contextmode: write raw content: %w", err)
+	}
+	if err := safefs.WriteFileAtomic(idxPath, idxJSON, 0o600); err != nil {
+		_ = s.root.Remove(string(id) + rawSuffix)
+		return Entry{}, fmt.Errorf("contextmode: write index: %w", err)
+	}
+
+	return entry, nil
+}
+
+// Get loads metadata for a single indexed entry.
+func (s *Store) Get(ctx context.Context, id EntryID) (Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return Entry{}, fmt.Errorf("contextmode: get canceled: %w", err)
+	}
+	if err := id.Validate(); err != nil {
+		return Entry{}, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.root == nil {
+		return Entry{}, fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+	}
+
+	idx, err := s.loadIndexLocked(id)
+	if err != nil {
+		return Entry{}, err
+	}
+	return idx.Entry, nil
+}
+
+// List returns all indexed entries sorted newest-first (with EntryID tie-breaking).
+func (s *Store) List(ctx context.Context) ([]Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("contextmode: list canceled: %w", err)
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.root == nil {
+		return nil, fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+	}
+
+	ids, err := s.listIDsLocked()
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]Entry, 0, len(ids))
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("contextmode: list canceled: %w", err)
+		}
+		idx, err := s.loadIndexLocked(id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		entries = append(entries, idx.Entry)
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].CreatedAt.Equal(entries[j].CreatedAt) {
+			return entries[i].CreatedAt.After(entries[j].CreatedAt)
+		}
+		return entries[i].ID < entries[j].ID
+	})
+	return entries, nil
+}
+
+// Delete removes both the raw content and persisted index for id.
+func (s *Store) Delete(ctx context.Context, id EntryID) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("contextmode: delete canceled: %w", err)
+	}
+	if err := id.Validate(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root == nil {
+		return fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+	}
+
+	idxErr := s.root.Remove(string(id) + idxSuffix)
+	rawErr := s.root.Remove(string(id) + rawSuffix)
+	if errors.Is(idxErr, os.ErrNotExist) && errors.Is(rawErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	if idxErr != nil && !errors.Is(idxErr, os.ErrNotExist) {
+		return fmt.Errorf("contextmode: remove index %s: %w", id, idxErr)
+	}
+	if rawErr != nil && !errors.Is(rawErr, os.ErrNotExist) {
+		return fmt.Errorf("contextmode: remove raw %s: %w", id, rawErr)
+	}
+	return nil
+}
+
+// ReadRange retrieves exact lines [startLine, endLine] (1-based inclusive) from the stored raw output.
+func (s *Store) ReadRange(ctx context.Context, id EntryID, startLine, endLine int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("contextmode: read range canceled: %w", err)
+	}
+	if err := id.Validate(); err != nil {
+		return "", err
+	}
+	if startLine < 1 || endLine < startLine {
+		return "", fmt.Errorf("%w: start_line=%d end_line=%d", ErrInvalidRange, startLine, endLine)
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.root == nil {
+		return "", fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+	}
+
+	idx, err := s.loadIndexLocked(id)
+	if err != nil {
+		return "", err
+	}
+	if idx.Entry.LineCount == 0 {
+		return "", nil
+	}
+	if startLine > idx.Entry.LineCount {
+		return "", fmt.Errorf("%w: start_line %d exceeds line_count %d", ErrInvalidRange, startLine, idx.Entry.LineCount)
+	}
+	if endLine > idx.Entry.LineCount {
+		endLine = idx.Entry.LineCount
+	}
+
+	raw, err := s.readRawLocked(id)
+	if err != nil {
+		return "", err
+	}
+	return sliceLines(raw, idx.LineOffsets, startLine, endLine), nil
+}
+
+// Query executes a deterministic BM25 + exact-phrase search across matching entries
+// and returns scored excerpts within req.MaxBytes.
+func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return QueryResult{}, fmt.Errorf("contextmode: query canceled: %w", err)
+	}
+	normReq, err := normalizeQueryRequest(req)
+	if err != nil {
+		return QueryResult{}, err
+	}
+
+	queryTerms := uniqueTokens(tokenize(normReq.Query))
+	lowerQuery := strings.ToLower(normReq.Query)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.root == nil {
+		return QueryResult{}, fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+	}
+
+	var targetIDs []EntryID
+	if len(normReq.EntryIDs) > 0 {
+		targetIDs = normReq.EntryIDs
+	} else {
+		var err error
+		targetIDs, err = s.listIDsLocked()
+		if err != nil {
+			return QueryResult{}, err
+		}
+	}
+
+	type loadedEntry struct {
+		idx persistedIndex
+		raw string
+	}
+	var corpus []loadedEntry
+	docFreq := make(map[string]int)
+	totalChunks := 0
+	totalTokens := 0
+
+	for _, id := range targetIDs {
+		if err := ctx.Err(); err != nil {
+			return QueryResult{}, fmt.Errorf("contextmode: query canceled: %w", err)
+		}
+		idx, err := s.loadIndexLocked(id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) && len(normReq.EntryIDs) == 0 {
+				continue
+			}
+			return QueryResult{}, err
+		}
+		if normReq.SourcePrefix != "" && !strings.HasPrefix(idx.Entry.Source, normReq.SourcePrefix) {
+			continue
+		}
+		raw, err := s.readRawLocked(id)
+		if err != nil {
+			return QueryResult{}, err
+		}
+		for _, ch := range idx.Chunks {
+			totalChunks++
+			totalTokens += ch.TokenCount
+		}
+		for _, term := range queryTerms {
+			if postings, ok := idx.InvertedIndex[term]; ok {
+				docFreq[term] += len(postings)
+			}
+		}
+		corpus = append(corpus, loadedEntry{idx: idx, raw: raw})
+	}
+
+	if totalChunks == 0 {
+		return QueryResult{Query: normReq.Query, Hits: []QueryHit{}}, nil
+	}
+
+	avgDocLen := float64(totalTokens) / float64(totalChunks)
+
+	type scoredCandidate struct {
+		entry loadedEntry
+		chunk Chunk
+		score float64
+		terms []string
+	}
+	var candidates []scoredCandidate
+
+	for _, item := range corpus {
+		candidateChunks := make(map[int]struct{})
+		for _, term := range queryTerms {
+			for _, ci := range item.idx.InvertedIndex[term] {
+				candidateChunks[ci] = struct{}{}
+			}
+		}
+		// Also check all chunks for exact substring match if query has punctuation/short tokens.
+		for ci, ch := range item.idx.Chunks {
+			chunkText := item.raw[ch.ByteOffset : ch.ByteOffset+ch.ByteLength]
+			exact := strings.Contains(strings.ToLower(chunkText), lowerQuery)
+			_, hasToken := candidateChunks[ci]
+			if !hasToken && !exact {
+				continue
+			}
+			score, matched := bm25Score(ch, queryTerms, docFreq, totalChunks, avgDocLen, exact)
+			if score <= 0 {
+				continue
+			}
+			candidates = append(candidates, scoredCandidate{
+				entry: item,
+				chunk: ch,
+				score: score,
+				terms: matched,
+			})
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		if candidates[i].entry.idx.Entry.ID != candidates[j].entry.idx.Entry.ID {
+			return candidates[i].entry.idx.Entry.ID < candidates[j].entry.idx.Entry.ID
+		}
+		return candidates[i].chunk.Index < candidates[j].chunk.Index
+	})
+
+	result := QueryResult{
+		Query:        normReq.Query,
+		Hits:         make([]QueryHit, 0, min(len(candidates), normReq.MaxHits)),
+		TotalMatches: len(candidates),
+	}
+
+	remainingBytes := normReq.MaxBytes
+	for _, cand := range candidates {
+		if len(result.Hits) >= normReq.MaxHits {
+			break
+		}
+		if remainingBytes <= 0 {
+			result.BudgetCapped = true
+			break
+		}
+
+		startLine := max(1, cand.chunk.StartLine-normReq.ContextLines)
+		endLine := min(cand.entry.idx.Entry.LineCount, cand.chunk.EndLine+normReq.ContextLines)
+		excerpt := sliceLines(cand.entry.raw, cand.entry.idx.LineOffsets, startLine, endLine)
+		truncated := false
+		if len(excerpt) > remainingBytes {
+			excerpt = safefs.TruncateUTF8(excerpt, remainingBytes)
+			truncated = true
+			result.BudgetCapped = true
+		}
+		remainingBytes -= len(excerpt)
+		result.ReturnedBytes += len(excerpt)
+
+		result.Hits = append(result.Hits, QueryHit{
+			EntryID:      cand.entry.idx.Entry.ID,
+			Source:       cand.entry.idx.Entry.Source,
+			ChunkIndex:   cand.chunk.Index,
+			StartLine:    startLine,
+			EndLine:      endLine,
+			Score:        cand.score,
+			MatchedTerms: cand.terms,
+			Excerpt:      excerpt,
+			Truncated:    truncated,
+		})
+	}
+
+	if len(result.Hits) < len(candidates) && remainingBytes <= 0 {
+		result.BudgetCapped = true
+	}
+
+	return result, nil
+}
+
+func (s *Store) listIDsLocked() ([]EntryID, error) {
+	dirEntries, err := os.ReadDir(s.stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("contextmode: read state dir: %w", err)
+	}
+	var ids []EntryID
+	for _, de := range dirEntries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if !strings.HasSuffix(name, idxSuffix) {
+			continue
+		}
+		id := EntryID(strings.TrimSuffix(name, idxSuffix))
+		if err := id.Validate(); err != nil {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
+func (s *Store) loadIndexLocked(id EntryID) (persistedIndex, error) {
+	data, err := s.readFileInRootLocked(string(id) + idxSuffix)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return persistedIndex{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		return persistedIndex{}, fmt.Errorf("contextmode: read index %s: %w", id, err)
+	}
+	var idx persistedIndex
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return persistedIndex{}, fmt.Errorf("contextmode: decode index %s: %w", id, err)
+	}
+	return idx, nil
+}
+
+func (s *Store) readRawLocked(id EntryID) (string, error) {
+	data, err := s.readFileInRootLocked(string(id) + rawSuffix)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		return "", fmt.Errorf("contextmode: read raw %s: %w", id, err)
+	}
+	return string(data), nil
+}
+
+func (s *Store) readFileInRootLocked(name string) ([]byte, error) {
+	f, err := s.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+func sliceLines(raw string, lineOffsets []int, startLine, endLine int) string {
+	if len(lineOffsets) == 0 || startLine < 1 || endLine < startLine {
+		return ""
+	}
+	if startLine > len(lineOffsets) {
+		return ""
+	}
+	if endLine > len(lineOffsets) {
+		endLine = len(lineOffsets)
+	}
+	startByte := lineOffsets[startLine-1]
+	endByte := len(raw)
+	if endLine < len(lineOffsets) {
+		endByte = lineOffsets[endLine]
+	}
+	return raw[startByte:endByte]
+}
+
+func generateEntryID(shaHex string) (EntryID, error) {
+	var rnd [4]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	prefix := shaHex
+	if len(prefix) > 12 {
+		prefix = prefix[:12]
+	}
+	return EntryID("ctx-" + prefix + "-" + hex.EncodeToString(rnd[:])), nil
+}
