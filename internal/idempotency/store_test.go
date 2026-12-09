@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,5 +267,102 @@ func TestLRUEviction(t *testing.T) {
 	// k2 was evicted, so it must execute fresh.
 	if res, rep := run("k2", "v2-fresh"); rep || res != "v2-fresh" {
 		t.Fatalf("k2 should have been evicted: res=%v rep=%v", res, rep)
+	}
+}
+
+func TestPersistentWALReplayExpiryAndCompaction(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "sub", "idempotency.jsonl")
+
+	s1, err := NewPersistent(walPath, 3, 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewPersistent(s1): %v", err)
+	}
+
+	// Insert an entry that will expire before replay, and one that stays valid.
+	expiredKey := Key("alice", "file_write", "expired-1")
+	liveKey := Key("alice", "file_write", "live-1")
+
+	now := time.Now().UTC()
+	s1.now = func() time.Time { return now.Add(-20 * time.Second) }
+	if _, rep, err := s1.Execute(context.Background(), expiredKey, func() (any, error) {
+		return map[string]any{"v": "old"}, nil
+	}); err != nil || rep {
+		t.Fatalf("expiredKey insert failed: rep=%v err=%v", rep, err)
+	}
+
+	s1.now = func() time.Time { return now }
+	if _, rep, err := s1.Execute(context.Background(), liveKey, func() (any, error) {
+		return map[string]any{"v": "fresh"}, nil
+	}); err != nil || rep {
+		t.Fatalf("liveKey insert failed: rep=%v err=%v", rep, err)
+	}
+
+	// Check WAL file permissions are 0600.
+	info, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected WAL mode 0600, got %o", info.Mode().Perm())
+	}
+
+	// Create a new Store from the same WAL file.
+	s2, err := NewPersistent(walPath, 3, 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewPersistent(s2): %v", err)
+	}
+
+	// Unexpired key must replay from WAL without running fn.
+	var liveRuns atomic.Int32
+	res, rep, err := s2.Execute(context.Background(), liveKey, func() (any, error) {
+		liveRuns.Add(1)
+		return map[string]any{"v": "should-not-run"}, nil
+	})
+	if err != nil || !rep || liveRuns.Load() != 0 {
+		t.Fatalf("expected liveKey replay from WAL, got res=%v rep=%v err=%v runs=%d", res, rep, err, liveRuns.Load())
+	}
+	if res.(map[string]any)["v"] != "fresh" {
+		t.Fatalf("unexpected replayed payload: %+v", res)
+	}
+
+	// Expired key must be skipped on replay and execute fresh.
+	var expRuns atomic.Int32
+	res, rep, err = s2.Execute(context.Background(), expiredKey, func() (any, error) {
+		expRuns.Add(1)
+		return map[string]any{"v": "rerun"}, nil
+	})
+	if err != nil || rep || expRuns.Load() != 1 || res.(map[string]any)["v"] != "rerun" {
+		t.Fatalf("expected expiredKey to execute fresh, got res=%v rep=%v err=%v runs=%d", res, rep, err, expRuns.Load())
+	}
+
+	// Verify WAL compaction when writes exceed 2 * maxEntries (maxEntries=3 -> compact on 7th line).
+	for i := 0; i < 10; i++ {
+		k := Key("alice", "file_write", fmt.Sprintf("compact-%d", i))
+		if _, _, err := s2.Execute(context.Background(), k, func() (any, error) {
+			return fmt.Sprintf("val-%d", i), nil
+		}); err != nil {
+			t.Fatalf("compact insert %d: %v", i, err)
+		}
+	}
+
+	raw, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatalf("read compacted wal: %v", err)
+	}
+	lines := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines++
+		}
+	}
+	if lines > 2*3 {
+		t.Fatalf("expected compacted WAL <= %d lines, got %d", 2*3, lines)
+	}
+	infoAfter, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat compacted wal: %v", err)
+	}
+	if infoAfter.Mode().Perm() != 0o600 {
+		t.Fatalf("expected compacted WAL mode 0600, got %o", infoAfter.Mode().Perm())
 	}
 }

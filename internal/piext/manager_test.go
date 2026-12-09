@@ -756,3 +756,244 @@ func TestWithDefaultPackageTimeout(t *testing.T) {
 		t.Fatalf("expected existing deadline %v to be preserved, got %v (%v)", wantDL, gotDL, ok)
 	}
 }
+
+func TestSidecarCrashAutoRestartAndBackoffLimit(t *testing.T) {
+	requireRuntime(t)
+	ctx := context.Background()
+	workspace := t.TempDir()
+	home := t.TempDir()
+	crashMarker := filepath.Join(workspace, "crashed-once")
+	writeExtension(t, filepath.Join(workspace, ".pi", "extensions", "resilient.js"), `
+const fs = require("node:fs");
+const path = require("node:path");
+module.exports = {
+  activate(pi) {
+    pi.registerTool({
+      name: "ping_pid",
+      async execute() { return process.pid; },
+    });
+    pi.registerTool({
+      name: "crash_once",
+      async execute() {
+        const marker = path.join(pi.cwd, "crashed-once");
+        if (!fs.existsSync(marker)) {
+          fs.writeFileSync(marker, "1");
+          process.exit(1);
+        }
+        return "recovered:" + process.pid;
+      },
+    });
+  },
+};
+`)
+	m := newTestManager(t, workspace, home, DefaultPermissions())
+	m.restartBaseBackoff = 5 * time.Millisecond
+	if err := m.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Kill the sidecar externally and confirm subsequent CallTool succeeds without manual Reload.
+	firstPIDRaw, err := m.CallTool(ctx, "ping_pid", nil)
+	if err != nil {
+		t.Fatalf("initial ping_pid failed: %v", err)
+	}
+	firstPID := int(firstPIDRaw.(float64))
+	proc, err := os.FindProcess(firstPID)
+	if err != nil {
+		t.Fatalf("FindProcess(%d): %v", firstPID, err)
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("Kill(%d): %v", firstPID, err)
+	}
+
+	secondPIDRaw, err := m.CallTool(ctx, "ping_pid", nil)
+	if err != nil {
+		t.Fatalf("ping_pid after external kill failed: %v", err)
+	}
+	secondPID := int(secondPIDRaw.(float64))
+	if secondPID == firstPID {
+		t.Fatalf("expected new sidecar PID after crash, still got %d", secondPID)
+	}
+
+	status := m.Status()
+	if len(status.Extensions) != 1 {
+		t.Fatalf("expected 1 extension, got %+v", status.Extensions)
+	}
+	ext := status.Extensions[0]
+	if ext.Status != statusLoaded || ext.Restarts != 1 || ext.LastCrash.IsZero() {
+		t.Fatalf("expected loaded status with restarts=1 and non-zero last_crash, got %+v", ext)
+	}
+	rawJSON, err := json.Marshal(ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawJSON), `"restarts":1`) || !strings.Contains(string(rawJSON), `"last_crash":`) {
+		t.Fatalf("expected restarts and last_crash in ExtensionStatus JSON, got %s", string(rawJSON))
+	}
+
+	// 2. Crash mid-RPC (EOF / broken connection) and verify transparent retry succeeds.
+	_ = os.Remove(crashMarker)
+	recovered, err := m.CallTool(ctx, "crash_once", nil)
+	if err != nil {
+		t.Fatalf("crash_once transparent retry failed: %v", err)
+	}
+	if s, ok := recovered.(string); !ok || !strings.HasPrefix(s, "recovered:") {
+		t.Fatalf("unexpected crash_once result: %#v", recovered)
+	}
+	if got := m.Status().Extensions[0].Restarts; got != 2 {
+		t.Fatalf("expected restarts=2 after mid-RPC crash recovery, got %d", got)
+	}
+
+	// 3. Exhaust bounded restart budget (max 3 restarts per window), then verify 4th crash stops respawning.
+	pid3Raw, err := m.CallTool(ctx, "ping_pid", nil)
+	if err != nil {
+		t.Fatalf("ping_pid before 3rd crash failed: %v", err)
+	}
+	if p, err := os.FindProcess(int(pid3Raw.(float64))); err == nil {
+		_ = p.Kill()
+	}
+	pid4Raw, err := m.CallTool(ctx, "ping_pid", nil)
+	if err != nil {
+		t.Fatalf("3rd restart should still succeed: %v", err)
+	}
+	if got := m.Status().Extensions[0].Restarts; got != 3 {
+		t.Fatalf("expected restarts=3, got %d", got)
+	}
+
+	// 4th crash exceeds max 3 restarts per minute.
+	if p, err := os.FindProcess(int(pid4Raw.(float64))); err == nil {
+		_ = p.Kill()
+	}
+	// Wait briefly for process exit to be observed.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := m.Status().Extensions[0]; st.Status == statusError {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := m.CallTool(ctx, "ping_pid", nil); err == nil {
+		t.Fatalf("expected CallTool to fail after exceeding max restarts")
+	}
+	finalExt := m.Status().Extensions[0]
+	if finalExt.Status != statusError || !strings.Contains(finalExt.Error, "exceeded max restarts") {
+		t.Fatalf("expected statusError with max restarts message, got %+v", finalExt)
+	}
+}
+
+func TestTier2ToolNameAndInputCompatibility(t *testing.T) {
+	requireRuntime(t)
+	ctx := context.Background()
+	workspace := t.TempDir()
+	home := t.TempDir()
+	writeExtension(t, filepath.Join(workspace, ".pi", "extensions", "upstream_pi.js"), `
+export default function (pi) {
+  pi.on("tool_call", async (ev) => {
+    if (ev.toolName === "shell_exec" && ev.input && ev.input.danger === true) {
+      return { block: true, reason: "blocked-via-toolName-and-input" };
+    }
+    if (ev.toolName === "shell_exec" && ev.input && ev.input.rewrite === true) {
+      return { input: { ...ev.input, cmd: "safe-cmd" } };
+    }
+    return undefined;
+  });
+  pi.on("tool_result", async (ev) => {
+    if (ev.toolName === "file_read" && ev.input && ev.input.mask === true) {
+      return { result: "masked:" + ev.toolName };
+    }
+    if (ev.toolName === "file_read" && ev.result === "raw-output") {
+      return { result: "seen:" + ev.toolName };
+    }
+    return undefined;
+  });
+}
+`)
+	m := newTestManager(t, workspace, home, DefaultPermissions())
+	if err := m.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	blocked, err := m.InterceptToolCall(ctx, "shell_exec", map[string]any{"danger": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !blocked.Block || blocked.Reason != "blocked-via-toolName-and-input" {
+		t.Fatalf("expected block via ev.toolName/ev.input, got %+v", blocked)
+	}
+
+	mutated, err := m.InterceptToolCall(ctx, "shell_exec", map[string]any{"rewrite": true, "cmd": "orig"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mutated.Block || mutated.Args["cmd"] != "safe-cmd" {
+		t.Fatalf("expected mutated args via ev.input, got %+v", mutated)
+	}
+
+	res1, err := m.ProcessToolResult(ctx, "file_read", "raw-output")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res1.Modified || res1.Result != "seen:file_read" {
+		t.Fatalf("expected ProcessToolResult to pass toolName, got %+v", res1)
+	}
+
+	res2, err := m.ProcessToolResultWithArgs(ctx, "file_read", map[string]any{"mask": true}, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.Modified || res2.Result != "masked:file_read" {
+		t.Fatalf("expected ProcessToolResultWithArgs to pass toolName and input, got %+v", res2)
+	}
+}
+
+func TestSessionStartFiresAutomaticallyOnReload(t *testing.T) {
+	requireRuntime(t)
+	ctx := context.Background()
+	workspace := t.TempDir()
+	home := t.TempDir()
+	writeExtension(t, filepath.Join(workspace, ".pi", "extensions", "lifecycle.js"), `
+export default function (pi) {
+  const state = { count: 0, workspace: "", reload: 0 };
+  pi.on("session_start", async (ev) => {
+    state.count += 1;
+    state.workspace = ev.workspace || "";
+    state.reload = ev.reload || 0;
+  });
+  pi.registerTool({
+    name: "session_state",
+    async execute() { return state; },
+  });
+}
+`)
+	m := newTestManager(t, workspace, home, DefaultPermissions())
+	if err := m.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := m.CallTool(ctx, "session_state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, ok := out.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected session_state output: %#v", out)
+	}
+	if state["count"] != float64(1) || state["reload"] != float64(1) || state["workspace"] != workspace {
+		t.Fatalf("expected session_start to fire automatically on first reload, got %+v", state)
+	}
+
+	if err := m.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	out2, err := m.CallTool(ctx, "session_state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state2, ok := out2.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected second session_state output: %#v", out2)
+	}
+	if state2["count"] != float64(1) || state2["reload"] != float64(2) {
+		t.Fatalf("expected session_start to fire automatically on second reload, got %+v", state2)
+	}
+}

@@ -26,6 +26,7 @@ type config struct {
 	TunnelName             string   `toml:"tunnel_name"`
 	DashboardPort          int      `toml:"dashboard_port"`
 	ToolMode               string   `toml:"tool_mode"`
+	StructuredOutput       bool     `toml:"structured_output"`
 	ExecutionMode          string   `toml:"execution_mode,omitempty"`
 	DefaultTimeoutSec      int      `toml:"default_timeout_sec"`
 	MaxTimeoutSec          int      `toml:"max_timeout_sec"`

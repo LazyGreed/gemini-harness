@@ -65,15 +65,15 @@ type record struct {
 	Command          string         `json:"command"`
 	CWD              string         `json:"cwd"`
 	Owner            string         `json:"owner,omitempty"`
-	TaskID           string         `json:"task_id"`
-	EnvProfile       string         `json:"env_profile"`
-	AllowGPU         bool           `json:"allow_gpu"`
-	AllowNetwork     bool           `json:"allow_network"`
-	TimeoutSec       int            `json:"timeout_sec"`
-	MetricRegex      string         `json:"metric_regex"`
-	ArtifactPaths    []string       `json:"artifact_paths"`
-	CheckpointPaths  []string       `json:"checkpoint_paths"`
-	Priority         int            `json:"priority"`
+	TaskID           string         `json:"task_id,omitempty"`
+	EnvProfile       string         `json:"env_profile,omitempty"`
+	AllowGPU         bool           `json:"allow_gpu,omitempty"`
+	AllowNetwork     bool           `json:"allow_network,omitempty"`
+	TimeoutSec       int            `json:"timeout_sec,omitempty"`
+	MetricRegex      string         `json:"metric_regex,omitempty"`
+	ArtifactPaths    []string       `json:"artifact_paths,omitempty"`
+	CheckpointPaths  []string       `json:"checkpoint_paths,omitempty"`
+	Priority         int            `json:"priority,omitempty"`
 	ProjectID        string         `json:"project_id,omitempty"`
 	DedupeKey        string         `json:"dedupe_key,omitempty"`
 	ArtifactIndex    []pathIndex    `json:"artifact_index,omitempty"`
@@ -82,14 +82,14 @@ type record struct {
 	MetricsUpdatedAt *time.Time     `json:"metrics_updated_at,omitempty"`
 	Status           string         `json:"status"`
 	Error            string         `json:"error,omitempty"`
-	BootID           string         `json:"boot_id"`
+	BootID           string         `json:"boot_id,omitempty"`
 	Leader           identity       `json:"leader"`
 	Target           identity       `json:"target"`
-	Sandbox          bool           `json:"sandbox"`
-	ExitCode         *int           `json:"exit_code"`
+	Sandbox          bool           `json:"sandbox,omitempty"`
+	ExitCode         *int           `json:"exit_code,omitempty"`
 	CreatedAt        time.Time      `json:"created_at"`
-	StartedAt        *time.Time     `json:"started_at"`
-	FinishedAt       *time.Time     `json:"finished_at"`
+	StartedAt        *time.Time     `json:"started_at,omitempty"`
+	FinishedAt       *time.Time     `json:"finished_at,omitempty"`
 	Deadline         time.Time      `json:"deadline,omitempty"`
 	StopReason       string         `json:"stop_reason,omitempty"`
 	KillAfter        time.Time      `json:"kill_after,omitempty"`
@@ -161,36 +161,84 @@ func terminal(r *record, status string, code *int, message string) {
 }
 
 func (r *record) view() map[string]any {
-	var pid, group, code, observed, startedAt, finishedAt any
+	out := map[string]any{
+		"id":               r.ID,
+		"name":             r.Name,
+		"command":          r.Command,
+		"cwd":              r.CWD,
+		"status":           r.Status,
+		"allow_gpu":        r.AllowGPU,
+		"allow_network":    r.AllowNetwork,
+		"log_path":         filepath.Join(storePath, r.ID+".log"),
+		"created_at":       r.CreatedAt,
+		"pending_signal":   r.PendingSignal,
+		"delivered_signal": r.Signal,
+	}
+	if r.Owner != "" {
+		out["owner"] = r.Owner
+	}
+	if r.TaskID != "" {
+		out["task_id"] = r.TaskID
+	}
+	if r.EnvProfile != "" {
+		out["env_profile"] = r.EnvProfile
+	}
+	if r.ProjectID != "" {
+		out["project_id"] = r.ProjectID
+	}
+	if r.DedupeKey != "" {
+		out["dedupe_key"] = r.DedupeKey
+	}
+	if r.Priority != 0 {
+		out["priority"] = r.Priority
+	}
 	if r.Leader.PID != 0 {
-		pid, group = r.Leader.PID, r.Leader.Group
+		out["pid"] = r.Leader.PID
+		out["pgid"] = r.Leader.Group
 	}
 	if r.ExitCode != nil {
-		code = *r.ExitCode
+		out["exit_code"] = *r.ExitCode
 	}
-	if r.ObservedExitCode != nil {
-		observed = *r.ObservedExitCode
+	if r.Error != "" {
+		out["error"] = r.Error
+	}
+	if r.TimeoutSec != 0 {
+		out["timeout_sec"] = r.TimeoutSec
+	}
+	if r.MetricRegex != "" {
+		out["metric_regex"] = r.MetricRegex
+	}
+	if len(r.ArtifactPaths) > 0 {
+		out["artifact_paths"] = append([]string{}, r.ArtifactPaths...)
+	}
+	if len(r.CheckpointPaths) > 0 {
+		out["checkpoint_paths"] = append([]string{}, r.CheckpointPaths...)
+	}
+	if len(r.ArtifactIndex) > 0 {
+		out["artifacts"] = pathIndexViews(r.ArtifactIndex)
+	}
+	if len(r.CheckpointIndex) > 0 {
+		out["checkpoints"] = pathIndexViews(r.CheckpointIndex)
+	}
+	if len(r.LatestMetrics) > 0 {
+		out["latest_metrics"] = cloneMetrics(r.LatestMetrics)
 	}
 	if r.StartedAt != nil {
-		startedAt = *r.StartedAt
+		out["started_at"] = *r.StartedAt
 	}
 	if r.FinishedAt != nil {
-		finishedAt = *r.FinishedAt
+		out["finished_at"] = *r.FinishedAt
 	}
-	return map[string]any{
-		"id": r.ID, "name": r.Name, "command": r.Command, "cwd": r.CWD,
-		"owner": r.Owner, "task_id": r.TaskID, "env_profile": r.EnvProfile, "project_id": r.ProjectID,
-		"dedupe_key": r.DedupeKey, "priority": r.Priority, "status": r.Status,
-		"pid": pid, "pgid": group, "exit_code": code, "error": r.Error,
-		"allow_gpu": r.AllowGPU, "allow_network": r.AllowNetwork, "timeout_sec": r.TimeoutSec,
-		"metric_regex": r.MetricRegex, "log_path": filepath.Join(storePath, r.ID+".log"),
-		"artifact_paths": append([]string{}, r.ArtifactPaths...), "checkpoint_paths": append([]string{}, r.CheckpointPaths...),
-		"artifacts": pathIndexViews(r.ArtifactIndex), "checkpoints": pathIndexViews(r.CheckpointIndex),
-		"latest_metrics": cloneMetrics(r.LatestMetrics),
-		"created_at":     r.CreatedAt, "started_at": startedAt, "finished_at": finishedAt,
-		"stop_reason": r.StopReason, "launch_phase": r.LaunchPhase, "observed_exit_code": observed,
-		"pending_signal": r.PendingSignal, "delivered_signal": r.Signal,
+	if r.StopReason != "" {
+		out["stop_reason"] = r.StopReason
 	}
+	if r.LaunchPhase != "" {
+		out["launch_phase"] = r.LaunchPhase
+	}
+	if r.ObservedExitCode != nil {
+		out["observed_exit_code"] = *r.ObservedExitCode
+	}
+	return out
 }
 
 // Manager owns admission and monitoring for one workspace. Its private store
@@ -492,6 +540,44 @@ func (m *Manager) blockingJobID(owner string, target *record) string {
 	return blocker
 }
 
+func (m *Manager) activeSummary(owner string) (int, string) {
+	activeCount := 0
+	var visibleIDs []string
+	for _, j := range m.order {
+		if j.active() {
+			activeCount++
+			if j.visibleTo(owner) && len(visibleIDs) < 5 {
+				visibleIDs = append(visibleIDs, j.ID)
+			}
+		}
+	}
+	if activeCount == 0 {
+		return 0, "no active jobs remain"
+	}
+	if len(visibleIDs) == 0 {
+		return activeCount, fmt.Sprintf("%d active job(s)", activeCount)
+	}
+	suffix := ""
+	if activeCount > len(visibleIDs) {
+		suffix = ", ..."
+	}
+	return activeCount, fmt.Sprintf("%d active job(s): %s%s", activeCount, strings.Join(visibleIDs, ", "), suffix)
+}
+
+func (m *Manager) admissionDeniedError(owner string) error {
+	if m.closed {
+		return errors.New("job manager is closed")
+	}
+	_, summary := m.activeSummary(owner)
+	if m.stopped {
+		return fmt.Errorf("job manager is paused due to emergency stop (%s); inspect jobs and recover with job_control(action=\"resume_admission\") or the local Control Center dashboard", summary)
+	}
+	if m.unclean {
+		return fmt.Errorf("job manager is paused after an unclean shutdown (%s); inspect jobs and recover with job_control(action=\"resume_admission\") or the local Control Center dashboard", summary)
+	}
+	return errors.New("job manager is not accepting jobs")
+}
+
 func (m *Manager) start(ctx context.Context, owner string, args map[string]any) (any, error) {
 	r, err := m.startRequest(args)
 	if err != nil {
@@ -515,7 +601,7 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || m.stopped || m.unclean {
-		return nil, errors.New("job manager is not accepting jobs")
+		return nil, m.admissionDeniedError(owner)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

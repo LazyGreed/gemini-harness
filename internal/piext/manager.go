@@ -17,14 +17,27 @@ import (
 )
 
 const (
-	defaultStartTimeout = 10 * time.Second
-	defaultCallTimeout  = 60 * time.Second
+	defaultStartTimeout      = 10 * time.Second
+	defaultCallTimeout       = 60 * time.Second
+	defaultMaxRestartsWindow = 3
+	defaultRestartWindow     = time.Minute
+	defaultRestartBackoff    = 50 * time.Millisecond
+	maxRestartBackoff        = 2 * time.Second
 )
+
+type restartTracker struct {
+	recent    []time.Time
+	total     int
+	lastCrash time.Time
+}
 
 // Manager discovers, starts, reloads, and dispatches to isolated Pi extension
 // hosts. It is safe for concurrent callers.
 type Manager struct {
 	cfg Config
+
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 
 	tokens     map[string]string
 	runtimeDir string
@@ -41,6 +54,13 @@ type Manager struct {
 	mu       sync.RWMutex
 	sides    map[string]*sidecar
 	livePerm map[string]Permissions
+	extMu    map[string]*sync.Mutex
+	restarts map[string]*restartTracker
+	gen      uint64
+
+	maxRestartsPerWindow int
+	restartWindow        time.Duration
+	restartBaseBackoff   time.Duration
 
 	tools      map[string]*sidecar
 	commands   map[string]*sidecar
@@ -91,13 +111,21 @@ func New(cfg Config) (*Manager, error) {
 		cfg.DefaultPermissions = &defaults
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:      cfg,
-		tokens:   map[string]string{},
-		sides:    map[string]*sidecar{},
-		livePerm: map[string]Permissions{},
-		tools:    map[string]*sidecar{},
-		commands: map[string]*sidecar{},
+		cfg:                  cfg,
+		closeCtx:             closeCtx,
+		closeCancel:          closeCancel,
+		tokens:               map[string]string{},
+		sides:                map[string]*sidecar{},
+		livePerm:             map[string]Permissions{},
+		extMu:                map[string]*sync.Mutex{},
+		restarts:             map[string]*restartTracker{},
+		tools:                map[string]*sidecar{},
+		commands:             map[string]*sidecar{},
+		maxRestartsPerWindow: defaultMaxRestartsWindow,
+		restartWindow:        defaultRestartWindow,
+		restartBaseBackoff:   defaultRestartBackoff,
 	}
 	if cfg.ExecutionMode == ExecutionSandbox {
 		m.bwrapPath = cfg.BwrapPath
@@ -272,6 +300,11 @@ func (m *Manager) Reload(ctx context.Context) error {
 	}
 
 	m.mu.Lock()
+	m.gen++
+	gen := m.gen
+	for _, side := range newSides {
+		side.gen = gen
+	}
 	m.tokens = activeTokens
 	m.sides = newSides
 	m.livePerm = newPerms
@@ -280,10 +313,26 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.extensions = statuses
 	m.warnings = append(discoveryWarnings, toolWarnings...)
 	m.skills = m.discoverSkills()
+	m.restarts = map[string]*restartTracker{}
 	m.reloads++
+	reloadNum := m.reloads
 	m.lastReload = time.Now()
 	warningCount := len(m.warnings)
 	m.mu.Unlock()
+
+	for _, side := range newSides {
+		m.watchSidecar(side)
+	}
+
+	if ws, err := m.EmitLifecycle(ctx, "session_start", map[string]any{
+		"workspace": m.cfg.WorkspaceRoot,
+		"reload":    reloadNum,
+	}); err == nil && len(ws) > 0 {
+		m.mu.Lock()
+		m.warnings = append(m.warnings, ws...)
+		warningCount = len(m.warnings)
+		m.mu.Unlock()
+	}
 
 	m.logf("[piext] reload complete: %d discovered, %d loaded, %d warnings", len(found), len(newSides), warningCount)
 	return nil
@@ -299,6 +348,10 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
+	m.gen++
+	if m.closeCancel != nil {
+		m.closeCancel()
+	}
 	sides := make([]*sidecar, 0, len(m.sides))
 	for _, side := range m.sides {
 		sides = append(sides, side)
@@ -392,6 +445,259 @@ func (m *Manager) sidecars() []*sidecar {
 	return out
 }
 
+func (m *Manager) getExtMu(name string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.extMu == nil {
+		m.extMu = map[string]*sync.Mutex{}
+	}
+	mu, ok := m.extMu[name]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.extMu[name] = mu
+	}
+	return mu
+}
+
+func (m *Manager) watchSidecar(s *sidecar) {
+	go func() {
+		select {
+		case <-s.done:
+		case <-m.closeCtx.Done():
+			return
+		}
+		if s.isClosed() {
+			return
+		}
+		m.mu.RLock()
+		closed := m.closed
+		current := m.sides[s.ext.Name]
+		m.mu.RUnlock()
+		if closed || current != s {
+			return
+		}
+		m.logf("[piext:%s] sidecar exited unexpectedly (%v); attempting auto-restart", s.ext.Name, s.getExitErr())
+		if _, err := m.restartSidecar(m.closeCtx, s); err != nil {
+			m.logf("[piext:%s] auto-restart failed: %v", s.ext.Name, err)
+		}
+	}()
+}
+
+func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sidecar, error) {
+	if crashed == nil {
+		return nil, errors.New("piext: nil sidecar")
+	}
+	if ctx == nil {
+		ctx = m.closeCtx
+	}
+	name := crashed.ext.Name
+	extMu := m.getExtMu(name)
+	extMu.Lock()
+	defer extMu.Unlock()
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil, errors.New("piext: manager is closed")
+	}
+	cur := m.sides[name]
+	maxRestarts := m.maxRestartsPerWindow
+	if maxRestarts <= 0 {
+		maxRestarts = defaultMaxRestartsWindow
+	}
+	window := m.restartWindow
+	if window <= 0 {
+		window = defaultRestartWindow
+	}
+	baseBackoff := m.restartBaseBackoff
+	reloadNum := m.reloads
+	m.mu.RUnlock()
+
+	if cur != crashed {
+		if cur != nil && !cur.isDead() {
+			return cur, nil
+		}
+		return nil, fmt.Errorf("piext: extension %q is no longer active", name)
+	}
+	if crashed.isClosed() {
+		return nil, fmt.Errorf("piext: extension %q is shutting down", name)
+	}
+
+	now := time.Now()
+	m.mu.Lock()
+	if m.restarts == nil {
+		m.restarts = map[string]*restartTracker{}
+	}
+	tracker := m.restarts[name]
+	if tracker == nil {
+		tracker = &restartTracker{}
+		m.restarts[name] = tracker
+	}
+	cutoff := now.Add(-window)
+	pruned := tracker.recent[:0]
+	for _, ts := range tracker.recent {
+		if ts.After(cutoff) {
+			pruned = append(pruned, ts)
+		}
+	}
+	tracker.recent = pruned
+	tracker.lastCrash = now
+	recentCount := len(tracker.recent)
+	if recentCount >= maxRestarts {
+		errMsg := fmt.Sprintf("sidecar crashed and exceeded max restarts (%d per %s)", maxRestarts, window)
+		for i := range m.extensions {
+			if m.extensions[i].Name == name {
+				m.extensions[i].Status = statusError
+				m.extensions[i].Error = errMsg
+				m.extensions[i].Restarts = tracker.total
+				m.extensions[i].LastCrash = now
+				break
+			}
+		}
+		m.mu.Unlock()
+		return nil, fmt.Errorf("piext: extension %q %s", name, errMsg)
+	}
+	m.mu.Unlock()
+
+	if recentCount > 0 && baseBackoff > 0 {
+		delay := baseBackoff << (recentCount - 1)
+		if delay > maxRestartBackoff {
+			delay = maxRestartBackoff
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-m.closeCtx.Done():
+			timer.Stop()
+			return nil, errors.New("piext: manager is closed")
+		}
+	}
+
+	startCtx := ctx
+	if startCtx.Err() != nil {
+		return nil, startCtx.Err()
+	}
+	newSide, startErr := m.startSidecar(startCtx, crashed.ext, crashed.perms, 0)
+	if startErr != nil {
+		m.mu.Lock()
+		if !m.closed && m.sides[name] == crashed {
+			tracker.recent = append(tracker.recent, now)
+			tracker.lastCrash = now
+			for i := range m.extensions {
+				if m.extensions[i].Name == name {
+					m.extensions[i].Status = statusError
+					m.extensions[i].Error = startErr.Error()
+					m.extensions[i].Restarts = tracker.total
+					m.extensions[i].LastCrash = now
+					break
+				}
+			}
+		}
+		m.mu.Unlock()
+		return nil, startErr
+	}
+
+	m.mu.Lock()
+	if m.closed || m.sides[name] != crashed {
+		active := m.sides[name]
+		closed := m.closed
+		m.mu.Unlock()
+		newSide.shutdown()
+		m.unbindToken(newSide.token)
+		if !closed && active != nil && !active.isDead() {
+			return active, nil
+		}
+		return nil, errors.New("piext: manager state changed during sidecar restart")
+	}
+
+	newSide.gen = crashed.gen
+	delete(m.tokens, crashed.token)
+	m.tokens[newSide.token] = name
+	m.sides[name] = newSide
+	for toolName, owner := range m.tools {
+		if owner == crashed {
+			m.tools[toolName] = newSide
+		}
+	}
+	for cmdName, owner := range m.commands {
+		if owner == crashed {
+			m.commands[cmdName] = newSide
+		}
+	}
+	tracker.total++
+	totalRestarts := tracker.total
+	tracker.recent = append(tracker.recent, now)
+	tracker.lastCrash = now
+	for i := range m.extensions {
+		if m.extensions[i].Name == name {
+			m.extensions[i].Status = statusLoaded
+			m.extensions[i].Error = ""
+			m.extensions[i].PID = newSide.cmd.Process.Pid
+			m.extensions[i].LoadedAt = time.Now()
+			m.extensions[i].Restarts = tracker.total
+			m.extensions[i].LastCrash = tracker.lastCrash
+			m.extensions[i].Tools = newSide.tools
+			m.extensions[i].Commands = newSide.commands
+			m.extensions[i].Hooks = newSide.hooks
+			m.extensions[i].Warnings = newSide.warnings
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	crashed.shutdown()
+	m.watchSidecar(newSide)
+
+	if newSide.hasHook("session_start") {
+		var hook hookDecision
+		ws, err := newSide.callInto(startCtx, "hook", map[string]any{
+			"event": "session_start",
+			"payload": map[string]any{
+				"workspace": m.cfg.WorkspaceRoot,
+				"reload":    reloadNum,
+				"restart":   true,
+			},
+		}, &hook)
+		if err != nil {
+			ws = append(ws, HookWarning{Extension: name, Event: "session_start", Message: err.Error()})
+		}
+		ws = append(ws, hook.Warnings...)
+		if len(ws) > 0 {
+			m.mu.Lock()
+			m.warnings = append(m.warnings, ws...)
+			m.mu.Unlock()
+		}
+	}
+
+	m.logf("[piext:%s] sidecar auto-restarted (pid=%d, restarts=%d)", name, newSide.cmd.Process.Pid, totalRestarts)
+	return newSide, nil
+}
+
+func (m *Manager) callSidecar(ctx context.Context, side *sidecar, action string, payload map[string]any, out any) ([]HookWarning, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if side.isDead() {
+		respawned, err := m.restartSidecar(ctx, side)
+		if err != nil {
+			return nil, err
+		}
+		side = respawned
+	}
+	warnings, err := side.callInto(ctx, action, payload, out)
+	if err != nil && (isDeadConnErr(err) || side.isDead()) {
+		respawned, rerr := m.restartSidecar(ctx, side)
+		if rerr != nil {
+			return warnings, err
+		}
+		return respawned.callInto(ctx, action, payload, out)
+	}
+	return warnings, err
+}
+
 // CallTool executes a Tier 1 tool registered by an extension.
 func (m *Manager) CallTool(ctx context.Context, name string, args map[string]any) (any, error) {
 	m.mu.RLock()
@@ -404,7 +710,7 @@ func (m *Manager) CallTool(ctx context.Context, name string, args map[string]any
 		Result  any   `json:"result"`
 		Updates []any `json:"updates"`
 	}
-	warnings, err := side.callInto(ctx, "invoke_tool", map[string]any{
+	warnings, err := m.callSidecar(ctx, side, "invoke_tool", map[string]any{
 		"name": name,
 		"args": args,
 	}, &result)
@@ -424,7 +730,7 @@ func (m *Manager) CallCommand(ctx context.Context, name string, args map[string]
 		return nil, fmt.Errorf("piext: unknown extension command %q", name)
 	}
 	var result any
-	_, err := side.callInto(ctx, "invoke_command", map[string]any{
+	_, err := m.callSidecar(ctx, side, "invoke_command", map[string]any{
 		"name": name,
 		"args": args,
 	}, &result)
@@ -446,11 +752,13 @@ func (m *Manager) InterceptToolCall(ctx context.Context, tool string, args map[s
 			continue
 		}
 		var hook hookDecision
-		warnings, err := side.callInto(ctx, "hook", map[string]any{
+		warnings, err := m.callSidecar(ctx, side, "hook", map[string]any{
 			"event": "tool_call",
 			"payload": map[string]any{
-				"tool": tool,
-				"args": cloneMap(decision.Args),
+				"tool":     tool,
+				"toolName": tool,
+				"args":     cloneMap(decision.Args),
+				"input":    cloneMap(decision.Args),
 			},
 		}, &hook)
 		decision.Warnings = append(decision.Warnings, warnings...)
@@ -478,18 +786,30 @@ func (m *Manager) InterceptToolCall(ctx context.Context, tool string, args map[s
 // ProcessToolResult applies Tier 2 tool_result hooks. Redaction wins over a
 // replacement result; replacements compose in discovery order.
 func (m *Manager) ProcessToolResult(ctx context.Context, tool string, result any) (ToolResultDecision, error) {
+	return m.ProcessToolResultWithArgs(ctx, tool, nil, result)
+}
+
+// ProcessToolResultWithArgs applies Tier 2 tool_result hooks, forwarding both
+// tool/toolName and (when provided) args/input to extensions.
+func (m *Manager) ProcessToolResultWithArgs(ctx context.Context, tool string, args map[string]any, result any) (ToolResultDecision, error) {
 	decision := ToolResultDecision{Result: result}
 	for _, side := range m.sidecars() {
 		if !side.perms.ToolOverride || !side.hasHook("tool_result") {
 			continue
 		}
+		payload := map[string]any{
+			"tool":     tool,
+			"toolName": tool,
+			"result":   decision.Result,
+		}
+		if args != nil {
+			payload["args"] = cloneMap(args)
+			payload["input"] = cloneMap(args)
+		}
 		var hook hookDecision
-		warnings, err := side.callInto(ctx, "hook", map[string]any{
-			"event": "tool_result",
-			"payload": map[string]any{
-				"tool":   tool,
-				"result": decision.Result,
-			},
+		warnings, err := m.callSidecar(ctx, side, "hook", map[string]any{
+			"event":   "tool_result",
+			"payload": payload,
 		}, &hook)
 		decision.Warnings = append(decision.Warnings, warnings...)
 		decision.Warnings = append(decision.Warnings, hook.Warnings...)
@@ -526,7 +846,7 @@ func (m *Manager) EmitLifecycle(ctx context.Context, event string, payload map[s
 			continue
 		}
 		var hook hookDecision
-		ws, err := side.callInto(ctx, "hook", map[string]any{"event": event, "payload": payload}, &hook)
+		ws, err := m.callSidecar(ctx, side, "hook", map[string]any{"event": event, "payload": payload}, &hook)
 		warnings = append(warnings, ws...)
 		warnings = append(warnings, hook.Warnings...)
 		if err != nil {
@@ -550,7 +870,7 @@ func (m *Manager) RunHook(ctx context.Context, event string, payload map[string]
 			continue
 		}
 		var hook hookDecision
-		warnings, err := side.callInto(ctx, "hook", map[string]any{"event": event, "payload": payload}, &hook)
+		warnings, err := m.callSidecar(ctx, side, "hook", map[string]any{"event": event, "payload": payload}, &hook)
 		out.Warnings = append(out.Warnings, warnings...)
 		out.Warnings = append(out.Warnings, hook.Warnings...)
 		if err != nil {
@@ -568,7 +888,7 @@ func (m *Manager) RunHook(ctx context.Context, event string, payload map[string]
 func (m *Manager) EmitEvent(ctx context.Context, name string, payload map[string]any) []HookWarning {
 	warnings := []HookWarning{}
 	for _, side := range m.sidecars() {
-		ws, err := side.callInto(ctx, "event", map[string]any{"name": name, "payload": payload}, nil)
+		ws, err := m.callSidecar(ctx, side, "event", map[string]any{"name": name, "payload": payload}, nil)
 		warnings = append(warnings, ws...)
 		if err != nil {
 			warnings = append(warnings, HookWarning{Extension: side.ext.Name, Event: name, Message: err.Error()})

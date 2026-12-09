@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -518,5 +519,60 @@ func TestLSPDiagnosticsForFileMultiRoot(t *testing.T) {
 		if !roots[sub] {
 			t.Fatalf("expected a running python client for %s, got %+v", sub, roots)
 		}
+	}
+}
+
+func TestServerStatusOmitsZeroStartedAt(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	snaps := m.Snapshot()
+	raw, err := json.Marshal(snaps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "0001-01-01T00:00:00Z") {
+		t.Fatalf("unavailable/stopped server serialized zero timestamp: %s", string(raw))
+	}
+	if strings.Contains(string(raw), `"started_at"`) {
+		t.Fatalf("expected started_at to be omitted when not running: %s", string(raw))
+	}
+
+	// Verify running server with non-zero startedAt serializes started_at.
+	now := time.Now().UTC().Truncate(time.Second)
+	m.mu.Lock()
+	m.clients["python:"+m.root] = &client{
+		spec:      serverSpec{Language: "python", Binary: "ruff"},
+		relRoot:   ".",
+		startedAt: now,
+		docs:      map[string]int{},
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.clients, "python:"+m.root)
+		m.mu.Unlock()
+	}()
+
+	var runningStatus *ServerStatus
+	for _, st := range m.Snapshot() {
+		if st.Language == "python" && st.Running {
+			stCopy := st
+			runningStatus = &stCopy
+		}
+	}
+	if runningStatus == nil || runningStatus.StartedAt == nil || !runningStatus.StartedAt.Equal(now) {
+		t.Fatalf("expected running server to have StartedAt=%v, got %+v", now, runningStatus)
+	}
+	runningRaw, err := json.Marshal(runningStatus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(runningRaw), `"started_at"`) {
+		t.Fatalf("expected running server JSON to include started_at: %s", string(runningRaw))
 	}
 }

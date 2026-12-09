@@ -84,11 +84,78 @@ func csvNumber(value string) any {
 	return nil
 }
 
+func parseMeminfoMB(data []byte) (totalMB, usedMB int64, ok bool) {
+	var totalKB, availKB, freeKB uint64
+	var hasTotal, hasAvail, hasFree bool
+	for _, line := range strings.Split(string(data), "\n") {
+		key, rest, _ := strings.Cut(line, ":")
+		parts := strings.Fields(rest)
+		if len(parts) == 0 {
+			continue
+		}
+		kb, err := strconv.ParseUint(parts[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch key {
+		case "MemTotal":
+			totalKB, hasTotal = kb, true
+		case "MemAvailable":
+			availKB, hasAvail = kb, true
+		case "MemFree":
+			freeKB, hasFree = kb, true
+		}
+	}
+	if !hasTotal || totalKB == 0 {
+		return 0, 0, false
+	}
+	totalMB = int64((totalKB + 512) / 1024)
+	if hasAvail || hasFree {
+		avail := availKB
+		if !hasAvail {
+			avail = freeKB
+		}
+		var usedKB uint64
+		if totalKB > avail {
+			usedKB = totalKB - avail
+		}
+		usedMB = int64((usedKB + 512) / 1024)
+	}
+	return totalMB, usedMB, true
+}
+
+func applyUnifiedMemoryFallback(gpus []map[string]any, meminfo []byte) {
+	needsFallback := false
+	for _, gpu := range gpus {
+		if gpu["memory_total_mb"] == nil {
+			needsFallback = true
+			break
+		}
+	}
+	if !needsFallback {
+		return
+	}
+	totalMB, usedMB, ok := parseMeminfoMB(meminfo)
+	if !ok {
+		return
+	}
+	for _, gpu := range gpus {
+		if gpu["memory_total_mb"] == nil {
+			gpu["memory_total_mb"] = totalMB
+			if gpu["memory_used_mb"] == nil {
+				gpu["memory_used_mb"] = usedMB
+			}
+			gpu["unified_memory"] = true
+		}
+	}
+}
+
 func parseGPU(data []byte) ([]map[string]any, error) {
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.FieldsPerRecord = 7
 	reader.TrimLeadingSpace = true
 	gpus := []map[string]any{}
+	needsUnified := false
 	for {
 		cols, err := reader.Read()
 		if errors.Is(err, io.EOF) {
@@ -100,13 +167,22 @@ func parseGPU(data []byte) ([]map[string]any, error) {
 		if csvNumber(cols[0]) == nil || strings.TrimSpace(cols[1]) == "" || len(gpus) >= 128 {
 			return nil, errors.New("invalid or excessively large nvidia-smi data")
 		}
+		memTotal := csvNumber(cols[4])
+		if memTotal == nil {
+			needsUnified = true
+		}
 		gpus = append(gpus, map[string]any{
 			"index": csvNumber(cols[0]), "name": strings.TrimSpace(cols[1]), "utilization_gpu_pct": csvNumber(cols[2]),
-			"memory_used_mb": csvNumber(cols[3]), "memory_total_mb": csvNumber(cols[4]), "temperature_c": csvNumber(cols[5]), "power_draw_w": csvNumber(cols[6]),
+			"memory_used_mb": csvNumber(cols[3]), "memory_total_mb": memTotal, "temperature_c": csvNumber(cols[5]), "power_draw_w": csvNumber(cols[6]),
 		})
 	}
 	if len(gpus) == 0 {
 		return nil, errors.New("nvidia-smi reported no devices")
+	}
+	if needsUnified {
+		if meminfo, err := os.ReadFile("/proc/meminfo"); err == nil {
+			applyUnifiedMemoryFallback(gpus, meminfo)
+		}
 	}
 	return gpus, nil
 }

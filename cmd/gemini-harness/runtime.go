@@ -154,13 +154,18 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	app.lsp.SetHostMode(isHostMode)
 	app.cdp.SetHostMode(isHostMode)
 	app.search.SetHostMode(isHostMode)
-	app.idempotency = idempotency.New(0, 0)
+	idemWAL := filepath.Join(cfg.WorkspaceRoot, ".harness", "state", "idempotency.jsonl")
+	if store, err := idempotency.NewPersistent(idemWAL, 0, 0); err == nil {
+		app.idempotency = store
+	} else {
+		app.idempotency = idempotency.New(0, 0)
+	}
 	app.workflow.SetWorktreeRootValidator(app.compute.CheckWorktreeRoot)
 	app.workflow.SetProjectMetadataEnroller(app.compute.EnrollProjectMetadata)
 	if app.desktop != nil {
 		app.workflow.SetGUIEvidenceValidator(app.desktop.ValidateTaskEvidence)
 	}
-	ops := pruneDisabledOperations(harnessCatalog(cfg.DefaultTimeoutSec), cfg)
+	ops := pruneDisabledOperations(harnessCatalog(cfg.DefaultTimeoutSec, cfg.ExecutionMode), cfg)
 	for _, op := range ops {
 		if op.Name == "job_start" {
 			op.Arguments["allow_gpu"] = defaulted("allow_gpu", cfg.AllowGPU).argument
@@ -183,7 +188,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		}
 		catalog[op.Name] = op
 	}
-	published := toolSignatures(cfg.ToolMode, catalog)
+	published := toolSignatures(cfg.ToolMode, catalog, cfg.ExecutionMode)
 	app.codemode = codemode.New(
 		cfg.WorkspaceRoot,
 		func(ctx context.Context, name string, args map[string]any) (any, error) {
@@ -287,7 +292,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		}
 	}
 	app.gateway, err = gateway.New(gateway.Config{
-		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published),
+		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: gatewayHosts(cfg), Tools: gatewayTools(published, cfg.StructuredOutput),
 		Call: app.dispatch.call, Resources: workspaceResources, ReadResource: app.readResource, Health: app.health,
 		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy,
 	})
@@ -297,12 +302,17 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	return app, nil
 }
 
-func gatewayTools(ops []operation) []gateway.Tool {
+func gatewayTools(ops []operation, structuredOutput ...bool) []gateway.Tool {
+	includeOutputSchema := len(structuredOutput) > 0 && structuredOutput[0]
 	tools := make([]gateway.Tool, 0, len(ops))
 	for _, op := range ops {
+		var outSchema json.RawMessage
+		if includeOutputSchema {
+			outSchema = op.outputSchema()
+		}
 		tool := gateway.Tool{
 			Name: op.Name, Description: op.Description, ReadOnly: op.ReadOnly, Hidden: op.hideFromTools,
-			InputSchema: op.schema(), OutputSchema: op.outputSchema(), Properties: map[string]string{}, RequiredAliases: map[string]string{},
+			InputSchema: op.schema(), OutputSchema: outSchema, Properties: map[string]string{}, RequiredAliases: map[string]string{},
 		}
 		for name, a := range op.Arguments {
 			tool.Properties[name] = a.Type
@@ -949,26 +959,53 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 	if app.piext != nil {
 		st := app.piext.Status()
 		pi := map[string]any{}
-		if len(st.Tools) > 0 {
-			tools := make([]map[string]string, 0, len(st.Tools))
-			for _, t := range st.Tools {
-				tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+		if full {
+			if len(st.Tools) > 0 {
+				tools := make([]map[string]string, 0, len(st.Tools))
+				for _, t := range st.Tools {
+					tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+				}
+				pi["tools"] = tools
 			}
-			pi["tools"] = tools
-		}
-		if len(st.Commands) > 0 {
-			cmds := make([]map[string]string, 0, len(st.Commands))
-			for _, c := range st.Commands {
-				cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+			if len(st.Commands) > 0 {
+				cmds := make([]map[string]string, 0, len(st.Commands))
+				for _, c := range st.Commands {
+					cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+				}
+				pi["commands"] = cmds
 			}
-			pi["commands"] = cmds
-		}
-		if len(st.Skills) > 0 {
-			skills := make([]map[string]string, 0, len(st.Skills))
-			for _, sk := range st.Skills {
-				skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
+			if len(st.Skills) > 0 {
+				skills := make([]map[string]string, 0, len(st.Skills))
+				for _, sk := range st.Skills {
+					skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
+				}
+				pi["skills"] = skills
 			}
-			pi["skills"] = skills
+		} else {
+			if len(st.Tools) > 0 {
+				names := make([]string, 0, len(st.Tools))
+				for _, t := range st.Tools {
+					names = append(names, "pi:"+t.Name)
+				}
+				pi["tool_count"] = len(names)
+				pi["tool_names"] = names
+			}
+			if len(st.Commands) > 0 {
+				names := make([]string, 0, len(st.Commands))
+				for _, c := range st.Commands {
+					names = append(names, c.Name)
+				}
+				pi["command_count"] = len(names)
+				pi["command_names"] = names
+			}
+			if len(st.Skills) > 0 {
+				names := make([]string, 0, len(st.Skills))
+				for _, sk := range st.Skills {
+					names = append(names, sk.Name)
+				}
+				pi["skill_count"] = len(names)
+				pi["skill_names"] = names
+			}
 		}
 		if len(pi) > 0 {
 			result["pi_extensions"] = pi
@@ -1049,8 +1086,10 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 		"workspace_root": cfg.WorkspaceRoot,
 		"execution_mode": cfg.ExecutionMode,
 	}
+	var projectRows []map[string]any
 	if projects, err := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"}); err == nil {
-		handoff["projects"] = firstRows(projects, "projects", 30)
+		projectRows = firstRows(projects, "projects", 30)
+		handoff["projects"] = projectRows
 	}
 	taskArgs := map[string]any{"action": "list"}
 	if projectID != "" {
@@ -1064,7 +1103,7 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 		jobArgs["project_id"] = projectID
 	}
 	if jobsRes, err := app.callJobs(ctx, "job_inspect", jobArgs); err == nil {
-		handoff["jobs"] = firstRows(jobsRes, "jobs", 20)
+		handoff["jobs"] = compactHandoffJobs(firstRows(jobsRes, "jobs", 200))
 	}
 	if app.locks != nil {
 		if active := app.locks.ActiveLeases(); len(active) > 0 {
@@ -1086,6 +1125,43 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 			handoff["git"] = gitSummary
 		}
 	}
+	if _, hasGit := handoff["git"]; !hasGit && projectID == "" && repoPath == "." && len(projectRows) > 0 {
+		projectGit := make([]map[string]any, 0, 5)
+		for _, proj := range projectRows {
+			if len(projectGit) >= 5 {
+				break
+			}
+			pRoot := strings.TrimSpace(stringValue(proj["root_path"]))
+			if pRoot == "" {
+				continue
+			}
+			resolved, err := hostpath.Resolve(cfg.WorkspaceRoot, pRoot, cfg.ExecutionMode == "host")
+			if err != nil {
+				continue
+			}
+			repo, err := gitops.New(resolved)
+			if err != nil {
+				continue
+			}
+			entry := map[string]any{"repo_path": pRoot}
+			if pid := strings.TrimSpace(stringValue(proj["id"])); pid != "" {
+				entry["project_id"] = pid
+			}
+			if pname := strings.TrimSpace(stringValue(proj["name"])); pname != "" {
+				entry["name"] = pname
+			}
+			if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
+				entry["status"] = st
+			}
+			if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil && len(diff.Files) > 0 {
+				entry["diff_files"] = diff.Files
+			}
+			projectGit = append(projectGit, entry)
+		}
+		if len(projectGit) > 0 {
+			handoff["git"] = map[string]any{"projects": projectGit}
+		}
+	}
 	if app.pty != nil {
 		handoff["pty_sessions"] = app.pty.Snapshot()
 	}
@@ -1103,14 +1179,56 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 		}
 	}
 	if app.lsp != nil {
-		handoff["lsp_servers"] = app.lsp.Snapshot()
+		all := app.lsp.Snapshot()
+		active := make([]lsp.ServerStatus, 0, len(all))
+		for _, srv := range all {
+			if srv.Running || srv.Available {
+				active = append(active, srv)
+			}
+		}
+		handoff["lsp_servers"] = active
 	}
 	if app.cdp != nil {
 		cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-		handoff["cdp"] = app.cdp.Snapshot(cdpCtx)
+		snap := app.cdp.Snapshot(cdpCtx)
 		cancel()
+		if snap.Connected {
+			handoff["cdp"] = snap
+		} else {
+			handoff["cdp"] = map[string]any{"connected": false}
+		}
 	}
 	return handoff, nil
+}
+
+func compactHandoffJobs(rows []map[string]any) []map[string]any {
+	active := make([]map[string]any, 0)
+	terminal := make([]map[string]any, 0, 5)
+	for _, job := range rows {
+		status := strings.TrimSpace(stringValue(job["status"]))
+		isActive := status == "running" || status == "starting" || status == "queued"
+		if !isActive && len(terminal) >= 5 {
+			continue
+		}
+		compact := make(map[string]any, 7)
+		for _, key := range []string{"id", "name", "status", "project_id", "started_at", "ended_at"} {
+			if val := strings.TrimSpace(stringValue(job[key])); val != "" {
+				compact[key] = val
+			}
+		}
+		if !isActive {
+			if ec, exists := job["exit_code"]; exists && ec != nil {
+				compact["exit_code"] = ec
+			}
+			terminal = append(terminal, compact)
+		} else {
+			active = append(active, compact)
+		}
+	}
+	out := make([]map[string]any, 0, len(active)+len(terminal))
+	out = append(out, active...)
+	out = append(out, terminal...)
+	return out
 }
 
 func (app *application) readFile(ctx context.Context, _ string, args map[string]any) (any, error) {

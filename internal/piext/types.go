@@ -118,6 +118,8 @@ type ExtensionStatus struct {
 	Warnings    []HookWarning `json:"warnings,omitempty"`
 	PID         int           `json:"pid,omitempty"`
 	LoadedAt    time.Time     `json:"loaded_at,omitempty"`
+	Restarts    int           `json:"restarts,omitempty"`
+	LastCrash   time.Time     `json:"last_crash,omitempty"`
 }
 
 // Status is the Manager snapshot consumed by the Control Center and the

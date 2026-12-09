@@ -435,3 +435,89 @@ func TestInstallGitRejectsExtProtocol(t *testing.T) {
 		t.Fatalf("expected ext:: git url rejection, got: %v", err)
 	}
 }
+
+func TestPackageInstallUsesPackageJSONName(t *testing.T) {
+	requireRuntime(t)
+	ctx := context.Background()
+	workspace := t.TempDir()
+	home := t.TempDir()
+	m := newTestManager(t, workspace, home, DefaultPermissions())
+
+	// 1. Local directory whose basename differs from package.json "name".
+	localSrc := filepath.Join(t.TempDir(), "random-folder-123")
+	writeFile(t, filepath.Join(localSrc, "package.json"), `{
+  "name": "canonical-pkg",
+  "pi": { "extensions": ["index.js"] }
+}`)
+	writeFile(t, filepath.Join(localSrc, "index.js"), `
+module.exports = {
+  activate(pi) {
+    pi.registerTool({ name: "canon_tool", async execute() { return "ok"; } });
+  },
+};
+`)
+	info, err := m.InstallPackage(ctx, localSrc, "")
+	if err != nil {
+		t.Fatalf("InstallPackage local with package.json name failed: %v", err)
+	}
+	if info.Name != "canonical-pkg" {
+		t.Fatalf("expected package.json name %q, got %q", "canonical-pkg", info.Name)
+	}
+
+	// 2. Scoped package.json "name".
+	scopedSrc := filepath.Join(t.TempDir(), "scoped-folder-456")
+	writeFile(t, filepath.Join(scopedSrc, "package.json"), `{
+  "name": "@acme/pkg-json-ext",
+  "pi": { "extensions": ["index.js"] }
+}`)
+	writeFile(t, filepath.Join(scopedSrc, "index.js"), `module.exports = { activate() {} };`)
+	scopedInfo, err := m.InstallPackage(ctx, scopedSrc, "")
+	if err != nil {
+		t.Fatalf("InstallPackage scoped package.json name failed: %v", err)
+	}
+	if scopedInfo.Name != "@acme/pkg-json-ext" {
+		t.Fatalf("expected scoped package.json name %q, got %q", "@acme/pkg-json-ext", scopedInfo.Name)
+	}
+
+	// 3. Invalid package.json "name" (path traversal) safely falls back to directory basename.
+	unsafeSrc := filepath.Join(t.TempDir(), "safe-fallback-dir")
+	writeFile(t, filepath.Join(unsafeSrc, "package.json"), `{
+  "name": "../escape",
+  "pi": { "extensions": ["index.js"] }
+}`)
+	writeFile(t, filepath.Join(unsafeSrc, "index.js"), `module.exports = { activate() {} };`)
+	fallbackInfo, err := m.InstallPackage(ctx, unsafeSrc, "")
+	if err != nil {
+		t.Fatalf("InstallPackage with unsafe package.json name failed: %v", err)
+	}
+	if fallbackInfo.Name != "safe-fallback-dir" {
+		t.Fatalf("expected fallback to directory basename %q, got %q", "safe-fallback-dir", fallbackInfo.Name)
+	}
+
+	// 4. Git repository whose slug differs from package.json "name".
+	if _, err := exec.LookPath("git"); err == nil {
+		bareRepo := filepath.Join(t.TempDir(), "arbitrary-repo-slug.git")
+		if err := os.MkdirAll(bareRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, bareRepo, "init", "--bare")
+		workRepo := filepath.Join(t.TempDir(), "work-pkg-name")
+		runGit(t, filepath.Dir(workRepo), "clone", bareRepo, workRepo)
+		writeFile(t, filepath.Join(workRepo, "package.json"), `{
+  "name": "git-pkg-json-name",
+  "pi": { "extensions": ["index.js"] }
+}`)
+		writeFile(t, filepath.Join(workRepo, "index.js"), `module.exports = { activate() {} };`)
+		runGit(t, workRepo, "add", ".")
+		runGit(t, workRepo, "commit", "-m", "init")
+		runGit(t, workRepo, "push", "origin", "HEAD")
+
+		gitInfo, err := m.InstallPackage(ctx, bareRepo, "")
+		if err != nil {
+			t.Fatalf("InstallPackage git with package.json name failed: %v", err)
+		}
+		if gitInfo.Name != "git-pkg-json-name" {
+			t.Fatalf("expected git package.json name %q, got %q", "git-pkg-json-name", gitInfo.Name)
+		}
+	}
+}

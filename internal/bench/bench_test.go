@@ -590,3 +590,180 @@ func TestRequestBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func TestSelfContainedFixtures(t *testing.T) {
+	t.Setenv("GEMINI_HARNESS_BENCH_TOKEN", mockBearer)
+
+	t.Run("local fixture-dir creates and cleans up", func(t *testing.T) {
+		ws := t.TempDir()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"ok":true,"status":"ok"}`)
+				return
+			}
+			var req struct {
+				Method string
+				ID     uint64
+				Params object
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+			switch req.Method {
+			case "initialize":
+				w.Header().Set("Mcp-Session-Id", "fs-session")
+				reply["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": object{}}, "serverInfo": map[string]string{"name": "fs-mock", "version": "1"}}
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+				return
+			case "tools/list":
+				reply["result"] = map[string]any{"tools": []any{mockSchema("file_read", "path"), mockSchema("file_search"), mockSchema("batch_read", "calls:array")}}
+			case "tools/call":
+				name, _ := field[string](req.Params, "name")
+				args, _ := field[object](req.Params, "arguments")
+				var payload map[string]any
+				switch name {
+				case "file_read":
+					p, _ := field[string](args, "path")
+					raw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(p)))
+					if err != nil {
+						payload = map[string]any{"ok": false, "error": err.Error()}
+					} else {
+						payload = mockRead(p, strings.TrimSpace(string(raw)))
+					}
+				case "file_search":
+					p, _ := field[string](args, "path")
+					pat, _ := field[string](args, "pattern")
+					raw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(p)))
+					if err != nil || !strings.Contains(string(raw), pat) {
+						payload = map[string]any{"count": 0, "matches": []any{}}
+					} else {
+						payload = map[string]any{"count": 1, "matches": []any{map[string]any{"path": p, "line": 1, "text": strings.TrimSpace(string(raw))}}}
+					}
+				case "batch_read":
+					var calls []struct {
+						Name string
+						Args object
+					}
+					_ = json.Unmarshal(args["calls"], &calls)
+					items := make([]any, 0, len(calls))
+					for _, c := range calls {
+						p, _ := field[string](c.Args, "path")
+						raw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(p)))
+						if err != nil {
+							items = append(items, map[string]any{"name": c.Name, "ok": false, "error": err.Error()})
+						} else {
+							items = append(items, map[string]any{"name": c.Name, "ok": true, "result": mockRead(p, strings.TrimSpace(string(raw)))})
+						}
+					}
+					payload = map[string]any{"ok": true, "results": items}
+				}
+				data, _ := json.Marshal(payload)
+				reply["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": string(data)}}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(reply)
+		}))
+		defer server.Close()
+
+		var out, diagnostics bytes.Buffer
+		code := run(context.Background(), []string{"-url", server.URL, "-fixture-dir", ws, "-iterations", "2", "-concurrency", "2"}, &out, &diagnostics)
+		if code != 0 {
+			t.Fatalf("expected exit 0 with -fixture-dir, got %d: %s %s", code, out.String(), diagnostics.String())
+		}
+		if _, err := os.Stat(filepath.Join(ws, benchFixtureDir)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be cleaned up on exit, stat err=%v", benchFixtureDir, err)
+		}
+	})
+
+	t.Run("auto-creates via MCP file_write and cleans up", func(t *testing.T) {
+		var mu sync.Mutex
+		files := map[string]string{}
+		cleaned := false
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"ok":true,"status":"ok"}`)
+				return
+			}
+			var req struct {
+				Method string
+				ID     uint64
+				Params object
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+			switch req.Method {
+			case "initialize":
+				w.Header().Set("Mcp-Session-Id", "mcp-session")
+				reply["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": object{}}, "serverInfo": map[string]string{"name": "mcp-mock", "version": "1"}}
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+				return
+			case "tools/list":
+				reply["result"] = map[string]any{"tools": []any{
+					mockSchema("file_read", "path"),
+					mockSchema("file_write", "path", "content"),
+					mockSchema("file_search"),
+					mockSchema("shell_exec", "command"),
+				}}
+			case "tools/call":
+				name, _ := field[string](req.Params, "name")
+				args, _ := field[object](req.Params, "arguments")
+				var payload map[string]any
+				mu.Lock()
+				switch name {
+				case "file_write":
+					p, _ := field[string](args, "path")
+					content, _ := field[string](args, "content")
+					files[p] = content
+					payload = map[string]any{"ok": true, "path": p}
+				case "file_read":
+					p, _ := field[string](args, "path")
+					if content, ok := files[p]; ok {
+						payload = mockRead(p, strings.TrimSpace(content))
+					} else {
+						payload = map[string]any{"ok": false, "error": "not found"}
+					}
+				case "file_search":
+					p, _ := field[string](args, "path")
+					pat, _ := field[string](args, "pattern")
+					if content, ok := files[p]; ok && strings.Contains(content, pat) {
+						payload = map[string]any{"count": 1, "matches": []any{map[string]any{"path": p, "line": 1, "text": strings.TrimSpace(content)}}}
+					} else {
+						payload = map[string]any{"count": 0, "matches": []any{}}
+					}
+				case "shell_exec":
+					cmd, _ := field[string](args, "command")
+					if strings.Contains(cmd, "rm -rf "+benchFixtureDir) {
+						for k := range files {
+							if strings.HasPrefix(k, benchFixtureDir+"/") {
+								delete(files, k)
+							}
+						}
+						cleaned = true
+					}
+					payload = map[string]any{"ok": true, "exit_code": 0, "stdout": ""}
+				}
+				mu.Unlock()
+				data, _ := json.Marshal(payload)
+				reply["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": string(data)}}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(reply)
+		}))
+		defer server.Close()
+
+		var out, diagnostics bytes.Buffer
+		code := run(context.Background(), []string{"-url", server.URL, "-iterations", "2", "-concurrency", "1"}, &out, &diagnostics)
+		if code != 0 {
+			t.Fatalf("expected exit 0 with MCP auto-fixtures, got %d: %s %s", code, out.String(), diagnostics.String())
+		}
+		mu.Lock()
+		wasCleaned := cleaned && len(files) == 0
+		mu.Unlock()
+		if !wasCleaned {
+			t.Fatal("expected auto-created .bench_fixture/ files to be cleaned up on exit")
+		}
+	})
+}

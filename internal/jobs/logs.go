@@ -293,16 +293,36 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 			if indexErr != nil {
 				view["index_error"] = indexErr.Error()
 			}
-			view["proc_stats"] = procView(stats)
+			if stats != nil {
+				view["proc_stats"] = stats.view()
+			}
 			view["elapsed_sec"] = elapsedSec(j.record, time.Now().UTC())
-			view["tail"], view["total_lines"] = strings.Join(log.lines, "\n"), log.total
+			view["tail"] = strings.Join(log.lines, "\n")
+			if log.total != nil {
+				view["total_lines"] = log.total
+			}
 			if cursor == nil {
 				view["tail_lines"] = log.lines
 			}
-			view["metrics"], view["metric_history"] = log.metrics, log.history
-			view["latest_metrics"] = cloneMetrics(j.record.LatestMetrics)
-			view["artifacts"], view["checkpoints"] = artifactView, checkpointView
-			view["cursor"], view["next_cursor"], view["log_size"], view["log_truncated"] = log.cursor, log.nextCursor, log.size, log.truncated
+			if len(log.metrics) > 0 {
+				view["metrics"] = log.metrics
+			}
+			if len(log.history) > 0 {
+				view["metric_history"] = log.history
+			}
+			if len(j.record.LatestMetrics) > 0 {
+				view["latest_metrics"] = cloneMetrics(j.record.LatestMetrics)
+			}
+			if len(artifactView) > 0 {
+				view["artifacts"] = artifactView
+			}
+			if len(checkpointView) > 0 {
+				view["checkpoints"] = checkpointView
+			}
+			view["cursor"], view["next_cursor"], view["log_size"] = log.cursor, log.nextCursor, log.size
+			if log.truncated {
+				view["log_truncated"] = true
+			}
 			m.mu.Unlock()
 			return view, nil
 		}
@@ -311,13 +331,6 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 			return nil, err
 		}
 	}
-}
-
-func procView(stats *proc) any {
-	if stats == nil {
-		return nil
-	}
-	return stats.view()
 }
 
 func elapsedSec(r record, now time.Time) float64 {
@@ -467,7 +480,9 @@ func (m *Manager) list(owner, project string) (any, error) {
 			}
 			view["refresh_error"] = err.Error()
 		}
-		view["proc_stats"] = procView(stats)
+		if stats != nil {
+			view["proc_stats"] = stats.view()
+		}
 		items = append(items, view)
 	}
 	view := map[string]any{"jobs": items, "count": len(items)}

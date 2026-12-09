@@ -89,7 +89,9 @@ func TestUpdatePolicyValidatesCDPURLBeforeMutatingCompute(t *testing.T) {
 }
 
 func TestDescribeCompactAndCodeRunOutputSchema(t *testing.T) {
-	app := runtimeFixture(t, defaultConfig())
+	cfg := defaultConfig()
+	cfg.StructuredOutput = true
+	app := runtimeFixture(t, cfg)
 	var listing struct {
 		Tools []struct {
 			Name         string

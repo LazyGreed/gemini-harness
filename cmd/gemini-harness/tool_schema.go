@@ -124,6 +124,11 @@ func (op operation) schema() json.RawMessage {
 			"required":   []string{"action"},
 		}
 		root["then"] = schemaFields{"required": []string{"project_id"}}
+	case "job_control":
+		root["if"] = schemaFields{
+			"properties": schemaFields{"action": schemaFields{"enum": []string{"stop", "kill", "wait"}}},
+		}
+		root["then"] = schemaFields{"required": []string{"job_id"}}
 	}
 	return encodeSchema(root)
 }
@@ -205,10 +210,18 @@ func (op operation) outputSchema() json.RawMessage {
 				"result": schemaFields{}, "error": schemaFields{"type": "string"}, "skipped": schemaFields{"type": "boolean"},
 			},
 		}
-		variants = []schemaFields{outputObject(schemaFields{
-			"ok":      schemaFields{"type": "boolean"},
-			"results": schemaFields{"type": "array", "items": item, "minItems": 1, "maxItems": maxBatchCalls},
-		})}
+		variants = []schemaFields{{
+			"type": "object",
+			"properties": schemaFields{
+				"ok":              schemaFields{"type": "boolean"},
+				"succeeded_count": schemaFields{"type": "integer"},
+				"failed_count":    schemaFields{"type": "integer"},
+				"partial_ok":      schemaFields{"type": "boolean"},
+				"results":         schemaFields{"type": "array", "items": item, "minItems": 1, "maxItems": maxBatchCalls},
+			},
+			"required":             []string{"ok", "results"},
+			"additionalProperties": false,
+		}}
 	case "code_run":
 		fields := schemaFields{
 			"exit_code": schemaFields{"type": "integer"}, "duration_sec": schemaFields{"type": "number"},

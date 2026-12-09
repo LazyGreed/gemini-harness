@@ -133,7 +133,18 @@ func actions(op operation, reads, writes string) operation {
 	return op
 }
 
-func harnessCatalog(defaultTimeout int) []operation {
+func harnessCatalog(defaultTimeout int, executionMode ...string) []operation {
+	hostMode := len(executionMode) > 0 && executionMode[0] == "host"
+	shellExecDesc := "Run a foreground shell command in the Bubblewrap sandbox."
+	jobStartDesc := "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate."
+	verifyStreamDesc := "Verify Git stream ownership and run bounded Bubblewrap checks (supports Quintet v2 single-stream fast-path landing gate)."
+	verifyIntegrationDesc := "Verify a bound integration checkout using read-only Bubblewrap checks."
+	if hostMode {
+		shellExecDesc = "Run a foreground shell command directly on the host."
+		jobStartDesc = "Start a background job directly on the host and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate."
+		verifyStreamDesc = "Verify Git stream ownership and run bounded host checks (supports Quintet v2 single-stream fast-path landing gate)."
+		verifyIntegrationDesc = "Verify a bound integration checkout using read-only host checks."
+	}
 	s := func(name string) arg { return optional(name, "string") }
 	i := func(name string) arg { return optional(name, "integer") }
 	r := func(name string) arg { return required(name, "string") }
@@ -163,12 +174,12 @@ func harnessCatalog(defaultTimeout int) []operation {
 			r("path"), r("content"), s("project_id"), s("expected_sha256"), d("create_parents", true), d("diagnostics", false)),
 		signature("compute", "file_edit", "Replace exact text in a workspace file with an optional expected SHA-256 and optional inline LSP diagnostics.", false,
 			r("path"), r("old_text"), r("new_text"), s("project_id"), d("replace_all", false), s("expected_sha256"), d("diagnostics", false)),
-		signature("compute", "shell_exec", "Run a foreground shell command in the Bubblewrap sandbox.", false,
+		signature("compute", "shell_exec", shellExecDesc, false,
 			r("command"), d("cwd", "."), s("project_id"), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile").described(profileDescription)),
-		signature("jobs", "job_start", "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate.", false,
+		signature("jobs", "job_start", jobStartDesc, false,
 			r("command"), d("cwd", "."), s("name"), s("dedupe_key"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id")),
-		actions(signature("jobs", "job_control", "Stop, kill or wait for a background job.", false,
-			r("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill"),
+		actions(signature("jobs", "job_control", "Stop, kill, wait for a background job, or resume job admission.", false,
+			s("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill resume_admission"),
 		signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")),
 		actions(signature("workflow", "project_manage", "List, get, add, refresh, or delete workspace project registrations. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url and omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name. Refresh requires project_id on a GitHub-imported project and fast-forwards a clean checkout from origin. Delete requires project_id and preserves checkout files and task history.", false,
 			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert delete refresh"),
@@ -185,9 +196,9 @@ func harnessCatalog(defaultTimeout int) []operation {
 		actions(signature("workflow", "v2_stream_plan", "List, define or gate a V2 stream plan.", false,
 			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), csvArray("write_globs", 0), csvArray("read_globs", 0), csvArray("depends", 0), csvArray("read_depends", 0), d("status", "planned").choices("define_stream", "planned").withBlankDefault(), s("repo_path"), s("integration_worktree"), s("integration_ref")),
 			"list", "define_stream preflight ready invalidate join_check"),
-		signature("workflow", "v2_verify_stream", "Verify Git stream ownership and run bounded Bubblewrap checks (supports Quintet v2 single-stream fast-path landing gate).", false,
+		signature("workflow", "v2_verify_stream", verifyStreamDesc, false,
 			r("stream_id"), s("worktree_path"), s("base_ref"), csvArray("write_globs", 0), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("landing", false), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
-		signature("workflow", "v2_verify_integration", "Verify a bound integration checkout using read-only Bubblewrap checks.", false,
+		signature("workflow", "v2_verify_integration", verifyIntegrationDesc, false,
 			r("task_id"), r("integration_ref"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
 		signature("workflow", "v2_record_verdict", "Record a V2 verdict bound to revisions and evidence.", false,
 			r("stream_id"), r("verdict").choices("", "PASS", "FAIL", "NOT RUN", "BLOCKED"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), csvArray("gui_evidence_ids", 0), d("reviewer_kind", "self_review").choices("", "self_review", "mechanical_only").withBlankDefault(), s("verified_against"), s("summary")),
@@ -239,7 +250,7 @@ func pruneDisabledOperations(ops []operation, cfg config) []operation {
 	return filtered
 }
 
-func toolSignatures(mode string, catalog map[string]operation) []operation {
+func toolSignatures(mode string, catalog map[string]operation, executionMode ...string) []operation {
 	compact := []operation{
 		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args", "object").withAlias("args_json", true)),
 		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments. Pass idempotency_key to safely deduplicate retries. To register a public GitHub repository, call project_manage with action upsert and repo_url.", false, required("name", "string"), optional("args", "object").withAlias("args_json", true), optional("idempotency_key", "string")),
@@ -247,7 +258,7 @@ func toolSignatures(mode string, catalog map[string]operation) []operation {
 		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. Results retain input order.", true, array("calls", "object", 1, maxBatchCalls).withAlias("calls_json", true)),
 		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read.", false,
 			array("calls", "object", 1, maxBatchCalls).withAlias("calls_json", true), defaulted("parallel", false), optional("stop_on_error", "boolean")),
-		codeSignature(),
+		codeSignature(executionMode...),
 	}
 	switch mode {
 	case "legacy":
@@ -264,8 +275,12 @@ func readFileSignature() operation {
 		required("Path", "string"), optional("StartLine", "integer"), optional("EndLine", "integer"))
 }
 
-func codeSignature() operation {
-	return signature("code", "code_run", "Run code in Bubblewrap without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
+func codeSignature(executionMode ...string) operation {
+	desc := "Run code in Bubblewrap without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed."
+	if len(executionMode) > 0 && executionMode[0] == "host" {
+		desc = "Run code directly on the host without GPU or scoped credentials. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed."
+	}
+	return signature("code", "code_run", desc, false,
 		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"))
 }
 

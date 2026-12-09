@@ -32,17 +32,21 @@ func listedSchemas(t *testing.T, app *application) map[string]json.RawMessage {
 		if _, exists := tool.Annotations["title"]; exists || tool.Title != nil {
 			t.Fatalf("unexpected title for %s", tool.Name)
 		}
-		output := decodeTestSchema(t, tool.OutputSchema)
-		if output["type"] != "object" {
-			t.Fatalf("tool %s does not advertise an object output: %v", tool.Name, output)
-		}
-		if tool.Name == "describe" {
-			named := output["anyOf"].([]any)[2].(map[string]any)
-			required := named["required"].([]any)
-			if !slices.Contains(required, "input_schema") || slices.Contains(required, "arguments") ||
-				!reflect.DeepEqual(named["not"], map[string]any{"required": []any{"arguments"}}) {
-				t.Fatalf("unexpected named describe output variant: %v", named)
+		if app.currentConfig().StructuredOutput {
+			output := decodeTestSchema(t, tool.OutputSchema)
+			if output["type"] != "object" {
+				t.Fatalf("tool %s does not advertise an object output: %v", tool.Name, output)
 			}
+			if tool.Name == "describe" {
+				named := output["anyOf"].([]any)[2].(map[string]any)
+				required := named["required"].([]any)
+				if !slices.Contains(required, "input_schema") || slices.Contains(required, "arguments") ||
+					!reflect.DeepEqual(named["not"], map[string]any{"required": []any{"arguments"}}) {
+					t.Fatalf("unexpected named describe output variant: %v", named)
+				}
+			}
+		} else if len(tool.OutputSchema) != 0 {
+			t.Fatalf("tool %s unexpectedly advertised outputSchema when structured_output=false: %s", tool.Name, tool.OutputSchema)
 		}
 		schemas[tool.Name] = tool.InputSchema
 	}
@@ -61,8 +65,12 @@ func schemaCall(t *testing.T, app *application, name string, args map[string]any
 		t.Fatalf("%s response had %d content blocks", name, len(response.Content))
 	}
 	text := response.Content[0].Text
-	if string(response.StructuredContent) != text {
-		t.Fatalf("%s structured content %s differs from JSON text %s", name, response.StructuredContent, text)
+	if app.currentConfig().StructuredOutput {
+		if string(response.StructuredContent) != text {
+			t.Fatalf("%s structured content %s differs from JSON text %s", name, response.StructuredContent, text)
+		}
+	} else if len(response.StructuredContent) != 0 {
+		t.Fatalf("%s unexpectedly returned structuredContent when structured_output=false: %s", name, response.StructuredContent)
 	}
 	if out != nil && (response.IsError || json.Unmarshal([]byte(text), out) != nil) {
 		t.Fatalf("unexpected %s response: %s", name, text)

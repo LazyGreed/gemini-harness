@@ -90,25 +90,50 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 	if err != nil {
 		return PackageInfo{}, err
 	}
-	pkgName := name
-	if pkgName == "" {
-		pkgName = inferPackageName(kind, normalizedSource)
-	}
-	if err := validatePackageName(pkgName); err != nil {
-		return PackageInfo{}, err
-	}
-
 	root := m.workspacePackagesRoot()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return PackageInfo{}, fmt.Errorf("piext: create packages directory: %w", err)
 	}
-	destDir, err := confinePackagePath(root, pkgName)
-	if err != nil {
-		return PackageInfo{}, err
-	}
 
-	if err := installByKind(ctx, kind, normalizedSource, destDir, root); err != nil {
-		return PackageInfo{}, err
+	pkgName := name
+	var destDir string
+	if pkgName != "" {
+		if err := validatePackageName(pkgName); err != nil {
+			return PackageInfo{}, err
+		}
+		destDir, err = confinePackagePath(root, pkgName)
+		if err != nil {
+			return PackageInfo{}, err
+		}
+		if err := installByKind(ctx, kind, normalizedSource, destDir, root); err != nil {
+			return PackageInfo{}, err
+		}
+	} else {
+		stagingDir, err := stageByKind(ctx, kind, normalizedSource, root)
+		if err != nil {
+			return PackageInfo{}, err
+		}
+		defer func() { _ = os.RemoveAll(stagingDir) }()
+
+		pkgName = readPackageJSONName(stagingDir)
+		if pkgName == "" {
+			pkgName = inferPackageName(kind, normalizedSource)
+		}
+		if err := validatePackageName(pkgName); err != nil {
+			return PackageInfo{}, err
+		}
+		destDir, err = confinePackagePath(root, pkgName)
+		if err != nil {
+			return PackageInfo{}, err
+		}
+		if kind == PackageKindLocal {
+			if srcAbs, absErr := filepath.Abs(normalizedSource); absErr == nil && withinRoot(srcAbs, destDir) {
+				return PackageInfo{}, fmt.Errorf("piext: cannot install local package into itself: %s", srcAbs)
+			}
+		}
+		if err := swapStagingDir(stagingDir, destDir); err != nil {
+			return PackageInfo{}, err
+		}
 	}
 
 	manifest, err := readPackageManifest(root)
@@ -514,6 +539,40 @@ func inferPackageName(kind, source string) string {
 	}
 }
 
+func readPackageJSONName(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return ""
+	}
+	var pkg struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return ""
+	}
+	candidate := strings.TrimSpace(pkg.Name)
+	if candidate == "" {
+		return ""
+	}
+	if err := validatePackageName(candidate); err != nil {
+		return ""
+	}
+	return candidate
+}
+
+func stageByKind(ctx context.Context, kind, source, packagesRoot string) (string, error) {
+	switch kind {
+	case PackageKindLocal:
+		return stageLocal(source, packagesRoot)
+	case PackageKindGit:
+		return stageGit(ctx, source, packagesRoot)
+	case PackageKindNPM:
+		return stageNPM(ctx, source, packagesRoot)
+	default:
+		return "", fmt.Errorf("piext: unknown package kind %q", kind)
+	}
+}
+
 func installByKind(ctx context.Context, kind, source, destDir, packagesRoot string) error {
 	switch kind {
 	case PackageKindLocal:
@@ -527,57 +586,78 @@ func installByKind(ctx context.Context, kind, source, destDir, packagesRoot stri
 	}
 }
 
+func stageLocal(srcPath, packagesRoot string) (string, error) {
+	srcAbs, err := filepath.Abs(srcPath)
+	if err != nil {
+		return "", fmt.Errorf("piext: resolve local source: %w", err)
+	}
+	info, err := os.Stat(srcAbs)
+	if err != nil {
+		return "", fmt.Errorf("piext: local package source: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("piext: local package source must be a directory: %s", srcAbs)
+	}
+
+	stagingDir, err := os.MkdirTemp(packagesRoot, ".staging-*")
+	if err != nil {
+		return "", fmt.Errorf("piext: create staging directory: %w", err)
+	}
+	if err := copyDirConfined(srcAbs, stagingDir); err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return "", fmt.Errorf("piext: copy local package: %w", err)
+	}
+	return stagingDir, nil
+}
+
 func installLocal(srcPath, destDir, packagesRoot string) error {
 	srcAbs, err := filepath.Abs(srcPath)
 	if err != nil {
 		return fmt.Errorf("piext: resolve local source: %w", err)
 	}
-	info, err := os.Stat(srcAbs)
-	if err != nil {
-		return fmt.Errorf("piext: local package source: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("piext: local package source must be a directory: %s", srcAbs)
-	}
 	if withinRoot(srcAbs, destDir) {
 		return fmt.Errorf("piext: cannot install local package into itself: %s", srcAbs)
 	}
-
-	stagingDir, err := os.MkdirTemp(packagesRoot, ".staging-*")
+	stagingDir, err := stageLocal(srcAbs, packagesRoot)
 	if err != nil {
-		return fmt.Errorf("piext: create staging directory: %w", err)
+		return err
 	}
 	defer func() { _ = os.RemoveAll(stagingDir) }()
-
-	if err := copyDirConfined(srcAbs, stagingDir); err != nil {
-		return fmt.Errorf("piext: copy local package: %w", err)
-	}
 	return swapStagingDir(stagingDir, destDir)
 }
 
-func installGit(ctx context.Context, repoURL, destDir, packagesRoot string) error {
+func stageGit(ctx context.Context, repoURL, packagesRoot string) (string, error) {
 	ctx, cancel := withDefaultPackageTimeout(ctx)
 	defer cancel()
 	if strings.HasPrefix(repoURL, "-") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(repoURL)), "ext::") {
-		return fmt.Errorf("piext: invalid git url %q", repoURL)
+		return "", fmt.Errorf("piext: invalid git url %q", repoURL)
 	}
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
-		return fmt.Errorf("piext: git binary not found: %w", err)
+		return "", fmt.Errorf("piext: git binary not found: %w", err)
 	}
 	stagingDir, err := os.MkdirTemp(packagesRoot, ".staging-*")
 	if err != nil {
-		return fmt.Errorf("piext: create staging directory: %w", err)
+		return "", fmt.Errorf("piext: create staging directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(stagingDir) }()
 
 	// git clone requires either a non-existent or empty target directory.
 	// Disable git hooks and ext:: transport to limit supply-chain execution.
 	cmd := exec.CommandContext(ctx, gitPath, "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--", repoURL, stagingDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("piext: git clone %q failed: %w: %s", repoURL, err, strings.TrimSpace(string(out)))
+		_ = os.RemoveAll(stagingDir)
+		return "", fmt.Errorf("piext: git clone %q failed: %w: %s", repoURL, err, strings.TrimSpace(string(out)))
 	}
+	return stagingDir, nil
+}
+
+func installGit(ctx context.Context, repoURL, destDir, packagesRoot string) error {
+	stagingDir, err := stageGit(ctx, repoURL, packagesRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
 	return swapStagingDir(stagingDir, destDir)
 }
 
@@ -596,29 +676,29 @@ func updateGit(ctx context.Context, destDir string) error {
 	return nil
 }
 
-func installNPM(ctx context.Context, pkgSpec, destDir, packagesRoot string) error {
+func stageNPM(ctx context.Context, pkgSpec, packagesRoot string) (string, error) {
 	ctx, cancel := withDefaultPackageTimeout(ctx)
 	defer cancel()
 	pkgSpec = strings.TrimSpace(pkgSpec)
 	if pkgSpec == "" || strings.HasPrefix(pkgSpec, "-") || strings.ContainsAny(pkgSpec, " \t\r\n") {
-		return fmt.Errorf("piext: invalid npm package spec %q", pkgSpec)
+		return "", fmt.Errorf("piext: invalid npm package spec %q", pkgSpec)
 	}
 	npmPath, err := exec.LookPath("npm")
 	if err != nil {
-		return fmt.Errorf("piext: npm binary not found: %w", err)
+		return "", fmt.Errorf("piext: npm binary not found: %w", err)
 	}
 	stagingDir, err := os.MkdirTemp(packagesRoot, ".staging-*")
 	if err != nil {
-		return fmt.Errorf("piext: create staging directory: %w", err)
+		return "", fmt.Errorf("piext: create staging directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(stagingDir) }()
 
 	// Always pass --ignore-scripts so untrusted npm packages cannot execute arbitrary
 	// preinstall/postinstall hooks on the host during installation.
 	cmd := exec.CommandContext(ctx, npmPath, "install", "--ignore-scripts", "--prefix", stagingDir, "--no-audit", "--no-fund", "--omit=dev", "--", pkgSpec)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("piext: npm install %q failed: %w: %s", pkgSpec, err, strings.TrimSpace(string(out)))
+		_ = os.RemoveAll(stagingDir)
+		return "", fmt.Errorf("piext: npm install %q failed: %w: %s", pkgSpec, err, strings.TrimSpace(string(out)))
 	}
 
 	// Promote the installed npm package's files to the staging root so discovery
@@ -627,9 +707,19 @@ func installNPM(ctx context.Context, pkgSpec, destDir, packagesRoot string) erro
 	installedPkgDir := filepath.Join(stagingDir, "node_modules", filepath.FromSlash(pkgName))
 	if info, err := os.Stat(installedPkgDir); err == nil && info.IsDir() {
 		if err := promoteNPMPackage(installedPkgDir, stagingDir); err != nil {
-			return fmt.Errorf("piext: promote npm package %q: %w", pkgSpec, err)
+			_ = os.RemoveAll(stagingDir)
+			return "", fmt.Errorf("piext: promote npm package %q: %w", pkgSpec, err)
 		}
 	}
+	return stagingDir, nil
+}
+
+func installNPM(ctx context.Context, pkgSpec, destDir, packagesRoot string) error {
+	stagingDir, err := stageNPM(ctx, pkgSpec, packagesRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
 	return swapStagingDir(stagingDir, destDir)
 }
 

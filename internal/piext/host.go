@@ -45,7 +45,9 @@ type sidecar struct {
 	hooks      []string
 	warnings   []HookWarning
 	logs       *logRing
-	wait       chan error
+	done       chan struct{}
+	exitErr    error
+	gen        uint64
 	mu         sync.Mutex
 	closed     bool
 }
@@ -119,7 +121,7 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 		baseURL:    rpcURL,
 		socketPath: socketPath,
 		logs:       newLogRing(maxLogLines),
-		wait:       make(chan error, 1),
+		done:       make(chan struct{}),
 	}
 	if socketPath != "" {
 		s.client = &http.Client{Transport: unixTransport(socketPath), Timeout: 0}
@@ -145,7 +147,13 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 		m.unbindToken(s.token)
 		return nil, fmt.Errorf("start extension host: %w", err)
 	}
-	go func() { s.wait <- command.Wait() }()
+	go func() {
+		err := command.Wait()
+		s.mu.Lock()
+		s.exitErr = err
+		s.mu.Unlock()
+		close(s.done)
+	}()
 	lines := make(chan string, 128)
 	go scanLines(stdout, lines, s.logs)
 	go scanLines(stderr, nil, s.logs)
@@ -167,9 +175,9 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 			s.shutdown()
 			m.unbindToken(s.token)
 			return nil, fmt.Errorf("extension host did not become ready in %s: %s", startTimeout, s.logs.String())
-		case err := <-s.wait:
+		case <-s.done:
 			m.unbindToken(s.token)
-			return nil, fmt.Errorf("extension host exited before ready: %v: %s", err, s.logs.String())
+			return nil, fmt.Errorf("extension host exited before ready: %v: %s", s.getExitErr(), s.logs.String())
 		case line, ok := <-lines:
 			if !ok {
 				lines = nil
@@ -384,6 +392,58 @@ func (s *sidecar) hasHook(event string) bool {
 	return false
 }
 
+func (s *sidecar) isDead() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *sidecar) isClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return closed
+}
+
+func (s *sidecar) getExitErr() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	err := s.exitErr
+	s.mu.Unlock()
+	return err
+}
+
+func isDeadConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "no such file or directory")
+}
+
 func (s *sidecar) shutdown() {
 	s.mu.Lock()
 	if s.closed {
@@ -393,20 +453,22 @@ func (s *sidecar) shutdown() {
 	s.closed = true
 	s.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
-	_, _, _ = s.call(ctx, "shutdown", nil)
-	cancel()
+	if !s.isDead() {
+		ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+		_, _, _ = s.call(ctx, "shutdown", nil)
+		cancel()
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		done := false
 		select {
-		case <-s.wait:
+		case <-s.done:
 			done = true
 		case <-time.After(750 * time.Millisecond):
 		}
 		if !done {
 			_ = s.cmd.Process.Kill()
 			select {
-			case <-s.wait:
+			case <-s.done:
 			case <-time.After(500 * time.Millisecond):
 			}
 		}

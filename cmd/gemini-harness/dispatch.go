@@ -447,8 +447,11 @@ type batchItem struct {
 }
 
 type batchResponse struct {
-	OK      bool        `json:"ok"`
-	Results []batchItem `json:"results"`
+	OK             bool        `json:"ok"`
+	SucceededCount int         `json:"succeeded_count"`
+	FailedCount    int         `json:"failed_count"`
+	PartialOK      bool        `json:"partial_ok,omitempty"`
+	Results        []batchItem `json:"results"`
 }
 
 func (d *dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnError bool) (batchResponse, error) {
@@ -513,6 +516,14 @@ func (d *dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 	response := batchResponse{OK: true, Results: results}
 	for _, result := range results {
 		response.OK = response.OK && result.OK
+		if result.OK {
+			response.SucceededCount++
+		} else {
+			response.FailedCount++
+		}
+	}
+	if response.SucceededCount > 0 && response.FailedCount > 0 {
+		response.PartialOK = true
 	}
 	return response, nil
 }

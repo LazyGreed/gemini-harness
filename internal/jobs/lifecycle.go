@@ -365,14 +365,47 @@ func (m *Manager) requestStop(j *entry, sig syscall.Signal, reason string, grace
 }
 
 func (m *Manager) control(ctx context.Context, owner string, args map[string]any) (any, error) {
-	action, err := stringArg(args, "action", "stop", 16)
+	action, err := stringArg(args, "action", "stop", 32)
 	if err != nil {
 		return nil, err
+	}
+	if action == "resume_admission" {
+		return m.resumeAdmission(owner)
 	}
 	if action != "stop" && action != "kill" && action != "wait" {
 		return nil, fmt.Errorf("unsupported job action %q", action)
 	}
 	return m.controlAction(ctx, owner, args, action)
+}
+
+func (m *Manager) resumeAdmission(owner string) (any, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("job manager is closed")
+	}
+	now := time.Now().UTC()
+	for _, j := range m.order {
+		if j.monitoring() {
+			_, _ = m.refresh(j, now)
+		}
+	}
+	activeCount, summary := m.activeSummary(owner)
+	m.mu.Unlock()
+	if activeCount > 0 {
+		return nil, fmt.Errorf("cannot resume admission while %s; stop or wait for active jobs first", summary)
+	}
+	if err := m.ResetStop(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	adm := m.admission()
+	m.mu.Unlock()
+	return map[string]any{
+		"ok":        true,
+		"action":    "resume_admission",
+		"admission": adm,
+	}, nil
 }
 
 func (m *Manager) stopJob(ctx context.Context, owner string, args map[string]any) (any, error) {

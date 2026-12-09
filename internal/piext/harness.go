@@ -387,8 +387,11 @@ function applyHookReturn(decision, value) {
     decision.block = true;
     decision.reason = value.reason || value.message || 'blocked by extension';
   }
-  if (value.args && typeof value.args === 'object') {
-    decision.args = value.args;
+  const nextArgs = (value.args && typeof value.args === 'object')
+    ? value.args
+    : (value.input && typeof value.input === 'object' ? value.input : null);
+  if (nextArgs) {
+    decision.args = nextArgs;
     decision.has_args = true;
   }
   if (Object.prototype.hasOwnProperty.call(value, 'result')) {

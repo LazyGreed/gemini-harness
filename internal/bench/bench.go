@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,10 +28,11 @@ import (
 )
 
 const (
-	firstFile  = "harness-bench.txt"
-	secondFile = "harness-bench-second.txt"
-	marker     = "harness_bench_ok"
-	secondMark = "harness_bench_second_ok"
+	firstFile       = "harness-bench.txt"
+	secondFile      = "harness-bench-second.txt"
+	benchFixtureDir = ".bench_fixture"
+	marker          = "harness_bench_ok"
+	secondMark      = "harness_bench_second_ok"
 	command    = "printf '%s\\n' " + marker
 	jobCommand = "sleep 0.15; " + command
 
@@ -61,6 +63,7 @@ type options struct {
 	tokenFile    string
 	profile      string
 	agyWorkspace string
+	fixtureDir   string
 	iterations   int
 	concurrency  int
 	timeout      time.Duration
@@ -80,6 +83,7 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 	flags.StringVar(&cfg.tokenFile, "token-file", "", "private regular file containing only the bearer token (alternative to GEMINI_HARNESS_BENCH_TOKEN)")
 	flags.StringVar(&cfg.profile, "profile", "auto", "tool profile: auto, direct, compact, or agy")
 	flags.StringVar(&cfg.agyWorkspace, "agy-workspace", "", "absolute server-side fixture directory for the agy read alias")
+	flags.StringVar(&cfg.fixtureDir, "fixture-dir", "", "optional local workspace directory for temporary .bench_fixture/ files (auto-created and cleaned up on exit)")
 	flags.IntVar(&cfg.iterations, "iterations", 10, "samples per operation per concurrency level")
 	flags.IntVar(&cfg.concurrency, "concurrency", 4, "worker count for the concurrent pass (1 runs only sequential)")
 	flags.DurationVar(&cfg.timeout, "timeout", 5*time.Second, "timeout per HTTP request including response parsing")
@@ -113,6 +117,9 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 		}
 	default:
 		return cfg, benchmarkError("unknown tool profile")
+	}
+	if strings.ContainsAny(cfg.fixtureDir, "\r\n\x00") {
+		return cfg, benchmarkError("invalid -fixture-dir")
 	}
 	return cfg, nil
 }
@@ -697,7 +704,7 @@ func validateRead(out toolOutput, file, match string, alias bool) error {
 	if alias && out.payload == nil {
 		content = out.text
 	}
-	if reported != file && !(alias && (reported == "" || reported == firstFile)) {
+	if reported != file && !(alias && (reported == "" || reported == firstFile || reported == path.Base(file))) {
 		return fixtureFailed
 	}
 	line := strings.TrimRight(content, "\r\n")
@@ -707,7 +714,7 @@ func validateRead(out toolOutput, file, match string, alias bool) error {
 	return nil
 }
 
-func validateSearch(out toolOutput) error {
+func validateSearch(out toolOutput, expectedFile string) error {
 	count, valid := field[int](out.payload, "count")
 	matches, ok := field[[]object](out.payload, "matches")
 	if !valid || !ok || count != 1 || len(matches) != 1 {
@@ -716,7 +723,7 @@ func validateSearch(out toolOutput) error {
 	file, _ := field[string](matches[0], "path")
 	line, _ := field[int](matches[0], "line")
 	text, _ := field[string](matches[0], "text")
-	if file != firstFile || line != 1 || text != marker {
+	if file != expectedFile || line != 1 || text != marker {
 		return fixtureFailed
 	}
 	return nil
@@ -742,12 +749,12 @@ func validateShell(out toolOutput, alias bool) error {
 	return nil
 }
 
-func validateBatch(out toolOutput) error {
+func validateBatch(out toolOutput, file1, file2 string) error {
 	items, ok := field[[]object](out.payload, "results")
 	if !ok || len(items) != 2 {
 		return fixtureFailed
 	}
-	fixtures := []struct{ file, marker string }{{firstFile, marker}, {secondFile, secondMark}}
+	fixtures := []struct{ file, marker string }{{file1, marker}, {file2, secondMark}}
 	for i, fixture := range fixtures {
 		item := items[i]
 		if err := validateOK(item); err != nil {
@@ -932,24 +939,84 @@ func chooseProfile(tools catalog, requested string) (string, error) {
 	return "", benchmarkError("requested_read_profile_unavailable")
 }
 
-func workload(c *client, cfg options, tools catalog, profile string) ([]operation, map[string]string, error) {
-	makeCall := func(name, dispatcher string, args map[string]any) toolCall {
-		call := toolCall{name: name, args: args}
-		if !tools.has(name) && tools.hasDispatcher(dispatcher) {
-			call.via = dispatcher
-			call.nativeArgs = tools.hasProperty(dispatcher, "args", "object")
+func makeToolCall(tools catalog, name, dispatcher string, args map[string]any) toolCall {
+	call := toolCall{name: name, args: args}
+	if !tools.has(name) && tools.hasDispatcher(dispatcher) {
+		call.via = dispatcher
+		call.nativeArgs = tools.hasProperty(dispatcher, "args", "object")
+	}
+	return call
+}
+
+func prepareFixtures(ctx context.Context, c *client, cfg options, tools catalog, profile string) (string, string, func(), error) {
+	noop := func() {}
+	if cfg.fixtureDir != "" {
+		dir := filepath.Join(cfg.fixtureDir, benchFixtureDir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", "", noop, benchmarkError("fixture_setup_failed")
 		}
-		return call
+		cleanup := func() { _ = os.RemoveAll(dir) }
+		if err := os.WriteFile(filepath.Join(dir, firstFile), []byte(marker+"\n"), 0o644); err != nil {
+			cleanup()
+			return "", "", noop, benchmarkError("fixture_setup_failed")
+		}
+		if err := os.WriteFile(filepath.Join(dir, secondFile), []byte(secondMark+"\n"), 0o644); err != nil {
+			cleanup()
+			return "", "", noop, benchmarkError("fixture_setup_failed")
+		}
+		return path.Join(benchFixtureDir, firstFile), path.Join(benchFixtureDir, secondFile), cleanup, nil
+	}
+	if profile == "agy" || (!tools.has("file_write") && !tools.hasDispatcher("act")) {
+		return firstFile, secondFile, noop, nil
+	}
+	probe := makeToolCall(tools, "file_read", "inspect", readArgs(firstFile))
+	if profile == "compact" {
+		probe.via = "inspect"
+		probe.nativeArgs = tools.hasProperty("inspect", "args", "object")
+	}
+	if out, _, err := c.call(ctx, probe); err == nil && validateRead(out, firstFile, marker, false) == nil {
+		return firstFile, secondFile, noop, nil
+	}
+	f1 := path.Join(benchFixtureDir, firstFile)
+	f2 := path.Join(benchFixtureDir, secondFile)
+	w1 := makeToolCall(tools, "file_write", "act", map[string]any{"path": f1, "content": marker + "\n"})
+	w2 := makeToolCall(tools, "file_write", "act", map[string]any{"path": f2, "content": secondMark + "\n"})
+	if _, _, err := c.call(ctx, w1); err != nil {
+		return firstFile, secondFile, noop, nil
+	}
+	if _, _, err := c.call(ctx, w2); err != nil {
+		return firstFile, secondFile, noop, nil
+	}
+	cleanup := func() {
+		if !tools.has("shell_exec") && !tools.hasDispatcher("act") {
+			return
+		}
+		cleanCtx, cancel := context.WithTimeout(context.Background(), c.timeout)
+		defer cancel()
+		rm := makeToolCall(tools, "shell_exec", "act", map[string]any{
+			"command":     "rm -rf " + benchFixtureDir,
+			"read_only":   false,
+			"allow_gpu":   false,
+			"timeout_sec": 2,
+		})
+		_, _, _ = c.call(cleanCtx, rm)
+	}
+	return f1, f2, cleanup, nil
+}
+
+func workload(c *client, cfg options, tools catalog, profile, file1, file2 string) ([]operation, map[string]string, error) {
+	makeCall := func(name, dispatcher string, args map[string]any) toolCall {
+		return makeToolCall(tools, name, dispatcher, args)
 	}
 	alias := profile == "agy"
-	filename := firstFile
+	filename := file1
 	read := makeCall("file_read", "inspect", readArgs(filename))
 	if profile == "compact" {
 		read.via = "inspect"
 		read.nativeArgs = tools.hasProperty("inspect", "args", "object")
 	}
 	if alias {
-		filename = path.Join(cfg.agyWorkspace, firstFile)
+		filename = path.Join(cfg.agyWorkspace, file1)
 		read = toolCall{name: "read_file", args: map[string]any{"Path": filename, "StartLine": 1, "EndLine": 1}}
 	}
 	readOp := toolOperation(c, "read", read, func(out toolOutput) error {
@@ -968,9 +1035,11 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 		readOp,
 	}
 	skipped := map[string]string{}
-	search := makeCall("file_search", "inspect", map[string]any{"pattern": marker, "path": firstFile, "regex": false, "max_results": 5})
+	search := makeCall("file_search", "inspect", map[string]any{"pattern": marker, "path": file1, "regex": false, "max_results": 5})
 	if tools.has(search.name) || search.via != "" {
-		operations = append(operations, toolOperation(c, "search", search, validateSearch))
+		operations = append(operations, toolOperation(c, "search", search, func(out toolOutput) error {
+			return validateSearch(out, file1)
+		}))
 	} else if alias {
 		skipped["search"] = "no supported search route advertised"
 	} else {
@@ -979,15 +1048,17 @@ func workload(c *client, cfg options, tools catalog, profile string) ([]operatio
 	nativeBatch := tools.hasProperty("batch_read", "calls", "array")
 	if nativeBatch || tools.hasProperty("batch_read", "calls_json", "string") {
 		calls := []map[string]any{
-			{"name": "file_read", "args": readArgs(firstFile)},
-			{"name": "file_read", "args": readArgs(secondFile)},
+			{"name": "file_read", "args": readArgs(file1)},
+			{"name": "file_read", "args": readArgs(file2)},
 		}
 		batch := toolCall{name: "batch_read", args: map[string]any{"calls": calls}}
 		if !nativeBatch {
 			encoded, _ := json.Marshal(calls)
 			batch.args = map[string]any{"calls_json": string(encoded)}
 		}
-		batchOp := toolOperation(c, "batch_read", batch, validateBatch)
+		batchOp := toolOperation(c, "batch_read", batch, func(out toolOutput) error {
+			return validateBatch(out, file1, file2)
+		})
 		batchOp.fixtureReads = 2
 		operations = append(operations, batchOp)
 	} else if tools.has("batch_read") {
@@ -1274,7 +1345,13 @@ func benchmark(ctx context.Context, c *client, cfg options) (r report, failed bo
 		return r, true
 	}
 	r.Profile = profile
-	ops, skipped, err := workload(c, cfg, tools, profile)
+	file1, file2, cleanup, err := prepareFixtures(ctx, c, cfg, tools, profile)
+	defer cleanup()
+	if err != nil {
+		r.StartupStep, r.StartupErr = "fixtures", err.Error()
+		return r, true
+	}
+	ops, skipped, err := workload(c, cfg, tools, profile, file1, file2)
 	r.Skipped = skipped
 	if err != nil {
 		r.StartupStep, r.StartupErr, failed = "workload", err.Error(), true

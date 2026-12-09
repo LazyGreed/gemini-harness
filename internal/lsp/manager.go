@@ -40,14 +40,14 @@ var defaultSpecs = []serverSpec{
 
 // ServerStatus describes an installed or running language server for MCP and dashboard views.
 type ServerStatus struct {
-	Language  string    `json:"language"`
-	Binary    string    `json:"binary"`
-	Path      string    `json:"path,omitempty"`
-	Available bool      `json:"available"`
-	Running   bool      `json:"running"`
-	Root      string    `json:"root,omitempty"`
-	StartedAt time.Time `json:"started_at,omitempty"`
-	OpenDocs  int       `json:"open_docs"`
+	Language  string     `json:"language"`
+	Binary    string     `json:"binary"`
+	Path      string     `json:"path,omitempty"`
+	Available bool       `json:"available"`
+	Running   bool       `json:"running"`
+	Root      string     `json:"root,omitempty"`
+	StartedAt *time.Time `json:"started_at,omitempty"`
+	OpenDocs  int        `json:"open_docs"`
 }
 
 // Manager lazily spawns and reuses local LSP servers over JSON-RPC stdio.
@@ -180,13 +180,18 @@ func (m *Manager) Snapshot() []ServerStatus {
 		if closed {
 			continue
 		}
+		var startedAt *time.Time
+		if !c.startedAt.IsZero() {
+			t := c.startedAt
+			startedAt = &t
+		}
 		st := ServerStatus{
 			Language:  c.spec.Language,
 			Binary:    c.spec.Binary,
 			Available: true,
 			Running:   true,
 			Root:      c.relRoot,
-			StartedAt: c.startedAt,
+			StartedAt: startedAt,
 			OpenDocs:  docs,
 		}
 		if base, ok := installed[c.spec.Language]; ok {

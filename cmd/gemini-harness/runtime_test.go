@@ -78,7 +78,9 @@ func appRPC(t *testing.T, app *application, method string, params map[string]any
 }
 
 func TestRuntimeCompactDesktopResponse(t *testing.T) {
-	app := runtimeFixture(t, defaultConfig())
+	cfg := defaultConfig()
+	cfg.StructuredOutput = true
+	app := runtimeFixture(t, cfg)
 	var jpegData bytes.Buffer
 	if err := jpeg.Encode(&jpegData, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
 		t.Fatal(err)
