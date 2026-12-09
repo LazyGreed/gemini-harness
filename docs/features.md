@@ -87,7 +87,7 @@ block_on_fail = true
 
 - **Lean Discovery & Live Policy:**
   - `describe`: filter with `query`, `compact: true`, or `name` (including `pi:<tool>`).
-  - `workspace_bootstrap`: lean summary including `AGENTS.md`/`GEMINI.md` effective context by default (`full: true` adds verbose runtime telemetry and full Pi descriptions).
+  - `workspace_bootstrap`: lean summary including `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` effective context and nested/path-scoped guidance (`path`) by default (`full: true` adds verbose runtime telemetry and full Pi descriptions).
   - `session_handoff`: single-call resume snapshot with optional `repo_path` and `project_id`.
   - `config_reload`: hot-reloads mutable policy flags (`allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) from `.harness/config.toml` directly from chat.
 

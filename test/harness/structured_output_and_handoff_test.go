@@ -196,6 +196,7 @@ func TestNativeCatalogDescriptionsExcludeSandbox(t *testing.T) {
 }
 
 func TestPiExtensionsAutoLoadOnStartup(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ws := t.TempDir()
 	skillDir := filepath.Join(ws, ".pi", "skills", "autoload-skill")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
@@ -228,6 +229,7 @@ func TestPiExtensionsAutoLoadOnStartup(t *testing.T) {
 }
 
 func TestWorkspaceBootstrapLeanPiExtensions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ws := t.TempDir()
 	skillDir := filepath.Join(ws, ".pi", "skills", "demo-skill")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {

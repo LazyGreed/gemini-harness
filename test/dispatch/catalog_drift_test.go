@@ -124,11 +124,28 @@ func TestDescribeHasNoLegacySandboxOrExecutionModeDrift(t *testing.T) {
 	if bootstrapDesc == "" {
 		t.Fatal("workspace_bootstrap missing from describe()")
 	}
-	// workspace_bootstrap returns AGENTS.md in lean mode (full=false); description must not claim AGENTS.md requires full=true.
+	// workspace_bootstrap returns AGENTS.md/GEMINI.md/CLAUDE.md and nested/path guidance in lean mode (full=false).
 	if strings.Contains(bootstrapDesc, "full=true for verbose telemetry and AGENTS.md") {
 		t.Fatalf("workspace_bootstrap description still misstates AGENTS.md as full=true only: %q", bootstrapDesc)
 	}
-	if !strings.Contains(bootstrapDesc, "AGENTS.md") {
-		t.Fatalf("workspace_bootstrap description should note AGENTS.md is included in lean bootstrap: %q", bootstrapDesc)
+	for _, want := range []string{"AGENTS.md", "CLAUDE.md", "path"} {
+		if !strings.Contains(bootstrapDesc, want) {
+			t.Fatalf("workspace_bootstrap description should mention %q: %q", want, bootstrapDesc)
+		}
+	}
+	rawBoot, err := d.Call(context.Background(), "describe", map[string]any{"name": "workspace_bootstrap"})
+	if err != nil {
+		t.Fatalf("describe(name=workspace_bootstrap) failed: %v", err)
+	}
+	bootOp := rawBoot.(dispatch.Operation)
+	var bootSchema map[string]any
+	if err := json.Unmarshal(bootOp.InputSchema, &bootSchema); err != nil {
+		t.Fatalf("unmarshal workspace_bootstrap schema: %v", err)
+	}
+	bootProps, _ := bootSchema["properties"].(map[string]any)
+	for _, field := range []string{"project_id", "path", "full"} {
+		if _, exists := bootProps[field]; !exists {
+			t.Fatalf("workspace_bootstrap schema missing property %q: %+v", field, bootProps)
+		}
 	}
 }
