@@ -50,6 +50,10 @@ type Manager struct {
 
 // New initializes a persistent advisory lock manager under <workspaceRoot>/.harness/private/locks.
 func New(workspaceRoot string) (*Manager, error) {
+	return newWithClock(workspaceRoot, nil)
+}
+
+func newWithClock(workspaceRoot string, now func() time.Time) (*Manager, error) {
 	if strings.TrimSpace(workspaceRoot) == "" {
 		return nil, errors.New("workspace root is required")
 	}
@@ -61,10 +65,13 @@ func New(workspaceRoot string) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create locks directory: %w", err)
 	}
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
 	m := &Manager{
 		storeFile: filepath.Join(dir, "leases.json"),
 		leases:    make(map[string]Lease),
-		now:       func() time.Time { return time.Now().UTC() },
+		now:       now,
 	}
 	if err := m.load(); err != nil {
 		return nil, err

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -424,5 +425,13 @@ func TestDetectPackageSourceAndInferName(t *testing.T) {
 		if gotName != tc.wantName {
 			t.Errorf("inferPackageName(%q, %q) = %q, want %q", kind, norm, gotName, tc.wantName)
 		}
+	}
+}
+
+func TestInstallGitRejectsExtProtocol(t *testing.T) {
+	root := t.TempDir()
+	err := installGit(context.Background(), "ext::sh -c touch% /tmp/pwned.git", filepath.Join(root, "pkg"), root)
+	if err == nil || !strings.Contains(err.Error(), "invalid git url") {
+		t.Fatalf("expected ext:: git url rejection, got: %v", err)
 	}
 }

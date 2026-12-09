@@ -18,6 +18,7 @@ type auditEntry struct {
 	Tool       string    `json:"tool,omitempty"`
 	OK         bool      `json:"ok"`
 	DurationMS int64     `json:"duration_ms,omitempty"`
+	RespBytes  int       `json:"resp_bytes,omitempty"`
 }
 
 type auditLog struct {
@@ -26,8 +27,15 @@ type auditLog struct {
 	maxBytes int64
 }
 
-func (a *auditLog) write(event, tool string, ok bool, started time.Time) error {
-	entry := auditEntry{At: time.Now().UTC(), Event: event, Tool: tool, OK: ok, DurationMS: time.Since(started).Milliseconds()}
+func (a *auditLog) write(event, tool string, ok bool, started time.Time, respBytes int) error {
+	entry := auditEntry{
+		At:         time.Now().UTC(),
+		Event:      event,
+		Tool:       tool,
+		OK:         ok,
+		DurationMS: time.Since(started).Milliseconds(),
+		RespBytes:  respBytes,
+	}
 	line, err := json.Marshal(entry)
 	if err != nil {
 		return err

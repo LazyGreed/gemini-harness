@@ -8,12 +8,12 @@ import (
 
 func TestAdvisoryLocksLifecycleAndConflict(t *testing.T) {
 	root := t.TempDir()
-	m, err := New(root)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	m, err := newWithClock(root, clock)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	m.now = func() time.Time { return now }
 	ctx := context.Background()
 
 	// Acquire GPU lock.
@@ -72,11 +72,10 @@ func TestAdvisoryLocksLifecycleAndConflict(t *testing.T) {
 	}
 
 	// Persistence across reload.
-	m2, err := New(root)
+	m2, err := newWithClock(root, clock)
 	if err != nil {
 		t.Fatalf("reload New: %v", err)
 	}
-	m2.now = func() time.Time { return now }
 	if len(m2.ActiveLeases()) != 1 {
 		t.Fatalf("expected 1 persisted lease, got %d", len(m2.ActiveLeases()))
 	}

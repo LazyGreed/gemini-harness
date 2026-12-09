@@ -136,14 +136,20 @@ func TestV020Integration(t *testing.T) {
 			t.Fatalf("unexpected symbol_search match: %+v", match)
 		}
 
-		job := v020Call(t, app, "act", "job_start", map[string]any{"command": "true", "project_id": "alpha", "priority": 7})
+		proj := v020Call(t, app, "act", "project_manage", map[string]any{"action": "upsert", "name": "alpha", "root_path": "."})
+		projRow, _ := proj["project"].(map[string]any)
+		projectID, _ := projRow["project_id"].(string)
+		if projectID == "" {
+			t.Fatalf("project_manage did not return project_id: %+v", proj)
+		}
+		job := v020Call(t, app, "act", "job_start", map[string]any{"command": "true", "project_id": projectID, "priority": 7})
 		jobID, _ := job["id"].(string)
 		if jobID == "" {
 			t.Fatalf("job_start did not return an id: %+v", job)
 		}
 		v020Call(t, app, "inspect", "job_control", map[string]any{"job_id": jobID, "action": "wait"})
-		list := v020Call(t, app, "inspect", "job_inspect", map[string]any{"project_id": "alpha", "tail_lines": 0})
-		if list["project_id"] != "alpha" || list["count"] != float64(1) {
+		list := v020Call(t, app, "inspect", "job_inspect", map[string]any{"project_id": projectID, "tail_lines": 0})
+		if list["project_id"] != projectID || list["count"] != float64(1) {
 			t.Fatalf("unexpected project-scoped job list: %+v", list)
 		}
 		jobs, _ := list["jobs"].([]any)
@@ -151,7 +157,7 @@ func TestV020Integration(t *testing.T) {
 			t.Fatalf("unexpected project-scoped jobs: %+v", jobs)
 		}
 		row, _ := jobs[0].(map[string]any)
-		if row["project_id"] != "alpha" || row["priority"] != float64(7) {
+		if row["project_id"] != projectID || row["priority"] != float64(7) {
 			t.Fatalf("job priority or project scope lost: %+v", row)
 		}
 	})

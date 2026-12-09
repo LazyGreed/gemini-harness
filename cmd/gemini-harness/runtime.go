@@ -197,7 +197,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 			}
 			started := time.Now()
 			val, callErr := app.dispatch.execute(ctx, call, op.ReadOnly)
-			app.dispatch.record("operation", name, callSucceeded(val, callErr), started)
+			app.dispatch.recordValue("operation", name, callSucceeded(val, callErr), started, val)
 			return val, callErr
 		},
 		func() []codemode.ToolSpec {

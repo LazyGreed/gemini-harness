@@ -631,7 +631,7 @@ func TestV019ErrorHintsAndCatalog(t *testing.T) {
 
 	// 2. unknown argument error includes (valid: ...) and (takes no arguments)
 	_, err := app.dispatch.prepare("file_read", map[string]any{"path": "a.txt", "bogus": 1})
-	if err == nil || !strings.Contains(err.Error(), `unknown argument "bogus"`) || !strings.Contains(err.Error(), "(valid: end_line, max_lines, path, start_line)") {
+	if err == nil || !strings.Contains(err.Error(), `unknown argument "bogus"`) || !strings.Contains(err.Error(), "(valid: end_line, max_lines, path, project_id, start_line)") {
 		t.Fatalf("expected valid args hint for file_read, got: %v", err)
 	}
 	_, err = app.dispatch.prepare("gpu_status", map[string]any{"bogus": 1})

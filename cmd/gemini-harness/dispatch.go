@@ -73,8 +73,18 @@ func (d *dispatcher) emergencyStop() {
 }
 
 func (d *dispatcher) record(event, tool string, ok bool, started time.Time) {
+	d.recordValue(event, tool, ok, started, nil)
+}
+
+func (d *dispatcher) recordValue(event, tool string, ok bool, started time.Time, value any) {
 	if d.audit != nil {
-		if err := d.audit.write(event, tool, ok, started); err != nil {
+		respBytes := 0
+		if value != nil {
+			if raw, err := json.Marshal(value); err == nil {
+				respBytes = len(raw)
+			}
+		}
+		if err := d.audit.write(event, tool, ok, started, respBytes); err != nil {
 			log.Print("could not write tool audit")
 		}
 	}
@@ -83,7 +93,7 @@ func (d *dispatcher) record(event, tool string, ok bool, started time.Time) {
 func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) (value any, err error) {
 	started := time.Now()
 	auditName := ""
-	defer func() { d.record("tool_request", auditName, callSucceeded(value, err), started) }()
+	defer func() { d.recordValue("tool_request", auditName, callSucceeded(value, err), started, value) }()
 	op, published := d.published[tool]
 	if !published {
 		return nil, errors.New("unknown tool")
@@ -356,7 +366,7 @@ func editDistance(a, b string) int {
 func (d *dispatcher) execute(ctx context.Context, call preparedCall, audit bool) (value any, err error) {
 	if audit {
 		started := time.Now()
-		defer func() { d.record("operation", call.op.Name, callSucceeded(value, err), started) }()
+		defer func() { d.recordValue("operation", call.op.Name, callSucceeded(value, err), started, value) }()
 	}
 	if !call.readOnly {
 		if d.latch.Err() != nil {
