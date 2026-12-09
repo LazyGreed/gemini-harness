@@ -846,6 +846,14 @@ func jobOperation(c *client, cfg options, start, inspect toolCall) operation {
 		out, counts, err := c.call(launchCtx, start)
 		sample := observation{traffic: counts, err: err}
 		if err != nil {
+			// Known pre-launch admission rejection (queue_full) never starts a process.
+			if err == toolFailure {
+				var msg string
+				if json.Unmarshal(out.payload["error"], &msg) == nil && strings.HasPrefix(msg, "queue_full:") {
+					sample.err = benchmarkError("queue_full")
+					return sample
+				}
+			}
 			// The server can start a process and fail before recording its job ID.
 			sample.unknownLaunch = connected.Load()
 			return sample

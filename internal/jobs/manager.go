@@ -171,8 +171,12 @@ func (r *record) view() map[string]any {
 		"allow_network":    r.AllowNetwork,
 		"log_path":         filepath.Join(storePath, r.ID+".log"),
 		"created_at":       r.CreatedAt,
-		"pending_signal":   r.PendingSignal,
-		"delivered_signal": r.Signal,
+	}
+	if r.PendingSignal != 0 {
+		out["pending_signal"] = r.PendingSignal
+	}
+	if r.Signal != 0 {
+		out["delivered_signal"] = r.Signal
 	}
 	if r.Owner != "" {
 		out["owner"] = r.Owner

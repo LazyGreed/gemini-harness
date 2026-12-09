@@ -52,6 +52,8 @@ type config struct {
 	CuaSocketPath          string   `toml:"cua_socket_path,omitempty"`
 	CDPURL                 string   `toml:"cdp_url,omitempty"`
 	AuditMaxBytes          int      `toml:"audit_max_bytes"`
+	MaxRunningJobs         int      `toml:"max_running_jobs,omitempty"`
+	MaxQueuedJobs          int      `toml:"max_queued_jobs,omitempty"`
 	UnixSocket             string   `toml:"-"`
 	TrustedProxy           bool     `toml:"-"`
 }
@@ -63,6 +65,7 @@ func defaultConfig() config {
 		MemoryMax: "8G", TmpSize: "1G", CPUQuota: "800%", TasksMax: 512, MaxOutputChars: 12000, AllowGPU: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
+		MaxRunningJobs: 16, MaxQueuedJobs: 64,
 	}
 }
 

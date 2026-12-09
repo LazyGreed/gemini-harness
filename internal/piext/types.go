@@ -112,8 +112,8 @@ type ExtensionStatus struct {
 	Status      string        `json:"status"`
 	Error       string        `json:"error,omitempty"`
 	Permissions Permissions   `json:"permissions"`
-	Tools       []ToolSpec    `json:"tools,omitempty"`
-	Commands    []CommandSpec `json:"commands,omitempty"`
+	Tools       []ToolSpec    `json:"-"`
+	Commands    []CommandSpec `json:"-"`
 	Hooks       []string      `json:"hooks,omitempty"`
 	Warnings    []HookWarning `json:"warnings,omitempty"`
 	PID         int           `json:"pid,omitempty"`
@@ -130,8 +130,8 @@ type Status struct {
 	Reloads       int               `json:"reloads"`
 	LastReload    *time.Time        `json:"last_reload,omitempty"`
 	Extensions    []ExtensionStatus `json:"extensions"`
-	Tools         []ToolSpec        `json:"tools"`
-	Commands      []CommandSpec     `json:"commands"`
+	Tools         []ToolSpec        `json:"tools,omitempty"`
+	Commands      []CommandSpec     `json:"commands,omitempty"`
 	Skills        []SkillInfo       `json:"skills,omitempty"`
 	Warnings      []HookWarning     `json:"warnings,omitempty"`
 }

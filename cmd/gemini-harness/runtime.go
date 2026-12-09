@@ -102,6 +102,7 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 	}
 	app.jobs, err = jobs.NewWithOptions(cfg.WorkspaceRoot, app.jobCommand, jobs.Options{
 		AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, ManageNetwork: true,
+		MaxRunning: cfg.MaxRunningJobs, MaxQueued: cfg.MaxQueuedJobs,
 		ReleaseCommandFiles: compute.ReleaseCommandFiles,
 	})
 	if err != nil {

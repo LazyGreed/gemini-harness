@@ -282,7 +282,7 @@ func TestSignalRequiresDurableIntent(t *testing.T) {
 		t.Fatalf("intent write failure was hidden: %v", controlErr)
 	}
 	live := waitFor(t, m, id, running)
-	if live["pending_signal"] != 0 || live["delivered_signal"] != 0 {
+	if live["pending_signal"] != nil || live["delivered_signal"] != nil {
 		t.Fatalf("a signal was recorded despite the failed intent write: %+v", live)
 	}
 	if err := m.Stop(); err != nil {
