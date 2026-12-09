@@ -13,7 +13,7 @@ printf '%s\n' harness_bench_ok > "$bench_workspace/harness-bench.txt"
 printf '%s\n' harness_bench_second_ok > "$bench_workspace/harness-bench-second.txt"
 ```
 
-Run one server at a time, or start both on different free MCP and dashboard ports. The example uses MCP ports `8765` and `8775`. Start each server with the matching local origin and use the same sandbox settings on both. [Local setup and credentials](gemini-setup.md#use-a-local-mcp-client)
+Run one server at a time, or start both on different free MCP and dashboard ports. The example uses MCP ports `8765` and `8775`. Start each server with the matching local origin and identical runtime settings on both. [Local setup and credentials](gemini-setup.md#use-a-local-mcp-client)
 
 Put each server's local token in its own private file, for example with permissions `0600`. Set `legacy_bench_token_file` and `candidate_bench_token_file` to those file paths. To omit `-token-file`, set `GEMINI_HARNESS_BENCH_TOKEN` in the environment of the process running `gemini-harness bench`, using the token for the server it will measure.
 
@@ -35,7 +35,7 @@ gemini-harness bench -url http://127.0.0.1:8775/mcp \
   > candidate-bench.json
 ```
 
-`-pid` adds before and after Linux `/proc` samples for the target process. Use `-shell` and `-jobs` with servers that have Bubblewrap execution configured. Background samples write job records and logs to the server workspace.
+`-pid` adds before and after Linux `/proc` samples for the target process. Background samples (`-jobs`) write job records and logs to the server workspace.
 
 ## HTTP calls
 
@@ -47,9 +47,9 @@ gemini-harness bench -url http://127.0.0.1:8775/mcp \
 | Initialize | `POST` MCP `initialize`, then `notifications/initialized` using the negotiated version and any session ID. |
 | Health | `GET /healthz` on the same origin. |
 | Catalog | MCP `tools/list`, following advertised cursors. Timed catalogs must match the discovered tool names and input and output schemas. Tool order and JSON object key order may vary. |
-| Read | `file_read` with `path`, `start_line: 1`, `max_lines: 1`. The v0.1.3+ driver uses `inspect` with `{name, args}` if advertised, or `{name, args_json}` on older servers. |
+| Read | `file_read` with `path`, `start_line: 1`, `max_lines: 1` via `inspect` (`{name, args}`). |
 | Search | `file_search` for the literal marker in `harness-bench.txt`. |
-| Batch | `batch_read` when advertised, using `calls` as an array of two `{name, args}` reads. The v0.1.3+ driver falls back to packed `calls_json` on older servers. |
+| Batch | `batch_read` when advertised, using `calls` as an array of two `{name, args}` reads. |
 | Shell | `shell_exec` with a fixed print command and GPU disabled. Keep workspace networking off for the comparison. |
 | Job | `job_start` with a fixed short sleep and print, then `job_inspect` by returned ID until terminal status or `-poll-attempts`. |
 
@@ -57,7 +57,7 @@ gemini-harness bench -url http://127.0.0.1:8775/mcp \
 
 ## Select the tool profile
 
-`-profile auto` picks the advertised direct read or compact `inspect`. Use `-profile direct` or `-profile compact` to require a specific read shape. The compact profile uses advertised `inspect` for reads and `act` for shell or job start when those native tools are absent. `-profile agy -agy-workspace /absolute/server/workspace` uses an advertised `read_file` alias with `Path`, `StartLine`, and `EndLine`. If `run_command` is also advertised, `-shell` uses `CommandLine`, `toolSummary`, `WaitMsBeforeAsync`, and `IsDaemon` on that alias. Enable shell on an alias endpoint configured to sandbox its commands.
+`-profile auto` picks the advertised direct read or compact `inspect`. Use `-profile direct` or `-profile compact` to require a specific read shape. The compact profile uses advertised `inspect` for reads and `act` for shell or job start when those native tools are absent. `-profile agy -agy-workspace /absolute/server/workspace` uses an advertised `read_file` alias with `Path`, `StartLine`, and `EndLine`. If `run_command` is also advertised, `-shell` uses `CommandLine`, `toolSummary`, `WaitMsBeforeAsync`, and `IsDaemon` on that alias.
 
 ## Read the report
 
@@ -80,5 +80,5 @@ Exit status `0` means all requested checks passed. `1` means a benchmark or repo
 ## Check the driver from source
 
 ```sh
-go test -race ./internal/bench
+go test -race ./test/bench/...
 ```

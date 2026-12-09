@@ -1,4 +1,4 @@
-# Pi Compatibility Matrix (v0.2.0)
+# Pi Compatibility Matrix (v0.3.0)
 
 The Gemini Harness Pi compatibility layer consumes Pi packages, extensions, and
 skills without requiring the Pi CLI, Pi inference, or provider credentials. This
@@ -19,7 +19,7 @@ document is the authoritative support contract for `internal/piext`.
 | `pi.registerTool(spec)` | Tool metadata is exposed to the harness catalog; `execute` runs in the isolated extension host. | JSON Schema / TypeBox parameter objects are passed through as declared. Tool results are returned as the extension produced them. |
 | `pi.registerCommand(spec)` / `pi.registerCommand("name", spec)` | Command is exposed as a callable harness operation. | Handlers receive parsed arguments plus a context containing `signal`, `cwd`, and `pi`. |
 | Skills (`~/.pi/agent/skills/`, `.pi/skills/`) | Discovered and reported in `Status()`; skill content remains available through the existing harness skill tooling. | No inference or Pi runtime is required. |
-| CLI-backed extensions | Extensions may call `pi.exec()` when the `exec` permission is granted. | In sandbox mode, exec is re-confined with Bubblewrap. |
+| CLI-backed extensions | Extensions may call `pi.exec()` when the `exec` permission is granted. | Runs natively on Linux under process-group lifecycle management and bounded output. |
 | MCP-backed extensions | MCP calls flow through the harness MCP bridge; extensions do not receive provider credentials. | Standard harness MCP policy applies. |
 | Package manifests | `package.json` with `"pi": {"extensions": [...]}` or top-level `"extensions": [...]`. | Entries are resolved relative to the package directory and must remain inside it. |
 
@@ -71,7 +71,7 @@ Every extension receives an explicit permission set:
 | Permission | Controls |
 | :--- | :--- |
 | `fs` | `fs_read`, `fs_write`, and `fs_list` RPC actions. Paths stay inside the workspace or the extension directory. |
-| `network` | Whether sandboxed hosts share the network namespace. Network access is off by default. |
+| `network` | Whether the extension is permitted network capability in policy checks. Off by default. |
 | `exec` | `pi.exec` and harness exec RPC actions. |
 | `tool_override` | Tier 2 tool-pipeline hooks that can block, mutate, or redact. |
 
@@ -95,19 +95,10 @@ Permissions can be supplied by a package manifest:
 Harness configuration (`Config.PermissionOverrides`) takes precedence over
 manifest permissions, which take precedence over the defaults.
 
-## Isolation model
+## Runtime & Isolation Model
 
-- **Host mode** (`execution_mode = "host"`): extension processes run with the
-  workspace as their working directory and communicate over authenticated
-  loopback JSON-RPC (per-manager token, per-request extension identity).
-- **Sandbox mode** (default): the Node/Bun sidecar runs under Bubblewrap with a
-  read-only root, writable workspace, private PID/IPC/UTS namespaces, and no
-  network namespace unless `network` is granted. Authenticated JSON-RPC uses a
-  private Unix socket inside the confined runtime directory; in host mode the
-  same handler is exposed on loopback. The token header and request shape are
-  identical in both transports.
-- Missing Bubblewrap in sandbox mode is a hard error. Sandbox mode never falls
-  back to host execution.
+- **Native Linux sidecar:** Extension processes run natively with the workspace as their working directory, an allowlisted environment, `O_NOFOLLOW` file confinement, and authenticated loopback JSON-RPC (per-extension bearer token, per-request extension identity).
+- **Universal compatibility verification (`VerifyPackageCompat`):** `internal/piext` audits package manifests and runtime APIs against supported Tier 1/2/3 surfaces and returns a typed `CompatReport` (`CapabilityStatus`, `CapabilityCheck`) reporting unsupported capabilities explicitly rather than failing silently.
 
 ## Extension API shim
 
@@ -135,8 +126,8 @@ dependencies.
 
 ## Verification
 
-- Unit and integration coverage lives in `internal/piext/manager_test.go`.
+- Black-box unit and integration coverage lives in `test/piext/`.
 - Tests prove Tier 1 tool/command execution, Tier 2 `tool_call` block/mutate and
-  `tool_result` redaction, hot reload, and Tier 3 graceful rejection with no Pi
-  CLI or inference installed.
-- Local checks: `go vet ./internal/piext` and `go test -race ./internal/piext`.
+  `tool_result` redaction, hot reload, `VerifyPackageCompat` capability audits,
+  and Tier 3 graceful rejection with no Pi CLI or inference installed.
+- Local checks: `go vet ./internal/piext/... ./test/piext/...` and `go test -race ./test/piext/...`.

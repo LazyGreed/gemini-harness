@@ -25,41 +25,35 @@ dashboard_port = 8766
 # compact advertises dispatch tools, legacy advertises direct names, and
 # antigravity adds the read_file alias to the compact catalog.
 tool_mode = "compact"
-# sandbox (default) isolates compute in Bubblewrap. host runs compute directly
-# on the host like a local CLI (inherits $HOME, git/gh/SSH, caches, Unix sockets)
-# while keeping audit logs, jobs, and emergency stop. Scoped V2 checks always use sandbox.
-execution_mode = "sandbox"
 
-# User systemd scopes enforce these resource limits when available.
-# The prlimit fallback still uses Bubblewrap and caps address space.
+# Native Linux runtime (v0.3.0 Neon architecture).
+# Commands execute directly on the Linux host under process-group lifecycle
+# management (Setpgid), path confinement (safefs/hostpath, .harness protected),
+# emergency stop, and 0600 JSONL audit logging.
 default_timeout_sec = 60
 max_timeout_sec = 1800
-memory_max = "8G"
-# Size of the private /tmp tmpfs inside Bubblewrap (e.g. "256M", "1G", "4G").
-tmp_size = "1G"
-# Optional host directory bind-mounted at /tmp inside Bubblewrap instead of tmpfs.
-# tmp_host_path = "/tmp/gemini-harness-tmp"
-cpu_quota = "800%"
-tasks_max = 512
-# Require systemd user scopes for compute and refuse execution without them.
-require_aggregate_limits = false
 max_output_chars = 12000
 allow_gpu = true
-# Workspace networking for all compute commands. Includes host localhost and LAN.
-# Changes can be live-reloaded via SIGHUP or config_reload.
+# Workspace networking policy flag (live-reloadable via SIGHUP or config_reload).
 allow_network = false
-# Expose .git metadata inside full-workspace compute sandboxes (shell_exec, code_run, jobs).
-# Scoped V2 workflow sandboxes always keep .git masked. Changes can be live-reloaded via SIGHUP or config_reload.
+# Allow Git metadata access for compute commands (live-reloadable via SIGHUP or config_reload).
 allow_git = false
 
-# Disable Xvfb and Cua Driver when using host Chrome CDP (browser_cdp) exclusively.
+# Background job admission limits.
+max_running_jobs = 16
+max_queued_jobs = 64
+
+# Optional workspace-relative repository roots for multi-project discovery.
+# repository_roots = []
+
+# Disable native Xvfb and Cua Driver when using host Chrome CDP (browser_cdp) exclusively.
 disable_desktop = false
-# Load Pi packages/extensions in isolated Node/Bun sidecars (pi_extensions).
+# Load Pi packages/extensions in native Node/Bun sidecars (pi_extensions).
 enable_pi_extensions = false
 # Extra extension files or directories (workspace-relative or absolute).
 # pi_extension_paths = []
-# Xvfb and Cua Driver. text_only archives JPEG evidence without image data
-# in the desktop result. multimodal enables image data in the backend.
+# Native Xvfb and Cua Driver settings. text_only archives JPEG evidence without
+# image data in the desktop result. multimodal enables image data in the backend.
 desktop_display = ":99"
 desktop_resolution = "1280x800"
 cua_image_mode = "multimodal"

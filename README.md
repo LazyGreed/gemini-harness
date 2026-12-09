@@ -2,7 +2,7 @@
 
 # Gemini Harness
 
-**Single-binary Go MCP server that turns any Linux machine into a local coding workspace for Gemini Web.**
+**Single-binary Go MCP server that turns any Linux machine into a native local coding workspace for Gemini Web.**
 
 <p>
   <a href="https://github.com/LazyGreed/gemini-harness/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/LazyGreed/gemini-harness?style=flat-square&color=1d5c42"></a>
@@ -12,28 +12,28 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/LazyGreed/gemini-harness?style=flat-square"></a>
 </p>
 
-[Quick Start](#quick-start) · [Capabilities](#capabilities) · [Host vs Sandbox](#host-vs-sandbox) · [Multi-User Hub](#multi-user-hub--tailscale) · [Docs](#documentation)
+[Quick Start](#quick-start) · [Capabilities](#capabilities) · [Native Linux Runtime](#native-linux-runtime--output-discipline) · [Multi-User Hub](#multi-user-hub--tailscale) · [Docs](#documentation)
 
 </div>
 
 ---
 
-Gemini Harness exposes **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) over Streamable HTTP (`POST /mcp`, OAuth 2.1 + PKCE). Gemini Web provides the model; the Go binary handles execution, sandboxing, and local state.
+Gemini Harness exposes **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) over Streamable HTTP (`POST /mcp`, OAuth 2.1 + PKCE). In **v0.3.0**, it runs a direct **`Gemini Web -> MCP -> native Linux runtime`** architecture with deterministic, zero-inference context discipline: Gemini receives only actionable, masked excerpts and compact receipts while full outputs remain locally retrievable.
 
 ```mermaid
 flowchart LR
   G["Gemini Web / MCP Client"] -->|"Cloudflare Tunnel or Tailscale"| GW["Go MCP Gateway (:8765)<br/>OAuth 2.1 · PKCE · Audit"]
-  GW --> FS["Code & Tests<br/>repo_map · multi_edit · apply_patch · test_run"]
-  GW --> GIT["Git & Search<br/>git_ops · symbol_search (Go AST / rg)"]
-  GW --> DEV["Dev Runtime<br/>PTY · LSP · Chrome CDP · monitor · Jobs · GPU"]
-  GW --> PI["Pi Extensions (.pi)<br/>Node/Bun Sidecar · Tier 1 & 2 Hooks"]
-  GW --> WF["Workflow v2 & Hooks<br/>Worktrees · Checkpoints · hooks.toml"]
+  GW --> CTX["Context & Output Discipline<br/>context_mode · masking · artifacts · receipts"]
+  GW --> CODE["Code & Semantic Nav<br/>semantic_nav · repo_map · multi_edit · apply_patch · test_run"]
+  GW --> EXEC["Native Linux Runtime & Routing<br/>adaptive · code_run · PTY · LSP · Jobs · machine_route"]
+  GW --> WEB["Browser & Pi Compat<br/>browser_cdp (AX/DOM/Responsive) · pi_extensions"]
+  GW --> WF["Workflow, Git & Handoff<br/>git_ops · Worktrees · Checkpoints · account_continuation"]
   UI["Control Center (:8766)<br/>Loopback SSE Dashboard"] -.-> GW
 ```
 
 ## Quick Start
 
-Requires **Linux (`amd64` or `arm64`)**, `git`, `curl`, and optionally `bubblewrap` (only needed for `sandbox` mode).
+Requires **Linux (`amd64` or `arm64`)**, `git`, and `curl` (zero Bubblewrap or container runtime required).
 
 ```sh
 # 1. Install
@@ -53,34 +53,41 @@ Open **`http://127.0.0.1:8766/`** for the local Control Center. To connect Gemin
 
 ## Capabilities
 
-| Area | Operations | What it does |
+| Area | Operations / Packages | What it does |
 | :--- | :--- | :--- |
-| **Lean Discovery** | `describe`, `workspace_bootstrap`, `session_handoff` | Prunes disabled subsystems, supports `query` and `compact=true` filtering, defaults `workspace_bootstrap` to minimal summary (`full=true` opt-in), surfaces `.pi` skills/tools as `{name, description}`, and compacts execution receipts. |
-| **Multi-Project** | `project_id` on file, Git, search, test, PTY, LSP, CDP, & job ops | Explicit per-call `project_id` routing across concurrent independent projects with no global active project and optional `.wt/` worktrees. |
-| **Execution Reliability** | `idempotency_key` (`act`), `dedupe_key` (`job_start`) | TTL+LRU idempotency cache with in-flight coalescing prevents duplicate mutations on retry; active job deduplication prevents duplicate background runs. |
-| **Code & Editing** | `repo_map`, `multi_edit`, `file_edit`, `apply_patch`, `test_run` | Multi-language codebase map (with custom `pattern`), multi-file edits with unpredictable temp files and rollback error reporting, inline LSP `diagnostics: true`, and sandboxed test execution (auto-detect or custom `command`). |
-| **Git & Search** | `git_ops`, `symbol_search` | Structured `status`, `diff`, `log`, `branch`, `commit`, `fetch`, `pull`, `push` (blocks force-push), `tag`, and `stash` with nested `repo_path`; Go AST + ripgrep symbol search. |
-| **Pi Extensions (`.pi`)** | `pi_extensions`, `pi:<tool>` | Installs, updates, lists, and removes npm, Git, and local packages in `.pi/packages/` with no Pi CLI required; runs isolated Node/Bun sidecars with live Tier 2 hooks, direct `pi:<tool>` dispatch, and hot `reload`. |
-| **Declarative Hooks** | `.harness/hooks.toml` | Runs sandboxed `[[on_edit]]` (glob-filtered, automatic file rollback on `block_on_fail`) and `[[on_commit]]` shell gates without writing JS extensions. |
-| **Dev Runtime** | `pty_session`, `lsp_query`, `browser_cdp`, `monitor`, `web_fetch`, `job_start` | Persistent `/dev/ptmx` terminals, stdio LSP for any installed server (`server_cmd` or defaults), per-project auto-launching headless Chrome CDP (`resize`, `close_project`, idle reaper), bounded condition waiter (`http`/`tcp`/`file`/`log`/`pid`), loopback-safe HTTP fetch, and priority GPU/CPU job queues. |
-| **Live Policy** | `config_reload`, `checkpoint_manage`, Control Center | Hot-reload `.harness/config.toml` from chat or via `SIGHUP`, SHA-256 file rollback checkpoints, lean loopback Control Center, and instant Emergency Stop. |
+| **Native Linux Runtime** | `internal/compute`, `internal/desktop`, `internal/safefs`, `internal/hostpath` | Direct native Linux execution (`Setpgid` process-group cancellation, emergency stop, path confinement protecting `.harness`, atomic writes, and `0600` JSONL audit logging) with sandbox mode completely removed. |
+| **Context Mode & Masking** | `context_mode`, `internal/contextmode`, `internal/masking` | Indexes large tool outputs locally into bounded, queryable chunks (`index`, `query`, `read_range`, `list`, `get`, `delete`) and strips ANSI codes, progress-bar noise, duplicates, and boilerplate deterministically with zero LLM inference. |
+| **Artifact Store** | `artifact_manage`, `internal/artifacts` | Persists typed artifacts (`report`, `screenshot`, `binary`, `log`, `diff`, `other`) atomically with SHA-256 integrity and retrieves them on demand by `ArtifactID`. |
+| **Adaptive Exec & Receipts** | `internal/adaptive`, `internal/receipts` | Deterministically selects `sync`, `background`, or `batched` execution from typed policies, and emits compact, SHA-256 verifiable execution receipts (`edit`, `test`, `command`, `batch`) backed by local ground-truth logs. |
+| **Advanced Code Mode** | `code_run`, `internal/codemode` | Runs structured plans or JS/Python scripts with `$var`/`${var.path}` variable stores, `when` conditions, bounded `parallel_read`, and deterministic `select_fields` under strict timeout and `max_tool_calls` budgets. |
+| **Semantic Code Nav** | `semantic_nav`, `internal/semantic`, `repo_map`, `symbol_search` | Incremental symbol index (`Go` AST + TS/JS/Python extractors), reference lookup, forward/reverse dependency graphs, and `affected_files` impact analysis persisted atomically via `safefs`. |
+| **Browser Intelligence** | `browser_cdp`, `internal/cdp` | Per-project headless Chrome CDP with pruned accessibility snapshots (`accessibility_snapshot`), deterministic DOM diffs (`capture_dom_snapshot`, `dom_diff`), console/exception ring buffer (`console_errors`), and multi-viewport checks (`responsive_verify`). |
+| **Code Editing & Testing** | `multi_edit`, `file_edit`, `apply_patch`, `test_run`, `git_ops` | Atomic multi-file edits with rollback and inline LSP diagnostics, auto-detected or custom `test_run`, and structured Git operations with force-push protection. |
+| **Universal Pi Compat** | `pi_extensions`, `internal/piext` | Runs Pi packages/extensions in native Node/Bun sidecars with Tier 1 & 2 hooks, package management (`pkg_install`/`pkg_update`/`pkg_remove`), and explicit capability compatibility auditing (`VerifyPackageCompat`). |
+| **Multi-Machine Routing** | `machine_route`, `internal/routing` | Explicit typed routing to registered local or remote Linux machines (`local` native or non-interactive `ssh` with `BatchMode=yes` and `ConnectTimeout`), plus per-call `project_id` isolation. |
+| **Cross-Account Handoff** | `account_continuation`, `internal/continuation` | Typed, SHA-256 verified continuation bundles for authorized Gemini account handoffs (`create`, `get`, `consume`, `list`, `revoke`) with explicit rejection of raw conversation transcripts. |
+| **Dev Runtime & Hooks** | `pty_session`, `lsp_query`, `monitor`, `web_fetch`, `job_start`, `hooks.toml` | Persistent `/dev/ptmx` terminals, stdio LSP clients, bounded condition waiter, SSRF-hardened fetch, priority GPU/CPU job queues, declarative edit/commit hooks, checkpoints, and `SIGHUP`/`config_reload` live policy updates. |
 
-## Host vs Sandbox
+## Native Linux Runtime & Output Discipline
 
-Switch modes in `.harness/config.toml`, via `config_reload`, `SIGHUP`, or the Control Center dashboard.
+### Direct Native Linux Architecture (Neon)
 
-| Setting | `sandbox` (default) | `host` |
-| :--- | :--- | :--- |
-| **Process isolation** | Bubblewrap (`--unshare-all`, `--seccomp`, `--clearenv`) for shell, `test_run`, and hooks | Direct Linux user execution |
-| **Path confinement** | Workspace root only (per-file symlink checks, `.harness` blocked) | Host paths allowed outside workspace (`.harness` still blocked) |
-| **`$HOME`, SSH, `git`/`gh`** | Isolated temp home (`.git` opt-in via `allow_git`) | Inherited from your Linux user |
-| **Network & GPU** | Opt-in (`allow_network`, `allow_gpu`) | Full host network and GPU |
-| **Audit log & Emergency Stop** | Enforced | Enforced |
-| **V2 scoped verification** | Always Bubblewrap | Always Bubblewrap |
+v0.3.0 completely removes Bubblewrap/seccomp sandbox mode and `sandbox` vs `host` branching. Every command, test runner, hook, desktop process, and Pi sidecar executes directly on the Linux host under a single unified runtime:
+
+- **Path confinement:** `internal/safefs` and `internal/hostpath` enforce symlink-safe operations, atomic writes, and strict `.harness` protection.
+- **Process-group lifecycle:** Child processes run in dedicated process groups (`Setpgid: true`) so timeouts, MCP cancellation (`notifications/cancelled`), HTTP disconnects, and Control Center **Emergency Stop** terminate entire process trees (`Kill(-pgid)`).
+- **Audit & reliability:** Every call is logged to `.harness/go-app/tool-audit.jsonl` (`0600`) with `resp_bytes`; mutating calls support `idempotency_key` coalescing and `checkpoint_manage` SHA-256 rollback snapshots.
+
+### Deterministic Actionable-Output Invariant
+
+Gemini receives only actionable information; full output remains locally retrievable; there is **zero** model-based summarization, conversation compaction, or additional inference:
+
+1. **Rule-based masking (`internal/masking`)** strips ANSI sequences, progress-bar `\r` overwrites, consecutive duplicates, and configured boilerplate deterministically.
+2. **Local indexing (`internal/contextmode`)** stores oversized outputs locally in line/byte-bounded chunks and returns a compact excerpt plus an `EntryID` handle for on-demand `query` or `read_range` retrieval.
+3. **Typed artifacts & receipts (`internal/artifacts`, `internal/receipts`)** keep large blobs and full logs on disk while surfacing compact, SHA-256 verifiable evidence.
 
 ```toml
 # Recommended single-user developer config (.harness/config.toml)
-execution_mode = "host"
 allow_git = true
 allow_network = true
 allow_gpu = true
@@ -90,7 +97,7 @@ enable_pi_extensions = true
 
 ## Multi-User Hub & Tailscale
 
-Host **one port** (`127.0.0.1:8765`) for multiple Linux users with kernel-enforced isolation (`User=%i`, `ProtectHome=tmpfs`, `BindPaths=/home/%i`, `/home/%i/gemini-workspace`, `0660` Unix sockets, OAuth 2.1 + PKCE, idle worker reaping, and a loopback Admin Dashboard):
+Host **one port** (`127.0.0.1:8765`) for multiple Linux users with kernel-enforced OS-user isolation (`User=%i`, `ProtectHome=tmpfs`, `BindPaths=/home/%i`, `/home/%i/gemini-workspace`, `0660` Unix sockets, OAuth 2.1 + PKCE, idle worker reaping, and a loopback Admin Dashboard):
 
 ```sh
 sudo groupadd --system gemini-harness-hub
@@ -117,13 +124,14 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 
 | Guide | Covers |
 | :--- | :--- |
-| **[Features Guide](docs/features.md)** | Usage reference for `repo_map`, `multi_edit`, `test_run`, `monitor`, `web_fetch`, `git_ops`, `hooks.toml`, `pi_extensions`, PTY, LSP, CDP, and jobs. |
+| **[Features Guide](docs/features.md)** | Usage reference for all v0.3.0 capabilities: `context_mode`, `artifact_manage`, `semantic_nav`, `browser_cdp`, `machine_route`, `account_continuation`, `code_run`, `pi_extensions`, PTY, LSP, hooks, and jobs. |
+| **[Architecture](docs/architecture.md)** | Direct native Linux runtime, deterministic actionable-output pipeline, DDD package boundaries, catalog modes, and persistent state paths. |
+| **[Roadmap](docs/roadmap.md)** | Completed v0.3.0 milestones and long-term engineering priorities. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port admin hub, systemd isolation, `hub` CLI, Tailscale Serve/Funnel, and uninstall steps. |
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Prerequisites, workspace init, Cloudflare Tunnel, and linking Gemini Web. |
-| **[Architecture](docs/architecture.md)** | Request flow, execution boundaries, catalog modes, and persistent state paths. |
-| **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract for `.pi` packages, extensions, and hooks. |
+| **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and automated compatibility checks for `.pi` packages and extensions. |
 | **[Security Policy](SECURITY.md)** | Trust model, OAuth 2.1/PKCE, CSRF/rate limiting, and Emergency Stop. |
 | **[Configuration Reference](config.example.toml)** | All `.harness/config.toml` keys and `GEMINI_HARNESS_*` environment overrides. |
-| **[Client Limitations & Benchmarks](docs/gemini-limitations.md)** | Gemini Web constraints and the [local benchmark driver](docs/bench.md). |
+| **[Local Benchmarks](docs/bench.md)** | Local MCP latency, payload-size, and throughput benchmark driver (`gemini-harness bench`). |
 
 [License](LICENSE)

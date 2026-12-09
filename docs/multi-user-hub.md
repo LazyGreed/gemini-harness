@@ -1,4 +1,4 @@
-# Multi-User Admin Hub & Tailscale Guide (`v0.2.6`)
+# Multi-User Admin Hub & Tailscale Guide (`v0.3.0`)
 
 Run **one** admin-managed port (`127.0.0.1:8765`) for multiple Linux users while isolating each user to their own UID and `/home/<user>/gemini-workspace`.
 
@@ -69,7 +69,7 @@ Optional `/etc/gemini-harness/hub.toml` settings:
 
 ### Per-User Configuration
 
-Each user can place custom settings in `/home/<user>/gemini-workspace/.harness/config.toml` (`execution_mode = "host"`, `disable_desktop = true`, `enable_pi_extensions = true`, etc.) and reload from chat via `config_reload` or with `pkill -HUP -u "$USER" -f 'gemini-harness.*serve'`.
+Each user can place custom settings in `/home/<user>/gemini-workspace/.harness/config.toml` (`disable_desktop = true`, `enable_pi_extensions = true`, `allow_git = true`, `allow_network = true`, etc.) and reload from chat via `config_reload` or with `pkill -HUP -u "$USER" -f 'gemini-harness.*serve'`.
 
 ## 2. Tailscale Serve & Funnel
 
