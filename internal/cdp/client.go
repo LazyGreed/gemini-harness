@@ -192,6 +192,8 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		return c.callTargets(ctx, projectID)
 	case "console":
 		return c.callConsole(ctx, targetID, projectID, args)
+	case "console_errors":
+		return c.callConsoleErrors(ctx, targetID, projectID, args)
 	case "network":
 		return c.callNetwork(ctx, targetID, projectID, args)
 	case "navigate":
@@ -200,6 +202,14 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		return c.callEval(ctx, targetID, projectID, args)
 	case "dom_snapshot":
 		return c.callDOMSnapshot(ctx, targetID, projectID, args)
+	case "capture_dom_snapshot":
+		return c.callCaptureDOMSnapshot(ctx, targetID, projectID, args)
+	case "dom_diff":
+		return c.callDOMDiff(ctx, targetID, projectID, args)
+	case "accessibility_snapshot":
+		return c.callAccessibilitySnapshot(ctx, targetID, projectID, args)
+	case "responsive_verify":
+		return c.callResponsiveVerify(ctx, targetID, projectID, args)
 	case "click":
 		return c.callClick(ctx, targetID, projectID, args)
 	case "type":
@@ -601,9 +611,10 @@ func (c *Client) sessionFor(ctx context.Context, targetID string) (*targetSessio
 	c.sessions[chosen.ID] = sess
 	c.mu.Unlock()
 
-	// Enable passive Runtime & Network capture (best-effort so mock/minimal targets still work).
+	// Enable passive Runtime, Log & Network capture (best-effort so mock/minimal targets still work).
 	enCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	_, _ = sess.call(enCtx, "Runtime.enable", nil)
+	_, _ = sess.call(enCtx, "Log.enable", nil)
 	_, _ = sess.call(enCtx, "Network.enable", nil)
 	cancel()
 	return sess, chosen, nil

@@ -27,12 +27,14 @@ type targetSession struct {
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	mu      sync.Mutex
-	pend    map[int64]chan cdpResp
-	console []ConsoleEvent
-	network []NetworkEvent
-	closed  bool
-	onClose func(*targetSession)
+	mu            sync.Mutex
+	pend          map[int64]chan cdpResp
+	console       []ConsoleEvent
+	consoleErrors []ConsoleErrorEntry
+	consoleErrSeq uint64
+	network       []NetworkEvent
+	closed        bool
+	onClose       func(*targetSession)
 }
 
 func newTargetSession(ws *wsConn, onClose func(*targetSession)) *targetSession {
@@ -118,6 +120,12 @@ func (s *targetSession) handleEvent(method string, params json.RawMessage) {
 				Value       any    `json:"value"`
 				Description string `json:"description"`
 			} `json:"args"`
+			StackTrace *struct {
+				CallFrames []struct {
+					URL        string `json:"url"`
+					LineNumber int    `json:"lineNumber"`
+				} `json:"callFrames"`
+			} `json:"stackTrace"`
 		}
 		if json.Unmarshal(params, &p) == nil {
 			parts := make([]string, 0, len(p.Args))
@@ -128,13 +136,41 @@ func (s *targetSession) handleEvent(method string, params json.RawMessage) {
 					parts = append(parts, fmt.Sprint(a.Value))
 				}
 			}
-			s.appendConsole(ConsoleEvent{At: time.Now().UTC(), Level: p.Type, Text: strings.Join(parts, " ")})
+			now := time.Now().UTC()
+			text := strings.Join(parts, " ")
+			s.appendConsole(ConsoleEvent{At: now, Level: p.Type, Text: text})
+
+			var sev ConsoleSeverity
+			switch strings.ToLower(p.Type) {
+			case "error", "assert":
+				sev = SeverityError
+			case "warning", "warn":
+				sev = SeverityWarning
+			}
+			if sev != "" {
+				var srcURL string
+				var line int
+				if p.StackTrace != nil && len(p.StackTrace.CallFrames) > 0 {
+					srcURL = p.StackTrace.CallFrames[0].URL
+					line = p.StackTrace.CallFrames[0].LineNumber + 1
+				}
+				s.appendConsoleError(ConsoleErrorEntry{
+					At:     now,
+					Source: "console",
+					Level:  sev,
+					Text:   text,
+					URL:    srcURL,
+					Line:   line,
+				})
+			}
 		}
 	case "Runtime.exceptionThrown":
 		var p struct {
 			ExceptionDetails struct {
-				Text      string `json:"text"`
-				Exception struct {
+				Text       string `json:"text"`
+				URL        string `json:"url"`
+				LineNumber int    `json:"lineNumber"`
+				Exception  struct {
 					Description string `json:"description"`
 				} `json:"exception"`
 			} `json:"exceptionDetails"`
@@ -144,7 +180,56 @@ func (s *targetSession) handleEvent(method string, params json.RawMessage) {
 			if msg == "" {
 				msg = p.ExceptionDetails.Text
 			}
-			s.appendConsole(ConsoleEvent{At: time.Now().UTC(), Level: "exception", Text: msg})
+			now := time.Now().UTC()
+			s.appendConsole(ConsoleEvent{At: now, Level: "exception", Text: msg})
+			line := p.ExceptionDetails.LineNumber
+			if line > 0 {
+				line++
+			}
+			s.appendConsoleError(ConsoleErrorEntry{
+				At:     now,
+				Source: "exception",
+				Level:  SeverityException,
+				Text:   msg,
+				URL:    p.ExceptionDetails.URL,
+				Line:   line,
+			})
+		}
+	case "Log.entryAdded":
+		var p struct {
+			Entry struct {
+				Source     string `json:"source"`
+				Level      string `json:"level"`
+				Text       string `json:"text"`
+				URL        string `json:"url"`
+				LineNumber int    `json:"lineNumber"`
+			} `json:"entry"`
+		}
+		if json.Unmarshal(params, &p) == nil && p.Entry.Text != "" {
+			now := time.Now().UTC()
+			level := strings.ToLower(strings.TrimSpace(p.Entry.Level))
+			s.appendConsole(ConsoleEvent{At: now, Level: level, Text: p.Entry.Text})
+			var sev ConsoleSeverity
+			switch level {
+			case "error":
+				sev = SeverityError
+			case "warning", "warn":
+				sev = SeverityWarning
+			}
+			if sev != "" {
+				src := strings.TrimSpace(p.Entry.Source)
+				if src == "" {
+					src = "log"
+				}
+				s.appendConsoleError(ConsoleErrorEntry{
+					At:     now,
+					Source: src,
+					Level:  sev,
+					Text:   p.Entry.Text,
+					URL:    p.Entry.URL,
+					Line:   p.Entry.LineNumber,
+				})
+			}
 		}
 	case "Network.responseReceived":
 		var p struct {
@@ -175,6 +260,58 @@ func (s *targetSession) appendConsole(ev ConsoleEvent) {
 		s.console = s.console[len(s.console)-maxCapturedEvents:]
 	}
 	s.mu.Unlock()
+}
+
+func (s *targetSession) appendConsoleError(ev ConsoleErrorEntry) {
+	s.mu.Lock()
+	s.consoleErrSeq++
+	ev.Seq = s.consoleErrSeq
+	s.consoleErrors = append(s.consoleErrors, ev)
+	if len(s.consoleErrors) > maxCapturedEvents {
+		s.consoleErrors = s.consoleErrors[len(s.consoleErrors)-maxCapturedEvents:]
+	}
+	s.mu.Unlock()
+}
+
+func (s *targetSession) consoleErrorCursor() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.consoleErrSeq
+}
+
+func (s *targetSession) consoleErrorsSince(cursor uint64, includeWarnings bool) []ConsoleErrorEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ConsoleErrorEntry, 0)
+	for _, ev := range s.consoleErrors {
+		if ev.Seq <= cursor {
+			continue
+		}
+		if !includeWarnings && ev.Level == SeverityWarning {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func (s *targetSession) readConsoleErrors(limit int, includeWarnings, clear bool) []ConsoleErrorEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ConsoleErrorEntry, 0, len(s.consoleErrors))
+	for _, ev := range s.consoleErrors {
+		if !includeWarnings && ev.Level == SeverityWarning {
+			continue
+		}
+		out = append(out, ev)
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	if clear {
+		s.consoleErrors = nil
+	}
+	return out
 }
 
 func (s *targetSession) appendNetwork(ev NetworkEvent) {
