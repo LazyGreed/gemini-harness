@@ -26,6 +26,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -185,12 +186,11 @@ func (s *Searcher) Call(ctx context.Context, name string, args map[string]any) (
 }
 
 func stringList(raw any) []string {
-	switch v := raw.(type) {
-	case string:
-		if strings.TrimSpace(v) == "" {
+	if s, ok := raw.(string); ok {
+		if strings.TrimSpace(s) == "" {
 			return nil
 		}
-		parts := strings.Split(v, ",")
+		parts := strings.Split(s, ",")
 		out := make([]string, 0, len(parts))
 		for _, p := range parts {
 			if p = strings.TrimSpace(p); p != "" {
@@ -198,19 +198,18 @@ func stringList(raw any) []string {
 			}
 		}
 		return out
-	case []string:
-		return v
-	case []any:
-		out := make([]string, 0, len(v))
-		for _, item := range v {
-			if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
-				out = append(out, str)
-			}
-		}
-		return out
-	default:
+	}
+	list := argutil.StrSlice(map[string]any{"v": raw}, "v")
+	if len(list) == 0 {
 		return nil
 	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if strings.TrimSpace(item) != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // SymbolSearch runs a bounded symbol or text search.
@@ -527,11 +526,7 @@ func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	cut := max
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "..."
+	return safefs.TruncateUTF8(s, max) + "..."
 }
 
 func (s *Searcher) textSearch(ctx context.Context, q Query, re *regexp.Regexp, searchRoot, relPath string, limit int) (Result, error) {
@@ -570,11 +565,10 @@ func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, re *regexp.Regexp
 	cmd := exec.CommandContext(ctx, s.rgPath, args...)
 	cmd.Dir = s.root
 	cmd.Env = os.Environ()
-	var stdout, stderr boundedBuffer
-	stdout.limit = maxOutput
-	stderr.limit = 64 << 10
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := safefs.NewLimitedBuffer(maxOutput)
+	stderr := safefs.NewLimitedBuffer(64 << 10)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr := cmd.Run()
 	if runErr != nil {
 		if ctx.Err() != nil {
@@ -586,7 +580,7 @@ func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, re *regexp.Regexp
 		}
 		return Result{}, fmt.Errorf("ripgrep: %w: %s", runErr, strings.TrimSpace(stderr.String()))
 	}
-	res := Result{Matches: make([]Match, 0, min(limit, 32)), Engine: "ripgrep", Truncated: stdout.truncated}
+	res := Result{Matches: make([]Match, 0, min(limit, 32)), Engine: "ripgrep", Truncated: stdout.Truncated()}
 	scanner := bufio.NewScanner(strings.NewReader(stdout.String()))
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	for scanner.Scan() {
@@ -790,28 +784,3 @@ func sortMatches(matches []Match) {
 		return matches[i].Symbol < matches[j].Symbol
 	})
 }
-
-type boundedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if b.limit <= 0 {
-		return len(p), nil
-	}
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		_, _ = b.buf.Write(p[:remaining])
-		b.truncated = true
-		return len(p), nil
-	}
-	return b.buf.Write(p)
-}
-
-func (b *boundedBuffer) String() string { return b.buf.String() }

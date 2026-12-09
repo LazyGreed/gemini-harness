@@ -1,4 +1,4 @@
-package cdp
+package cdp_test
 
 import (
 	"bufio"
@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/cdp"
 )
 
 func acceptWebSocket(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.ReadWriter, bool) {
@@ -36,6 +39,8 @@ func acceptWebSocket(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.R
 
 func TestCDPContextCancellationAndReattach(t *testing.T) {
 	var dials atomic.Int32
+	var connMu sync.Mutex
+	var activeConn net.Conn
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -43,7 +48,7 @@ func TestCDPContextCancellationAndReattach(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "Chrome/130.0-cancel"})
 		case "/json/list":
 			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/page/T1"
-			_ = json.NewEncoder(w).Encode([]Target{
+			_ = json.NewEncoder(w).Encode([]cdp.Target{
 				{ID: "T1", Type: "page", Title: "Cancel", URL: "http://localhost:3000", WebSocketDebuggerURL: wsURL},
 			})
 		case "/devtools/page/T1":
@@ -51,6 +56,9 @@ func TestCDPContextCancellationAndReattach(t *testing.T) {
 			if !ok {
 				return
 			}
+			connMu.Lock()
+			activeConn = conn
+			connMu.Unlock()
 			defer conn.Close()
 			dials.Add(1)
 			handleMockWS(rw.Reader, conn)
@@ -60,7 +68,7 @@ func TestCDPContextCancellationAndReattach(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := New(t.TempDir(), srv.URL)
+	client, err := cdp.New(t.TempDir(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +83,7 @@ func TestCDPContextCancellationAndReattach(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := client.callSession(ctx, "T1", "Runtime.evaluate", nil); !errors.Is(err, context.Canceled) {
+	if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "eval", "expression": "1 + 1"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled call error = %v, want context.Canceled", err)
 	}
 	// The healthy session must survive a canceled turn and be reused.
@@ -86,13 +94,13 @@ func TestCDPContextCancellationAndReattach(t *testing.T) {
 		t.Fatalf("canceled turn re-dialed the target: dial count = %d", got)
 	}
 
-	client.mu.RLock()
-	sess := client.sessions["T1"]
-	client.mu.RUnlock()
-	if sess == nil {
-		t.Fatal("missing persistent target session")
+	// Simulate an abrupt server-side drop of the persistent WebSocket session.
+	connMu.Lock()
+	if activeConn != nil {
+		_ = activeConn.Close()
 	}
-	sess.close()
+	connMu.Unlock()
+
 	// A closed/stale target session is transparently re-established on the next call.
 	if _, err := client.Call(context.Background(), "browser_cdp", map[string]any{"action": "eval", "expression": "3 + 3"}); err != nil {
 		t.Fatalf("reattach after stale session failed: %v", err)
@@ -103,6 +111,9 @@ func TestCDPContextCancellationAndReattach(t *testing.T) {
 }
 
 func TestCDPHandshakeHonorsContextDeadline(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -110,7 +121,7 @@ func TestCDPHandshakeHonorsContextDeadline(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "Chrome/130.0-slow"})
 		case "/json/list":
 			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/page/T1"
-			_ = json.NewEncoder(w).Encode([]Target{
+			_ = json.NewEncoder(w).Encode([]cdp.Target{
 				{ID: "T1", Type: "page", Title: "Slow", URL: "http://localhost:3000", WebSocketDebuggerURL: wsURL},
 			})
 		case "/devtools/page/T1":
@@ -126,14 +137,14 @@ func TestCDPHandshakeHonorsContextDeadline(t *testing.T) {
 			defer conn.Close()
 			// Hold the connection open without completing the WebSocket
 			// handshake: the client must stop at its context deadline.
-			time.Sleep(400 * time.Millisecond)
+			<-release
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	client, err := New(t.TempDir(), srv.URL)
+	client, err := cdp.New(t.TempDir(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,14 +153,10 @@ func TestCDPHandshakeHonorsContextDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	sess, target, err := client.sessionFor(ctx, "T1")
-	if sess != nil {
-		sess.close()
-	}
+	_, err = client.Call(ctx, "browser_cdp", map[string]any{"action": "console", "target_id": "T1"})
 	if err == nil {
 		t.Fatal("expected handshake to fail after context deadline")
 	}
-	_ = target
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("handshake ignored context deadline for %v", elapsed)
 	}

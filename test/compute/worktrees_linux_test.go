@@ -1,4 +1,4 @@
-package compute
+package compute_test
 
 import (
 	"context"
@@ -9,12 +9,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestManagedWorktreesStayMaskedAfterLaunch(t *testing.T) {
 	root := t.TempDir()
 	nested := filepath.Join(root, "project")
-	if err := os.Mkdir(nested, 0755); err != nil {
+	if err := os.Mkdir(nested, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for _, repo := range []string{root, nested} {
@@ -24,7 +27,7 @@ func TestManagedWorktreesStayMaskedAfterLaunch(t *testing.T) {
 		git(t, repo, "-c", "user.name=Compute Test", "-c", "user.email=compute@example.invalid", "commit", "-qm", "fixture")
 	}
 	writeFixture(t, filepath.Join(root, ".git/info/exclude"), "/project/\n")
-	e, err := New(Config{Root: root, RepositoryRoots: []string{"project"}})
+	e, err := compute.New(compute.Config{Root: root, RepositoryRoots: []string{"project"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +49,7 @@ func TestManagedWorktreesStayMaskedAfterLaunch(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd, err := e.Command(ctx, Request{Detached: true, TimeoutSec: 8, Command: `
+	cmd, err := e.Command(ctx, compute.Request{Detached: true, TimeoutSec: 8, Command: `
 set -eu
 [ -z "$(ls -A .wt)" ] && [ -z "$(ls -A project/.wt)" ]
 ! mkdir .wt/sandbox 2>/dev/null
@@ -65,11 +68,11 @@ printf isolated
 	cmd.Stderr = sandboxTestStderr(t)
 	output, err := cmd.StdoutPipe()
 	if err != nil {
-		ReleaseCommandFiles(cmd)
+		compute.ReleaseCommandFiles(cmd)
 		t.Fatal(err)
 	}
 	err = cmd.Start()
-	ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,10 +80,10 @@ printf isolated
 	defer func() {
 		if !waited {
 			cancel()
-			cmd.Wait()
+			_ = cmd.Wait()
 		}
 	}()
-	waitForFile(t, filepath.Join(root, "ready"))
+	testutil.WaitForFile(t, filepath.Join(root, "ready"), 5*time.Second)
 	for _, repo := range []string{root, nested} {
 		checkout := filepath.Join(repo, ".wt/task/future")
 		git(t, repo, "worktree", "add", "--detach", "-q", checkout)
@@ -113,7 +116,7 @@ printf isolated
 }
 
 func TestReservedNameStubsDoNotConsumeMountBudget(t *testing.T) {
-	e := engine(t, func(cfg *Config) {
+	e := engine(t, func(cfg *compute.Config) {
 		for i := range 515 {
 			dir := filepath.Join(cfg.Root, fmt.Sprintf("fixture-%03d", i))
 			if i%2 == 0 {
@@ -126,19 +129,19 @@ func TestReservedNameStubsDoNotConsumeMountBudget(t *testing.T) {
 	})
 	// Entries resembling real metadata cannot enlarge the approved inventory,
 	// even after a service restart.
-	initNestedGit(t, e.cfg.Root, "after-startup")
+	initNestedGit(t, e.Root(), "after-startup")
 	for i := range 515 {
-		path := filepath.Join(e.cfg.Root, fmt.Sprintf("fixture-%03d/.harness/state", i))
-		if err := os.Mkdir(path, 0755); err != nil {
+		path := filepath.Join(e.Root(), fmt.Sprintf("fixture-%03d/.harness/state", i))
+		if err := os.Mkdir(path, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	reopened, err := New(Config{Root: e.cfg.Root})
+	reopened, err := compute.New(compute.Config{Root: e.Root()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	masks, err := reopened.metadataMasks(context.Background())
+	masks, err := reopened.MetadataMaskPaths(context.Background())
 	if err != nil || len(masks) != 3 {
 		t.Fatalf("expected only the three reserved root mounts: %v, %v", masks, err)
 	}
@@ -153,16 +156,16 @@ func TestReservedWorktreeRejectsSymlinkAndReplacement(t *testing.T) {
 	if err := os.Symlink(t.TempDir(), filepath.Join(root, ".wt")); err != nil {
 		t.Fatal(err)
 	}
-	if e, err := New(Config{Root: root}); err == nil {
+	if e, err := compute.New(compute.Config{Root: root}); err == nil {
 		e.Close()
 		t.Fatal("accepted a host-symlink worktree directory")
 	}
 	e := engine(t, nil)
-	path := filepath.Join(e.cfg.Root, ".wt")
-	if err := os.Rename(path, filepath.Join(e.cfg.Root, "old")); err != nil {
+	path := filepath.Join(e.Root(), ".wt")
+	if err := os.Rename(path, filepath.Join(e.Root(), "old")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(path, 0755); err != nil {
+	if err := os.Mkdir(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.CheckWorktreeRoot("."); err == nil {

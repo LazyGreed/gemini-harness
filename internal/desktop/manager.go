@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
 const (
@@ -209,8 +211,36 @@ func copyArgs(args map[string]any) (map[string]any, error) {
 	return copied, nil
 }
 
+// Root returns the canonical desktop workspace root.
+func (m *Manager) Root() string { return m.cfg.Root }
+
+// SocketPath returns the configured cua-driver Unix socket path.
+func (m *Manager) SocketPath() string { return m.cfg.SocketPath }
+
+// ControlPath returns the desktop supervisor control Unix socket path.
+func (m *Manager) ControlPath() string { return m.controlPath() }
+
+// PrivateDir returns the .harness/private directory path for this workspace.
+func (m *Manager) PrivateDir() string { return m.private }
+
+// EnsureControlToken ensures the desktop control key exists and returns it.
+func (m *Manager) EnsureControlToken() (string, error) { return m.token(true) }
+
+// WaitChild waits for the managed sandbox supervisor child to exit or ctx to expire.
+func (m *Manager) WaitChild(ctx context.Context) error {
+	if m.child == nil {
+		return nil
+	}
+	select {
+	case <-m.child.done:
+		return m.child.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (m *Manager) manage(ctx context.Context, args map[string]any) (any, error) {
-	action, err := stringArg(args, "action", "status")
+	action, err := argutil.ParseStr(args, "action", "status")
 	if err != nil {
 		return nil, err
 	}
@@ -223,18 +253,13 @@ func (m *Manager) manage(ctx context.Context, args map[string]any) (any, error) 
 		defer lock.Close()
 		return m.status(ctx, true)
 	case "list_evidence":
-		taskID, err := stringArg(args, "task_id", "")
+		taskID, err := argutil.ParseStr(args, "task_id", "")
 		if err != nil {
 			return nil, err
 		}
-		limit := 20
-		if raw, present := args["limit"]; present {
-			number, _ := raw.(json.Number)
-			n, err := number.Int64()
-			if err != nil || n < 1 || n > 200 {
-				return nil, errors.New("evidence limit must be an integer between 1 and 200")
-			}
-			limit = int(n)
+		limit, err := argutil.ParseInt(args, "limit", 20, 1, 200)
+		if err != nil {
+			return nil, errors.New("evidence limit must be an integer between 1 and 200")
 		}
 		rows, err := m.listEvidence(taskID, limit)
 		if err != nil {
@@ -246,18 +271,6 @@ func (m *Manager) manage(ctx context.Context, args map[string]any) (any, error) 
 	default:
 		return nil, fmt.Errorf("unsupported desktop_manage action %q", action)
 	}
-}
-
-func stringArg(args map[string]any, name, fallback string) (string, error) {
-	value, present := args[name]
-	if !present || value == nil {
-		return fallback, nil
-	}
-	str, ok := value.(string)
-	if !ok {
-		return "", fmt.Errorf("%s must be a string", name)
-	}
-	return str, nil
 }
 
 func browserURL(raw string) (string, error) {
@@ -278,7 +291,7 @@ func (m *Manager) change(ctx context.Context, action string, args map[string]any
 	var target string
 	if action == "launch_browser" {
 		var err error
-		target, err = stringArg(args, "url", "about:blank")
+		target, err = argutil.ParseStr(args, "url", "about:blank")
 		if err != nil {
 			return nil, err
 		}
@@ -418,6 +431,9 @@ func (m *Manager) control(ctx context.Context, req controlRequest) (map[string]a
 		return nil, err
 	}
 	if result["ok"] != true {
+		if errVal, ok := result["error"].(error); ok {
+			return nil, fmt.Errorf("desktop control %s: %w", req.Op, errVal)
+		}
 		return nil, fmt.Errorf("desktop control %s: %v", req.Op, result["error"])
 	}
 	return result, nil
@@ -500,26 +516,24 @@ func (m *Manager) start(ctx context.Context) error {
 	}
 	defer os.Remove(staged.Name())
 	defer staged.Close()
-	cmd, readInfo, writeInfo, err := m.command(ipc, runtimeDir, staged, token, fixtures)
+	sb, err := m.command(ipc, runtimeDir, staged, token, fixtures)
 	if err != nil {
 		return err
 	}
-	defer readInfo.Close()
-	defer writeInfo.Close()
-	defer cmd.ExtraFiles[3].Close()
+	defer sb.close()
 	log, err := openAt(runtimeDir, "supervisor.log", os.O_WRONLY|os.O_CREATE|os.O_APPEND)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
-	cmd.Stdout, cmd.Stderr = log, log
-	process, err := spawn(cmd)
-	_ = writeInfo.Close()
+	sb.cmd.Stdout, sb.cmd.Stderr = log, log
+	process, err := spawn(sb.cmd)
+	_ = sb.writeInfo.Close()
 	if err != nil {
 		return err
 	}
 	m.child = process
-	namespace, err := sandboxChild(ctx, readInfo)
+	namespace, err := sandboxChild(ctx, sb.readInfo)
 	if err == nil {
 		defer namespace.Release()
 		ready, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -646,7 +660,16 @@ func waitReady(ctx context.Context, proc *desktopProcess, name string, probe fun
 	for {
 		select {
 		case <-proc.done:
-			return fmt.Errorf("%s exited before becoming ready (%v; last probe: %v)", name, proc.err, last)
+			switch {
+			case proc.err != nil && last != nil:
+				return fmt.Errorf("%s exited before becoming ready (%w; last probe: %w)", name, proc.err, last)
+			case proc.err != nil:
+				return fmt.Errorf("%s exited before becoming ready (%w)", name, proc.err)
+			case last != nil:
+				return fmt.Errorf("%s exited before becoming ready (last probe: %w)", name, last)
+			default:
+				return fmt.Errorf("%s exited before becoming ready", name)
+			}
 		default:
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, time.Second)
@@ -656,7 +679,10 @@ func waitReady(ctx context.Context, proc *desktopProcess, name string, probe fun
 			return nil
 		}
 		if err := pause(ctx, 65*time.Millisecond); err != nil {
-			return fmt.Errorf("wait for %s: %w (last probe: %v)", name, err, last)
+			if last != nil {
+				return fmt.Errorf("wait for %s: %w (last probe: %w)", name, err, last)
+			}
+			return fmt.Errorf("wait for %s: %w", name, err)
 		}
 	}
 }

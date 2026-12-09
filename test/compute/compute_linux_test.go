@@ -1,4 +1,4 @@
-package compute
+package compute_test
 
 import (
 	"context"
@@ -13,15 +13,18 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
-func engine(t *testing.T, options func(*Config)) *Engine {
+func engine(t *testing.T, options func(*compute.Config)) *compute.Engine {
 	t.Helper()
-	cfg := Config{Root: t.TempDir(), MaxOutputChars: 256, DefaultTimeoutSec: 5}
+	cfg := compute.Config{Root: t.TempDir(), MaxOutputChars: 256, DefaultTimeoutSec: 5}
 	if options != nil {
 		options(&cfg)
 	}
-	e, err := New(cfg)
+	e, err := compute.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +32,7 @@ func engine(t *testing.T, options func(*Config)) *Engine {
 	return e
 }
 
-func call(t *testing.T, e *Engine, name string, args map[string]any) map[string]any {
+func call(t *testing.T, e *compute.Engine, name string, args map[string]any) map[string]any {
 	t.Helper()
 	result, err := e.Call(context.Background(), name, args)
 	if err != nil {
@@ -38,7 +41,7 @@ func call(t *testing.T, e *Engine, name string, args map[string]any) map[string]
 	return result.(map[string]any)
 }
 
-func failCall(t *testing.T, e *Engine, name string, args map[string]any) {
+func failCall(t *testing.T, e *compute.Engine, name string, args map[string]any) {
 	t.Helper()
 	if result, err := e.Call(context.Background(), name, args); err == nil {
 		t.Fatalf("%s accepted invalid request: %v", name, result)
@@ -68,32 +71,32 @@ func TestWorkspaceRootBelowHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", root)
-	if err := validateRoot(nested, false, alias); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", root)) || !strings.Contains(err.Error(), ".wt directory with task_manage/schedule") {
+	if err := compute.ValidateRoot(nested, false, alias); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", root)) || !strings.Contains(err.Error(), ".wt directory with task_manage/schedule") {
 		t.Fatalf("missing nested workspace refusal with location and scoped checkout hint: %v", err)
 	}
-	if e, err := New(Config{Root: nested}); err == nil {
+	if e, err := compute.New(compute.Config{Root: nested}); err == nil {
 		e.Close()
 		t.Fatal("compute engine accepted a nested workspace after overriding HOME")
 	} else if !strings.Contains(err.Error(), fmt.Sprintf("%q", root)) {
 		t.Fatalf("missing containing workspace in refusal: %v", err)
 	}
-	if err := validateRoot(root, false, alias); err == nil || !strings.Contains(err.Error(), "would expose the host home directory") {
+	if err := compute.ValidateRoot(root, false, alias); err == nil || !strings.Contains(err.Error(), "would expose the host home directory") {
 		t.Fatalf("environment home was accepted as a workspace: %v", err)
 	}
 	t.Setenv("HOME", "")
-	if err := validateRoot(root, false, alias); err != nil {
+	if err := compute.ValidateRoot(root, false, alias); err != nil {
 		t.Fatalf("workspace below home with auth state was rejected: %v", err)
 	}
-	if err := validateRoot(nested, true, alias); err != nil {
+	if err := compute.ValidateRoot(nested, true, alias); err != nil {
 		t.Fatalf("scoped checkout was rejected: %v", err)
 	}
 	for _, path := range []string{home, parent} {
-		if err := validateRoot(path, false, alias); err == nil || !strings.Contains(err.Error(), "would expose the host home directory") {
+		if err := compute.ValidateRoot(path, false, alias); err == nil || !strings.Contains(err.Error(), "would expose the host home directory") {
 			t.Fatalf("workspace exposing account home %q was accepted: %v", path, err)
 		}
 	}
 	writeFixture(t, filepath.Join(parent, ".harness/state/db"), "outer compute state")
-	if err := validateRoot(root, false, alias); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", parent)) {
+	if err := compute.ValidateRoot(root, false, alias); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", parent)) {
 		t.Fatalf("compute workspace above home was missed: %v", err)
 	}
 }
@@ -104,7 +107,7 @@ func TestFileTools(t *testing.T) {
 	if w["created"] != true {
 		t.Fatal(w)
 	}
-	r := call(t, e, "file_read", map[string]any{"path": filepath.Join(e.cfg.Root, "src/app.py"), "max_lines": json.Number("2")})
+	r := call(t, e, "file_read", map[string]any{"path": filepath.Join(e.Root(), "src/app.py"), "max_lines": json.Number("2")})
 	if r["content"] != "1: alpha\n2: beta" || r["total_lines"] != 4 || r["next_start_line"] != 3 || r["sha256"] != w["sha256"] {
 		t.Fatal(r)
 	}
@@ -114,10 +117,10 @@ func TestFileTools(t *testing.T) {
 	if ed["replacements"] != 2 || !strings.Contains(ed["diff"].(string), "-beta") || !strings.Contains(ed["diff"].(string), "+BETA") {
 		t.Fatal(ed)
 	}
-	writeFixture(t, filepath.Join(e.cfg.Root, "file:with:colons.txt"), "BETA\n")
-	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/secret.txt"), "BETA\n")
-	writeFixture(t, filepath.Join(e.cfg.Root, ".git/config"), "BETA\n")
-	writeFixture(t, filepath.Join(e.cfg.Root, "src/skip.bin"), "BETA\x00")
+	writeFixture(t, filepath.Join(e.Root(), "file:with:colons.txt"), "BETA\n")
+	writeFixture(t, filepath.Join(e.Root(), ".harness/private/secret.txt"), "BETA\n")
+	writeFixture(t, filepath.Join(e.Root(), ".git/config"), "BETA\n")
+	writeFixture(t, filepath.Join(e.Root(), "src/skip.bin"), "BETA\x00")
 	s := call(t, e, "file_search", map[string]any{"pattern": "B.TA", "regex": true})
 	if s["count"] != 3 {
 		t.Fatal(s)
@@ -137,26 +140,26 @@ func TestFileTools(t *testing.T) {
 }
 
 func TestFileBoundaries(t *testing.T) {
-	e := engine(t, func(cfg *Config) {
+	e := engine(t, func(cfg *compute.Config) {
 		writeFixture(t, filepath.Join(cfg.Root, "nested/.harness/state/auth.db"), "nested state")
 	})
 	outside := filepath.Join(t.TempDir(), "outside")
 	writeFixture(t, outside, "outside")
-	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/auth.json"), "private")
-	nested := filepath.Join(e.cfg.Root, "nested")
-	if child, err := New(Config{Root: nested}); err == nil {
+	writeFixture(t, filepath.Join(e.Root(), ".harness/private/auth.json"), "private")
+	nested := filepath.Join(e.Root(), "nested")
+	if child, err := compute.New(compute.Config{Root: nested}); err == nil {
 		child.Close()
 		t.Fatal("nested compute engine could provision control-plane files in the parent workspace")
 	}
 	for name, target := range map[string]string{"escape": outside, "inroot": ".harness/private/auth.json", "alias": "nested/.harness/state", "local": "nested"} {
-		if err := os.Symlink(target, filepath.Join(e.cfg.Root, name)); err != nil {
+		if err := os.Symlink(target, filepath.Join(e.Root(), name)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Link(outside, filepath.Join(e.cfg.Root, "hardlink")); err != nil {
+	if err := os.Link(outside, filepath.Join(e.Root(), "hardlink")); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(e.cfg.Root, "fifo"), 0600); err != nil {
+	if err := syscall.Mkfifo(filepath.Join(e.Root(), "fifo"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{outside, "../outside", "escape", "inroot", "alias/auth.db", "local/new", "hardlink", "fifo", ".harness/private/auth.json", "nested/.harness/state/auth.db", ".git/config", "nested/.git/config"} {
@@ -166,7 +169,7 @@ func TestFileBoundaries(t *testing.T) {
 	failCall(t, e, "file_read", map[string]any{"path": ".", "root": filepath.Dir(outside)})
 	failCall(t, e, "shell_exec", map[string]any{"command": ":", "cwd": "local"})
 	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
-	if err := os.Remove(filepath.Join(e.cfg.Root, "hardlink")); err != nil {
+	if err := os.Remove(filepath.Join(e.Root(), "hardlink")); err != nil {
 		t.Fatal(err)
 	}
 	r := call(t, e, "shell_exec", map[string]any{"command": "test ! -e .harness/state/auth.db", "cwd": "nested"})
@@ -183,9 +186,9 @@ func TestBubblewrapIsolationAndReadOnly(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "host-marker")
 	writeFixture(t, outside, "host")
 	for _, rel := range []string{".harness/private/auth-credentials.json", ".harness/state/harness.sqlite3", ".harness/desktop/profile", ".harness/config.toml"} {
-		writeFixture(t, filepath.Join(e.cfg.Root, rel), "protected")
+		writeFixture(t, filepath.Join(e.Root(), rel), "protected")
 	}
-	if err := os.Symlink(".harness/private/auth-credentials.json", filepath.Join(e.cfg.Root, "alias")); err != nil {
+	if err := os.Symlink(".harness/private/auth-credentials.json", filepath.Join(e.Root(), "alias")); err != nil {
 		t.Fatal(err)
 	}
 	hostNetwork, err := os.Readlink("/proc/self/ns/net")
@@ -214,10 +217,10 @@ printf 'isolated\n'`, outside, hostHome, os.Getuid(), hostNetwork)})
 	if r["exit_code"] == 0 || r["ok"] != false {
 		t.Fatal(r)
 	}
-	if data, err := os.ReadFile(filepath.Join(e.cfg.Root, "normal.txt")); err != nil || string(data) != "sandbox" {
+	if data, err := os.ReadFile(filepath.Join(e.Root(), "normal.txt")); err != nil || string(data) != "sandbox" {
 		t.Fatalf("workspace file = %q, %v", data, err)
 	}
-	online, err := New(Config{Root: e.cfg.Root, AllowNetwork: true})
+	online, err := compute.New(compute.Config{Root: e.Root(), AllowNetwork: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,11 +237,11 @@ printf 'isolated\n'`, outside, hostHome, os.Getuid(), hostNetwork)})
 
 func TestCodeAndScopedEnvironment(t *testing.T) {
 	e := engine(t, nil)
-	work := filepath.Join(e.cfg.Root, "child")
+	work := filepath.Join(e.Root(), "child")
 	if err := os.Mkdir(work, 0755); err != nil {
 		t.Fatal(err)
 	}
-	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/scoped_env.json"), `{"test":{"SCOPED_TOKEN":"example"},"forbidden":{"MCP_BROKER_TOKEN":"protected"}}`)
+	writeFixture(t, filepath.Join(e.Root(), ".harness/private/scoped_env.json"), `{"test":{"SCOPED_TOKEN":"example"},"forbidden":{"MCP_BROKER_TOKEN":"protected"}}`)
 	r := call(t, e, "shell_exec", map[string]any{"command": `printf '%s' "$SCOPED_TOKEN"`, "credential_profile": "test"})
 	if r["stdout"] != "example" {
 		t.Fatal(r)
@@ -253,10 +256,10 @@ func TestCodeAndScopedEnvironment(t *testing.T) {
 	if r["exit_code"] != 0 || r["stdout"] != "REAL CODE\n" {
 		t.Fatal(r)
 	}
-	failCall(t, e, "code_run", map[string]any{"code": ":", "stdin": strings.Repeat("x", maxInputSize+1)})
-	marker := filepath.Join(e.cfg.Root, "should-not-exist")
+	failCall(t, e, "code_run", map[string]any{"code": ":", "stdin": strings.Repeat("x", compute.MaxInputSize+1)})
+	marker := filepath.Join(e.Root(), "should-not-exist")
 	for _, unavailable := range []string{"", "/dev/null"} {
-		e.bwrap = unavailable
+		e.SetBwrapPath(unavailable)
 		result, err := e.Call(context.Background(), "code_run", map[string]any{"code": "touch should-not-exist"})
 		if err == nil && result.(map[string]any)["ok"] == true {
 			t.Fatal("executed without Bubblewrap")
@@ -279,14 +282,14 @@ func TestBoundedOutputTimeoutAndStop(t *testing.T) {
 	}
 	result := make(chan any, 1)
 	go func() {
-		r, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "touch ready; (sleep 2; touch survived) & wait", "timeout_sec": 15})
+		r, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "touch ready; (sleep 0.35; touch survived) & wait", "timeout_sec": 15})
 		if err != nil {
 			result <- err
 			return
 		}
 		result <- r
 	}()
-	waitForFile(t, filepath.Join(e.cfg.Root, "ready"))
+	waitForFile(t, filepath.Join(e.Root(), "ready"))
 	e.Stop()
 	select {
 	case got := <-result:
@@ -297,22 +300,15 @@ func TestBoundedOutputTimeoutAndStop(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Stop did not terminate the sandbox")
 	}
-	time.Sleep(2100 * time.Millisecond)
-	if _, err := os.Stat(filepath.Join(e.cfg.Root, "survived")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("sandbox descendant survived Stop: %v", err)
-	}
+	testutil.AssertNever(t, 500*time.Millisecond, "sandbox descendant survived Stop", func() bool {
+		_, err := os.Stat(filepath.Join(e.Root(), "survived"))
+		return !errors.Is(err, os.ErrNotExist)
+	})
 }
 
 func waitForFile(t *testing.T, name string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(name); err == nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("sandbox never created %s", name)
+	testutil.WaitForFile(t, name, 3*time.Second)
 }
 
 func sandboxTestStderr(t *testing.T) *os.File {
@@ -336,25 +332,25 @@ func sandboxTestStderr(t *testing.T) *os.File {
 }
 
 func TestCommandRenameAndGPU(t *testing.T) {
-	e := engine(t, func(c *Config) { c.AllowGPU = true })
-	writeFixture(t, filepath.Join(e.cfg.Root, "cwd/marker"), "original")
-	cmd, err := e.Command(context.Background(), Request{Command: "cat marker", CWD: "cwd"})
+	e := engine(t, func(c *compute.Config) { c.AllowGPU = true })
+	writeFixture(t, filepath.Join(e.Root(), "cwd/marker"), "original")
+	cmd, err := e.Command(context.Background(), compute.Request{Command: "cat marker", CWD: "cwd"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(filepath.Join(e.cfg.Root, "cwd"), filepath.Join(e.cfg.Root, "other")); err != nil {
+	if err := os.Rename(filepath.Join(e.Root(), "cwd"), filepath.Join(e.Root(), "other")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("other", filepath.Join(e.cfg.Root, "cwd")); err != nil {
+	if err := os.Symlink("other", filepath.Join(e.Root(), "cwd")); err != nil {
 		t.Fatal(err)
 	}
 	var status *exec.ExitError
-	defer ReleaseCommandFiles(cmd)
+	defer compute.ReleaseCommandFiles(cmd)
 	if data, err := cmd.CombinedOutput(); !errors.As(err, &status) || status.ExitCode() != 125 || len(data) != 0 {
 		t.Fatalf("renamed working directory result %q: %v", data, err)
 	}
 	t.Run("NVIDIA", func(t *testing.T) {
-		if trustedTool("nvidia-smi") == "" {
+		if _, err := exec.LookPath("nvidia-smi"); err != nil {
 			t.Skip("NVIDIA tooling unavailable")
 		}
 		if _, err := os.Stat("/dev/nvidia0"); err != nil {
@@ -368,17 +364,17 @@ func TestCommandRenameAndGPU(t *testing.T) {
 }
 
 func TestCommandAndResourceLimits(t *testing.T) {
-	e := engine(t, func(c *Config) {
+	e := engine(t, func(c *compute.Config) {
 		c.MemoryMax, c.CPUQuota, c.TasksMax = "256M", "50%", 32
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cmd, err := e.Command(ctx, Request{Command: "touch ready; sleep 30"})
+	cmd, err := e.Command(ctx, compute.Request{Command: "touch ready; sleep 30"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = cmd.Start()
-	ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,8 +385,8 @@ func TestCommandAndResourceLimits(t *testing.T) {
 			cmd.Wait()
 		}
 	})
-	waitForFile(t, filepath.Join(e.cfg.Root, "ready"))
-	if e.systemd != "" {
+	waitForFile(t, filepath.Join(e.Root(), "ready"))
+	if e.UsesSystemdScope() {
 		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", cmd.Process.Pid))
 		if err != nil {
 			t.Fatal(err)
@@ -417,7 +413,7 @@ func TestCommandAndResourceLimits(t *testing.T) {
 	}
 
 	// The fallback still runs Bubblewrap and enforces a hard address-space limit.
-	e.systemd = ""
+	e.DisableSystemdScope()
 	r := call(t, e, "shell_exec", map[string]any{"command": "ulimit -v; exit 23"})
 	if r["exit_code"] != 23 || r["used_systemd_scope"] != false || r["stdout"] != "262144\n" {
 		t.Fatal(r)
@@ -426,27 +422,27 @@ func TestCommandAndResourceLimits(t *testing.T) {
 
 func TestTmpConfigurationAndCompactPayloads(t *testing.T) {
 	root := t.TempDir()
-	if _, err := New(Config{Root: root, TmpSize: "invalid"}); err == nil {
+	if _, err := compute.New(compute.Config{Root: root, TmpSize: "invalid"}); err == nil {
 		t.Fatal("expected invalid tmp_size to fail")
 	}
-	if _, err := New(Config{Root: root, TmpHostPath: "relative/tmp"}); err == nil {
+	if _, err := compute.New(compute.Config{Root: root, TmpHostPath: "relative/tmp"}); err == nil {
 		t.Fatal("expected relative tmp_host_path to fail")
 	}
-	if _, err := New(Config{Root: root, TmpHostPath: "/etc"}); err == nil {
+	if _, err := compute.New(compute.Config{Root: root, TmpHostPath: "/etc"}); err == nil {
 		t.Fatal("expected system tmp_host_path to fail")
 	}
-	if _, err := New(Config{Root: root, TmpHostPath: filepath.Join(root, "sub")}); err == nil {
+	if _, err := compute.New(compute.Config{Root: root, TmpHostPath: filepath.Join(root, "sub")}); err == nil {
 		t.Fatal("expected workspace-overlapping tmp_host_path to fail")
 	}
 
 	hostTmp := t.TempDir()
-	e, err := New(Config{Root: root, TmpSize: "512M", TmpHostPath: hostTmp})
+	e, err := compute.New(compute.Config{Root: root, TmpSize: "512M", TmpHostPath: hostTmp})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if e.tmpSize != 512<<20 || e.tmpHost == nil {
-		t.Fatalf("unexpected tmp configuration: size=%d host=%v", e.tmpSize, e.tmpHost)
+	if e.TmpSizeBytes() != 512<<20 || !e.HasTmpHost() {
+		t.Fatalf("unexpected tmp configuration: size=%d host=%v", e.TmpSizeBytes(), e.HasTmpHost())
 	}
 	writeFixture(t, filepath.Join(root, "hello.txt"), "one\ntwo\n")
 	read := call(t, e, "file_read", map[string]any{"path": "hello.txt"})
@@ -459,16 +455,16 @@ func TestTmpConfigurationAndCompactPayloads(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(gitRoot, ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	ge, err := New(Config{Root: gitRoot, AllowGit: true})
+	ge, err := compute.New(compute.Config{Root: gitRoot, AllowGit: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ge.Close()
-	cmd, err := ge.Command(context.Background(), Request{Command: "true"})
+	cmd, err := ge.Command(context.Background(), compute.Request{Command: "true"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
 	joined := strings.Join(cmd.Args, " ")
 	if strings.Contains(joined, filepath.Join(gitRoot, ".git")) {
 		t.Fatalf("expected .git to be unmasked when AllowGit=true: %s", joined)
@@ -480,7 +476,7 @@ func TestTmpConfigurationAndCompactPayloads(t *testing.T) {
 
 func TestHostExecutionMode(t *testing.T) {
 	root := t.TempDir()
-	if _, err := New(Config{Root: root, ExecutionMode: "invalid"}); err == nil {
+	if _, err := compute.New(compute.Config{Root: root, ExecutionMode: "invalid"}); err == nil {
 		t.Fatal("expected invalid execution_mode to fail")
 	}
 	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o700); err != nil {
@@ -492,27 +488,27 @@ func TestHostExecutionMode(t *testing.T) {
 	writeFixture(t, filepath.Join(root, ".harness", "private", "scoped_env.json"), `{"demo":{"DEMO_SECRET":"ok-secret"},"bad":{"LD_PRELOAD":"/tmp/x"}}`)
 
 	t.Setenv("HOST_MODE_TEST_VAR", "from-host")
-	e, err := New(Config{Root: root, ExecutionMode: "host", DefaultTimeoutSec: 5, MaxTimeoutSec: 10})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host", DefaultTimeoutSec: 5, MaxTimeoutSec: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
 	// Host mode runs without Bubblewrap.
-	e.bwrap = ""
+	e.SetBwrapPath("")
 
 	// 1. shell_exec inherits host env, runs in workspace root, reports honest flags.
 	r := call(t, e, "shell_exec", map[string]any{
 		"command":   `printf '%s:%s' "$HOST_MODE_TEST_VAR" "$PWD"`,
 		"read_only": true,
 	})
-	if r["exit_code"] != 0 || r["stdout"] != "from-host:"+e.cfg.Root || r["used_systemd_scope"] != false ||
+	if r["exit_code"] != 0 || r["stdout"] != "from-host:"+e.Root() || r["used_systemd_scope"] != false ||
 		r["read_only"] != false || r["allow_network"] != true || r["allow_gpu"] != true {
 		t.Fatalf("unexpected host shell_exec result: %v", r)
 	}
 
 	// 2. Subdirectory cwd and outside-workspace absolute host paths work in host mode; .harness remains blocked.
 	subRes := call(t, e, "shell_exec", map[string]any{"command": "pwd", "cwd": "sub"})
-	if subRes["exit_code"] != 0 || strings.TrimSpace(subRes["stdout"].(string)) != filepath.Join(e.cfg.Root, "sub") {
+	if subRes["exit_code"] != 0 || strings.TrimSpace(subRes["stdout"].(string)) != filepath.Join(e.Root(), "sub") {
 		t.Fatalf("unexpected host cwd result: %v", subRes)
 	}
 	outsideDir := t.TempDir()
@@ -544,13 +540,14 @@ func TestHostExecutionMode(t *testing.T) {
 	if extCWD["cwd"] != outsideDir {
 		t.Fatalf("expected outside shell_exec cwd field %q, got %q", outsideDir, extCWD["cwd"])
 	}
-	// Absolute path inside workspace is NOT treated as outside-workspace.
-	if e.isOutsideWorkspace(filepath.Join(e.cfg.Root, "sub")) {
-		t.Fatalf("expected absolute path inside workspace to be in-workspace")
+	// Absolute path inside workspace is resolved cleanly as an in-workspace directory.
+	inWS := call(t, e, "file_read", map[string]any{"path": filepath.Join(e.Root(), "sub")})
+	if inWS["type"] != "directory" {
+		t.Fatalf("expected absolute path inside workspace to read as in-workspace dir, got %v", inWS)
 	}
 	// Symlink pointing to .harness must be blocked even for non-existent new files.
 	harnessLink := filepath.Join(outsideDir, "harness_link")
-	if err := os.Symlink(filepath.Join(e.cfg.Root, ".harness"), harnessLink); err != nil {
+	if err := os.Symlink(filepath.Join(e.Root(), ".harness"), harnessLink); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Call(context.Background(), "file_write", map[string]any{
@@ -559,7 +556,7 @@ func TestHostExecutionMode(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected file_write through symlink to .harness for new file to be rejected")
 	}
-	if _, err := os.Stat(filepath.Join(e.cfg.Root, ".harness", "new_evil.txt")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(e.Root(), ".harness", "new_evil.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected .harness/new_evil.txt not to be created, err=%v", err)
 	}
 	// Non-regular host file (FIFO) is rejected before os.Open so it never hangs.
@@ -571,7 +568,7 @@ func TestHostExecutionMode(t *testing.T) {
 		t.Fatal("expected host file_read on FIFO to fail")
 	}
 	// .harness remains strictly protected even in host mode.
-	for _, bad := range []string{".harness", filepath.Join(e.cfg.Root, ".harness")} {
+	for _, bad := range []string{".harness", filepath.Join(e.Root(), ".harness")} {
 		if _, err := e.Call(context.Background(), "shell_exec", map[string]any{"command": "pwd", "cwd": bad}); err == nil {
 			t.Fatalf("expected %q to be rejected in host mode", bad)
 		}
@@ -667,16 +664,16 @@ func TestHostExecutionMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFixture(t, filepath.Join(scopedRoot, ".git"), "gitdir: /nonexistent\n")
-	se, err := NewScoped(Config{Root: scopedRoot, ExecutionMode: "host"})
+	se, err := compute.NewScoped(compute.Config{Root: scopedRoot, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer se.Close()
-	if se.cfg.ExecutionMode != "sandbox" {
-		t.Fatalf("expected NewScoped to force sandbox mode, got %q", se.cfg.ExecutionMode)
+	if mode, _, _, _ := se.Policy(); mode != "sandbox" {
+		t.Fatalf("expected NewScoped to force sandbox mode, got %q", mode)
 	}
-	se.bwrap = ""
-	if _, err := se.Command(context.Background(), Request{Command: "true"}); err == nil {
+	se.SetBwrapPath("")
+	if _, err := se.Command(context.Background(), compute.Request{Command: "true"}); err == nil {
 		t.Fatal("expected scoped engine without bwrap to refuse execution")
 	}
 }
@@ -689,40 +686,40 @@ func TestSandboxExecutionMode(t *testing.T) {
 	hostTmp := t.TempDir()
 
 	// 1. Default empty execution_mode resolves to "sandbox".
-	e, err := New(Config{Root: root, AllowNetwork: true, TmpSize: "256M"})
+	e, err := compute.New(compute.Config{Root: root, AllowNetwork: true, TmpSize: "256M"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if e.cfg.ExecutionMode != "sandbox" {
-		t.Fatalf("expected default execution_mode=sandbox, got %q", e.cfg.ExecutionMode)
+	if mode, _, _, _ := e.Policy(); mode != "sandbox" {
+		t.Fatalf("expected default execution_mode=sandbox, got %q", mode)
 	}
 
 	// 2. Sandbox mode with missing bwrap refuses execution (never falls back to host).
-	savedBwrap := e.bwrap
-	e.bwrap = ""
-	if _, err := e.Command(context.Background(), Request{Command: "true"}); err == nil {
+	savedBwrap := e.BwrapPath()
+	e.SetBwrapPath("")
+	if _, err := e.Command(context.Background(), compute.Request{Command: "true"}); err == nil {
 		t.Fatal("expected sandbox mode without bwrap to fail")
 	}
-	e.bwrap = savedBwrap
-	if e.bwrap == "" {
+	e.SetBwrapPath(savedBwrap)
+	if e.BwrapPath() == "" {
 		t.Skip("bwrap binary not installed on host")
 	}
 
 	// 3. Verify core isolation, read-only, network, detached, tmpfs size, and .git/.harness masking args.
-	cmd, err := e.Command(context.Background(), Request{Command: "true", ReadOnly: true})
+	cmd, err := e.Command(context.Background(), compute.Request{Command: "true", ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
 	joined := strings.Join(cmd.Args, " ")
 	for _, want := range []string{
 		"--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop ALL",
 		"--new-session", "--clearenv", "--die-with-parent", "--share-net",
 		"--ro-bind-fd 3", "--seccomp 4",
 		fmt.Sprintf("--size %d --tmpfs /tmp", 256<<20),
-		filepath.Join(e.cfg.Root, ".harness"),
-		filepath.Join(e.cfg.Root, ".git"),
+		filepath.Join(e.Root(), ".harness"),
+		filepath.Join(e.Root(), ".git"),
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("sandbox args missing %q:\n%s", want, joined)
@@ -730,11 +727,11 @@ func TestSandboxExecutionMode(t *testing.T) {
 	}
 
 	// 4. Detached sandbox omits --die-with-parent; writable uses --bind-fd 3.
-	detCmd, err := e.Command(context.Background(), Request{Command: "true", Detached: true})
+	detCmd, err := e.Command(context.Background(), compute.Request{Command: "true", Detached: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ReleaseCommandFiles(detCmd)
+	compute.ReleaseCommandFiles(detCmd)
 	detJoined := strings.Join(detCmd.Args, " ")
 	if strings.Contains(detJoined, "--die-with-parent") {
 		t.Fatalf("detached sandbox command must omit --die-with-parent: %s", detJoined)
@@ -744,24 +741,24 @@ func TestSandboxExecutionMode(t *testing.T) {
 	}
 
 	// 5. TmpHostPath + AllowGit=true binds host tmp via --bind-fd and unmasks .git while keeping .harness masked.
-	he, err := New(Config{Root: root, TmpHostPath: hostTmp, AllowGit: true})
+	he, err := compute.New(compute.Config{Root: root, TmpHostPath: hostTmp, AllowGit: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer he.Close()
-	hCmd, err := he.Command(context.Background(), Request{Command: "true"})
+	hCmd, err := he.Command(context.Background(), compute.Request{Command: "true"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ReleaseCommandFiles(hCmd)
+	compute.ReleaseCommandFiles(hCmd)
 	hJoined := strings.Join(hCmd.Args, " ")
 	if !strings.Contains(hJoined, "--bind-fd 5 /tmp") {
 		t.Fatalf("expected host tmp bind-fd mount: %s", hJoined)
 	}
-	if strings.Contains(hJoined, filepath.Join(he.cfg.Root, ".git")) {
+	if strings.Contains(hJoined, filepath.Join(he.Root(), ".git")) {
 		t.Fatalf("expected .git unmasked when AllowGit=true: %s", hJoined)
 	}
-	if !strings.Contains(hJoined, filepath.Join(he.cfg.Root, ".harness")) {
+	if !strings.Contains(hJoined, filepath.Join(he.Root(), ".harness")) {
 		t.Fatalf("expected .harness masked when AllowGit=true: %s", hJoined)
 	}
 }
@@ -778,8 +775,8 @@ func TestFileReadEndLine(t *testing.T) {
 
 	t.Run("SandboxMode", func(t *testing.T) {
 		e := engine(t, nil)
-		writeFixture(t, filepath.Join(e.cfg.Root, "ten.txt"), tenLines.String())
-		writeFixture(t, filepath.Join(e.cfg.Root, "many.txt"), manyLines.String())
+		writeFixture(t, filepath.Join(e.Root(), "ten.txt"), tenLines.String())
+		writeFixture(t, filepath.Join(e.Root(), "many.txt"), manyLines.String())
 
 		// start_line + end_line range
 		r := call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "end_line": 4})
@@ -830,7 +827,7 @@ func TestFileReadEndLine(t *testing.T) {
 	})
 
 	t.Run("HostMode", func(t *testing.T) {
-		e := engine(t, func(cfg *Config) {
+		e := engine(t, func(cfg *compute.Config) {
 			cfg.ExecutionMode = "host"
 		})
 		outsideDir := t.TempDir()

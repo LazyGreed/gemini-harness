@@ -320,11 +320,16 @@ func (s *supervisor) doctor(ctx context.Context) (map[string]any, error) {
 }
 
 func (s *supervisor) normalizeDoctorReport(fields map[string]any) {
+	xvfbRunning := s.services["xvfb"] != nil && s.services["xvfb"].running()
+	NormalizeDoctorReport(fields, xvfbRunning)
+}
+
+// NormalizeDoctorReport normalizes expected sandbox doctor probe statuses.
+func NormalizeDoctorReport(fields map[string]any, xvfbRunning bool) {
 	probes, ok := fields["probes"].([]any)
 	if !ok {
 		return
 	}
-	xvfbRunning := s.services["xvfb"] != nil && s.services["xvfb"].running()
 	for _, raw := range probes {
 		probe, ok := raw.(map[string]any)
 		if !ok {

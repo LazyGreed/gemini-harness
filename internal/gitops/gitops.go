@@ -9,18 +9,20 @@
 package gitops
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -446,11 +448,9 @@ func (r *Repo) Branch(ctx context.Context, opts BranchOptions) (BranchResult, er
 			}
 			branches = append(branches, BranchInfo{Name: f[0], Commit: f[1], Current: strings.TrimSpace(f[2]) == "*", Upstream: f[3]})
 		}
-		for i := 1; i < len(branches); i++ {
-			for j := i; j > 0 && branches[j].Name < branches[j-1].Name; j-- {
-				branches[j], branches[j-1] = branches[j-1], branches[j]
-			}
-		}
+		slices.SortFunc(branches, func(a, b BranchInfo) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
 		return BranchResult{Action: action, Branches: branches}, nil
 	case "create":
 		name := strings.TrimSpace(opts.Name)
@@ -634,12 +634,9 @@ func (r *Repo) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 	if opts.Force {
 		return PushResult{}, ErrForcePush
 	}
-	remote := strings.TrimSpace(opts.Remote)
-	if remote == "" {
-		remote = "origin"
-	}
-	if strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\r\n\x00") {
-		return PushResult{}, fmt.Errorf("invalid remote %q", remote)
+	remote, err := normalizeRemote(opts.Remote)
+	if err != nil {
+		return PushResult{}, err
 	}
 	refspecs := make([]string, 0, len(opts.Refspecs))
 	for _, spec := range opts.Refspecs {
@@ -680,12 +677,9 @@ type FetchResult struct {
 
 // Fetch updates remote-tracking refs without modifying the working tree.
 func (r *Repo) Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
-	remote := strings.TrimSpace(opts.Remote)
-	if remote == "" {
-		remote = "origin"
-	}
-	if strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\r\n\x00") {
-		return FetchResult{}, fmt.Errorf("invalid remote %q", remote)
+	remote, err := normalizeRemote(opts.Remote)
+	if err != nil {
+		return FetchResult{}, err
 	}
 	args := []string{"fetch"}
 	if opts.Prune {
@@ -723,16 +717,13 @@ type PullResult struct {
 
 // Pull integrates remote changes using --ff-only by default (or --rebase when requested).
 func (r *Repo) Pull(ctx context.Context, opts PullOptions) (PullResult, error) {
-	remote := strings.TrimSpace(opts.Remote)
-	if remote == "" {
-		remote = "origin"
+	remote, err := normalizeRemote(opts.Remote)
+	if err != nil {
+		return PullResult{}, err
 	}
-	if strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\r\n\x00") {
-		return PullResult{}, fmt.Errorf("invalid remote %q", remote)
-	}
-	branch := strings.TrimSpace(opts.Branch)
-	if branch != "" && (strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, "\r\n\x00")) {
-		return PullResult{}, fmt.Errorf("invalid branch %q", branch)
+	branch, err := validateOptionalGitArg("branch", opts.Branch)
+	if err != nil {
+		return PullResult{}, err
 	}
 	args := []string{"pull"}
 	if opts.Rebase {
@@ -790,9 +781,9 @@ func (r *Repo) Tag(ctx context.Context, opts TagOptions) (TagResult, error) {
 		}
 		return TagResult{Action: "list", Tags: tags}, nil
 	case "create":
-		name := strings.TrimSpace(opts.Name)
-		if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, "\r\n\x00") {
-			return TagResult{}, fmt.Errorf("invalid tag name %q", opts.Name)
+		name, err := validateRequiredGitArg("tag name", opts.Name)
+		if err != nil {
+			return TagResult{}, err
 		}
 		args := []string{"tag"}
 		if msg := strings.TrimSpace(opts.Message); msg != "" {
@@ -812,9 +803,9 @@ func (r *Repo) Tag(ctx context.Context, opts TagOptions) (TagResult, error) {
 		}
 		return TagResult{Action: "create", Name: name}, nil
 	case "delete":
-		name := strings.TrimSpace(opts.Name)
-		if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, "\r\n\x00") {
-			return TagResult{}, fmt.Errorf("invalid tag name %q", opts.Name)
+		name, err := validateRequiredGitArg("tag name", opts.Name)
+		if err != nil {
+			return TagResult{}, err
 		}
 		if _, err := r.exec(ctx, "tag", "-d", name); err != nil {
 			return TagResult{}, err
@@ -846,9 +837,9 @@ func (r *Repo) Stash(ctx context.Context, opts StashOptions) (StashResult, error
 	if action == "" {
 		action = "list"
 	}
-	stashRef := strings.TrimSpace(opts.StashRef)
-	if stashRef != "" && (strings.HasPrefix(stashRef, "-") || strings.ContainsAny(stashRef, "\r\n\x00")) {
-		return StashResult{}, fmt.Errorf("invalid stash ref %q", opts.StashRef)
+	stashRef, err := validateOptionalGitArg("stash ref", opts.StashRef)
+	if err != nil {
+		return StashResult{}, err
 	}
 	switch action {
 	case "list":
@@ -931,36 +922,35 @@ func (r *Repo) pathspecs(paths []string) ([]string, error) {
 	return specs, nil
 }
 
+func normalizeRemote(raw string) (string, error) {
+	remote := strings.TrimSpace(raw)
+	if remote == "" {
+		return "origin", nil
+	}
+	return validateRequiredGitArg("remote", remote)
+}
+
+func validateRequiredGitArg(label, raw string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" || strings.HasPrefix(val, "-") || strings.ContainsAny(val, "\r\n\x00") {
+		return "", fmt.Errorf("invalid %s %q", label, raw)
+	}
+	return val, nil
+}
+
+func validateOptionalGitArg(label, raw string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return "", nil
+	}
+	return validateRequiredGitArg(label, raw)
+}
+
 type execResult struct {
 	stdout    string
 	stderr    string
 	truncated bool
 }
-
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.limit <= 0 {
-		return len(p), nil
-	}
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		_, _ = b.buf.Write(p[:remaining])
-		b.truncated = true
-		return len(p), nil
-	}
-	return b.buf.Write(p)
-}
-
-func (b *limitedBuffer) String() string { return b.buf.String() }
 
 func (r *Repo) baseArgs() []string {
 	return []string{
@@ -1022,12 +1012,12 @@ func (r *Repo) execWithEnv(ctx context.Context, env []string, args ...string) (e
 	cmd := exec.CommandContext(ctx, r.git, append(r.baseArgs(), args...)...)
 	cmd.Dir = r.root
 	cmd.Env = env
-	stdout := &limitedBuffer{limit: r.maxOutput}
-	stderr := &limitedBuffer{limit: 64 << 10}
+	stdout := safefs.NewLimitedBuffer(r.maxOutput)
+	stderr := safefs.NewLimitedBuffer(64 << 10)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	err := cmd.Run()
-	res := execResult{stdout: stdout.String(), stderr: strings.TrimSpace(stderr.String()), truncated: stdout.truncated}
+	res := execResult{stdout: stdout.String(), stderr: strings.TrimSpace(stderr.String()), truncated: stdout.Truncated()}
 	if err != nil {
 		if ctx.Err() != nil {
 			return res, ctx.Err()

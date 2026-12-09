@@ -1,4 +1,4 @@
-package desktop
+package desktop_test
 
 import (
 	"context"
@@ -13,11 +13,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/desktop"
 )
 
-func testEvidenceRecord(taskID string) evidence {
+func testEvidenceRecord(taskID string) desktop.Evidence {
 	const step = "cua_verify_state"
-	return evidence{
+	return desktop.Evidence{
 		TaskID:    taskID,
 		StepName:  step,
 		Action:    map[string]any{"tool": step, "arguments": map[string]any{}},
@@ -27,15 +29,15 @@ func testEvidenceRecord(taskID string) evidence {
 }
 
 func TestValidateTaskEvidenceRecords(t *testing.T) {
-	m := newTestManager(t, Config{Root: testRoot(t)})
+	m := newTestManager(t, desktop.Config{Root: testRoot(t)})
 	ctx := context.Background()
 	if err := m.ValidateTaskEvidence(ctx, "task", []string{"missing"}); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("validation without an evidence directory: %v", err)
 	}
 	first := testEvidenceRecord("task")
 	second := testEvidenceRecord("task")
-	for _, row := range []*evidence{&first, &second} {
-		if err := m.storeEvidence(row, nil); err != nil {
+	for _, row := range []*desktop.Evidence{&first, &second} {
+		if err := m.StoreEvidence(row, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -49,8 +51,8 @@ func TestValidateTaskEvidenceRecords(t *testing.T) {
 		t.Fatalf("accepted part of an evidence ID: %v", err)
 	}
 
-	path := filepath.Join(m.private, evidenceDirName, evidenceFilename(second))
-	if err := os.WriteFile(path, []byte(`{"id":`), 0600); err != nil {
+	path := filepath.Join(m.PrivateDir(), desktop.EvidenceDirName, desktop.EvidenceFilename(second))
+	if err := os.WriteFile(path, []byte(`{"id":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ValidateTaskEvidence(ctx, "task", []string{first.ID}); err != nil {
@@ -63,7 +65,7 @@ func TestValidateTaskEvidenceRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ValidateTaskEvidence(ctx, "task", []string{second.ID}); err == nil || !strings.Contains(err.Error(), "does not match") {
@@ -80,7 +82,7 @@ func TestFindEvidenceRecordsBatches(t *testing.T) {
 		}
 		reads := 0
 		readNames := func(limit int) ([]string, error) {
-			if limit != evidenceBatchSize || limit <= 0 {
+			if limit != desktop.EvidenceBatchSize || limit <= 0 {
 				t.Fatalf("unexpected directory read limit: %d", limit)
 			}
 			if reads == len(batches) {
@@ -90,7 +92,7 @@ func TestFindEvidenceRecordsBatches(t *testing.T) {
 			reads++
 			return batch, nil
 		}
-		_, err := findEvidenceRecords(context.Background(), readNames, []string{"gui-example"})
+		_, err := desktop.FindEvidenceRecords(context.Background(), readNames, []string{"gui-example"})
 		if err == nil || !strings.Contains(err.Error(), "duplicate desktop evidence") || reads != len(batches) {
 			t.Fatalf("duplicate across batches: reads=%d, err=%v", reads, err)
 		}
@@ -108,29 +110,29 @@ func TestFindEvidenceRecordsBatches(t *testing.T) {
 			cancel()
 			return []string{"20250401T120001.000000000-gui-example.json"}, nil
 		}
-		if _, err := findEvidenceRecords(ctx, readNames, []string{"gui-example"}); !errors.Is(err, context.Canceled) || reads != 1 {
+		if _, err := desktop.FindEvidenceRecords(ctx, readNames, []string{"gui-example"}); !errors.Is(err, context.Canceled) || reads != 1 {
 			t.Fatalf("canceled during directory scan: reads=%d, err=%v", reads, err)
 		}
-		if _, err := findEvidenceRecords(ctx, readNames, []string{"gui-example"}); !errors.Is(err, context.Canceled) {
+		if _, err := desktop.FindEvidenceRecords(ctx, readNames, []string{"gui-example"}); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled before opening the first batch: %v", err)
 		}
 	})
 }
 
 func TestValidateTaskEvidenceRequiresCaptureFields(t *testing.T) {
-	m := newTestManager(t, Config{Root: testRoot(t)})
+	m := newTestManager(t, desktop.Config{Root: testRoot(t)})
 	for _, tc := range []struct {
 		field string
-		clear func(*evidence)
+		clear func(*desktop.Evidence)
 	}{
-		{"step_name", func(row *evidence) { row.StepName = " " }},
-		{"action", func(row *evidence) { row.Action = nil }},
-		{"metadata", func(row *evidence) { row.Metadata = nil }},
+		{"step_name", func(row *desktop.Evidence) { row.StepName = " " }},
+		{"action", func(row *desktop.Evidence) { row.Action = nil }},
+		{"metadata", func(row *desktop.Evidence) { row.Metadata = nil }},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			row := testEvidenceRecord("task")
 			tc.clear(&row)
-			if err := m.storeEvidence(&row, nil); err != nil {
+			if err := m.StoreEvidence(&row, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := m.ValidateTaskEvidence(context.Background(), row.TaskID, []string{row.ID}); err == nil || !strings.Contains(err.Error(), tc.field) {
@@ -142,27 +144,27 @@ func TestValidateTaskEvidenceRequiresCaptureFields(t *testing.T) {
 
 func TestStoreEvidenceSizeLimit(t *testing.T) {
 	root := testRoot(t)
-	m := newTestManager(t, Config{Root: root})
+	m := newTestManager(t, desktop.Config{Root: root})
 	row := testEvidenceRecord("task")
 	row.CaptureID = "cap-test"
-	row.ScreenshotPath = filepath.Join(screenshotsRelative, "cap-test.jpg")
+	row.ScreenshotPath = filepath.Join(desktop.ScreenshotsRelative, "cap-test.jpg")
 	row.SHA256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 	row.Observations = "x"
 	sample := row
-	sample.ID = "gui-" + randomID()
+	sample.ID = "gui-" + strings.Repeat("a", 32)
 	encoded, err := json.Marshal(sample)
 	if err != nil {
 		t.Fatal(err)
 	}
-	atLimit := strings.Repeat("x", maxEvidenceBytes-len(encoded)+len(sample.Observations))
+	atLimit := strings.Repeat("x", desktop.MaxEvidenceBytes-len(encoded)+len(sample.Observations))
 	row.Observations = atLimit + "x"
-	if err := m.storeEvidence(&row, []byte("hello")); err == nil || !strings.Contains(err.Error(), "evidence record exceeds") {
+	if err := m.StoreEvidence(&row, []byte("hello")); err == nil || !strings.Contains(err.Error(), "evidence record exceeds") {
 		t.Errorf("stored an oversized evidence record: %v", err)
 	}
 	if row.ID != "" {
 		t.Errorf("assigned an ID to oversized evidence: %q", row.ID)
 	}
-	for _, dir := range []string{filepath.Join(m.private, evidenceDirName), filepath.Join(root, screenshotsRelative)} {
+	for _, dir := range []string{filepath.Join(m.PrivateDir(), desktop.EvidenceDirName), filepath.Join(root, desktop.ScreenshotsRelative)} {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("oversized evidence touched %s: %v", dir, err)
 		}
@@ -172,7 +174,7 @@ func TestStoreEvidenceSizeLimit(t *testing.T) {
 	}
 
 	row.Observations = atLimit
-	if err := m.storeEvidence(&row, []byte("hello")); err != nil {
+	if err := m.StoreEvidence(&row, []byte("hello")); err != nil {
 		t.Fatalf("store evidence at the size limit: %v", err)
 	}
 	if err := m.ValidateTaskEvidence(context.Background(), row.TaskID, []string{row.ID}); err != nil {
@@ -184,12 +186,12 @@ func TestEvidenceRejectsChangedMissingOrLinkedScreenshot(t *testing.T) {
 	for _, variant := range []string{"changed", "missing", "symlink"} {
 		t.Run(variant, func(t *testing.T) {
 			root := testRoot(t)
-			m := newTestManager(t, Config{Root: root})
+			m := newTestManager(t, desktop.Config{Root: root})
 			row := testEvidenceRecord("capture")
 			row.CaptureID = "cap-test"
-			row.ScreenshotPath = filepath.Join(screenshotsRelative, "cap-test.jpg")
+			row.ScreenshotPath = filepath.Join(desktop.ScreenshotsRelative, "cap-test.jpg")
 			row.SHA256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-			if err := m.storeEvidence(&row, []byte("hello")); err != nil {
+			if err := m.StoreEvidence(&row, []byte("hello")); err != nil {
 				t.Fatal(err)
 			}
 			ctx := context.Background()
@@ -202,7 +204,7 @@ func TestEvidenceRejectsChangedMissingOrLinkedScreenshot(t *testing.T) {
 			}
 			shot := filepath.Join(root, row.ScreenshotPath)
 			if variant == "changed" {
-				if err := os.WriteFile(shot, []byte("altered"), 0600); err != nil {
+				if err := os.WriteFile(shot, []byte("altered"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -211,7 +213,7 @@ func TestEvidenceRejectsChangedMissingOrLinkedScreenshot(t *testing.T) {
 				}
 				if variant == "symlink" {
 					out := filepath.Join(testRoot(t), "unchanged.jpg")
-					if err := os.WriteFile(out, []byte("hello"), 0600); err != nil {
+					if err := os.WriteFile(out, []byte("hello"), 0o600); err != nil {
 						t.Fatal(err)
 					}
 					if err := os.Symlink(out, shot); err != nil {
@@ -230,20 +232,22 @@ func TestEvidenceRejectsChangedMissingOrLinkedScreenshot(t *testing.T) {
 }
 
 func TestRestartWaitsForAnotherManagersCuaCall(t *testing.T) {
-	cfg := Config{Root: testRoot(t)}
+	cfg := desktop.Config{Root: testRoot(t)}
 	m := newTestManager(t, cfg)
 	other := newTestManager(t, cfg)
-	if _, err := m.token(true); err != nil {
+	if _, err := m.EnsureControlToken(); err != nil {
 		t.Fatal(err)
 	}
-	ipc, err := privateDir(filepath.Dir(m.cfg.SocketPath), true)
+	ipc, err := desktop.EnsurePrivateDir(filepath.Dir(m.SocketPath()), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ipc.Close()
 	mutations := make(chan string, 1)
-	resultServer(t, m.controlPath(), func(line []byte) []byte {
-		var req controlRequest
+	resultServer(t, m.ControlPath(), func(line []byte) []byte {
+		var req struct {
+			Op string `json:"op"`
+		}
 		_ = json.Unmarshal(line, &req)
 		if req.Op != "ping" {
 			mutations <- req.Op
@@ -255,8 +259,8 @@ func TestRestartWaitsForAnotherManagersCuaCall(t *testing.T) {
 	var once sync.Once
 	release := func() { once.Do(func() { close(releaseDriver) }) }
 	t.Cleanup(release)
-	resultServer(t, m.cfg.SocketPath, func(line []byte) []byte {
-		var req driverRequest
+	resultServer(t, m.SocketPath(), func(line []byte) []byte {
+		var req wireDriverRequest
 		_ = json.Unmarshal(line, &req)
 		if req.Method == "call" {
 			close(driverStarted)
@@ -298,7 +302,7 @@ func TestFixturesServeOnlyOrdinaryFiles(t *testing.T) {
 	root := testRoot(t)
 	outside := testRoot(t)
 	fixture := filepath.Join(root, "index.html")
-	if err := os.WriteFile(fixture, []byte("<title>fixture</title>"), 0644); err != nil {
+	if err := os.WriteFile(fixture, []byte("<title>fixture</title>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, item := range [][2]string{{outside, "linked-dir"}, {fixture, "linked.html"}} {
@@ -306,7 +310,7 @@ func TestFixturesServeOnlyOrdinaryFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	handler := fixtureHandler(root)
+	handler := desktop.FixtureHandler(root)
 	for _, scenario := range []struct {
 		method string
 		path   string

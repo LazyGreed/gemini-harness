@@ -1,4 +1,4 @@
-package devtools
+package devtools_test
 
 import (
 	"context"
@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
-	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/devtools"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestMonitorHTTP(t *testing.T) {
@@ -26,7 +28,7 @@ func TestMonitorHTTP(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res, err := Monitor(context.Background(), t.TempDir(), MonitorOptions{
+	res, err := devtools.Monitor(context.Background(), t.TempDir(), devtools.MonitorOptions{
 		Kind:       "http",
 		Target:     srv.URL,
 		Pattern:    `"status":"ready"`,
@@ -50,7 +52,7 @@ func TestMonitorTCP(t *testing.T) {
 	addr := ln.Addr().String()
 	defer ln.Close()
 
-	res, err := Monitor(context.Background(), t.TempDir(), MonitorOptions{
+	res, err := devtools.Monitor(context.Background(), t.TempDir(), devtools.MonitorOptions{
 		Kind:       "tcp",
 		Target:     addr,
 		TimeoutSec: 3,
@@ -67,28 +69,39 @@ func TestMonitorTCP(t *testing.T) {
 func TestMonitorFileAndLog(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "app.log")
-	if err := os.WriteFile(logPath, []byte("booting...\n"), 0o644); err != nil {
-		t.Fatalf("write initial log: %v", err)
-	}
+	testutil.WriteFile(t, logPath, "booting...\n")
 
+	readyLog := make(chan struct{})
+	errLogCh := make(chan error, 1)
 	go func() {
-		time.Sleep(120 * time.Millisecond)
+		<-readyLog
 		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
-		if err == nil {
-			_, _ = f.WriteString("server listening on :8765\n")
-			_ = f.Close()
+		if err != nil {
+			errLogCh <- err
+			return
+		}
+		_, wErr := f.WriteString("server listening on :8765\n")
+		cErr := f.Close()
+		if wErr != nil {
+			errLogCh <- wErr
+		} else {
+			errLogCh <- cErr
 		}
 	}()
 
-	res, err := Monitor(context.Background(), dir, MonitorOptions{
+	res, err := devtools.Monitor(context.Background(), dir, devtools.MonitorOptions{
 		Kind:       "log",
 		Target:     "app.log",
 		Pattern:    `listening on :\d+`,
 		TimeoutSec: 3,
 		IntervalMs: 50,
+		OnReady:    func() { close(readyLog) },
 	})
 	if err != nil {
 		t.Fatalf("Monitor log error: %v", err)
+	}
+	if wErr := <-errLogCh; wErr != nil {
+		t.Fatalf("log writer error: %v", wErr)
 	}
 	if !res.OK || !res.Matched || res.Match == "" {
 		t.Fatalf("expected log match: %+v", res)
@@ -97,21 +110,27 @@ func TestMonitorFileAndLog(t *testing.T) {
 	// Host-mode file outside workspace root
 	outsideDir := t.TempDir()
 	outsideFile := filepath.Join(outsideDir, "done.flag")
+	readyFile := make(chan struct{})
+	errFileCh := make(chan error, 1)
 	go func() {
-		time.Sleep(100 * time.Millisecond)
-		_ = os.WriteFile(outsideFile, []byte("DONE\n"), 0o644)
+		<-readyFile
+		errFileCh <- os.WriteFile(outsideFile, []byte("DONE\n"), 0o644)
 	}()
 
-	fres, err := Monitor(context.Background(), dir, MonitorOptions{
+	fres, err := devtools.Monitor(context.Background(), dir, devtools.MonitorOptions{
 		Kind:       "file",
 		Target:     outsideFile,
 		Pattern:    `DONE`,
 		TimeoutSec: 3,
 		IntervalMs: 50,
 		HostMode:   true,
+		OnReady:    func() { close(readyFile) },
 	})
 	if err != nil {
 		t.Fatalf("Monitor file host mode error: %v", err)
+	}
+	if wErr := <-errFileCh; wErr != nil {
+		t.Fatalf("file writer error: %v", wErr)
 	}
 	if !fres.OK || !fres.Matched {
 		t.Fatalf("expected host file match: %+v", fres)
@@ -120,7 +139,7 @@ func TestMonitorFileAndLog(t *testing.T) {
 
 func TestMonitorPIDAndTimeout(t *testing.T) {
 	// Non-existent high PID should immediately report exited (matched).
-	res, err := Monitor(context.Background(), t.TempDir(), MonitorOptions{
+	res, err := devtools.Monitor(context.Background(), t.TempDir(), devtools.MonitorOptions{
 		Kind:       "pid",
 		Target:     "99999999",
 		TimeoutSec: 2,
@@ -134,7 +153,7 @@ func TestMonitorPIDAndTimeout(t *testing.T) {
 	}
 
 	// Own PID should time out waiting to exit.
-	tres, err := Monitor(context.Background(), t.TempDir(), MonitorOptions{
+	tres, err := devtools.Monitor(context.Background(), t.TempDir(), devtools.MonitorOptions{
 		Kind:       "pid",
 		Target:     fmt.Sprintf("%d", os.Getpid()),
 		TimeoutSec: 1,

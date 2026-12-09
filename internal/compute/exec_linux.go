@@ -21,6 +21,8 @@ import (
 const (
 	maxProgramSize = 96 << 10
 	maxInputSize   = 1 << 20
+	// MaxInputSize is the maximum stdin byte size accepted by code_run.
+	MaxInputSize   = maxInputSize
 )
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*$`)
@@ -108,27 +110,54 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	if execMode == "host" && !e.scoped {
 		return e.hostCommand(ctx, request, program)
 	}
+	rel, err := e.validateSandboxRequest(request, program)
+	if err != nil {
+		return nil, err
+	}
+	args, files, err := e.buildSandboxArgs(ctx, request, rel, program, allowNetwork, allowGPU)
+	if err != nil {
+		return nil, err
+	}
+	args, err = e.wrapResourceLimits(args, memory)
+	if err != nil {
+		for _, file := range files[1:] {
+			if file != e.tmpHost {
+				file.Close()
+			}
+		}
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Env = append([]string(nil), e.hostEnv...)
+	cmd.ExtraFiles = files
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd, nil
+}
+
+func (e *Engine) validateSandboxRequest(request Request, program []string) (string, error) {
 	if e.bwrap == "" {
-		return nil, errors.New("Bubblewrap is required for compute execution")
+		return "", errors.New("Bubblewrap is required for compute execution")
 	}
 	if e.scoped && request.EnvProfile != "" {
-		return nil, errors.New("scoped checkouts cannot use credential profiles")
+		return "", errors.New("scoped checkouts cannot use credential profiles")
 	}
 	if e.cfg.RequireAggregateLimits && e.systemd == "" {
-		return nil, errors.New("aggregate compute limits require a systemd user scope")
+		return "", errors.New("aggregate compute limits require a systemd user scope")
 	}
 	if request.TimeoutSec < 0 {
-		return nil, errors.New("timeout_sec must be nonnegative")
+		return "", errors.New("timeout_sec must be nonnegative")
 	}
 	size := 0
 	for _, arg := range program {
 		size += len(arg)
 		if strings.ContainsRune(arg, 0) {
-			return nil, errors.New("program contains a NUL byte")
+			return "", errors.New("program contains a NUL byte")
 		}
 	}
 	if size > maxProgramSize {
-		return nil, fmt.Errorf("program exceeds %d bytes", maxProgramSize)
+		return "", fmt.Errorf("program exceeds %d bytes", maxProgramSize)
 	}
 	cwd := request.CWD
 	if cwd == "" {
@@ -136,29 +165,32 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	}
 	rel, err := e.relative(cwd)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	dir, err := e.openDir(rel, false)
 	if err != nil {
-		return nil, fmt.Errorf("invalid working directory: %w", err)
+		return "", fmt.Errorf("invalid working directory: %w", err)
 	}
 	dir.Close()
 	if err := e.checkSubmounts(); err != nil {
-		return nil, err
+		return "", err
 	}
 	if !e.scoped {
 		mask, err := e.openDir(".harness", false)
 		if err != nil {
-			return nil, fmt.Errorf("invalid control-plane mountpoint: %w", err)
+			return "", fmt.Errorf("invalid control-plane mountpoint: %w", err)
 		}
 		mask.Close()
 		for path := range e.worktreeDirs {
 			if err := e.checkWorktreeDir(path); err != nil {
-				return nil, fmt.Errorf("invalid worktree mountpoint %s: %w", path, err)
+				return "", fmt.Errorf("invalid worktree mountpoint %s: %w", path, err)
 			}
 		}
 	}
+	return rel, nil
+}
 
+func (e *Engine) buildSandboxArgs(ctx context.Context, request Request, rel string, program []string, allowNetwork, allowGPU bool) ([]string, []*os.File, error) {
 	args := []string{e.bwrap,
 		"--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
 		"--new-session", "--clearenv",
@@ -190,7 +222,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	}
 	socketFilter, err := openCommandFile(filterFile)
 	if err != nil {
-		return nil, fmt.Errorf("open sandbox socket filter: %w", err)
+		return nil, nil, fmt.Errorf("open sandbox socket filter: %w", err)
 	}
 	files := []*os.File{e.root, socketFilter}
 	built := false
@@ -218,7 +250,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	}
 	args, files, err = e.appendMetadataMounts(ctx, args, files, bind)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if allowGPU && request.AllowGPU {
 		args = append(args, "--ro-bind", "/sys", "/sys")
@@ -234,7 +266,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	if request.EnvProfile != "" {
 		profile, err := e.loadProfile(request.EnvProfile)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for key, value := range profile {
 			args = append(args, "--setenv", key, value)
@@ -262,24 +294,20 @@ shift
 exec "$@"
 `, "compute", filepath.Join(root, rel))
 	args = append(args, program...)
-
-	if e.systemd != "" {
-		args = append([]string{e.systemd, "--user", "--scope", "--quiet", "--expand-environment=no",
-			"-p", fmt.Sprintf("MemoryMax=%d", memory), "-p", "CPUQuota=" + e.cfg.CPUQuota,
-			"-p", fmt.Sprintf("TasksMax=%d", e.cfg.TasksMax), "--"}, args...)
-	} else if e.prlimit != "" {
-		args = append([]string{e.prlimit, fmt.Sprintf("--as=%d:%d", memory, memory), "--"}, args...)
-	} else {
-		return nil, errors.New("compute resource limits require systemd-run or prlimit")
-	}
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Env = append([]string(nil), e.hostEnv...)
-	cmd.ExtraFiles = files
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	cmd.Cancel = func() error { return killProcessTree(cmd) }
-	cmd.WaitDelay = 500 * time.Millisecond
 	built = true
-	return cmd, nil
+	return args, files, nil
+}
+
+func (e *Engine) wrapResourceLimits(args []string, memory uint64) ([]string, error) {
+	if e.systemd != "" {
+		return append([]string{e.systemd, "--user", "--scope", "--quiet", "--expand-environment=no",
+			"-p", fmt.Sprintf("MemoryMax=%d", memory), "-p", "CPUQuota=" + e.cfg.CPUQuota,
+			"-p", fmt.Sprintf("TasksMax=%d", e.cfg.TasksMax), "--"}, args...), nil
+	}
+	if e.prlimit != "" {
+		return append([]string{e.prlimit, fmt.Sprintf("--as=%d:%d", memory, memory), "--"}, args...), nil
+	}
+	return nil, errors.New("compute resource limits require systemd-run or prlimit")
 }
 
 // killProcessTree terminates a command and, when it leads its own process

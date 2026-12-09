@@ -1,4 +1,4 @@
-package devtools
+package devtools_test
 
 import (
 	"context"
@@ -8,17 +8,18 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/devtools"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestRepoMapExtractsGoAndPythonSignatures(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\ntype Widget struct{}\nfunc (w *Widget) Render() {}\nfunc Hello() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte("class Engine:\n    pass\ndef run_all(x):\n    return x\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	res, err := BuildRepoMap(dir, RepoMapOptions{})
+	testutil.WriteFile(t, filepath.Join(dir, "main.go"), "package main\ntype Widget struct{}\nfunc (w *Widget) Render() {}\nfunc Hello() {}\n")
+	testutil.WriteFile(t, filepath.Join(dir, "app.py"), "class Engine:\n    pass\ndef run_all(x):\n    return x\n")
+
+	res, err := devtools.BuildRepoMap(dir, devtools.RepoMapOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,42 +34,39 @@ func TestMultiEditAtomicAndRejectsMissing(t *testing.T) {
 	dir := t.TempDir()
 	f1 := filepath.Join(dir, "a.txt")
 	f2 := filepath.Join(dir, "b.txt")
-	_ = os.WriteFile(f1, []byte("hello world\n"), 0o644)
-	_ = os.WriteFile(f2, []byte("foo bar\n"), 0o644)
+	testutil.WriteFile(t, f1, "hello world\n")
+	testutil.WriteFile(t, f2, "foo bar\n")
 
 	// Failure on second edit must leave first file untouched
-	_, err := ApplyMultiEdit(dir, []EditSpec{
+	_, err := devtools.ApplyMultiEdit(dir, []devtools.EditSpec{
 		{Path: "a.txt", OldText: "hello", NewText: "hi"},
 		{Path: "b.txt", OldText: "NOPE", NewText: "baz"},
 	}, false, false)
 	if err == nil {
 		t.Fatal("expected error on missing old_text")
 	}
-	raw, _ := os.ReadFile(f1)
-	if string(raw) != "hello world\n" {
-		t.Fatalf("a.txt was modified despite atomic failure: %q", string(raw))
+	if raw := testutil.ReadFile(t, f1); raw != "hello world\n" {
+		t.Fatalf("a.txt was modified despite atomic failure: %q", raw)
 	}
 
 	// Valid multi-file edit succeeds
-	res, err := ApplyMultiEdit(dir, []EditSpec{
+	res, err := devtools.ApplyMultiEdit(dir, []devtools.EditSpec{
 		{Path: "a.txt", OldText: "hello", NewText: "hi"},
 		{Path: "b.txt", OldText: "bar", NewText: "baz"},
 	}, false, false)
 	if err != nil || !res.OK || res.Count != 2 {
 		t.Fatalf("unexpected multi_edit result: %v %+v", err, res)
 	}
-	r1, _ := os.ReadFile(f1)
-	r2, _ := os.ReadFile(f2)
-	if string(r1) != "hi world\n" || string(r2) != "foo baz\n" {
-		t.Fatalf("unexpected contents: %q / %q", string(r1), string(r2))
+	if r1, r2 := testutil.ReadFile(t, f1), testutil.ReadFile(t, f2); r1 != "hi world\n" || r2 != "foo baz\n" {
+		t.Fatalf("unexpected contents: %q / %q", r1, r2)
 	}
 }
 
 func TestRunTestsParsesGoPassAndFail(t *testing.T) {
 	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/t\n\ngo 1.22\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "sample_test.go"), []byte("package t\nimport \"testing\"\nfunc TestGood(t *testing.T) {}\nfunc TestBad(t *testing.T) { t.Fatal(\"boom\") }\n"), 0o644)
-	res, err := RunTests(context.Background(), dir, TestRunOptions{Runner: "auto"})
+	testutil.WriteFile(t, filepath.Join(dir, "go.mod"), "module example.com/t\n\ngo 1.22\n")
+	testutil.WriteFile(t, filepath.Join(dir, "sample_test.go"), "package t\nimport \"testing\"\nfunc TestGood(t *testing.T) {}\nfunc TestBad(t *testing.T) { t.Fatal(\"boom\") }\n")
+	res, err := devtools.RunTests(context.Background(), dir, devtools.TestRunOptions{Runner: "auto"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,19 +82,28 @@ func TestWebFetchLoopbackHTMLAndBlocksMetadata(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := FetchURL(context.Background(), WebFetchOptions{URL: ts.URL})
+	res, err := devtools.FetchURL(context.Background(), devtools.WebFetchOptions{URL: ts.URL})
 	if err != nil || !res.OK {
 		t.Fatalf("web_fetch failed: %v %+v", err, res)
 	}
 	if strings.Contains(res.Body, "evil()") || !strings.Contains(res.Body, "Hello & world") {
 		t.Fatalf("unexpected stripped body: %q", res.Body)
 	}
-	if _, err := FetchURL(context.Background(), WebFetchOptions{URL: "http://169.254.169.254/latest/meta-data/"}); err == nil {
-		t.Fatal("expected metadata IP to be blocked")
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/",
+		"http://100.64.0.1/",
+		"http://[fd00:ec2::254]/",
+		"http://metadata.google.internal/",
+	} {
+		if _, err := devtools.FetchURL(context.Background(), devtools.WebFetchOptions{URL: blocked}); err == nil {
+			t.Errorf("expected FetchURL(%q) to be blocked", blocked)
+		}
 	}
 }
 
 func TestSSRFHostAndDialControlHardening(t *testing.T) {
+	ctx := context.Background()
 	blockedHosts := []string{
 		"169.254.169.254",
 		"::ffff:169.254.169.254",
@@ -112,8 +119,8 @@ func TestSSRFHostAndDialControlHardening(t *testing.T) {
 		"metadata.google.internal.",
 	}
 	for _, host := range blockedHosts {
-		if err := checkFetchHost(host); err == nil {
-			t.Errorf("expected checkFetchHost(%q) to be blocked", host)
+		if err := netguard.ValidateFetchHost(ctx, host); err == nil {
+			t.Errorf("expected ValidateFetchHost(%q) to be blocked", host)
 		}
 	}
 
@@ -123,8 +130,8 @@ func TestSSRFHostAndDialControlHardening(t *testing.T) {
 		"localhost",
 	}
 	for _, host := range allowedHosts {
-		if err := checkFetchHost(host); err != nil {
-			t.Errorf("expected checkFetchHost(%q) to be allowed, got: %v", host, err)
+		if err := netguard.ValidateFetchHost(ctx, host); err != nil {
+			t.Errorf("expected ValidateFetchHost(%q) to be allowed, got: %v", host, err)
 		}
 	}
 
@@ -137,33 +144,26 @@ func TestSSRFHostAndDialControlHardening(t *testing.T) {
 		"0.0.0.0:80",
 		"[fd00:ec2::254]:80",
 	} {
-		if err := safeDialControl("tcp", addr, nil); err == nil {
-			t.Errorf("expected safeDialControl(%q) to be blocked", addr)
+		if err := netguard.SafeDialControl("tcp", addr, nil); err == nil {
+			t.Errorf("expected SafeDialControl(%q) to be blocked", addr)
 		}
 	}
 	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080"} {
-		if err := safeDialControl("tcp", addr, nil); err != nil {
-			t.Errorf("expected safeDialControl(%q) to be allowed, got: %v", addr, err)
+		if err := netguard.SafeDialControl("tcp", addr, nil); err != nil {
+			t.Errorf("expected SafeDialControl(%q) to be allowed, got: %v", addr, err)
 		}
 	}
 }
 
 func writeStubPython3(t *testing.T, binDir, script string) {
 	t.Helper()
-	path := filepath.Join(binDir, "python3")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, filepath.Join(binDir, "python3"), []byte(script), 0o755)
 }
 
 func TestRunTestsExplicitPytestFailsWhenAbsent(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[tool.pytest.ini_options]\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "test_sample.py"), []byte("def test_ok():\n    assert True\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, filepath.Join(dir, "pyproject.toml"), "[tool.pytest.ini_options]\n")
+	testutil.WriteFile(t, filepath.Join(dir, "test_sample.py"), "def test_ok():\n    assert True\n")
 
 	fakeBin := t.TempDir()
 	writeStubPython3(t, fakeBin, `#!/bin/sh
@@ -176,9 +176,9 @@ echo "Ran 1 test in 0.001s"
 echo "OK"
 exit 0
 `)
-	t.Setenv("PATH", fakeBin)
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 
-	_, err := RunTests(context.Background(), dir, TestRunOptions{Runner: "pytest"})
+	_, err := devtools.RunTests(context.Background(), dir, devtools.TestRunOptions{Runner: "pytest"})
 	if err == nil {
 		t.Fatal("expected error when explicit runner=pytest and pytest is unavailable")
 	}
@@ -189,12 +189,8 @@ exit 0
 
 func TestRunTestsAutoFallsBackToUnittestAndReportsTrueRunner(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[tool.pytest.ini_options]\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "test_sample.py"), []byte("import unittest\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, filepath.Join(dir, "pyproject.toml"), "[tool.pytest.ini_options]\n")
+	testutil.WriteFile(t, filepath.Join(dir, "test_sample.py"), "import unittest\n")
 
 	fakeBin := t.TempDir()
 	writeStubPython3(t, fakeBin, `#!/bin/sh
@@ -212,7 +208,7 @@ exit 2
 `)
 	t.Setenv("PATH", fakeBin)
 
-	res, err := RunTests(context.Background(), dir, TestRunOptions{Runner: "auto"})
+	res, err := devtools.RunTests(context.Background(), dir, devtools.TestRunOptions{Runner: "auto"})
 	if err != nil {
 		t.Fatalf("unexpected error for runner=auto fallback: %v", err)
 	}
@@ -232,9 +228,7 @@ exit 2
 
 func TestRunTestsExplicitPytestUsesPythonModuleWhenBinaryAbsent(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "test_sample.py"), []byte("def test_ok():\n    assert True\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, filepath.Join(dir, "test_sample.py"), "def test_ok():\n    assert True\n")
 
 	fakeBin := t.TempDir()
 	writeStubPython3(t, fakeBin, `#!/bin/sh
@@ -250,7 +244,7 @@ exit 2
 `)
 	t.Setenv("PATH", fakeBin)
 
-	res, err := RunTests(context.Background(), dir, TestRunOptions{Runner: "pytest"})
+	res, err := devtools.RunTests(context.Background(), dir, devtools.TestRunOptions{Runner: "pytest"})
 	if err != nil {
 		t.Fatalf("expected python3 -m pytest to succeed, got: %v", err)
 	}

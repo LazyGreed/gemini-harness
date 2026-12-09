@@ -49,6 +49,12 @@ func openDir(fullPath string, create bool) (*os.File, error) {
 	return f, nil
 }
 
+// EnsurePrivateDir opens (and optionally creates) fullPath without following symlinks,
+// verifying it is owned by the current user with mode 0700.
+func EnsurePrivateDir(fullPath string, create bool) (*os.File, error) {
+	return privateDir(fullPath, create)
+}
+
 func privateDir(fullPath string, create bool) (*os.File, error) {
 	f, err := openDir(fullPath, create)
 	if err != nil {

@@ -1,4 +1,4 @@
-package bench
+package bench_test
 
 import (
 	"bytes"
@@ -14,9 +14,29 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/bench"
 )
 
 const mockBearer = "mock-benchmark-token"
+
+type jsonObj = map[string]json.RawMessage
+
+func jsonObject(raw []byte) (jsonObj, bool) {
+	var result jsonObj
+	err := json.Unmarshal(raw, &result)
+	return result, err == nil && result != nil
+}
+
+func field[T any](o jsonObj, key string) (T, bool) {
+	var value T
+	raw := o[key]
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return value, false
+	}
+	err := json.Unmarshal(raw, &value)
+	return value, err == nil
+}
 
 func mockSchema(name string, props ...string) map[string]any {
 	properties := make(map[string]any)
@@ -90,7 +110,7 @@ func (m *harnessMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Method string
 		ID     uint64
-		Params object
+		Params jsonObj
 	}
 	if r.URL.Path != "/mcp" || r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&req) != nil {
 		m.t.Error("unexpected request")
@@ -109,7 +129,7 @@ func (m *harnessMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch req.Method {
 	case "initialize":
 		w.Header().Set("Mcp-Session-Id", "mock-session")
-		response["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": object{}}, "serverInfo": map[string]string{"name": "mock", "version": "1"}}
+		response["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": jsonObj{}}, "serverInfo": map[string]string{"name": "mock", "version": "1"}}
 	case "notifications/initialized":
 		if req.ID != 0 {
 			m.t.Error("initialized notification used a request ID")
@@ -148,13 +168,13 @@ func (m *harnessMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "tools/call":
 		name, _ := field[string](req.Params, "name")
-		args, _ := field[object](req.Params, "arguments")
+		args, _ := field[jsonObj](req.Params, "arguments")
 		if name == "inspect" || name == "act" {
 			route := name
 			name, _ = field[string](args, "name")
 			var valid bool
 			if m.native {
-				args, valid = field[object](args, "args")
+				args, valid = field[jsonObj](args, "args")
 			} else {
 				encoded, _ := field[string](args, "args_json")
 				args, valid = jsonObject([]byte(encoded))
@@ -182,7 +202,7 @@ func (m *harnessMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				m.reply(w, r, response)
 				return
 			case "fixture":
-				payload = mockRead(firstFile, "wrong fixture text")
+				payload = mockRead(bench.FirstFile, "wrong fixture text")
 			}
 		}
 		if text != "" || m.profile == "direct" {
@@ -202,7 +222,7 @@ func (m *harnessMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.reply(w, r, response)
 }
 
-func (m *harnessMock) tool(name string, args object) (map[string]any, string) {
+func (m *harnessMock) tool(name string, args jsonObj) (map[string]any, string) {
 	switch name {
 	case "file_read", "read_file":
 		started := m.active.Add(1)
@@ -215,22 +235,22 @@ func (m *harnessMock) tool(name string, args object) (map[string]any, string) {
 			file, _ = field[string](args, "Path")
 			first, _ := field[int](args, "StartLine")
 			last, _ := field[int](args, "EndLine")
-			if file != "/fixtures/"+firstFile || first != 1 || last != 1 {
+			if file != "/fixtures/"+bench.FirstFile || first != 1 || last != 1 {
 				m.t.Error("alias read did not use equivalent slice")
 			}
-			return nil, "1: " + marker
+			return nil, "1: " + bench.Marker
 		}
-		if file != firstFile {
+		if file != bench.FirstFile {
 			m.t.Error("read did not use synthetic file")
 		}
-		return mockRead(file, marker), ""
+		return mockRead(file, bench.Marker), ""
 	case "file_search":
 		pattern, _ := field[string](args, "pattern")
 		file, _ := field[string](args, "path")
-		if pattern != marker || file != firstFile {
+		if pattern != bench.Marker || file != bench.FirstFile {
 			m.t.Error("search did not use synthetic fixture")
 		}
-		return map[string]any{"count": 1, "matches": []any{map[string]any{"path": firstFile, "line": 1, "text": marker}}}, ""
+		return map[string]any{"count": 1, "matches": []any{map[string]any{"path": bench.FirstFile, "line": 1, "text": bench.Marker}}}, ""
 	case "batch_read":
 		encoded := args["calls"]
 		if !m.native {
@@ -239,40 +259,40 @@ func (m *harnessMock) tool(name string, args object) (map[string]any, string) {
 		}
 		var calls []struct {
 			Name string
-			Args object
+			Args jsonObj
 		}
 		if err := json.Unmarshal(encoded, &calls); err != nil || len(calls) != 2 {
 			m.t.Error("batch missed two calls")
 			return nil, ""
 		}
 		items := []any{}
-		fixtures := []string{firstFile, secondFile}
+		fixtures := []string{bench.FirstFile, bench.SecondFile}
 		for i, call := range calls {
 			file, _ := field[string](call.Args, "path")
 			if call.Name != "file_read" || file != fixtures[i] {
 				m.t.Error("batch did not read intended fixtures")
 			}
-			items = append(items, map[string]any{"name": "file_read", "ok": true, "result": mockRead(file, []string{marker, secondMark}[i])})
+			items = append(items, map[string]any{"name": "file_read", "ok": true, "result": mockRead(file, []string{bench.Marker, bench.SecondMarker}[i])})
 		}
 		return map[string]any{"ok": true, "results": items}, ""
 	case "shell_exec", "run_command":
 		if name == "run_command" {
 			cmd, _ := field[string](args, "CommandLine")
 			wait, _ := field[int](args, "WaitMsBeforeAsync")
-			if cmd != command || wait != 1000 {
+			if cmd != bench.ShellCommand || wait != 1000 {
 				m.t.Error("alias shell did not use equivalent command")
 			}
-			return nil, marker + "\n"
+			return nil, bench.Marker + "\n"
 		}
 		cmd, _ := field[string](args, "command")
 		readOnly, _ := field[bool](args, "read_only")
-		if cmd != command || !readOnly {
+		if cmd != bench.ShellCommand || !readOnly {
 			m.t.Error("shell did not use fixed read-only command")
 		}
-		return map[string]any{"ok": true, "exit_code": 0, "timed_out": false, "stdout": marker + "\n"}, ""
+		return map[string]any{"ok": true, "exit_code": 0, "timed_out": false, "stdout": bench.Marker + "\n"}, ""
 	case "job_start":
 		cmd, _ := field[string](args, "command")
-		if cmd != jobCommand {
+		if cmd != bench.JobCommand {
 			m.t.Error("job did not use fixed command")
 		}
 		return map[string]any{"id": fmt.Sprintf("job-%d", m.jobSeq.Add(1)), "error": ""}, ""
@@ -285,7 +305,7 @@ func (m *harnessMock) tool(name string, args object) (map[string]any, string) {
 		if m.neverFinish || poll == 1 {
 			return map[string]any{"id": id, "status": "running"}, ""
 		}
-		return map[string]any{"id": id, "status": "completed", "exit_code": 0, "tail": marker + "\n", "error": ""}, ""
+		return map[string]any{"id": id, "status": "completed", "exit_code": 0, "tail": bench.Marker + "\n", "error": ""}, ""
 	}
 	m.t.Error("unexpected tool call")
 	return nil, ""
@@ -304,8 +324,8 @@ func TestBenchmarkOverHTTP(t *testing.T) {
 				profileFlag = "agy"
 			}
 			var out, diagnostics bytes.Buffer
-			code := run(context.Background(), []string{"-url", server.URL, "-profile", profileFlag, "-agy-workspace", "/fixtures", "-iterations", "4", "-concurrency", "3", "-shell", "-jobs", "-poll-interval", "1ms"}, &out, &diagnostics)
-			var result report
+			code := bench.Run(context.Background(), []string{"-url", server.URL, "-profile", profileFlag, "-agy-workspace", "/fixtures", "-iterations", "4", "-concurrency", "3", "-shell", "-jobs", "-poll-interval", "1ms"}, &out, &diagnostics)
+			var result bench.Report
 			if err := json.Unmarshal(out.Bytes(), &result); code != 0 || err != nil {
 				t.Fatalf("unexpected benchmark result (exit %d): %s %s", code, out.String(), diagnostics.String())
 			}
@@ -360,8 +380,8 @@ func TestTimedCatalogMatchesDiscovery(t *testing.T) {
 			server := httptest.NewServer(&harnessMock{t: t, profile: "direct", alterList: test.alter})
 			defer server.Close()
 			var out, diagnostics bytes.Buffer
-			code := run(context.Background(), []string{"-url", server.URL, "-iterations", "1"}, &out, &diagnostics)
-			var result report
+			code := bench.Run(context.Background(), []string{"-url", server.URL, "-iterations", "1"}, &out, &diagnostics)
+			var result bench.Report
 			if err := json.Unmarshal(out.Bytes(), &result); err != nil || code != test.want || len(result.Rows) != 4 {
 				t.Fatalf("exit %d, want %d, report error %v", code, test.want, err)
 			}
@@ -374,7 +394,7 @@ func TestTimedCatalogMatchesDiscovery(t *testing.T) {
 
 func TestSSECountsBytesReadAhead(t *testing.T) {
 	body := "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\n: already buffered\n\n"
-	_, consumed, payload, err := readSSE(context.Background(), strings.NewReader(body), 7)
+	_, consumed, payload, err := bench.ReadSSE(context.Background(), strings.NewReader(body), 7)
 	if err != nil || consumed != len(body) || payload != len(`{"jsonrpc":"2.0","id":7,"result":{}}`) {
 		t.Fatalf("consumed %d of %d, JSON bytes %d, error %v", consumed, len(body), payload, err)
 	}
@@ -383,13 +403,17 @@ func TestSSECountsBytesReadAhead(t *testing.T) {
 func TestFailuresSetExitStatus(t *testing.T) {
 	t.Setenv("GEMINI_HARNESS_BENCH_TOKEN", mockBearer)
 	for _, test := range []struct{ kind, category string }{
-		{"rpc", "rpc_error"}, {"id", string(invalidRPC)}, {"tool", string(toolFailure)}, {"isError", string(toolFailure)}, {"fixture", string(fixtureFailed)},
+		{"rpc", "rpc_error"},
+		{"id", string(bench.ErrInvalidRPC)},
+		{"tool", string(bench.ErrToolFailure)},
+		{"isError", string(bench.ErrToolFailure)},
+		{"fixture", string(bench.ErrFixtureFailed)},
 	} {
 		t.Run(test.kind, func(t *testing.T) {
 			server := httptest.NewServer(&harnessMock{t: t, profile: "direct", badRead: test.kind})
 			defer server.Close()
 			var out, diagnostics bytes.Buffer
-			code := run(context.Background(), []string{"-url", server.URL, "-iterations", "1"}, &out, &diagnostics)
+			code := bench.Run(context.Background(), []string{"-url", server.URL, "-iterations", "1"}, &out, &diagnostics)
 			if code != 1 || !strings.Contains(out.String(), `"`+test.category+`": 1`) || strings.Contains(out.String()+diagnostics.String(), mockBearer) {
 				t.Fatalf("expected one redacted %s failure and exit 1, got exit %d", test.category, code)
 			}
@@ -402,13 +426,13 @@ func TestJobPollBound(t *testing.T) {
 	server := httptest.NewServer(&harnessMock{t: t, profile: "direct", neverFinish: true, polls: map[string]int{}})
 	defer server.Close()
 	var out, diagnostics bytes.Buffer
-	code := run(context.Background(), []string{"-url", server.URL, "-iterations", "1", "-jobs", "-poll-attempts", "3", "-poll-interval", "1ms"}, &out, &diagnostics)
-	var result report
+	code := bench.Run(context.Background(), []string{"-url", server.URL, "-iterations", "1", "-jobs", "-poll-attempts", "3", "-poll-interval", "1ms"}, &out, &diagnostics)
+	var result bench.Report
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil || code != 1 || len(result.Rows) != 5 {
 		t.Fatalf("expected bounded polling failure, got exit %d", code)
 	}
 	job := result.Rows[len(result.Rows)-1]
-	if job.Operation != "job_completion" || job.Polls != 3 || job.PollSuccess != 3 || job.Errors[string(pollsExhausted)] != 1 || job.Traffic.Requests != 4 || job.Latency.P95 != nil {
+	if job.Operation != "job_completion" || job.Polls != 3 || job.PollSuccess != 3 || job.Errors[string(bench.ErrPollsExhausted)] != 1 || job.Traffic.Requests != 4 || job.Latency.P95 != nil {
 		t.Fatal("job poll bound or failure accounting incorrect")
 	}
 	if len(job.PendingJobIDs) != 1 || job.PendingJobIDs[0] != "job-1" || job.UnknownLaunches != 0 {
@@ -431,8 +455,8 @@ func TestJobCancellation(t *testing.T) {
 	server := httptest.NewServer(mock)
 	defer server.Close()
 	var out, diagnostics bytes.Buffer
-	code := run(ctx, []string{"-url", server.URL, "-iterations", "3", "-concurrency", "2", "-jobs"}, &out, &diagnostics)
-	var result report
+	code := bench.Run(ctx, []string{"-url", server.URL, "-iterations", "3", "-concurrency", "2", "-jobs"}, &out, &diagnostics)
+	var result bench.Report
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil || code != 1 || len(result.Rows) != 10 {
 		t.Fatalf("expected canceled benchmark report, got exit %d, decode error %v", code, err)
 	}
@@ -453,10 +477,10 @@ func TestJobLaunchAndTerminalOutcomes(t *testing.T) {
 	}{
 		{"lost launch response", "job_start", "transport_error", 1},
 		{"HTTP launch error", "job_start", "http_403", 1},
-		{"tool launch error", "job_start", string(toolFailure), 1},
-		{"RPC launch error", "job_start", string(rpcFailure), 1},
-		{"credential in job ID", "job_start", string(invalidTool), 1},
-		{"observed terminal failure", "job_inspect", string(toolFailure), 0},
+		{"tool launch error", "job_start", string(bench.ErrToolFailure), 1},
+		{"RPC launch error", "job_start", string(bench.ErrRPCFailure), 1},
+		{"credential in job ID", "job_start", string(bench.ErrInvalidTool), 1},
+		{"observed terminal failure", "job_inspect", string(bench.ErrToolFailure), 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mock := &harnessMock{t: t, profile: "direct"}
@@ -493,8 +517,8 @@ func TestJobLaunchAndTerminalOutcomes(t *testing.T) {
 			server := httptest.NewServer(mock)
 			defer server.Close()
 			var out, diagnostics bytes.Buffer
-			code := run(context.Background(), []string{"-url", server.URL, "-iterations", "1", "-jobs"}, &out, &diagnostics)
-			var result report
+			code := bench.Run(context.Background(), []string{"-url", server.URL, "-iterations", "1", "-jobs"}, &out, &diagnostics)
+			var result bench.Report
 			if err := json.Unmarshal(out.Bytes(), &result); err != nil || code != 1 || len(result.Rows) != 5 {
 				t.Fatalf("expected job benchmark failure, got exit %d, decode error %v", code, err)
 			}
@@ -511,13 +535,15 @@ func TestJobLaunchValidationBeforeSend(t *testing.T) {
 		t.Error("invalid job arguments reached the server")
 	}))
 	defer server.Close()
-	cfg := options{endpoint: localEndpoint(server.URL), timeout: time.Second}
-	c := newClient(cfg, mockBearer)
-	defer c.http.CloseIdleConnections()
-	start := toolCall{name: "job_start", via: "act", args: map[string]any{"command": make(chan string)}}
-	sample := jobOperation(c, cfg, start, toolCall{name: "job_inspect"}).run(context.Background())
-	if sample.err != benchmarkError("invalid_request") || sample.Requests != 0 || sample.unknownLaunch || sample.pendingJobID != "" {
-		t.Fatalf("pre-send validation was recorded as a possible launch: %+v", sample)
+	c := bench.NewClient(bench.ValidateLocalEndpoint(server.URL), mockBearer, time.Second, 1)
+	defer c.CloseIdleConnections()
+	_, counts, err := c.CallTool(context.Background(), bench.ToolCall{
+		Name: "job_start",
+		Via:  "act",
+		Args: map[string]any{"command": make(chan string)},
+	})
+	if err != bench.BenchmarkError("invalid_request") || counts.Requests != 0 {
+		t.Fatalf("pre-send validation failed unexpectedly: err=%v counts=%+v", err, counts)
 	}
 }
 
@@ -531,9 +557,9 @@ func TestRequestBoundaries(t *testing.T) {
 			http.Redirect(w, r, dest.URL, http.StatusTemporaryRedirect)
 		}))
 		defer server.Close()
-		c := newClient(options{endpoint: localEndpoint(server.URL), timeout: time.Second}, mockBearer)
-		defer c.http.CloseIdleConnections()
-		if _, counts, err := c.rpc(context.Background(), "tools/list", object{}); err != statusError(http.StatusTemporaryRedirect) || counts.ResponseBytes != 0 {
+		c := bench.NewClient(bench.ValidateLocalEndpoint(server.URL), mockBearer, time.Second, 1)
+		defer c.CloseIdleConnections()
+		if _, counts, err := c.RPC(context.Background(), "tools/list", jsonObj{}); err != bench.StatusError(http.StatusTemporaryRedirect) || counts.ResponseBytes != 0 {
 			t.Fatalf("expected rejected redirect with no body read, got %v and %d bytes", err, counts.ResponseBytes)
 		}
 	})
@@ -545,9 +571,9 @@ func TestRequestBoundaries(t *testing.T) {
 			<-r.Context().Done()
 		}))
 		defer server.Close()
-		c := newClient(options{endpoint: localEndpoint(server.URL), timeout: 50 * time.Millisecond}, "")
-		defer c.http.CloseIdleConnections()
-		if _, counts, err := c.rpc(context.Background(), "tools/list", object{}); err != benchmarkError("timeout") || counts.ResponseBytes != len(": started\n\n") || counts.JSONBytes != 0 {
+		c := bench.NewClient(bench.ValidateLocalEndpoint(server.URL), "", 50*time.Millisecond, 1)
+		defer c.CloseIdleConnections()
+		if _, counts, err := c.RPC(context.Background(), "tools/list", jsonObj{}); err != bench.BenchmarkError("timeout") || counts.ResponseBytes != len(": started\n\n") || counts.JSONBytes != 0 {
 			t.Fatalf("expected a partial body read and deadline, got %v and %+v", err, counts)
 		}
 	})
@@ -557,35 +583,35 @@ func TestRequestBoundaries(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"ok":false,"status":"degraded"}`)
 		}))
 		defer server.Close()
-		c := newClient(options{endpoint: localEndpoint(server.URL), timeout: time.Second}, "")
-		defer c.http.CloseIdleConnections()
-		if _, err := c.health(context.Background()); err != benchmarkError("unhealthy") {
+		c := bench.NewClient(bench.ValidateLocalEndpoint(server.URL), "", time.Second, 1)
+		defer c.CloseIdleConnections()
+		if _, err := c.Health(context.Background()); err != bench.BenchmarkError("unhealthy") {
 			t.Fatalf("expected failure for degraded HTTP 200, got %v", err)
 		}
 	})
 	t.Run("endpoint and credentials", func(t *testing.T) {
 		for _, address := range []string{"", "http://example.org", "http://localhost.invalid/mcp", "http://localhost/mcp?private", "http://token@127.0.0.1/mcp"} {
-			if localEndpoint(address) != nil {
+			if bench.ValidateLocalEndpoint(address) != nil {
 				t.Fatal("invalid benchmark endpoint accepted")
 			}
 		}
 		file := filepath.Join(t.TempDir(), "token")
-		if err := os.WriteFile(file, []byte(mockBearer+"\n"), 0600); err != nil {
+		if err := os.WriteFile(file, []byte(mockBearer+"\n"), 0o600); err != nil {
 			t.Fatal("failed to create test credential file")
 		}
-		if token, err := bearerToken(file); err != nil || token != mockBearer {
+		if token, err := bench.LoadBearerToken(file); err != nil || token != mockBearer {
 			t.Fatal("could not read private credential file")
 		}
-		if err := os.WriteFile(file, nil, 0600); err != nil {
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
 			t.Fatal("failed to empty test credential file")
 		}
-		if _, err := bearerToken(file); err == nil {
+		if _, err := bench.LoadBearerToken(file); err == nil {
 			t.Fatal("empty credential file was accepted")
 		}
-		if err := os.Chmod(file, 0644); err != nil {
+		if err := os.Chmod(file, 0o644); err != nil {
 			t.Fatal("could not make token file public for test")
 		}
-		if _, err := bearerToken(file); err == nil {
+		if _, err := bench.LoadBearerToken(file); err == nil {
 			t.Fatal("public credential file was accepted")
 		}
 	})
@@ -605,14 +631,14 @@ func TestSelfContainedFixtures(t *testing.T) {
 			var req struct {
 				Method string
 				ID     uint64
-				Params object
+				Params jsonObj
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 			switch req.Method {
 			case "initialize":
 				w.Header().Set("Mcp-Session-Id", "fs-session")
-				reply["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": object{}}, "serverInfo": map[string]string{"name": "fs-mock", "version": "1"}}
+				reply["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": jsonObj{}}, "serverInfo": map[string]string{"name": "fs-mock", "version": "1"}}
 			case "notifications/initialized":
 				w.WriteHeader(http.StatusAccepted)
 				return
@@ -620,7 +646,7 @@ func TestSelfContainedFixtures(t *testing.T) {
 				reply["result"] = map[string]any{"tools": []any{mockSchema("file_read", "path"), mockSchema("file_search"), mockSchema("batch_read", "calls:array")}}
 			case "tools/call":
 				name, _ := field[string](req.Params, "name")
-				args, _ := field[object](req.Params, "arguments")
+				args, _ := field[jsonObj](req.Params, "arguments")
 				var payload map[string]any
 				switch name {
 				case "file_read":
@@ -643,7 +669,7 @@ func TestSelfContainedFixtures(t *testing.T) {
 				case "batch_read":
 					var calls []struct {
 						Name string
-						Args object
+						Args jsonObj
 					}
 					_ = json.Unmarshal(args["calls"], &calls)
 					items := make([]any, 0, len(calls))
@@ -667,12 +693,12 @@ func TestSelfContainedFixtures(t *testing.T) {
 		defer server.Close()
 
 		var out, diagnostics bytes.Buffer
-		code := run(context.Background(), []string{"-url", server.URL, "-fixture-dir", ws, "-iterations", "2", "-concurrency", "2"}, &out, &diagnostics)
+		code := bench.Run(context.Background(), []string{"-url", server.URL, "-fixture-dir", ws, "-iterations", "2", "-concurrency", "2"}, &out, &diagnostics)
 		if code != 0 {
 			t.Fatalf("expected exit 0 with -fixture-dir, got %d: %s %s", code, out.String(), diagnostics.String())
 		}
-		if _, err := os.Stat(filepath.Join(ws, benchFixtureDir)); !os.IsNotExist(err) {
-			t.Fatalf("expected %s to be cleaned up on exit, stat err=%v", benchFixtureDir, err)
+		if _, err := os.Stat(filepath.Join(ws, bench.FixtureDir)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be cleaned up on exit, stat err=%v", bench.FixtureDir, err)
 		}
 	})
 
@@ -689,14 +715,14 @@ func TestSelfContainedFixtures(t *testing.T) {
 			var req struct {
 				Method string
 				ID     uint64
-				Params object
+				Params jsonObj
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 			switch req.Method {
 			case "initialize":
 				w.Header().Set("Mcp-Session-Id", "mcp-session")
-				reply["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": object{}}, "serverInfo": map[string]string{"name": "mcp-mock", "version": "1"}}
+				reply["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": jsonObj{}}, "serverInfo": map[string]string{"name": "mcp-mock", "version": "1"}}
 			case "notifications/initialized":
 				w.WriteHeader(http.StatusAccepted)
 				return
@@ -709,7 +735,7 @@ func TestSelfContainedFixtures(t *testing.T) {
 				}}
 			case "tools/call":
 				name, _ := field[string](req.Params, "name")
-				args, _ := field[object](req.Params, "arguments")
+				args, _ := field[jsonObj](req.Params, "arguments")
 				var payload map[string]any
 				mu.Lock()
 				switch name {
@@ -735,9 +761,9 @@ func TestSelfContainedFixtures(t *testing.T) {
 					}
 				case "shell_exec":
 					cmd, _ := field[string](args, "command")
-					if strings.Contains(cmd, "rm -rf "+benchFixtureDir) {
+					if strings.Contains(cmd, "rm -rf "+bench.FixtureDir) {
 						for k := range files {
-							if strings.HasPrefix(k, benchFixtureDir+"/") {
+							if strings.HasPrefix(k, bench.FixtureDir+"/") {
 								delete(files, k)
 							}
 						}
@@ -755,7 +781,7 @@ func TestSelfContainedFixtures(t *testing.T) {
 		defer server.Close()
 
 		var out, diagnostics bytes.Buffer
-		code := run(context.Background(), []string{"-url", server.URL, "-iterations", "2", "-concurrency", "1"}, &out, &diagnostics)
+		code := bench.Run(context.Background(), []string{"-url", server.URL, "-iterations", "2", "-concurrency", "1"}, &out, &diagnostics)
 		if code != 0 {
 			t.Fatalf("expected exit 0 with MCP auto-fixtures, got %d: %s %s", code, out.String(), diagnostics.String())
 		}

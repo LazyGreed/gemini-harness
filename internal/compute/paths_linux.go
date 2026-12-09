@@ -13,6 +13,8 @@ import (
 const (
 	oPath       = 0x200000 // Linux O_PATH
 	maxFileSize = 8 << 20
+	// MaxFileSize is the maximum single-file byte size accepted by compute file and patch tools.
+	MaxFileSize = maxFileSize
 )
 
 func (e *Engine) relative(path string) (string, error) {

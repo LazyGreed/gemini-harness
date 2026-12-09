@@ -1,4 +1,4 @@
-package devtools
+package devtools_test
 
 import (
 	"context"
@@ -6,23 +6,22 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/devtools"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestRepoMapBlocksSymlinkEscapeInSandbox(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 	secretFile := filepath.Join(outside, "secret.py")
-	if err := os.WriteFile(secretFile, []byte("def leaked_secret():\n    return 42\n"), 0o644); err != nil {
-		t.Fatalf("write secret: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, "ok.py"), []byte("def safe_fn():\n    return 1\n"), 0o644); err != nil {
-		t.Fatalf("write ok.py: %v", err)
-	}
+	testutil.WriteFile(t, secretFile, "def leaked_secret():\n    return 42\n")
+	testutil.WriteFile(t, filepath.Join(ws, "ok.py"), "def safe_fn():\n    return 1\n")
 	if err := os.Symlink(secretFile, filepath.Join(ws, "escape.py")); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	res, err := BuildRepoMap(ws, RepoMapOptions{Path: ".", HostMode: false})
+	res, err := devtools.BuildRepoMap(ws, devtools.RepoMapOptions{Path: ".", HostMode: false})
 	if err != nil {
 		t.Fatalf("BuildRepoMap sandbox error: %v", err)
 	}
@@ -42,7 +41,7 @@ func TestRunTestsExecutorCustomAndParsers(t *testing.T) {
 		return 0, "test_add (test_calc.TestCalc.test_add) ... ok\ntest_sub (test_calc.TestCalc.test_sub) ... ok\nRan 2 tests in 0.001s\nOK\n", nil
 	}
 
-	res, err := RunTests(context.Background(), ws, TestRunOptions{
+	res, err := devtools.RunTests(context.Background(), ws, devtools.TestRunOptions{
 		RepoPath: ".",
 		Runner:   "unittest",
 		Target:   "test_calc.py",
@@ -56,11 +55,11 @@ func TestRunTestsExecutorCustomAndParsers(t *testing.T) {
 		t.Fatalf("expected unittest target and filter in command, got: %s", capturedCmd)
 	}
 	if !res.OK || res.Passed != 2 || res.Failed != 0 {
-		t.Fatalf("expected passed=2 failed=0, got: %+v", res)
+		t.Fatalf("expected passed=2 failed=0, got %+v", res)
 	}
 
 	// Custom command + generic pass/fail count parsing
-	customRes, err := RunTests(context.Background(), ws, TestRunOptions{
+	customRes, err := devtools.RunTests(context.Background(), ws, devtools.TestRunOptions{
 		RepoPath: ".",
 		Command:  "bun test",
 		Executor: func(_ context.Context, _ string, command string, _ int) (int, string, error) {
@@ -77,9 +76,21 @@ func TestRunTestsExecutorCustomAndParsers(t *testing.T) {
 		t.Fatalf("unexpected custom result: %+v", customRes)
 	}
 
-	// Pytest pass/fail parsing
-	p, f, failedList := parseTestOutput("pytest", "FAILED test_a.py::test_bad\n1 failed, 4 passed in 0.12s\n", false)
-	if p != 4 || f != 1 || len(failedList) != 1 || failedList[0] != "test_a.py::test_bad" {
-		t.Fatalf("unexpected pytest parse: passed=%d failed=%d list=%v", p, f, failedList)
+	// Pytest pass/fail parsing via stubbed python3 + Executor
+	fakeBin := t.TempDir()
+	testutil.WriteFileMode(t, filepath.Join(fakeBin, "python3"), []byte("#!/bin/sh\necho 'pytest 8.3.0'\n"), 0o755)
+	t.Setenv("PATH", fakeBin)
+	pytestRes, err := devtools.RunTests(context.Background(), ws, devtools.TestRunOptions{
+		RepoPath: ".",
+		Runner:   "pytest",
+		Executor: func(_ context.Context, _ string, _ string, _ int) (int, string, error) {
+			return 1, "FAILED test_a.py::test_bad\n1 failed, 4 passed in 0.12s\n", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunTests pytest error: %v", err)
+	}
+	if pytestRes.Passed != 4 || pytestRes.Failed != 1 || len(pytestRes.FailedTests) != 1 || pytestRes.FailedTests[0] != "test_a.py::test_bad" {
+		t.Fatalf("unexpected pytest parse: %+v", pytestRes)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
@@ -26,6 +27,16 @@ type filePatch struct {
 type patchHunk struct {
 	OldStart int
 	Lines    []string
+}
+
+type pendingPatchWrite struct {
+	rel     string
+	abs     string
+	content []byte
+	mode    os.FileMode
+	deleted bool
+	created bool
+	hunks   int
 }
 
 func (e *Engine) applyPatch(a *arguments) (any, error) {
@@ -45,240 +56,18 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
 
-	type pendingWrite struct {
-		rel         string
-		abs         string
-		content     []byte
-		mode        os.FileMode
-		origContent []byte
-		origMode    os.FileMode
-		origExisted bool
-		tmpPath     string
-		deleted     bool
-		created     bool
-		hunks       int
-	}
-	pending := make([]pendingWrite, 0, len(patches))
-
+	pending := make([]pendingPatchWrite, 0, len(patches))
 	for _, fp := range patches {
-		target := fp.NewPath
-		if target == "/dev/null" {
-			target = fp.OldPath
-		}
-		var rel, abs, literalAbs string
-		if e.isHostMode() && e.isOutsideWorkspace(target) {
-			literalAbs = filepath.Clean(target)
-			if strings.HasPrefix(literalAbs, "~/") {
-				if home, err := os.UserHomeDir(); err == nil && home != "" {
-					literalAbs = filepath.Join(home, literalAbs[2:])
-				}
-			}
-			resolved, err := e.resolveHostPath(target)
-			if err != nil {
-				return nil, fmt.Errorf("patch path %q: %w", target, err)
-			}
-			rel, abs = resolved, resolved
-		} else {
-			var err error
-			rel, err = e.relative(target)
-			if err != nil {
-				return nil, fmt.Errorf("patch path %q: %w", target, err)
-			}
-			literalAbs = filepath.Join(e.cfg.Root, rel)
-			if !e.isHostMode() {
-				resolved, err := hostpath.Resolve(e.cfg.Root, rel, false)
-				if err != nil {
-					return nil, fmt.Errorf("patch path %q: %w", target, err)
-				}
-				abs = resolved
-			} else {
-				resolved, err := e.resolveHostPath(rel)
-				if err != nil {
-					return nil, fmt.Errorf("patch path %q: %w", target, err)
-				}
-				abs = resolved
-			}
-		}
-		// Enforce protected-path rules canonically after symlink resolution.
-		if !e.isHostMode() {
-			canonRel, err := filepath.Rel(e.cfg.Root, abs)
-			if err != nil || !filepath.IsLocal(canonRel) || protected(canonRel) {
-				return nil, fmt.Errorf("patch cannot modify protected path %q", target)
-			}
-		} else {
-			for _, part := range strings.Split(filepath.Clean(abs), string(filepath.Separator)) {
-				if part == ".harness" || part == ".git" {
-					return nil, fmt.Errorf("patch cannot modify protected path %q", target)
-				}
-			}
-		}
-		// Reject symlink targets even when the link points inside the workspace.
-		if literalAbs != "" {
-			if linfo, lerr := os.Lstat(literalAbs); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("patch target %q cannot be a symlink", target)
-			}
-		}
-		if _, err := inspectPatchTarget(abs, true); err != nil {
-			return nil, fmt.Errorf("patch target %q: %w", target, err)
-		}
-
-		if fp.NewPath == "/dev/null" {
-			pw := pendingWrite{rel: rel, abs: abs, deleted: true, hunks: len(fp.Hunks)}
-			if info, err := inspectPatchTarget(abs, true); err != nil {
-				return nil, fmt.Errorf("delete %s: %w", rel, err)
-			} else if info != nil {
-				data, err := readPatchFile(abs)
-				if err != nil {
-					return nil, fmt.Errorf("read %s: %w", rel, err)
-				}
-				pw.origExisted = true
-				pw.origContent = data
-				pw.origMode = info.Mode().Perm()
-			}
-			pending = append(pending, pw)
-			continue
-		}
-		var orig string
-		mode := os.FileMode(0o644)
-		var origContent []byte
-		var origMode os.FileMode
-		origExisted := false
-		created := fp.OldPath == "/dev/null"
-		if !created {
-			info, err := inspectPatchTarget(abs, false)
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", rel, err)
-			}
-			mode = info.Mode().Perm()
-			data, err := readPatchFile(abs)
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", rel, err)
-			}
-			orig = string(data)
-			origContent = data
-			origMode = mode
-			origExisted = true
-		} else if info, err := inspectPatchTarget(abs, true); err != nil {
-			return nil, fmt.Errorf("read %s: %w", rel, err)
-		} else if info != nil {
-			data, err := readPatchFile(abs)
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", rel, err)
-			}
-			origContent = data
-			origMode = info.Mode().Perm()
-			origExisted = true
-		}
-		updated, err := applyHunks(orig, fp.Hunks)
+		pw, err := e.planFilePatch(fp)
 		if err != nil {
-			return nil, fmt.Errorf("patch %s: %w", rel, err)
+			return nil, err
 		}
-		if len(updated) > maxFileSize {
-			return nil, fmt.Errorf("patch %s: resulting file exceeds %d bytes", rel, maxFileSize)
-		}
-		pending = append(pending, pendingWrite{
-			rel:         rel,
-			abs:         abs,
-			content:     []byte(updated),
-			mode:        mode,
-			origContent: origContent,
-			origMode:    origMode,
-			origExisted: origExisted,
-			created:     created,
-			hunks:       len(fp.Hunks),
-		})
+		pending = append(pending, pw)
 	}
 
 	if !dryRun {
-		cleanupTemps := func() {
-			for i := range pending {
-				if pending[i].tmpPath != "" {
-					_ = os.Remove(pending[i].tmpPath)
-					pending[i].tmpPath = ""
-				}
-			}
-		}
-		// Stage all writes into temp files in each target's parent directory first.
-		for i := range pending {
-			if pending[i].deleted {
-				continue
-			}
-			parentDir := filepath.Dir(pending[i].abs)
-			if err := os.MkdirAll(parentDir, 0o755); err != nil {
-				cleanupTemps()
-				return nil, err
-			}
-			tmp, err := os.CreateTemp(parentDir, ".gemini-harness-patch-*")
-			if err != nil {
-				cleanupTemps()
-				return nil, err
-			}
-			tmpName := tmp.Name()
-			if _, err := tmp.Write(pending[i].content); err != nil {
-				tmp.Close()
-				_ = os.Remove(tmpName)
-				cleanupTemps()
-				return nil, err
-			}
-			if err := tmp.Chmod(pending[i].mode); err != nil {
-				tmp.Close()
-				_ = os.Remove(tmpName)
-				cleanupTemps()
-				return nil, err
-			}
-			if err := tmp.Close(); err != nil {
-				_ = os.Remove(tmpName)
-				cleanupTemps()
-				return nil, err
-			}
-			pending[i].tmpPath = tmpName
-		}
-
-		rollback := func(committed []pendingWrite) {
-			for i := len(committed) - 1; i >= 0; i-- {
-				pw := committed[i]
-				if pw.origExisted {
-					parentDir := filepath.Dir(pw.abs)
-					if tmp, err := os.CreateTemp(parentDir, ".gemini-harness-rollback-*"); err == nil {
-						tmpName := tmp.Name()
-						_, wErr := tmp.Write(pw.origContent)
-						chErr := tmp.Chmod(pw.origMode)
-						cErr := tmp.Close()
-						if wErr == nil && chErr == nil && cErr == nil && os.Rename(tmpName, pw.abs) == nil {
-							continue
-						}
-						_ = os.Remove(tmpName)
-					}
-					_ = os.WriteFile(pw.abs, pw.origContent, pw.origMode)
-				} else {
-					_ = os.Remove(pw.abs)
-				}
-			}
-		}
-
-		committed := make([]pendingWrite, 0, len(pending))
-		for i := range pending {
-			pw := &pending[i]
-			if _, err := inspectPatchTarget(pw.abs, true); err != nil {
-				cleanupTemps()
-				rollback(committed)
-				return nil, fmt.Errorf("commit %s: %w", pw.rel, err)
-			}
-			if pw.deleted {
-				if err := os.Remove(pw.abs); err != nil && !errors.Is(err, os.ErrNotExist) {
-					cleanupTemps()
-					rollback(committed)
-					return nil, err
-				}
-			} else {
-				if err := os.Rename(pw.tmpPath, pw.abs); err != nil {
-					cleanupTemps()
-					rollback(committed)
-					return nil, err
-				}
-				pw.tmpPath = ""
-			}
-			committed = append(committed, *pw)
+		if err := commitPatches(pending); err != nil {
+			return nil, err
 		}
 	}
 
@@ -292,6 +81,147 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 		})
 	}
 	return map[string]any{"ok": true, "dry_run": dryRun, "files": results, "count": len(results)}, nil
+}
+
+func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) {
+	var literalAbs string
+	if e.isHostMode() && e.isOutsideWorkspace(target) {
+		literalAbs = filepath.Clean(target)
+		if strings.HasPrefix(literalAbs, "~/") {
+			if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+				literalAbs = filepath.Join(home, literalAbs[2:])
+			}
+		}
+		resolved, rErr := e.resolveHostPath(target)
+		if rErr != nil {
+			return "", "", fmt.Errorf("patch path %q: %w", target, rErr)
+		}
+		rel, abs = resolved, resolved
+	} else {
+		rel, err = e.relative(target)
+		if err != nil {
+			return "", "", fmt.Errorf("patch path %q: %w", target, err)
+		}
+		literalAbs = filepath.Join(e.cfg.Root, rel)
+		if !e.isHostMode() {
+			resolved, rErr := hostpath.Resolve(e.cfg.Root, rel, false)
+			if rErr != nil {
+				return "", "", fmt.Errorf("patch path %q: %w", target, rErr)
+			}
+			abs = resolved
+		} else {
+			resolved, rErr := e.resolveHostPath(rel)
+			if rErr != nil {
+				return "", "", fmt.Errorf("patch path %q: %w", target, rErr)
+			}
+			abs = resolved
+		}
+	}
+	// Enforce protected-path rules canonically after symlink resolution.
+	if !e.isHostMode() {
+		canonRel, rErr := filepath.Rel(e.cfg.Root, abs)
+		if rErr != nil || !filepath.IsLocal(canonRel) || protected(canonRel) {
+			return "", "", fmt.Errorf("patch cannot modify protected path %q", target)
+		}
+	} else {
+		for _, part := range strings.Split(filepath.Clean(abs), string(filepath.Separator)) {
+			if part == ".harness" || part == ".git" {
+				return "", "", fmt.Errorf("patch cannot modify protected path %q", target)
+			}
+		}
+	}
+	// Reject symlink targets even when the link points inside the workspace.
+	if literalAbs != "" {
+		if linfo, lerr := os.Lstat(literalAbs); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return "", "", fmt.Errorf("patch target %q cannot be a symlink", target)
+		}
+	}
+	if _, err := inspectPatchTarget(abs, true); err != nil {
+		return "", "", fmt.Errorf("patch target %q: %w", target, err)
+	}
+	return rel, abs, nil
+}
+
+func (e *Engine) planFilePatch(fp filePatch) (pendingPatchWrite, error) {
+	target := fp.NewPath
+	if target == "/dev/null" {
+		target = fp.OldPath
+	}
+	rel, abs, err := e.resolvePatchTarget(target)
+	if err != nil {
+		return pendingPatchWrite{}, err
+	}
+	if fp.NewPath == "/dev/null" {
+		if _, err := inspectPatchTarget(abs, true); err != nil {
+			return pendingPatchWrite{}, fmt.Errorf("delete %s: %w", rel, err)
+		}
+		return pendingPatchWrite{rel: rel, abs: abs, deleted: true, hunks: len(fp.Hunks)}, nil
+	}
+
+	var orig string
+	mode := os.FileMode(0o644)
+	created := fp.OldPath == "/dev/null"
+	if !created {
+		info, err := inspectPatchTarget(abs, false)
+		if err != nil {
+			return pendingPatchWrite{}, fmt.Errorf("read %s: %w", rel, err)
+		}
+		mode = info.Mode().Perm()
+		data, err := readPatchFile(abs)
+		if err != nil {
+			return pendingPatchWrite{}, fmt.Errorf("read %s: %w", rel, err)
+		}
+		orig = string(data)
+	} else if _, err := inspectPatchTarget(abs, true); err != nil {
+		return pendingPatchWrite{}, fmt.Errorf("read %s: %w", rel, err)
+	}
+
+	updated, err := applyHunks(orig, fp.Hunks)
+	if err != nil {
+		return pendingPatchWrite{}, fmt.Errorf("patch %s: %w", rel, err)
+	}
+	if len(updated) > maxFileSize {
+		return pendingPatchWrite{}, fmt.Errorf("patch %s: resulting file exceeds %d bytes", rel, maxFileSize)
+	}
+	return pendingPatchWrite{
+		rel:     rel,
+		abs:     abs,
+		content: []byte(updated),
+		mode:    mode,
+		created: created,
+		hunks:   len(fp.Hunks),
+	}, nil
+}
+
+func commitPatches(pending []pendingPatchWrite) error {
+	backups := safefs.NewBackupSet()
+	for _, pw := range pending {
+		if err := backups.Snapshot(pw.abs); err != nil {
+			return fmt.Errorf("snapshot %s: %w", pw.rel, err)
+		}
+	}
+	for _, pw := range pending {
+		if _, err := inspectPatchTarget(pw.abs, true); err != nil {
+			_ = backups.Restore()
+			return fmt.Errorf("commit %s: %w", pw.rel, err)
+		}
+		if pw.deleted {
+			if err := os.Remove(pw.abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = backups.Restore()
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(pw.abs), 0o755); err != nil {
+			_ = backups.Restore()
+			return err
+		}
+		if err := safefs.WriteFileAtomic(pw.abs, pw.content, pw.mode); err != nil {
+			_ = backups.Restore()
+			return err
+		}
+	}
+	return nil
 }
 
 // inspectPatchTarget verifies via Lstat that an existing patch target is a

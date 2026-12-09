@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
@@ -407,5 +408,9 @@ func tailChars(s string, maxChars int) string {
 	if len(s) <= maxChars {
 		return s
 	}
-	return "...[truncated]\n" + s[len(s)-maxChars:]
+	start := len(s) - maxChars
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return "...[truncated]\n" + s[start:]
 }

@@ -1,4 +1,4 @@
-package search
+package search_test
 
 import (
 	"context"
@@ -7,21 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-)
 
-func writeSearchFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
+	"github.com/LazyGreed/gemini-harness/internal/search"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
+)
 
 func TestGoASTSymbolSearch(t *testing.T) {
 	root := t.TempDir()
-	writeSearchFile(t, filepath.Join(root, "pkg", "greet.go"), `package pkg
+	testutil.WriteFile(t, filepath.Join(root, "pkg", "greet.go"), `package pkg
 
 type Greeter struct {
 	Name string
@@ -42,13 +35,13 @@ func Greet(name string) string {
 func (g *Greeter) Speak() {
 }
 `)
-	s, err := NewWithOptions(root, Options{DisableRipgrep: true})
+	s, err := search.NewWithOptions(root, search.Options{DisableRipgrep: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
 
-	res, err := s.SymbolSearch(ctx, Query{Text: "^Greet$", Regex: true, Mode: ModeGo})
+	res, err := s.SymbolSearch(ctx, search.Query{Text: "^Greet$", Regex: true, Mode: search.ModeGo})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +53,7 @@ func (g *Greeter) Speak() {
 		t.Fatalf("unexpected symbol match: %+v", m)
 	}
 
-	res, err = s.SymbolSearch(ctx, Query{Text: "Speak", Mode: ModeGo, Kinds: []string{"method"}})
+	res, err = s.SymbolSearch(ctx, search.Query{Text: "Speak", Mode: search.ModeGo, Kinds: []string{"method"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +61,7 @@ func (g *Greeter) Speak() {
 		t.Fatalf("expected method symbol, got %+v", res.Matches)
 	}
 
-	res, err = s.SymbolSearch(ctx, Query{Text: "Greet", Mode: ModeGo, Kinds: []string{"type"}})
+	res, err = s.SymbolSearch(ctx, search.Query{Text: "Greet", Mode: search.ModeGo, Kinds: []string{"type"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +69,7 @@ func (g *Greeter) Speak() {
 		t.Fatalf("expected filtered struct symbol, got %+v", res.Matches)
 	}
 
-	res, err = s.SymbolSearch(ctx, Query{Text: "greet", Mode: ModeGo, CaseSensitive: true})
+	res, err = s.SymbolSearch(ctx, search.Query{Text: "greet", Mode: search.ModeGo, CaseSensitive: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,20 +80,20 @@ func (g *Greeter) Speak() {
 
 func TestNativeTextFallback(t *testing.T) {
 	root := t.TempDir()
-	writeSearchFile(t, filepath.Join(root, "notes.txt"), "alpha one\nBeta alpha\nnothing\n")
-	writeSearchFile(t, filepath.Join(root, "blob.bin"), "alpha\x00binary\n")
+	testutil.WriteFile(t, filepath.Join(root, "notes.txt"), "alpha one\nBeta alpha\nnothing\n")
+	testutil.WriteFile(t, filepath.Join(root, "blob.bin"), "alpha\x00binary\n")
 	outside := t.TempDir()
-	writeSearchFile(t, filepath.Join(outside, "secret.txt"), "alpha outside\n")
+	testutil.WriteFile(t, filepath.Join(outside, "secret.txt"), "alpha outside\n")
 	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewWithOptions(root, Options{DisableRipgrep: true})
+	s, err := search.NewWithOptions(root, search.Options{DisableRipgrep: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
 
-	res, err := s.SymbolSearch(ctx, Query{Text: "alpha", Mode: ModeText})
+	res, err := s.SymbolSearch(ctx, search.Query{Text: "alpha", Mode: search.ModeText})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,18 +107,18 @@ func TestNativeTextFallback(t *testing.T) {
 		t.Fatalf("unexpected second match: %+v", res.Matches[1])
 	}
 
-	res, err = s.SymbolSearch(ctx, Query{Text: "beta", Mode: ModeText, CaseSensitive: true})
+	res, err = s.SymbolSearch(ctx, search.Query{Text: "beta", Mode: search.ModeText, CaseSensitive: true})
 	if err != nil || len(res.Matches) != 0 {
 		t.Fatalf("expected case-sensitive miss, got %+v %v", res, err)
 	}
-	res, err = s.SymbolSearch(ctx, Query{Text: "^alpha", Regex: true, Mode: ModeText})
+	res, err = s.SymbolSearch(ctx, search.Query{Text: "^alpha", Regex: true, Mode: search.ModeText})
 	if err != nil || len(res.Matches) != 1 {
 		t.Fatalf("expected regex match, got %+v %v", res, err)
 	}
-	if _, err := s.SymbolSearch(ctx, Query{Text: "alpha", Mode: ModeText, Path: "../outside"}); err == nil {
+	if _, err := s.SymbolSearch(ctx, search.Query{Text: "alpha", Mode: search.ModeText, Path: "../outside"}); err == nil {
 		t.Fatal("expected traversal path to be rejected")
 	}
-	if _, err := s.SymbolSearch(ctx, Query{Text: "alpha", Mode: ModeText, Path: "escape/secret.txt"}); err == nil {
+	if _, err := s.SymbolSearch(ctx, search.Query{Text: "alpha", Mode: search.ModeText, Path: "escape/secret.txt"}); err == nil {
 		t.Fatal("expected symlink escape to be rejected")
 	}
 }
@@ -135,13 +128,13 @@ func TestRipgrepFallbackWhenAvailable(t *testing.T) {
 		t.Skip("ripgrep is not installed")
 	}
 	root := t.TempDir()
-	writeSearchFile(t, filepath.Join(root, "one.txt"), "needle here\n")
-	writeSearchFile(t, filepath.Join(root, "two.txt"), "another needle\n")
-	s, err := New(root)
+	testutil.WriteFile(t, filepath.Join(root, "one.txt"), "needle here\n")
+	testutil.WriteFile(t, filepath.Join(root, "two.txt"), "another needle\n")
+	s, err := search.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := s.SymbolSearch(context.Background(), Query{Text: "needle", Mode: ModeText})
+	res, err := s.SymbolSearch(context.Background(), search.Query{Text: "needle", Mode: search.ModeText})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,15 +150,15 @@ func TestRipgrepFallbackWhenAvailable(t *testing.T) {
 
 func TestSearchAutoBoundsAndCall(t *testing.T) {
 	root := t.TempDir()
-	writeSearchFile(t, filepath.Join(root, "code.go"), "package demo\n\nfunc Target() {}\n")
-	writeSearchFile(t, filepath.Join(root, "plain.txt"), "target text\n")
-	s, err := NewWithOptions(root, Options{DisableRipgrep: true, MaxResults: 2})
+	testutil.WriteFile(t, filepath.Join(root, "code.go"), "package demo\n\nfunc Target() {}\n")
+	testutil.WriteFile(t, filepath.Join(root, "plain.txt"), "target text\n")
+	s, err := search.NewWithOptions(root, search.Options{DisableRipgrep: true, MaxResults: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
 
-	res, err := s.SymbolSearch(ctx, Query{Text: "Target"})
+	res, err := s.SymbolSearch(ctx, search.Query{Text: "Target"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +166,7 @@ func TestSearchAutoBoundsAndCall(t *testing.T) {
 		t.Fatalf("expected Go AST precedence, got %+v", res)
 	}
 
-	res, err = s.SymbolSearch(ctx, Query{Text: "target", CaseSensitive: true})
+	res, err = s.SymbolSearch(ctx, search.Query{Text: "target", CaseSensitive: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,9 +175,9 @@ func TestSearchAutoBoundsAndCall(t *testing.T) {
 	}
 
 	for i := 0; i < 5; i++ {
-		writeSearchFile(t, filepath.Join(root, "many", "f"+string(rune('a'+i))+".txt"), "needle\n")
+		testutil.WriteFile(t, filepath.Join(root, "many", "f"+string(rune('a'+i))+".txt"), "needle\n")
 	}
-	res, err = s.SymbolSearch(ctx, Query{Text: "needle"})
+	res, err = s.SymbolSearch(ctx, search.Query{Text: "needle"})
 	if err != nil {
 		t.Fatal(err)
 	}

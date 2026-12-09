@@ -1,4 +1,4 @@
-package compute
+package compute_test
 
 import (
 	"context"
@@ -12,6 +12,8 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/compute"
 )
 
 func initNestedGit(t *testing.T, root, path string) {
@@ -30,7 +32,7 @@ func TestMetadataIsolation(t *testing.T) {
 		"linked/worktree/.git":      "gitdir: ../../.git/worktrees/linked\n",
 		"nested/.harness/state/db":  "state data",
 	}
-	e := engine(t, func(cfg *Config) {
+	e := engine(t, func(cfg *compute.Config) {
 		git(t, cfg.Root, "init", "-q")
 		initNestedGit(t, cfg.Root, "embedded/repo")
 		fixtures[".git/worktrees/linked/gitdir"] = filepath.Join(cfg.Root, "linked/worktree/.git") + "\n"
@@ -41,7 +43,7 @@ func TestMetadataIsolation(t *testing.T) {
 	for path := range fixtures {
 		failCall(t, e, "file_read", map[string]any{"path": path})
 	}
-	if err := os.Symlink("embedded/repo/.git/config", filepath.Join(e.cfg.Root, "metadata-alias")); err != nil {
+	if err := os.Symlink("embedded/repo/.git/config", filepath.Join(e.Root(), "metadata-alias")); err != nil {
 		t.Fatal(err)
 	}
 	r := call(t, e, "shell_exec", map[string]any{"command": `
@@ -61,7 +63,7 @@ printf sandbox > embedded/repo/user.txt
 		t.Fatal(r)
 	}
 	for path, want := range fixtures {
-		if data, err := os.ReadFile(filepath.Join(e.cfg.Root, path)); err != nil || string(data) != want {
+		if data, err := os.ReadFile(filepath.Join(e.Root(), path)); err != nil || string(data) != want {
 			t.Fatalf("host metadata %s = %q, %v", path, data, err)
 		}
 	}
@@ -69,7 +71,7 @@ printf sandbox > embedded/repo/user.txt
 
 func TestNestedSpecialMetadataDoesNotBlockLaunch(t *testing.T) {
 	e := engine(t, nil)
-	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/value"), "private")
+	writeFixture(t, filepath.Join(e.Root(), ".harness/private/value"), "private")
 	r := call(t, e, "shell_exec", map[string]any{"command": `
 set -eu
 mkdir fake pipe
@@ -101,7 +103,7 @@ func TestPlainWorkspaceReservesRootGit(t *testing.T) {
 			if initialized {
 				git(t, root, "init", "-q")
 			}
-			e, err := New(Config{Root: root})
+			e, err := compute.New(compute.Config{Root: root})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -136,7 +138,7 @@ printf writable > ordinary.txt
 
 func TestRootMetadataRequiresSafeType(t *testing.T) {
 	e := engine(t, nil)
-	gitDir := filepath.Join(e.cfg.Root, ".git")
+	gitDir := filepath.Join(e.Root(), ".git")
 	if err := os.Remove(gitDir); err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +147,7 @@ func TestRootMetadataRequiresSafeType(t *testing.T) {
 		t.Fatal(err)
 	}
 	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
-	if other, err := New(Config{Root: e.cfg.Root}); err == nil {
+	if other, err := compute.New(compute.Config{Root: e.Root()}); err == nil {
 		other.Close()
 		t.Fatal("accepted a FIFO as root .git at startup")
 	}
@@ -155,18 +157,18 @@ func TestRootMetadataRequiresSafeType(t *testing.T) {
 	if err := os.Mkdir(gitDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(filepath.Join(e.cfg.Root, ".harness"), filepath.Join(e.cfg.Root, "original-harness")); err != nil {
+	if err := os.Rename(filepath.Join(e.Root(), ".harness"), filepath.Join(e.Root(), "original-harness")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(".", filepath.Join(e.cfg.Root, ".harness")); err != nil {
+	if err := os.Symlink(".", filepath.Join(e.Root(), ".harness")); err != nil {
 		t.Fatal(err)
 	}
 	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
 }
 
 func TestReleaseCommandFilesKeepsCallerAndEngineFiles(t *testing.T) {
-	e := engine(t, func(cfg *Config) { initNestedGit(t, cfg.Root, "nested") })
-	cmd, err := e.Command(context.Background(), Request{Command: "test ! -e nested/.git/config"})
+	e := engine(t, func(cfg *compute.Config) { initNestedGit(t, cfg.Root, "nested") })
+	cmd, err := e.Command(context.Background(), compute.Request{Command: "test ! -e nested/.git/config"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,8 +183,8 @@ func TestReleaseCommandFilesKeepsCallerAndEngineFiles(t *testing.T) {
 	defer caller.Close()
 	cmd.ExtraFiles = append(cmd.ExtraFiles, caller)
 	err = cmd.Start()
-	ReleaseCommandFiles(cmd)
-	ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,10 +196,11 @@ func TestReleaseCommandFilesKeepsCallerAndEngineFiles(t *testing.T) {
 			t.Fatalf("compute descriptor remained open: %v", err)
 		}
 	}
-	for _, file := range []*os.File{e.root, caller} {
-		if _, err := file.Stat(); err != nil {
-			t.Fatalf("caller or engine descriptor was closed: %v", err)
-		}
+	if _, err := caller.Stat(); err != nil {
+		t.Fatalf("caller descriptor was closed: %v", err)
+	}
+	if _, err := e.Call(context.Background(), "file_tree", nil); err != nil {
+		t.Fatalf("engine root descriptor was closed: %v", err)
 	}
 }
 
@@ -242,8 +245,8 @@ if allow_network:
                 assert family == socket.AF_INET6 and err.errno == errno.EAFNOSUPPORT
 `
 	for _, allowNetwork := range []bool{false, true} {
-		e := engine(t, func(cfg *Config) { cfg.AllowNetwork = allowNetwork })
-		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(e.cfg.Root, "host.sock"), Net: "unix"})
+		e := engine(t, func(cfg *compute.Config) { cfg.AllowNetwork = allowNetwork })
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(e.Root(), "host.sock"), Net: "unix"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,13 +265,13 @@ if allow_network:
 }
 
 func TestMetadataAliases(t *testing.T) {
-	e := engine(t, func(cfg *Config) {
+	e := engine(t, func(cfg *compute.Config) {
 		metadata := filepath.Join(cfg.Root, "linked/.git")
 		writeFixture(t, metadata, "gitdir: ../.git/worktrees/linked\n")
 		writeFixture(t, filepath.Join(cfg.Root, ".git/worktrees/linked/gitdir"), metadata+"\n")
 	})
-	metadata := filepath.Join(e.cfg.Root, "linked/.git")
-	if err := os.Link(metadata, filepath.Join(e.cfg.Root, "linked-alias")); err != nil {
+	metadata := filepath.Join(e.Root(), "linked/.git")
+	if err := os.Link(metadata, filepath.Join(e.Root(), "linked-alias")); err != nil {
 		t.Fatal(err)
 	}
 	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
@@ -276,7 +279,7 @@ func TestMetadataAliases(t *testing.T) {
 }
 
 func TestShellConcurrency(t *testing.T) {
-	e := engine(t, func(cfg *Config) {
+	e := engine(t, func(cfg *compute.Config) {
 		initNestedGit(t, cfg.Root, "one")
 		writeFixture(t, filepath.Join(cfg.Root, "two/.harness/state/db"), "protected")
 	})
@@ -311,37 +314,37 @@ func TestExpectedSHAConcurrency(t *testing.T) {
 }
 
 func TestAggregateLimitsRequireScope(t *testing.T) {
-	e := engine(t, func(cfg *Config) { cfg.RequireAggregateLimits = true })
-	e.systemd = ""
+	e := engine(t, func(cfg *compute.Config) { cfg.RequireAggregateLimits = true })
+	e.DisableSystemdScope()
 	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
 	failCall(t, e, "code_run", map[string]any{"code": ":"})
-	if cmd, err := e.Command(context.Background(), Request{Command: ":", Detached: true}); err == nil {
+	if cmd, err := e.Command(context.Background(), compute.Request{Command: ":", Detached: true}); err == nil {
 		t.Fatalf("detached command accepted memory-only fallback: %v", cmd.Args)
 	}
 }
 
 func TestDetachedCommand(t *testing.T) {
 	e := engine(t, nil)
-	foreground, err := e.Command(context.Background(), Request{Command: ":"})
+	foreground, err := e.Command(context.Background(), compute.Request{Command: ":"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ReleaseCommandFiles(foreground)
+	compute.ReleaseCommandFiles(foreground)
 	if !slices.Contains(foreground.Args, "--die-with-parent") {
 		t.Fatal("foreground command lacks parent-death signal")
 	}
 	failCall(t, e, "shell_exec", map[string]any{"command": ":", "detached": true})
 	failCall(t, e, "code_run", map[string]any{"code": ":", "detached": true})
-	writeFixture(t, filepath.Join(e.cfg.Root, ".harness/private/secret"), "hidden")
+	writeFixture(t, filepath.Join(e.Root(), ".harness/private/secret"), "hidden")
 	launcher := exec.Command(os.Args[0], "-test.run=^TestDetachedLauncher$")
-	launcher.Env = append(os.Environ(), "COMPUTE_TEST_DETACHED_ROOT="+e.cfg.Root, "GORACE=atexit_sleep_ms=0")
+	launcher.Env = append(os.Environ(), "COMPUTE_TEST_DETACHED_ROOT="+e.Root(), "GORACE=atexit_sleep_ms=0")
 	// Keep sandbox stderr out of the pipe waiting for the launcher to exit.
 	launcher.ExtraFiles = []*os.File{sandboxTestStderr(t)}
 	if data, err := launcher.CombinedOutput(); err != nil {
 		t.Fatalf("launcher: %s (%v)", data, err)
 	}
-	writeFixture(t, filepath.Join(e.cfg.Root, "launcher-exited"), "")
-	waitForFile(t, filepath.Join(e.cfg.Root, "survived-launcher"))
+	writeFixture(t, filepath.Join(e.Root(), "launcher-exited"), "")
+	waitForFile(t, filepath.Join(e.Root(), "survived-launcher"))
 }
 
 func TestDetachedLauncher(t *testing.T) {
@@ -349,24 +352,29 @@ func TestDetachedLauncher(t *testing.T) {
 	if root == "" {
 		return
 	}
-	e, err := New(Config{Root: root})
+	e, err := compute.New(compute.Config{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd, err := e.Command(context.Background(), Request{
+	cmd, err := e.Command(context.Background(), compute.Request{
 		Command:    `touch launched; until test -e launcher-exited; do sleep .05; done; test ! -e .harness/private/secret && touch survived-launcher`,
 		TimeoutSec: 4, Detached: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(cmd.Args, "--die-with-parent") || !slices.Contains(cmd.Args, "--unshare-all") || len(cmd.ExtraFiles) < 2 || cmd.ExtraFiles[0] != e.root {
+	rootInfo, err := os.Stat(e.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraInfo, extraErr := cmd.ExtraFiles[0].Stat()
+	if slices.Contains(cmd.Args, "--die-with-parent") || !slices.Contains(cmd.Args, "--unshare-all") || len(cmd.ExtraFiles) < 2 || extraErr != nil || !os.SameFile(rootInfo, extraInfo) {
 		t.Fatalf("detached command violates the sandbox contract: %v", cmd.Args)
 	}
 	t.Logf("sandbox command: %q", cmd.Args)
 	cmd.Stderr = os.NewFile(3, "sandbox-stderr")
 	err = cmd.Start()
-	ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +383,7 @@ func TestDetachedLauncher(t *testing.T) {
 }
 
 func TestSetPolicyTogglesSeccompNetworkFilter(t *testing.T) {
-	e := engine(t, func(cfg *Config) {
+	e := engine(t, func(cfg *compute.Config) {
 		cfg.AllowNetwork = false
 	})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

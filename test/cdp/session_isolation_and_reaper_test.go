@@ -1,4 +1,4 @@
-package cdp
+package cdp_test
 
 import (
 	"bufio"
@@ -7,15 +7,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 type mockWSReq struct {
@@ -93,7 +96,7 @@ func TestCDPResizeAction(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "Chrome/130.0-resize"})
 		case "/json/list":
 			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/page/T1"
-			_ = json.NewEncoder(w).Encode([]Target{
+			_ = json.NewEncoder(w).Encode([]cdp.Target{
 				{ID: "T1", Type: "page", Title: "App", URL: "http://localhost:3000", WebSocketDebuggerURL: wsURL},
 			})
 		case "/devtools/page/T1":
@@ -127,7 +130,7 @@ func TestCDPResizeAction(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := New(t.TempDir(), srv.URL)
+	client, err := cdp.New(t.TempDir(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +182,7 @@ func TestCDPProjectIsolationAndCloseProject(t *testing.T) {
 		mu             sync.Mutex
 		nextCtx        int
 		nextTarget     int
-		targets        = map[string]Target{}
+		targets        = map[string]cdp.Target{}
 		targetCtx      = map[string]string{}
 		disposedCtxs   []string
 		targetRequests = map[string][]string{}
@@ -196,8 +199,8 @@ func TestCDPProjectIsolationAndCloseProject(t *testing.T) {
 			})
 		case r.URL.Path == "/json/list":
 			mu.Lock()
-			list := make([]Target, 0, len(targets)+1)
-			list = append(list, Target{
+			list := make([]cdp.Target, 0, len(targets)+1)
+			list = append(list, cdp.Target{
 				ID:                   "DEFAULT",
 				Type:                 "page",
 				Title:                "Default",
@@ -237,7 +240,7 @@ func TestCDPProjectIsolationAndCloseProject(t *testing.T) {
 					mu.Lock()
 					nextTarget++
 					tid := fmt.Sprintf("T-P%d", nextTarget)
-					targets[tid] = Target{
+					targets[tid] = cdp.Target{
 						ID:                   tid,
 						Type:                 "page",
 						Title:                "Project " + ctxID,
@@ -294,7 +297,7 @@ func TestCDPProjectIsolationAndCloseProject(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := New(t.TempDir(), srv.URL)
+	client, err := cdp.New(t.TempDir(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +340,7 @@ func TestCDPProjectIsolationAndCloseProject(t *testing.T) {
 		t.Fatalf("proj-a targets failed: %v", err)
 	}
 	tgtMap := tgtRes.(map[string]any)
-	projTargets := tgtMap["targets"].([]Target)
+	projTargets := tgtMap["targets"].([]cdp.Target)
 	if len(projTargets) != 1 || projTargets[0].ID != tidA {
 		t.Fatalf("expected targets filtered to %q, got %+v", tidA, projTargets)
 	}
@@ -357,30 +360,18 @@ func TestCDPProjectIsolationAndCloseProject(t *testing.T) {
 		t.Fatalf("expected proj-a context disposed, got %+v", closeARes)
 	}
 
-	client.mu.RLock()
-	_, aCtxExists := client.projectContexts["proj-a"]
-	_, aTgtExists := client.projectTargets["proj-a"]
-	_, aSessExists := client.sessions[tidA]
-	bCtxID := client.projectContexts["proj-b"]
-	bTgtID := client.projectTargets["proj-b"]
-	bSess := client.sessions[tidB]
-	client.mu.RUnlock()
-
-	if aCtxExists || aTgtExists || aSessExists {
-		t.Fatalf("expected proj-a cleaned up, got ctx=%v tgt=%v sess=%v", aCtxExists, aTgtExists, aSessExists)
-	}
-	if bCtxID == "" || bTgtID != tidB || bSess == nil || bSess.isClosed() {
-		t.Fatalf("expected proj-b untouched, got ctx=%q tgt=%q sess=%v", bCtxID, bTgtID, bSess)
-	}
-
-	// Project B can still run commands after proj-a is closed.
-	if _, err := client.Call(context.Background(), "browser_cdp", map[string]any{
+	// Project B can still run commands on its same target after proj-a is closed.
+	resizeB, err := client.Call(context.Background(), "browser_cdp", map[string]any{
 		"action":     "resize",
 		"project_id": "proj-b",
 		"width":      800,
 		"height":     600,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("proj-b resize after proj-a close failed: %v", err)
+	}
+	if resizeB.(map[string]any)["target_id"] != tidB {
+		t.Fatalf("expected proj-b to retain target %q, got %+v", tidB, resizeB)
 	}
 
 	// Close proj-b via close with project_id.
@@ -411,7 +402,7 @@ func TestCDPProjectIsolationFallbackWithoutBrowserWS(t *testing.T) {
 			// Intentionally omit webSocketDebuggerUrl to trigger fallback.
 			_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "Chrome/130.0-no-browser-ws"})
 		case "/json/list":
-			_ = json.NewEncoder(w).Encode([]Target{
+			_ = json.NewEncoder(w).Encode([]cdp.Target{
 				{ID: "T1", Type: "page", Title: "Tab 1", URL: "about:blank", WebSocketDebuggerURL: wsBase + "/devtools/page/T1"},
 				{ID: "T2", Type: "page", Title: "Tab 2", URL: "about:blank", WebSocketDebuggerURL: wsBase + "/devtools/page/T2"},
 			})
@@ -428,7 +419,7 @@ func TestCDPProjectIsolationFallbackWithoutBrowserWS(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := New(t.TempDir(), srv.URL)
+	client, err := cdp.New(t.TempDir(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,66 +449,77 @@ func TestCDPProjectIsolationFallbackWithoutBrowserWS(t *testing.T) {
 }
 
 func TestCDPIdleReaperCleanup(t *testing.T) {
-	client, err := New(t.TempDir(), "http://127.0.0.1:9222")
+	// Pick an unused loopback port for our fake managed chromium process.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	binDir := t.TempDir()
+	fakeChrome := filepath.Join(binDir, "chromium")
+	profileMarker := filepath.Join(t.TempDir(), "profile_dir.txt")
+	script := `#!/usr/bin/env python3
+import http.server, json, sys
+
+port = 9222
+profile_dir = ""
+for arg in sys.argv[1:]:
+    if arg.startswith("--remote-debugging-port="):
+        port = int(arg.split("=", 1)[1])
+    elif arg.startswith("--user-data-dir="):
+        profile_dir = arg.split("=", 1)[1]
+
+with open(` + fmt.Sprintf("%q", profileMarker) + `, "w") as f:
+    f.write(profile_dir)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if self.path == "/json/version":
+            self.wfile.write(json.dumps({"Browser": "FakeChrome/1.0"}).encode())
+        else:
+            self.wfile.write(b"[]")
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+`
+	testutil.WriteFileMode(t, fakeChrome, []byte(script), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	client, err := cdp.New(t.TempDir(), "http://"+addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
 
-	// Verify lastUsed updates on Call.
-	before := time.Now().Add(-time.Hour)
-	client.mu.Lock()
-	client.lastUsed = before
-	client.mu.Unlock()
-
-	// Any Call (even targets against an offline endpoint) updates lastUsed.
-	_, _ = client.Call(context.Background(), "browser_cdp", map[string]any{"action": "targets"})
-	client.mu.RLock()
-	after := client.lastUsed
-	client.mu.RUnlock()
-	if !after.After(before) {
-		t.Fatalf("expected Call to update lastUsed (before=%v, after=%v)", before, after)
+	// Launch managed browser via public API.
+	res, err := client.Call(context.Background(), "browser_cdp", map[string]any{"action": "launch"})
+	if err != nil {
+		t.Fatalf("launch failed: %v", err)
+	}
+	if res.(map[string]any)["launched"] != true || !client.HasManagedBrowser() {
+		t.Fatalf("expected managed browser launched, got %+v", res)
+	}
+	managedDir := strings.TrimSpace(testutil.ReadFile(t, profileMarker))
+	if managedDir == "" {
+		t.Fatal("fake chromium did not record --user-data-dir")
 	}
 
-	// Start a harmless dummy managed process & profile dir to verify idle reaper kills it.
-	managedDir := t.TempDir()
-	cmd := exec.Command("sleep", "30")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("failed to start dummy process: %v", err)
-	}
-
-	client.mu.Lock()
-	client.managedCmd = cmd
-	client.managedDir = managedDir
-	client.lastUsed = time.Now()
-	client.mu.Unlock()
-
-	// Configure a short idle timeout -> starts reaper immediately for running managedCmd.
+	// Configure a short idle timeout -> reaper stops managed process and removes profile dir.
 	client.SetIdleTimeout(60 * time.Millisecond)
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		client.mu.RLock()
-		stillManaged := client.managedCmd != nil
-		client.mu.RUnlock()
-		_, statErr := os.Stat(managedDir)
-		if !stillManaged && os.IsNotExist(statErr) {
-			break
+	testutil.WaitUntil(t, 3*time.Second, "idle reaper stops managed browser and removes profile dir", func() bool {
+		if client.HasManagedBrowser() {
+			return false
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	client.mu.RLock()
-	stillManaged := client.managedCmd != nil
-	client.mu.RUnlock()
-	if stillManaged {
-		t.Fatal("expected idle reaper to stop managed browser after idleTimeout")
-	}
-
-	if _, err := os.Stat(managedDir); !os.IsNotExist(err) {
-		t.Fatalf("expected managedDir %q to be removed by idle reaper, stat err=%v", managedDir, err)
-	}
+		_, statErr := os.Stat(managedDir)
+		return os.IsNotExist(statErr)
+	})
 
 	// Calling Close() after reaper finishes must return cleanly without deadlocking.
 	if err := client.Close(); err != nil {

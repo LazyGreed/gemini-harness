@@ -154,10 +154,14 @@ func (e *Engine) fileRead(rel string, start, limit int) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return formatTextFileRead(rel, data, start, limit), nil
+}
+
+func formatTextFileRead(displayPath string, data []byte, start, limit int) map[string]any {
 	sum := digest(data)
 	if binary(data) {
-		return map[string]any{"path": rel, "type": "binary", "is_binary": true, "size_bytes": len(data), "sha256": sum,
-			"error": "Binary file cannot be read as UTF-8 text"}, nil
+		return map[string]any{"path": displayPath, "type": "binary", "is_binary": true, "size_bytes": len(data), "sha256": sum,
+			"error": "Binary file cannot be read as UTF-8 text"}
 	}
 	lines := make([]string, 0)
 	total, outputSize := 0, 0
@@ -185,9 +189,9 @@ func (e *Engine) fileRead(rel string, start, limit int) (any, error) {
 	if end < total {
 		next = end + 1
 	}
-	return map[string]any{"path": rel, "type": "file", "is_binary": false, "sha256": sum, "size_bytes": len(data),
+	return map[string]any{"path": displayPath, "type": "file", "is_binary": false, "sha256": sum, "size_bytes": len(data),
 		"start_line": start, "end_line": end, "total_lines": total, "next_start_line": next,
-		"content": strings.Join(lines, "\n"), "truncated": truncated}, nil
+		"content": strings.Join(lines, "\n"), "truncated": truncated}
 }
 
 func directoryEntries(dir *os.File, rel string, tree bool) ([]os.DirEntry, bool, error) {
@@ -275,7 +279,7 @@ func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int) 
 				return err
 			}
 		}
-		truncated = omitted
+		truncated = truncated || omitted
 		return nil
 	}
 	if err := walk(root, rel, 1, ""); err != nil {
@@ -288,28 +292,79 @@ func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int) 
 		"entries": entries, "tree": strings.Join(lines, "\n")}, nil
 }
 
-func (e *Engine) fileSearch(ctx context.Context, rel string, a *arguments) (any, error) {
+type fileSearchArgs struct {
+	pattern    string
+	regex      bool
+	glob       string
+	hasGlob    bool
+	limit      int
+	compiled   *regexp.Regexp
+}
+
+func parseFileSearchArgs(a *arguments) (fileSearchArgs, error) {
 	pattern := a.required("pattern")
 	regex := a.boolean("regex", false)
 	glob := a.str("glob", "")
 	limit := a.integer("max_results", 50, 1, maxListEntries)
 	if a.err != nil {
-		return nil, a.err
+		return fileSearchArgs{}, a.err
 	}
 	if pattern == "" || len(pattern) > 4096 {
-		return nil, errors.New("pattern must contain 1 to 4096 bytes")
+		return fileSearchArgs{}, errors.New("pattern must contain 1 to 4096 bytes")
 	}
 	if len(glob) > 4096 {
-		return nil, errors.New("glob exceeds 4096 bytes")
+		return fileSearchArgs{}, errors.New("glob exceeds 4096 bytes")
 	}
 	if _, err := filepath.Match(glob, ""); err != nil {
-		return nil, fmt.Errorf("invalid glob: %w", err)
+		return fileSearchArgs{}, fmt.Errorf("invalid glob: %w", err)
 	}
 	expression := pattern
 	if !regex {
 		expression = regexp.QuoteMeta(pattern)
 	}
 	compiled, err := regexp.Compile(expression)
+	if err != nil {
+		return fileSearchArgs{}, err
+	}
+	return fileSearchArgs{
+		pattern:  pattern,
+		regex:    regex,
+		glob:     glob,
+		hasGlob:  a.values["glob"] != nil,
+		limit:    limit,
+		compiled: compiled,
+	}, nil
+}
+
+func searchFileLines(displayPath string, data []byte, compiled *regexp.Regexp, limit int, matches *[]map[string]any) bool {
+	for lineNo, rest := 1, string(data); rest != ""; lineNo++ {
+		line, _, more := takeLine(rest)
+		rest = more
+		if found := compiled.FindStringIndex(line); found != nil {
+			*matches = append(*matches, map[string]any{"path": displayPath, "line": lineNo, "column": found[0] + 1, "text": clip(line, 4096)})
+			if len(*matches) == limit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildFileSearchResult(root string, q fileSearchArgs, matches []map[string]any, truncated bool) map[string]any {
+	var globResult any
+	if q.hasGlob {
+		globResult = q.glob
+	}
+	res := map[string]any{"root": root, "pattern": q.pattern, "regex": q.regex, "glob": globResult,
+		"count": len(matches), "truncated": truncated, "matches": matches}
+	if !q.regex && len(matches) == 0 && looksLikeRegex(q.pattern) {
+		res["hint"] = "0 literal matches; pattern contains regex metacharacters — retry with regex: true"
+	}
+	return res
+}
+
+func (e *Engine) fileSearch(ctx context.Context, rel string, a *arguments) (any, error) {
+	q, err := parseFileSearchArgs(a)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +392,7 @@ func (e *Engine) fileSearch(ctx context.Context, rel string, a *arguments) (any,
 				return err
 			}
 			for _, child := range children {
-				if len(matches) >= limit || remaining <= 0 || visited >= maxWalkEntries {
+				if len(matches) >= q.limit || remaining <= 0 || visited >= maxWalkEntries {
 					truncated = true
 					break
 				}
@@ -354,7 +409,7 @@ func (e *Engine) fileSearch(ctx context.Context, rel string, a *arguments) (any,
 			truncated = truncated || omitted
 			return nil
 		}
-		if glob != "" && !matchGlob(glob, path) {
+		if q.glob != "" && !matchGlob(q.glob, path) {
 			return nil
 		}
 		if info.Size() > int64(min(remaining, maxFileSize)) {
@@ -370,32 +425,15 @@ func (e *Engine) fileSearch(ctx context.Context, rel string, a *arguments) (any,
 		if binary(data) {
 			return nil
 		}
-		for lineNo, rest := 1, string(data); rest != ""; lineNo++ {
-			line, _, more := takeLine(rest)
-			rest = more
-			if found := compiled.FindStringIndex(line); found != nil {
-				matches = append(matches, map[string]any{"path": path, "line": lineNo, "column": found[0] + 1, "text": clip(line, 4096)})
-				if len(matches) == limit {
-					truncated = true
-					break
-				}
-			}
+		if searchFileLines(path, data, q.compiled, q.limit, &matches) {
+			truncated = true
 		}
 		return nil
 	}
 	if err := walk(root, rootInfo, rel, 0); err != nil {
 		return nil, err
 	}
-	var globResult any
-	if a.values["glob"] != nil {
-		globResult = glob
-	}
-	res := map[string]any{"root": rel, "pattern": pattern, "regex": regex, "glob": globResult,
-		"count": len(matches), "truncated": truncated, "matches": matches}
-	if !regex && len(matches) == 0 && looksLikeRegex(pattern) {
-		res["hint"] = "0 literal matches; pattern contains regex metacharacters — retry with regex: true"
-	}
-	return res, nil
+	return buildFileSearchResult(rel, q, matches, truncated), nil
 }
 
 // looksLikeRegex returns true when a literal search pattern contains common
@@ -444,29 +482,75 @@ func matchGlob(glob, path string) bool {
 	return positions[len(parts)]
 }
 
+type fileChangeArgs struct {
+	editing     bool
+	text        string
+	oldText     string
+	create      bool
+	replaceAll  bool
+	expected    string
+	hasExpected bool
+}
+
+func parseFileChangeArgs(name string, a *arguments) (fileChangeArgs, error) {
+	cfg := fileChangeArgs{
+		editing:     name == "file_edit",
+		expected:    a.str("expected_sha256", ""),
+		hasExpected: a.values["expected_sha256"] != nil,
+	}
+	if cfg.editing {
+		cfg.oldText, cfg.text = a.required("old_text"), a.required("new_text")
+		cfg.replaceAll = a.boolean("replace_all", false)
+	} else {
+		cfg.text = a.required("content")
+		cfg.create = a.boolean("create_parents", true)
+	}
+	if a.err != nil {
+		return fileChangeArgs{}, a.err
+	}
+	if len(cfg.text) > maxFileSize || len(cfg.oldText) > maxFileSize || !utf8.ValidString(cfg.text) {
+		return fileChangeArgs{}, errors.New("file content must be bounded UTF-8 text")
+	}
+	if cfg.editing && cfg.oldText == "" {
+		return fileChangeArgs{}, errors.New("old_text must not be empty")
+	}
+	return cfg, nil
+}
+
+func applyFileEdit(original, oldText, newText string, replaceAll bool) (string, int, error) {
+	count := strings.Count(original, oldText)
+	if count == 0 {
+		return "", 0, errors.New("old_text not found")
+	}
+	if count > 1 && !replaceAll {
+		return "", 0, fmt.Errorf("old_text matched %d occurrences; set replace_all or provide more context", count)
+	}
+	if int64(len(original))+int64(count)*int64(len(newText)-len(oldText)) > maxFileSize {
+		return "", 0, errors.New("edited file exceeds the size limit")
+	}
+	return strings.ReplaceAll(original, oldText, newText), count, nil
+}
+
+func buildFileChangeResult(displayPath, original, updated string, editing, created bool, count int) map[string]any {
+	result := map[string]any{"path": displayPath, "sha256": digest([]byte(updated)), "bytes": len(updated)}
+	if editing {
+		diff := unifiedDiff(displayPath, original, updated)
+		result["replacements"] = count
+		result["diff"] = clip(diff, maxFileOutput)
+		result["diff_truncated"] = len(diff) > maxFileOutput
+	} else {
+		result["created"] = created
+	}
+	return result
+}
+
 func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments) (any, error) {
 	if rel == "." {
 		return nil, errors.New("a file path is required")
 	}
-	editing := name == "file_edit"
-	var text, oldText string
-	var create, replaceAll bool
-	if editing {
-		oldText, text = a.required("old_text"), a.required("new_text")
-		replaceAll = a.boolean("replace_all", false)
-	} else {
-		text = a.required("content")
-		create = a.boolean("create_parents", true)
-	}
-	expected := a.str("expected_sha256", "")
-	if a.err != nil {
-		return nil, a.err
-	}
-	if len(text) > maxFileSize || len(oldText) > maxFileSize || !utf8.ValidString(text) {
-		return nil, errors.New("file content must be bounded UTF-8 text")
-	}
-	if editing && oldText == "" {
-		return nil, errors.New("old_text must not be empty")
+	cfg, err := parseFileChangeArgs(name, a)
+	if err != nil {
+		return nil, err
 	}
 
 	e.writeMu.Lock()
@@ -475,7 +559,7 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 		return nil, err
 	}
 	parentPath := filepath.Dir(rel)
-	parent, err := e.openDir(parentPath, create && a.values["expected_sha256"] == nil)
+	parent, err := e.openDir(parentPath, cfg.create && !cfg.hasExpected)
 	if err != nil {
 		return nil, err
 	}
@@ -483,7 +567,7 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 	base := filepath.Base(rel)
 	current, info, err := e.openNode(parent, base)
 	created := errors.Is(err, os.ErrNotExist)
-	if err != nil && (!created || editing) {
+	if err != nil && (!created || cfg.editing) {
 		return nil, err
 	}
 	mode := os.FileMode(0644)
@@ -495,7 +579,7 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 		}
 		mode = info.Mode().Perm()
 	}
-	if editing || a.values["expected_sha256"] != nil {
+	if cfg.editing || cfg.hasExpected {
 		if created {
 			return nil, errors.New("optimistic lock failed: file does not exist")
 		}
@@ -503,27 +587,21 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 		if err != nil {
 			return nil, err
 		}
-		if a.values["expected_sha256"] != nil && expected != digest(data) {
+		if cfg.hasExpected && cfg.expected != digest(data) {
 			return nil, errors.New("optimistic lock failed: file SHA-256 changed")
 		}
-		if editing && binary(data) {
+		if cfg.editing && binary(data) {
 			return nil, errors.New("cannot edit a binary file")
 		}
 		original = string(data)
 	}
+	text := cfg.text
 	var count int
-	if editing {
-		count = strings.Count(original, oldText)
-		if count == 0 {
-			return nil, errors.New("old_text not found")
+	if cfg.editing {
+		text, count, err = applyFileEdit(original, cfg.oldText, cfg.text, cfg.replaceAll)
+		if err != nil {
+			return nil, err
 		}
-		if count > 1 && !replaceAll {
-			return nil, fmt.Errorf("old_text matched %d occurrences; set replace_all or provide more context", count)
-		}
-		if int64(len(original))+int64(count)*int64(len(text)-len(oldText)) > maxFileSize {
-			return nil, errors.New("edited file exceeds the size limit")
-		}
-		text = strings.ReplaceAll(original, oldText, text)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -531,16 +609,7 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 	if err := e.atomicWrite(parent, parentPath, base, text, mode, info); err != nil {
 		return nil, err
 	}
-	result := map[string]any{"path": rel, "sha256": digest([]byte(text)), "bytes": len(text)}
-	if editing {
-		diff := unifiedDiff(rel, original, text)
-		result["replacements"] = count
-		result["diff"] = clip(diff, maxFileOutput)
-		result["diff_truncated"] = len(diff) > maxFileOutput
-	} else {
-		result["created"] = created
-	}
-	return result, nil
+	return buildFileChangeResult(rel, original, text, cfg.editing, created, count), nil
 }
 
 func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mode os.FileMode, original os.FileInfo) error {

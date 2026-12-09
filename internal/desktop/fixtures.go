@@ -12,8 +12,12 @@ import (
 )
 
 const (
-	fixtureDir  = "desktop-fixtures"
+	fixtureDir = "desktop-fixtures"
+	// FixtureDir is the subdirectory under .harness/private holding read-only browser fixtures.
+	FixtureDir = fixtureDir
 	fixtureAddr = "127.0.0.1:8766"
+	// FixtureAddr is the in-sandbox loopback address serving desktop fixtures.
+	FixtureAddr = fixtureAddr
 )
 
 // The fixture listener runs inside Bubblewrap's network namespace. Its only
@@ -29,6 +33,11 @@ func serveFixtures() (*http.Server, error) {
 	}
 	go func() { _ = server.Serve(listener) }()
 	return server, nil
+}
+
+// FixtureHandler serves only regular, non-symlinked, single-link files under root.
+func FixtureHandler(root string) http.HandlerFunc {
+	return fixtureHandler(root)
 }
 
 func fixtureHandler(root string) http.HandlerFunc {

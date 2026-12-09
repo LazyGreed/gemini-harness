@@ -17,7 +17,16 @@ import (
 const (
 	maxRequest  = 1 << 20
 	maxResponse = 32 << 20
+	// MaxRequestBytes is the maximum serialized JSON line request size for desktop IPC.
+	MaxRequestBytes = maxRequest
+	// MaxResponseBytes is the maximum serialized JSON line response size for desktop IPC.
+	MaxResponseBytes = maxResponse
 )
+
+// ExchangeSocket sends one JSON request over a non-symlinked Unix socket and decodes the response.
+func ExchangeSocket(ctx context.Context, path string, req any, resp any) error {
+	return exchange(ctx, path, req, resp)
+}
 
 var tools = map[string]bool{
 	"list_apps": true, "list_windows": true, "get_window_state": true,

@@ -1,9 +1,11 @@
-package hostpath
+package hostpath_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 func TestResolveBlocksHarnessSymlinkForNewFiles(t *testing.T) {
@@ -19,20 +21,20 @@ func TestResolveBlocksHarnessSymlinkForNewFiles(t *testing.T) {
 	}
 
 	// Existing target via symlink must be blocked in host mode.
-	if _, err := Resolve(root, link, true); err == nil {
+	if _, err := hostpath.Resolve(root, link, true); err == nil {
 		t.Fatal("expected symlink to .harness to be blocked")
 	}
 	// Non-existent new file through symlink to .harness must ALSO be blocked in host mode.
-	if _, err := Resolve(root, filepath.Join(link, "new-secret.txt"), true); err == nil {
+	if _, err := hostpath.Resolve(root, filepath.Join(link, "new-secret.txt"), true); err == nil {
 		t.Fatal("expected new file under symlink to .harness to be blocked")
 	}
 
 	// Legitimate outside path allowed in host mode, blocked in sandbox mode.
 	okFile := filepath.Join(outside, "ok.txt")
-	if got, err := Resolve(root, okFile, true); err != nil || got == "" {
+	if got, err := hostpath.Resolve(root, okFile, true); err != nil || got == "" {
 		t.Fatalf("expected outside host path allowed, got %q %v", got, err)
 	}
-	if _, err := Resolve(root, okFile, false); err == nil {
+	if _, err := hostpath.Resolve(root, okFile, false); err == nil {
 		t.Fatal("expected outside path blocked in sandbox mode")
 	}
 }
@@ -40,7 +42,7 @@ func TestResolveBlocksHarnessSymlinkForNewFiles(t *testing.T) {
 func TestResolveBlocksGitAndSandboxWTSymlinks(t *testing.T) {
 	root := t.TempDir()
 	gitDir := filepath.Join(root, ".git")
-	wtDir := filepath.Join(root, ".wt", "stream1")
+	wtDir := filepath.Join(root, ".wt", "stream-one")
 	if err := os.MkdirAll(gitDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -55,14 +57,14 @@ func TestResolveBlocksGitAndSandboxWTSymlinks(t *testing.T) {
 	}
 
 	// .git symlink must be blocked in both sandbox and host modes.
-	if _, err := Resolve(root, "git-alias/config", false); err == nil {
+	if _, err := hostpath.Resolve(root, "git-alias/config", false); err == nil {
 		t.Fatal("expected sandbox symlink into .git to be blocked")
 	}
-	if _, err := Resolve(root, "git-alias/config", true); err == nil {
+	if _, err := hostpath.Resolve(root, "git-alias/config", true); err == nil {
 		t.Fatal("expected host symlink into .git to be blocked")
 	}
 	// .wt symlink must be blocked in sandbox mode.
-	if _, err := Resolve(root, "wt-alias/file.txt", false); err == nil {
+	if _, err := hostpath.Resolve(root, "wt-alias/file.txt", false); err == nil {
 		t.Fatal("expected sandbox symlink into .wt to be blocked")
 	}
 }

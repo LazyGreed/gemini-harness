@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // EditSpec describes one exact-text replacement inside a workspace file.
@@ -39,7 +39,6 @@ type editFilePlan struct {
 	rel          string
 	abs          string
 	mode         os.FileMode
-	original     []byte
 	updated      string
 	replacements int
 }
@@ -73,11 +72,11 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 			if err != nil {
 				return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %w", i+1, ed.Path, err)
 			}
-			raw, err := os.ReadFile(abs)
+			raw, err := safefs.ReadFileNoFollow(abs, 0)
 			if err != nil {
 				return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %w", i+1, ed.Path, err)
 			}
-			plan = &editFilePlan{rel: ed.Path, abs: abs, mode: info.Mode().Perm(), original: raw, updated: string(raw)}
+			plan = &editFilePlan{rel: ed.Path, abs: abs, mode: info.Mode().Perm(), updated: string(raw)}
 			plans[abs] = plan
 			order = append(order, abs)
 		}
@@ -103,19 +102,17 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 		Count:  len(order),
 		Files:  make([]MultiEditFileResult, 0, len(order)),
 	}
-	written := make([]*editFilePlan, 0, len(order))
+	backups := safefs.NewBackupSet()
 	for _, abs := range order {
 		plan := plans[abs]
 		sum := sha256.Sum256([]byte(plan.updated))
 		if !dryRun {
-			if err := atomicWriteFile(plan.abs, []byte(plan.updated), plan.mode); err != nil {
-				rbErr := rollbackPlans(written)
-				if rbErr != nil {
-					return MultiEditResult{}, fmt.Errorf("multi_edit: write %s: %w (rollback failed: %v)", plan.rel, err, rbErr)
+			if err := backups.WriteAtomic(plan.abs, []byte(plan.updated), plan.mode); err != nil {
+				if rbErr := backups.Restore(); rbErr != nil {
+					return MultiEditResult{}, fmt.Errorf("multi_edit: write %s: %w (rollback failed: %w)", plan.rel, err, rbErr)
 				}
 				return MultiEditResult{}, fmt.Errorf("multi_edit: write %s: %w", plan.rel, err)
 			}
-			written = append(written, plan)
 		}
 		out.Files = append(out.Files, MultiEditFileResult{
 			Path:         plan.rel,
@@ -124,49 +121,4 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 		})
 	}
 	return out, nil
-}
-
-func atomicWriteFile(target string, data []byte, mode os.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(target), ".multiedit-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := f.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := f.Chmod(mode); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-func rollbackPlans(written []*editFilePlan) error {
-	var errs []error
-	for i := len(written) - 1; i >= 0; i-- {
-		p := written[i]
-		if err := atomicWriteFile(p.abs, p.original, p.mode); err != nil {
-			errs = append(errs, fmt.Errorf("restore %s: %w", p.rel, err))
-		}
-	}
-	return errors.Join(errs...)
 }

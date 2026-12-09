@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // MonitorOptions configures bounded condition waiting.
@@ -31,6 +33,7 @@ type MonitorOptions struct {
 	TimeoutSec int
 	IntervalMs int
 	HostMode   bool
+	OnReady    func() // optional hook invoked after initial state capture, before polling
 }
 
 // MonitorResult reports the outcome of a monitor wait.
@@ -99,7 +102,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return MonitorResult{}, errors.New("monitor: http target must be a valid http(s) URL")
 		}
-		if err := checkFetchHost(u.Hostname()); err != nil {
+		if err := netguard.ValidateFetchHost(ctx, u.Hostname()); err != nil {
 			return MonitorResult{}, err
 		}
 		httpURL = u.String()
@@ -108,7 +111,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 		if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
 			return MonitorResult{}, errors.New("monitor: tcp target must be host:port")
 		}
-		if err := checkFetchHost(host); err != nil {
+		if err := netguard.ValidateFetchHost(ctx, host); err != nil {
 			return MonitorResult{}, err
 		}
 	case "file":
@@ -146,7 +149,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 		return MonitorResult{}, fmt.Errorf("monitor: unsupported kind %q (valid: http, tcp, file, log, pid)", kind)
 	}
 
-	httpTransport := newSafeHTTPTransport(3 * time.Second)
+	httpTransport := netguard.NewSafeHTTPTransport(3 * time.Second)
 	defer httpTransport.CloseIdleConnections()
 
 	httpClient := &http.Client{
@@ -156,8 +159,15 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
 			}
-			return checkFetchHost(req.URL.Hostname())
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("monitor: disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			return netguard.ValidateFetchHost(req.Context(), req.URL.Hostname())
 		},
+	}
+
+	if opts.OnReady != nil {
+		opts.OnReady()
 	}
 
 	start := time.Now()
@@ -196,7 +206,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 						loc := re.FindString(string(bodyBytes))
 						patOK = loc != ""
 						if patOK {
-							matchText = clipMonitorText(loc, 400)
+							matchText = safefs.TrimAndTruncateUTF8(loc, 400)
 						}
 					}
 					cond := statusOK && patOK
@@ -213,7 +223,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 			cancel()
 
 		case "tcp":
-			d := newSafeDialer(1 * time.Second)
+			d := netguard.NewSafeDialer(1 * time.Second)
 			conn, err := d.DialContext(ctx, "tcp", target)
 			if err == nil {
 				_ = conn.Close()
@@ -238,18 +248,15 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 					cond = !initExists || !info.ModTime().Equal(initMod) || info.Size() != initSize
 				}
 				if cond && re != nil {
-					data, readErr := os.ReadFile(resolvedPath)
+					data, readErr := readLimitedPrefix(resolvedPath, 512<<10)
 					if readErr != nil {
 						cond = false
 						lastDetail = readErr.Error()
 					} else {
-						if len(data) > 512<<10 {
-							data = data[:512<<10]
-						}
 						loc := re.FindString(string(data))
 						cond = loc != ""
 						if cond {
-							matchText = clipMonitorText(loc, 400)
+							matchText = safefs.TrimAndTruncateUTF8(loc, 400)
 						}
 					}
 				}
@@ -277,7 +284,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 							line := scanner.Text()
 							if re.MatchString(line) {
 								matched = true
-								matchText = clipMonitorText(line, 400)
+								matchText = safefs.TrimAndTruncateUTF8(line, 400)
 								break
 							}
 						}
@@ -347,12 +354,13 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-func clipMonitorText(s string, max int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= max {
-		return s
+func readLimitedPrefix(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
 	}
-	return s[:max]
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 func roundSec(d time.Duration) float64 {

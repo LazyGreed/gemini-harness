@@ -8,14 +8,14 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -57,7 +57,7 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return WebFetchResult{}, errors.New("web_fetch: url must be valid http(s)")
 	}
-	if err := checkFetchHost(u.Hostname()); err != nil {
+	if err := netguard.ValidateFetchHost(ctx, u.Hostname()); err != nil {
 		return WebFetchResult{}, err
 	}
 
@@ -73,7 +73,7 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 		maxChars = defaultMaxChars
 	}
 
-	transport := newSafeHTTPTransport(time.Duration(timeoutSec) * time.Second)
+	transport := netguard.NewSafeHTTPTransport(time.Duration(timeoutSec) * time.Second)
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
@@ -83,7 +83,10 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
 			}
-			return checkFetchHost(req.URL.Hostname())
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("web_fetch: disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			return netguard.ValidateFetchHost(req.Context(), req.URL.Hostname())
 		},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -109,7 +112,7 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 	ct := resp.Header.Get("Content-Type")
 	text := formatFetchedBody(ct, raw)
 	if len(text) > maxChars {
-		text = text[:maxChars]
+		text = safefs.TruncateUTF8(text, maxChars)
 		truncated = true
 	}
 	return WebFetchResult{
@@ -120,82 +123,6 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 		Truncated:   truncated,
 		Body:        text,
 	}, nil
-}
-
-var (
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	awsIMDSv6   = netip.MustParseAddr("fd00:ec2::254")
-)
-
-func checkFetchAddr(addr netip.Addr) error {
-	addr = addr.Unmap()
-	if !addr.IsValid() {
-		return errors.New("web_fetch: invalid IP address")
-	}
-	// Preserve loopback (127.0.0.1, ::1) for local dev server tests.
-	if addr.IsLoopback() {
-		return nil
-	}
-	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
-		return fmt.Errorf("web_fetch: blocked link-local/unspecified IP %q", addr.String())
-	}
-	if cgnatPrefix.Contains(addr) {
-		return fmt.Errorf("web_fetch: blocked CGNAT/metadata IP %q", addr.String())
-	}
-	if addr == awsIMDSv6 {
-		return fmt.Errorf("web_fetch: blocked cloud metadata IP %q", addr.String())
-	}
-	return nil
-}
-
-func safeDialControl(_ string, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return fmt.Errorf("web_fetch: invalid dialed IP %q", host)
-	}
-	return checkFetchAddr(addr)
-}
-
-func newSafeDialer(timeout time.Duration) *net.Dialer {
-	return &net.Dialer{
-		Timeout: timeout,
-		Control: safeDialControl,
-	}
-}
-
-func newSafeHTTPTransport(dialTimeout time.Duration) *http.Transport {
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.DialContext = newSafeDialer(dialTimeout).DialContext
-	return base
-}
-
-func checkFetchHost(host string) error {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "metadata.google.internal" || h == "metadata" || h == "metadata.goog" || h == "instance-data" {
-		return fmt.Errorf("web_fetch: blocked metadata host %q", host)
-	}
-	if ip, err := netip.ParseAddr(h); err == nil {
-		return checkFetchAddr(ip.Unmap())
-	}
-	if h == "localhost" {
-		return nil
-	}
-	ips, err := net.LookupIP(h)
-	if err != nil {
-		return nil // let http.Client surface dial error
-	}
-	for _, rawIP := range ips {
-		if addr, ok := netip.AddrFromSlice(rawIP); ok {
-			if err := checkFetchAddr(addr); err != nil {
-				return fmt.Errorf("web_fetch: host %q resolves to blocked address: %w", host, err)
-			}
-		}
-	}
-	return nil
 }
 
 func formatFetchedBody(contentType string, raw []byte) string {

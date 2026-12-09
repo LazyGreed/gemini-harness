@@ -28,7 +28,8 @@ func WithTaskID(ctx context.Context, taskID string) context.Context {
 	return context.WithValue(ctx, taskIDKey{}, taskID)
 }
 
-type evidence struct {
+// Evidence records a desktop verification or capture artifact.
+type Evidence struct {
 	ID             string         `json:"id"`
 	TaskID         string         `json:"task_id,omitempty"`
 	StepName       string         `json:"step_name"`
@@ -43,12 +44,48 @@ type evidence struct {
 	CreatedAt      time.Time      `json:"created_at"`
 }
 
+type evidence = Evidence
+
 const (
 	screenshotsRelative = ".harness/evidence/screenshots"
 	evidenceDirName     = "desktop-evidence"
 	maxEvidenceBytes    = maxRequest + 8192
 	evidenceBatchSize   = 128
+
+	// ScreenshotsRelative is the workspace-relative directory storing desktop screenshots.
+	ScreenshotsRelative = screenshotsRelative
+	// EvidenceDirName is the directory under .harness/private storing evidence records.
+	EvidenceDirName = evidenceDirName
+	// MaxEvidenceBytes is the maximum serialized size of one desktop evidence record.
+	MaxEvidenceBytes = maxEvidenceBytes
+	// EvidenceBatchSize is the directory batch read size used when scanning evidence records.
+	EvidenceBatchSize = evidenceBatchSize
 )
+
+// CaptureEvidence normalizes and persists evidence produced by a desktop tool result.
+func (m *Manager) CaptureEvidence(ctx context.Context, name string, args map[string]any, result Result) (Result, error) {
+	return m.capture(ctx, name, args, result)
+}
+
+// StoreEvidence persists a desktop evidence record and optional JPEG screenshot.
+func (m *Manager) StoreEvidence(row *Evidence, jpegBytes []byte) error {
+	return m.storeEvidence(row, jpegBytes)
+}
+
+// ListEvidence returns up to limit verified desktop evidence records (optionally filtered by taskID).
+func (m *Manager) ListEvidence(taskID string, limit int) ([]Evidence, error) {
+	return m.listEvidence(taskID, limit)
+}
+
+// EvidenceFilename returns the canonical filename for a stored Evidence record.
+func EvidenceFilename(row Evidence) string {
+	return evidenceFilename(row)
+}
+
+// FindEvidenceRecords scans batched directory names to locate evidence record files by ID.
+func FindEvidenceRecords(ctx context.Context, readNames func(int) ([]string, error), ids []string) (map[string]string, error) {
+	return findEvidenceRecords(ctx, readNames, ids)
+}
 
 func (m *Manager) capture(ctx context.Context, name string, args map[string]any, result Result) (Result, error) {
 	payload := structuredPayload(result)

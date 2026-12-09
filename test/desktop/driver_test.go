@@ -1,4 +1,4 @@
-package desktop
+package desktop_test
 
 import (
 	"errors"
@@ -8,31 +8,33 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/desktop"
 )
 
 func TestCuaDriverLookup(t *testing.T) {
-	m := newTestManager(t, Config{Root: testRoot(t)})
+	m := newTestManager(t, desktop.Config{Root: testRoot(t)})
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
-	if _, err := m.DriverPath(); !errors.Is(err, ErrDriverUnavailable) {
+	if _, err := m.DriverPath(); !errors.Is(err, desktop.ErrDriverUnavailable) {
 		t.Fatalf("missing driver: %v", err)
 	}
-	installed := filepath.Join(t.TempDir(), driverName)
+	installed := filepath.Join(t.TempDir(), desktop.DriverName)
 	writeTestDriver(t, installed)
-	pathLink := filepath.Join(bin, driverName)
+	pathLink := filepath.Join(bin, desktop.DriverName)
 	linkTestDriver(t, installed, pathLink)
 	checkDriverPath(t, m, installed)
 
-	override := filepath.Join(m.cfg.Root, ".harness", "bin", driverName)
+	override := filepath.Join(m.Root(), ".harness", "bin", desktop.DriverName)
 	writeTestDriver(t, override)
 	checkDriverPath(t, m, override)
-	if err := os.Chmod(override, 0600); err != nil {
+	if err := os.Chmod(override, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.DriverPath(); err == nil || errors.Is(err, ErrDriverUnavailable) {
+	if _, err := m.DriverPath(); err == nil || errors.Is(err, desktop.ErrDriverUnavailable) {
 		t.Fatalf("non-executable override must fail even with a PATH driver: %v", err)
 	}
-	legacy := filepath.Join(m.cfg.Root, ".harness", driverName, "releases", "some-version", driverName)
+	legacy := filepath.Join(m.Root(), ".harness", desktop.DriverName, "releases", "some-version", desktop.DriverName)
 	writeTestDriver(t, legacy)
 	linkTestDriver(t, "../cua-driver/releases/some-version/cua-driver", override)
 	checkDriverPath(t, m, legacy)
@@ -41,19 +43,19 @@ func TestCuaDriverLookup(t *testing.T) {
 		t.Fatalf("override link outside local installation: %v", err)
 	}
 	linkTestDriver(t, "../cua-driver/missing", override)
-	if _, err := m.DriverPath(); err == nil || errors.Is(err, ErrDriverUnavailable) {
+	if _, err := m.DriverPath(); err == nil || errors.Is(err, desktop.ErrDriverUnavailable) {
 		t.Fatalf("broken override link must fail even with a PATH driver: %v", err)
 	}
 }
 
 func TestCuaDriverPATHTrust(t *testing.T) {
-	m := newTestManager(t, Config{Root: testRoot(t)})
-	projectBin := filepath.Join(m.cfg.Root, "project", "bin")
-	projectDriver := filepath.Join(projectBin, driverName)
+	m := newTestManager(t, desktop.Config{Root: testRoot(t)})
+	projectBin := filepath.Join(m.Root(), "project", "bin")
+	projectDriver := filepath.Join(projectBin, desktop.DriverName)
 	writeTestDriver(t, projectDriver)
 	outside := t.TempDir()
 	t.Setenv("PATH", outside)
-	linkTestDriver(t, projectDriver, filepath.Join(outside, driverName))
+	linkTestDriver(t, projectDriver, filepath.Join(outside, desktop.DriverName))
 	checkWorkspaceRejection := func() {
 		t.Helper()
 		if _, err := m.DriverPath(); err == nil || !strings.Contains(err.Error(), "crosses the workspace") {
@@ -67,7 +69,7 @@ func TestCuaDriverPATHTrust(t *testing.T) {
 	t.Setenv("PATH", alias)
 	checkWorkspaceRejection()
 
-	installed := filepath.Join(t.TempDir(), driverName)
+	installed := filepath.Join(t.TempDir(), desktop.DriverName)
 	writeTestDriver(t, installed)
 	linkTestDriver(t, installed, projectDriver)
 	t.Setenv("PATH", projectBin)
@@ -76,8 +78,8 @@ func TestCuaDriverPATHTrust(t *testing.T) {
 	checkWorkspaceRejection()
 
 	unsafe := filepath.Join(t.TempDir(), "bin")
-	linkTestDriver(t, installed, filepath.Join(unsafe, driverName))
-	if err := os.Chmod(unsafe, 0777); err != nil {
+	linkTestDriver(t, installed, filepath.Join(unsafe, desktop.DriverName))
+	if err := os.Chmod(unsafe, 0o777); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", unsafe)
@@ -98,23 +100,23 @@ func TestCuaDriverPATHTrust(t *testing.T) {
 }
 
 func TestCuaDriverStaging(t *testing.T) {
-	m := newTestManager(t, Config{Root: testRoot(t)})
+	m := newTestManager(t, desktop.Config{Root: testRoot(t)})
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
-	path := filepath.Join(bin, driverName)
+	path := filepath.Join(bin, desktop.DriverName)
 	writeTestDriver(t, path)
-	dir, err := privateDir(m.private, true)
+	dir, err := desktop.EnsurePrivateDir(m.PrivateDir(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir.Close()
 
-	source, err := m.openDriver()
+	source, err := m.OpenDriver()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer source.Close()
-	staged, err := m.stageDriver(source)
+	staged, err := m.StageDriver(source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +124,7 @@ func TestCuaDriverStaging(t *testing.T) {
 	if err := os.Remove(staged.Name()); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("changed source"), 0700); err != nil {
+	if err := os.WriteFile(path, []byte("changed source"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	data, err := io.ReadAll(staged)
@@ -134,19 +136,19 @@ func TestCuaDriverStaging(t *testing.T) {
 	if _, err := source.Seek(1, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
-	if staged, err := m.stageDriver(source); err == nil || staged != nil {
+	if staged, err := m.StageDriver(source); err == nil || staged != nil {
 		t.Fatalf("short copy was staged: %v, %v", staged, err)
 	}
-	if entries, err := os.ReadDir(m.private); err != nil || len(entries) != 0 {
+	if entries, err := os.ReadDir(m.PrivateDir()); err != nil || len(entries) != 0 {
 		t.Fatalf("failed staging left private files: %v, %v", entries, err)
 	}
-	if err := os.Truncate(path, maxDriverSize+1); err != nil {
+	if err := os.Truncate(path, desktop.MaxDriverSize+1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.DriverPath(); err == nil || !strings.Contains(err.Error(), "at most 128 MiB") {
 		t.Fatalf("oversize driver: %v", err)
 	}
-	if err := os.Chmod(path, 0777); err != nil {
+	if err := os.Chmod(path, 0o777); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.DriverPath(); err == nil || !strings.Contains(err.Error(), "protected from group and world writes") {
@@ -154,7 +156,7 @@ func TestCuaDriverStaging(t *testing.T) {
 	}
 }
 
-func checkDriverPath(t *testing.T, m *Manager, expected string) {
+func checkDriverPath(t *testing.T, m *desktop.Manager, expected string) {
 	t.Helper()
 	if path, err := m.DriverPath(); err != nil || path != expected {
 		t.Fatalf("driver path = %q, %v, want %q", path, err, expected)
@@ -163,17 +165,17 @@ func checkDriverPath(t *testing.T, m *Manager, expected string) {
 
 func writeTestDriver(t *testing.T, path string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("driver fixture"), 0700); err != nil {
+	if err := os.WriteFile(path, []byte("driver fixture"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func linkTestDriver(t *testing.T, target, path string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -185,10 +187,6 @@ func linkTestDriver(t *testing.T, target, path string) {
 }
 
 func TestNormalizeDoctorReport(t *testing.T) {
-	running := &desktopProcess{done: make(chan struct{})}
-	stopped := &desktopProcess{done: make(chan struct{})}
-	close(stopped.done)
-
 	report := func() map[string]any {
 		return map[string]any{
 			"ok": true,
@@ -199,9 +197,8 @@ func TestNormalizeDoctorReport(t *testing.T) {
 		}
 	}
 
-	s := &supervisor{services: map[string]*desktopProcess{"xvfb": running}}
 	got := report()
-	s.normalizeDoctorReport(got)
+	desktop.NormalizeDoctorReport(got, true)
 	probes := got["probes"].([]any)
 	install := probes[0].(map[string]any)
 	x11 := probes[1].(map[string]any)
@@ -212,9 +209,8 @@ func TestNormalizeDoctorReport(t *testing.T) {
 		t.Fatalf("idle X11 probe not normalized: %v", x11)
 	}
 
-	sStopped := &supervisor{services: map[string]*desktopProcess{"xvfb": stopped}}
 	gotStopped := report()
-	sStopped.normalizeDoctorReport(gotStopped)
+	desktop.NormalizeDoctorReport(gotStopped, false)
 	if gotStopped["probes"].([]any)[1].(map[string]any)["status"] != "warn" {
 		t.Fatal("X11 warn should remain when xvfb is not running")
 	}

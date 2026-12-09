@@ -24,19 +24,38 @@ const (
 	innerBrowser  = "/usr/bin/chromium"
 )
 
-func (m *Manager) command(ipc, desktop, driver, token, fixtures *os.File) (*exec.Cmd, *os.File, *os.File, error) {
+type sandboxCommand struct {
+	cmd       *exec.Cmd
+	readInfo  *os.File
+	writeInfo *os.File
+	selfExe   *os.File
+}
+
+func (s *sandboxCommand) close() {
+	if s.readInfo != nil {
+		_ = s.readInfo.Close()
+	}
+	if s.writeInfo != nil {
+		_ = s.writeInfo.Close()
+	}
+	if s.selfExe != nil {
+		_ = s.selfExe.Close()
+	}
+}
+
+func (m *Manager) command(ipc, desktop, driver, token, fixtures *os.File) (*sandboxCommand, error) {
 	bwrap, err := systemFile("/usr/bin/bwrap", "/bin/bwrap")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	self, err := os.Open("/proc/self/exe")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	readInfo, writeInfo, err := os.Pipe()
 	if err != nil {
 		self.Close()
-		return nil, nil, nil, err
+		return nil, err
 	}
 	// Keep the browser network private. Fixture HTTP and CDP use its loopback.
 	argv := []string{
@@ -81,7 +100,12 @@ func (m *Manager) command(ipc, desktop, driver, token, fixtures *os.File) (*exec
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.ExtraFiles = []*os.File{ipc, desktop, driver, self, token, writeInfo, fixtures}
-	return cmd, readInfo, writeInfo, nil
+	return &sandboxCommand{
+		cmd:       cmd,
+		readInfo:  readInfo,
+		writeInfo: writeInfo,
+		selfExe:   self,
+	}, nil
 }
 
 func systemFile(candidates ...string) (string, error) {
@@ -92,6 +116,11 @@ func systemFile(candidates ...string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("required desktop executable unavailable: %v", candidates)
+}
+
+// StageDriver copies the validated driver executable into a private file descriptor.
+func (m *Manager) StageDriver(source *os.File) (*os.File, error) {
+	return m.stageDriver(source)
 }
 
 // Copy the selected executable out of the workspace before launching it. A

@@ -1,13 +1,14 @@
-package compute
+package compute_test
 
 import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestScopedCheckout(t *testing.T) {
@@ -24,10 +25,10 @@ func TestScopedCheckout(t *testing.T) {
 	writeFixture(t, filepath.Join(workspace, ".harness/private/scoped_env.json"), `{"workspace":{"TOKEN":"parent secret"}}`)
 	writeFixture(t, filepath.Join(workspace, ".wt/task/sibling/marker"), "sibling")
 
-	if _, err := New(Config{Root: root}); err == nil {
+	if _, err := compute.New(compute.Config{Root: root}); err == nil {
 		t.Fatal("ordinary constructor accepted a nested checkout")
 	}
-	e, err := NewScoped(Config{Root: root, AllowGPU: true, AllowNetwork: true})
+	e, err := compute.NewScoped(compute.Config{Root: root, AllowGPU: true, AllowNetwork: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +75,7 @@ printf verified
 		t.Fatal(err)
 	}
 	for _, invalid := range []string{workspace, alias} {
-		if other, err := NewScoped(Config{Root: invalid}); err == nil {
+		if other, err := compute.NewScoped(compute.Config{Root: invalid}); err == nil {
 			other.Close()
 			t.Fatalf("invalid scoped root accepted: %s", invalid)
 		}
@@ -87,15 +88,5 @@ printf verified
 
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	tool := trustedTool("git")
-	if tool == "" {
-		t.Skip("Git is unavailable")
-	}
-	cmd := exec.Command(tool, append([]string{"-c", "init.templateDir=", "-c", "core.hooksPath=/dev/null", "-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %s (%v)", args, out, err)
-	}
-	return strings.TrimSpace(string(out))
+	return testutil.Git(t, dir, append([]string{"-c", "init.templateDir=", "-c", "core.hooksPath=/dev/null"}, args...)...)
 }

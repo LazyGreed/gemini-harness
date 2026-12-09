@@ -4,7 +4,6 @@ package compute
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
 // Config is trusted server configuration. Each Engine has one workspace root.
@@ -38,6 +39,9 @@ type Config struct {
 	RepositoryRoots []string
 	// RequireAggregateLimits rejects execution when a systemd scope is unavailable.
 	RequireAggregateLimits bool
+	// StagedCheckoutPrefix overrides the trusted relative prefix under .harness/state/
+	// accepted by EnrollProjectMetadata for staged project clones.
+	StagedCheckoutPrefix string
 }
 
 // Request describes a shell command. A zero TimeoutSec leaves Command's
@@ -81,6 +85,45 @@ type Engine struct {
 	mu      sync.Mutex
 	active  map[*context.CancelFunc]struct{}
 }
+
+// Root returns the canonical workspace root configured for this Engine.
+func (e *Engine) Root() string {
+	return e.cfg.Root
+}
+
+// BwrapPath returns the Bubblewrap binary path discovered or configured for this Engine.
+func (e *Engine) BwrapPath() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.bwrap
+}
+
+// SetBwrapPath overrides the Bubblewrap binary path used for sandbox execution.
+func (e *Engine) SetBwrapPath(path string) {
+	e.mu.Lock()
+	e.bwrap = path
+	e.mu.Unlock()
+}
+
+// UsesSystemdScope reports whether sandbox execution currently wraps commands in a systemd user scope.
+func (e *Engine) UsesSystemdScope() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.systemd != ""
+}
+
+// DisableSystemdScope disables systemd-run wrapping so commands fall back to prlimit.
+func (e *Engine) DisableSystemdScope() {
+	e.mu.Lock()
+	e.systemd = ""
+	e.mu.Unlock()
+}
+
+// TmpSizeBytes returns the configured sandbox tmpfs size limit in bytes.
+func (e *Engine) TmpSizeBytes() uint64 { return e.tmpSize }
+
+// HasTmpHost reports whether a host-backed /tmp directory is bound into the sandbox.
+func (e *Engine) HasTmpHost() bool { return e.tmpHost != nil }
 
 // Policy returns the current live compute execution policy.
 func (e *Engine) Policy() (executionMode string, allowNetwork, allowGPU, allowGit bool) {
@@ -336,6 +379,11 @@ func openTmpHost(raw, workspaceRoot, accountHome string) (*os.File, string, erro
 	return os.NewFile(uintptr(fd), canonical), canonical, nil
 }
 
+// ValidateRoot verifies that root is safe to use as a workspace or scoped checkout root.
+func ValidateRoot(root string, scoped bool, accountHome string) error {
+	return validateRoot(root, scoped, accountHome)
+}
+
 func validateRoot(root string, scoped bool, accountHome string) error {
 	if root == "/" || root == "/tmp" || root == "/var" || root == "/var/tmp" ||
 		root == "/tmp/compute-home" || strings.HasPrefix(root, "/tmp/compute-home/") {
@@ -469,71 +517,36 @@ func (a *arguments) invalid(key, kind string) {
 }
 
 func (a *arguments) str(key, fallback string) string {
-	value, ok := a.values[key]
-	if !ok || value == nil {
+	val, err := argutil.ParseStr(a.values, key, fallback)
+	if err != nil {
+		a.invalid(key, "a string")
 		return fallback
 	}
-	if result, ok := value.(string); ok {
-		return result
-	}
-	a.invalid(key, "a string")
-	return fallback
+	return val
 }
 
 func (a *arguments) required(key string) string {
 	if a.values[key] == nil {
 		a.invalid(key, "a string")
+		return ""
 	}
 	return a.str(key, "")
 }
 
 func (a *arguments) boolean(key string, fallback bool) bool {
-	value, ok := a.values[key]
-	if !ok || value == nil {
+	val, err := argutil.ParseBool(a.values, key, fallback)
+	if err != nil {
+		a.invalid(key, "a boolean")
 		return fallback
 	}
-	if result, ok := value.(bool); ok {
-		return result
-	}
-	a.invalid(key, "a boolean")
-	return fallback
+	return val
 }
 
 func (a *arguments) integer(key string, fallback, low, high int) int {
-	value, ok := a.values[key]
-	if !ok || value == nil {
-		return fallback
-	}
-	var number int
-	switch value := value.(type) {
-	case int:
-		number = value
-	case int64:
-		number = int(value)
-		if int64(number) != value {
-			a.invalid(key, "an integer in range")
-			return fallback
-		}
-	case float64:
-		number = int(value)
-		if float64(number) != value {
-			a.invalid(key, "an integer in range")
-			return fallback
-		}
-	case json.Number:
-		var err error
-		number, err = strconv.Atoi(string(value))
-		if err != nil {
-			a.invalid(key, "an integer in range")
-			return fallback
-		}
-	default:
-		a.invalid(key, "an integer")
-		return fallback
-	}
-	if number < low {
+	n, err := argutil.ParseInt64(a.values, key, int64(fallback), int64(low), math.MaxInt)
+	if err != nil {
 		a.invalid(key, fmt.Sprintf("an integer >= %d", low))
 		return fallback
 	}
-	return min(number, high)
+	return min(int(n), high)
 }

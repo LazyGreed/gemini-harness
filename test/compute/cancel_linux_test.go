@@ -1,6 +1,6 @@
 //go:build linux
 
-package compute
+package compute_test
 
 import (
 	"context"
@@ -10,26 +10,17 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-)
 
-func waitForPath(t *testing.T, name string) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(name); err == nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("command never created %s", name)
-}
+	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
+)
 
 func assertNoOrphan(t *testing.T, name string) {
 	t.Helper()
-	time.Sleep(2200 * time.Millisecond)
-	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("descendant survived cancellation: %v", err)
-	}
+	testutil.AssertNever(t, 500*time.Millisecond, "descendant survived cancellation", func() bool {
+		_, err := os.Stat(name)
+		return !errors.Is(err, os.ErrNotExist)
+	})
 }
 
 func TestSandboxCommandContextCancelKillsProcessGroup(t *testing.T) {
@@ -37,14 +28,14 @@ func TestSandboxCommandContextCancelKillsProcessGroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	cmd, err := e.Command(ctx, Request{Command: "touch ready; (sleep 2; touch orphaned) & wait"})
+	cmd, err := e.Command(ctx, compute.Request{Command: "touch ready; (sleep 0.35; touch orphaned) & wait"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	ReleaseCommandFiles(cmd)
+	compute.ReleaseCommandFiles(cmd)
 	waited := false
 	t.Cleanup(func() {
 		if !waited {
@@ -52,19 +43,19 @@ func TestSandboxCommandContextCancelKillsProcessGroup(t *testing.T) {
 			_ = cmd.Wait()
 		}
 	})
-	waitForPath(t, filepath.Join(e.cfg.Root, "ready"))
+	testutil.WaitForFile(t, filepath.Join(e.Root(), "ready"), 3*time.Second)
 	cancel()
 	_ = cmd.Wait()
 	waited = true
-	assertNoOrphan(t, filepath.Join(e.cfg.Root, "orphaned"))
+	assertNoOrphan(t, filepath.Join(e.Root(), "orphaned"))
 }
 
 func TestHostCommandContextCancelKillsProcessGroup(t *testing.T) {
-	e := engine(t, func(c *Config) { c.ExecutionMode = "host" })
+	e := engine(t, func(c *compute.Config) { c.ExecutionMode = "host" })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	cmd, err := e.Command(ctx, Request{Command: "touch ready; (sleep 2; touch orphaned) & wait"})
+	cmd, err := e.Command(ctx, compute.Request{Command: "touch ready; (sleep 0.35; touch orphaned) & wait"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,12 +69,12 @@ func TestHostCommandContextCancelKillsProcessGroup(t *testing.T) {
 			_ = cmd.Wait()
 		}
 	})
-	waitForPath(t, filepath.Join(e.cfg.Root, "ready"))
+	testutil.WaitForFile(t, filepath.Join(e.Root(), "ready"), 3*time.Second)
 	cancel()
 	var exitErr *exec.ExitError
 	if err := cmd.Wait(); !errors.As(err, &exitErr) {
 		t.Fatalf("expected canceled host command exit, got %v", err)
 	}
 	waited = true
-	assertNoOrphan(t, filepath.Join(e.cfg.Root, "orphaned"))
+	assertNoOrphan(t, filepath.Join(e.Root(), "orphaned"))
 }

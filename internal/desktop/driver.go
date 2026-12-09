@@ -13,6 +13,10 @@ import (
 const (
 	driverName    = "cua-driver"
 	maxDriverSize = 128 << 20
+	// DriverName is the expected cua-driver executable basename.
+	DriverName = driverName
+	// MaxDriverSize is the maximum accepted cua-driver binary size in bytes.
+	MaxDriverSize = maxDriverSize
 )
 
 // ErrDriverUnavailable indicates that neither the local override nor PATH supplies a driver.
@@ -26,6 +30,11 @@ func (m *Manager) DriverPath() (string, error) {
 	}
 	defer file.Close()
 	return file.Name(), nil
+}
+
+// OpenDriver locates, validates, and opens the cua-driver executable file descriptor.
+func (m *Manager) OpenDriver() (*os.File, error) {
+	return m.openDriver()
 }
 
 func (m *Manager) openDriver() (*os.File, error) {

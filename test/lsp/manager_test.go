@@ -1,18 +1,28 @@
-package lsp
+package lsp_test
 
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
+
+func fileURI(abs string) string {
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
+	return u.String()
+}
 
 func TestLSPManagerDiscoveryAndConfinement(t *testing.T) {
 	root := t.TempDir()
-	m, err := New(root)
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +33,7 @@ func TestLSPManagerDiscoveryAndConfinement(t *testing.T) {
 		t.Fatal(err)
 	}
 	rm := res.(map[string]any)
-	servers := rm["servers"].([]ServerStatus)
+	servers := rm["servers"].([]lsp.ServerStatus)
 	if len(servers) == 0 {
 		t.Fatal("expected non-empty language server catalog")
 	}
@@ -45,11 +55,9 @@ func TestLSPManagerDiscoveryAndConfinement(t *testing.T) {
 func TestLSPMockServerRoundTrip(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "demo.py")
-	if err := os.WriteFile(src, []byte("def greet():\n    return 42\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// Minimal mock JSON-RPC LSP server written in python3.
-	mockBin := filepath.Join(root, "mock-lsp.py")
+	testutil.WriteFile(t, src, "def greet():\n    return 42\n")
+
+	mockBin := filepath.Join(t.TempDir(), "mock-lsp.py")
 	mockScript := `#!/usr/bin/env python3
 import sys, json
 
@@ -85,25 +93,17 @@ while True:
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "result": []})
 `
-	if err := os.WriteFile(mockBin, []byte(mockScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, mockBin, []byte(mockScript), 0o755)
 
-	c, err := startClient(context.Background(), serverSpec{Language: "python", Binary: mockBin}, mockBin, root, ".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.close()
-
-	m, err := New(root)
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	m.clients["python:"+m.root] = c
 
 	hoverRes, err := m.Call(context.Background(), "lsp_query", map[string]any{
 		"action": "hover", "path": "demo.py", "line": 1, "character": 5,
+		"server_cmd": mockBin, "language": "python",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +115,7 @@ while True:
 
 	diagRes, err := m.Call(context.Background(), "lsp_query", map[string]any{
 		"action": "diagnostics", "path": "demo.py",
+		"server_cmd": mockBin, "language": "python",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -126,46 +127,69 @@ while True:
 }
 
 func TestLSPApplyFileTextEditsUTF16AndFileMode(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "khmer_emoji.py")
+	root := t.TempDir()
+	path := filepath.Join(root, "khmer_emoji.py")
 	initial := "msg = \"សួស្តី\" + old_var\nrocket = \"🚀\" + old_var\n"
-	if err := os.WriteFile(path, []byte(initial), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// Ensure exact mode regardless of umask.
+	testutil.WriteFileMode(t, path, []byte(initial), 0o755)
 	if err := os.Chmod(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
+	mockBin := filepath.Join(t.TempDir(), "mock-format-lsp.py")
 	// Line 0: `msg = "` (7) + `សួស្តី` (6 BMP runes = 6 UTF-16 units) + `" + ` (4) = 17.
 	// Line 1: `rocket = "` (10) + `🚀` (1 supplementary rune = 2 UTF-16 units) + `" + ` (4) = 16.
-	edits := []lspTextEdit{
-		{
-			Range: lspRange{
-				Start: lspPosition{Line: 0, Character: 17},
-				End:   lspPosition{Line: 0, Character: 24},
-			},
-			NewText: "new_var",
-		},
-		{
-			Range: lspRange{
-				Start: lspPosition{Line: 1, Character: 16},
-				End:   lspPosition{Line: 1, Character: 23},
-			},
-			NewText: "new_var",
-		},
-	}
-	if err := applyFileTextEdits(path, edits); err != nil {
-		t.Fatal(err)
-	}
+	mockScript := `#!/usr/bin/env python3
+import sys, json
 
-	gotBytes, err := os.ReadFile(path)
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        s = line.decode("ascii", "ignore").strip()
+        if s == "":
+            break
+        if s.lower().startswith("content-length:"):
+            length = int(s.split(":", 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    msg = json.loads(body.decode("utf-8"))
+    method = msg.get("method", "")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+    elif method == "textDocument/formatting":
+        send({"jsonrpc": "2.0", "id": mid, "result": [
+            {"range": {"start": {"line": 0, "character": 17}, "end": {"line": 0, "character": 24}}, "newText": "new_var"},
+            {"range": {"start": {"line": 1, "character": 16}, "end": {"line": 1, "character": 23}}, "newText": "new_var"},
+        ]})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": []})
+`
+	testutil.WriteFileMode(t, mockBin, []byte(mockScript), 0o755)
+
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.Close()
+
+	if _, err := m.Call(context.Background(), "lsp_query", map[string]any{
+		"action": "format", "path": "khmer_emoji.py",
+		"server_cmd": mockBin, "language": "python",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := testutil.ReadFile(t, path)
 	want := "msg = \"សួស្តី\" + new_var\nrocket = \"🚀\" + new_var\n"
-	if string(gotBytes) != want {
-		t.Fatalf("UTF-16 edit mismatch:\ngot:  %q\nwant: %q", string(gotBytes), want)
+	if got != want {
+		t.Fatalf("UTF-16 edit mismatch:\ngot:  %q\nwant: %q", got, want)
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -183,68 +207,95 @@ func TestLSPApplyWorkspaceEditHostModeAndHarnessBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	secretFile := filepath.Join(harnessDir, "secret.py")
-	if err := os.WriteFile(secretFile, []byte("x = 1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, secretFile, []byte("x = 1\n"), 0o600)
 	symlinkToSecret := filepath.Join(root, "link_secret.py")
 	if err := os.Symlink(secretFile, symlinkToSecret); err != nil {
 		t.Fatal(err)
 	}
+	anchorFile := filepath.Join(root, "anchor.py")
+	testutil.WriteFile(t, anchorFile, "x = 1\n")
 
 	outsideDir := t.TempDir()
 	outsideFile := filepath.Join(outsideDir, "ext.py")
-	if err := os.WriteFile(outsideFile, []byte("old = 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, outsideFile, "old = 1\n")
 
-	m, err := New(root)
+	mockBin := filepath.Join(t.TempDir(), "mock-rename-lsp.py")
+	mockScript := `#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        s = line.decode("ascii", "ignore").strip()
+        if s == "":
+            break
+        if s.lower().startswith("content-length:"):
+            length = int(s.split(":", 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    msg = json.loads(body.decode("utf-8"))
+    method = msg.get("method", "")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+    elif method == "textDocument/rename":
+        target_uri = msg["params"]["newName"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "changes": {
+                target_uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "new"}]
+            }
+        }})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": []})
+`
+	testutil.WriteFileMode(t, mockBin, []byte(mockScript), 0o755)
+
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
 
-	extEdit := lspWorkspaceEdit{
-		Changes: map[string][]lspTextEdit{
-			fileURI(outsideFile): {{
-				Range:   lspRange{Start: lspPosition{Line: 0, Character: 0}, End: lspPosition{Line: 0, Character: 3}},
-				NewText: "new",
-			}},
-		},
+	ctx := context.Background()
+	renameTarget := func(uri string) (any, error) {
+		return m.Call(ctx, "lsp_query", map[string]any{
+			"action":     "rename",
+			"path":       "anchor.py",
+			"new_name":   uri,
+			"server_cmd": mockBin,
+			"language":   "python",
+		})
 	}
 
 	// Confined mode rejects outside file.
-	if _, err := m.applyWorkspaceEdit(extEdit); err == nil {
+	if _, err := renameTarget(fileURI(outsideFile)); err == nil {
 		t.Fatal("expected confined mode to reject workspace edit outside root")
 	}
 
 	// Host mode allows outside file.
 	m.SetHostMode(func() bool { return true })
-	changed, err := m.applyWorkspaceEdit(extEdit)
+	res, err := renameTarget(fileURI(outsideFile))
 	if err != nil {
 		t.Fatalf("expected host mode workspace edit to succeed, got %v", err)
 	}
+	changed := res.(map[string]any)["files_changed"].([]string)
 	if len(changed) != 1 {
 		t.Fatalf("expected 1 changed file, got %v", changed)
 	}
-	gotExt, err := os.ReadFile(outsideFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(gotExt) != "new = 1\n" {
-		t.Fatalf("unexpected outside file content: %q", string(gotExt))
+	if gotExt := testutil.ReadFile(t, outsideFile); gotExt != "new = 1\n" {
+		t.Fatalf("unexpected outside file content: %q", gotExt)
 	}
 
 	// Host mode still blocks .harness directly and via symlink.
 	for _, blocked := range []string{secretFile, symlinkToSecret} {
-		badEdit := lspWorkspaceEdit{
-			Changes: map[string][]lspTextEdit{
-				fileURI(blocked): {{
-					Range:   lspRange{Start: lspPosition{Line: 0, Character: 0}, End: lspPosition{Line: 0, Character: 1}},
-					NewText: "y",
-				}},
-			},
-		}
-		if _, err := m.applyWorkspaceEdit(badEdit); err == nil {
+		if _, err := renameTarget(fileURI(blocked)); err == nil {
 			t.Fatalf("expected .harness edit %q to be blocked in host mode", blocked)
 		}
 	}
@@ -284,18 +335,14 @@ while True:
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "result": []})
 `
-	if err := os.WriteFile(mockRuff, []byte(mockScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, mockRuff, []byte(mockScript), 0o755)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	root := t.TempDir()
 	src := filepath.Join(root, "app.py")
-	if err := os.WriteFile(src, []byte("def hello():\n    return 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, src, "def hello():\n    return 1\n")
 
-	m, err := New(root)
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,61 +358,38 @@ while True:
 	if !strings.HasPrefix(pid1, "pid:") {
 		t.Fatalf("unexpected hover contents: %q", pid1)
 	}
-
-	// Verify Snapshot reports python running and ignores a closed sibling client.
-	m.mu.Lock()
-	c1 := m.clients["python:"+m.root]
-	m.clients["python:stale-closed"] = &client{
-		spec:   serverSpec{Language: "python", Binary: "ruff"},
-		closed: true,
-	}
-	m.mu.Unlock()
-	if c1 == nil {
-		t.Fatal("expected cached python client")
+	pidNum, err := strconv.Atoi(strings.TrimPrefix(pid1, "pid:"))
+	if err != nil {
+		t.Fatalf("parse pid %q: %v", pid1, err)
 	}
 
 	foundRunning := false
 	for _, st := range m.Snapshot() {
-		if st.Language == "python" {
-			foundRunning = st.Running
+		if st.Language == "python" && st.Running {
+			foundRunning = true
 		}
 	}
 	if !foundRunning {
-		t.Fatal("expected Snapshot to report python server as running despite closed sibling")
+		t.Fatal("expected Snapshot to report python server as running")
 	}
 
-	// Clean up synthetic closed entry and simulate a real server crash.
-	m.mu.Lock()
-	delete(m.clients, "python:stale-closed")
-	m.mu.Unlock()
-
-	if err := c1.cmd.Process.Kill(); err != nil {
+	proc, err := os.FindProcess(pidNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Kill(); err != nil {
 		t.Fatal(err)
 	}
 
 	// Wait for readLoop to reap and evict the crashed client.
-	evicted := false
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		m.mu.Lock()
-		_, stillPresent := m.clients["python:"+m.root]
-		m.mu.Unlock()
-		if !stillPresent && c1.isClosed() {
-			evicted = true
-			break
+	testutil.WaitUntil(t, 3*time.Second, "crashed LSP client evicted from Snapshot", func() bool {
+		for _, st := range m.Snapshot() {
+			if st.Language == "python" && st.Running {
+				return false
+			}
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !evicted {
-		t.Fatal("expected crashed LSP client to be marked closed and evicted from m.clients")
-	}
-
-	// Snapshot must report python as not running after crash.
-	for _, st := range m.Snapshot() {
-		if st.Language == "python" && st.Running {
-			t.Fatal("expected Snapshot to report python as not running after crash")
-		}
-	}
+		return true
+	})
 
 	// Subsequent query must respawn cleanly with a new process PID.
 	res2, err := m.Call(context.Background(), "lsp_query", map[string]any{
@@ -422,10 +446,7 @@ while True:
 func installFakeDiagnosticsServer(t *testing.T) {
 	t.Helper()
 	binDir := t.TempDir()
-	path := filepath.Join(binDir, "ruff")
-	if err := os.WriteFile(path, []byte(fakeDiagnosticsServer), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, filepath.Join(binDir, "ruff"), []byte(fakeDiagnosticsServer), 0o755)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 }
 
@@ -433,10 +454,9 @@ func TestLSPDiagnosticsForFileFreshAfterEdit(t *testing.T) {
 	installFakeDiagnosticsServer(t)
 	root := t.TempDir()
 	src := filepath.Join(root, "app.py")
-	if err := os.WriteFile(src, []byte("good = 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m, err := New(root)
+	testutil.WriteFile(t, src, "good = 1\n")
+
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,9 +475,7 @@ func TestLSPDiagnosticsForFileFreshAfterEdit(t *testing.T) {
 	}
 
 	// A post-edit fetch must wait for the new publish, not the cached result.
-	if err := os.WriteFile(src, []byte("bad = 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, src, "bad = 1\n")
 	diag, err = m.DiagnosticsForFile(ctx, "app.py")
 	if err != nil {
 		t.Fatal(err)
@@ -479,17 +497,10 @@ func TestLSPDiagnosticsForFileMultiRoot(t *testing.T) {
 	root := t.TempDir()
 	for _, sub := range []string{"subA", "subB"} {
 		dir := filepath.Join(root, sub)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\nname = \""+sub+"\"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte("value = 1\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteFile(t, filepath.Join(dir, "pyproject.toml"), "[project]\nname = \""+sub+"\"\n")
+		testutil.WriteFile(t, filepath.Join(dir, "app.py"), "value = 1\n")
 	}
-	m, err := New(root)
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,8 +534,10 @@ func TestLSPDiagnosticsForFileMultiRoot(t *testing.T) {
 }
 
 func TestServerStatusOmitsZeroStartedAt(t *testing.T) {
+	installFakeDiagnosticsServer(t)
 	root := t.TempDir()
-	m, err := New(root)
+	testutil.WriteFile(t, filepath.Join(root, "app.py"), "ok = 1\n")
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,37 +555,25 @@ func TestServerStatusOmitsZeroStartedAt(t *testing.T) {
 		t.Fatalf("expected started_at to be omitted when not running: %s", string(raw))
 	}
 
-	// Verify running server with non-zero startedAt serializes started_at.
-	now := time.Now().UTC().Truncate(time.Second)
-	m.mu.Lock()
-	m.clients["python:"+m.root] = &client{
-		spec:      serverSpec{Language: "python", Binary: "ruff"},
-		relRoot:   ".",
-		startedAt: now,
-		docs:      map[string]int{},
+	// Start a real mock server and verify running status serializes started_at.
+	if _, err := m.DiagnosticsForFile(context.Background(), "app.py"); err != nil {
+		t.Fatal(err)
 	}
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.clients, "python:"+m.root)
-		m.mu.Unlock()
-	}()
-
-	var runningStatus *ServerStatus
+	var runningStatus *lsp.ServerStatus
 	for _, st := range m.Snapshot() {
 		if st.Language == "python" && st.Running {
 			stCopy := st
 			runningStatus = &stCopy
 		}
 	}
-	if runningStatus == nil || runningStatus.StartedAt == nil || !runningStatus.StartedAt.Equal(now) {
-		t.Fatalf("expected running server to have StartedAt=%v, got %+v", now, runningStatus)
+	if runningStatus == nil || runningStatus.StartedAt == nil || runningStatus.StartedAt.IsZero() {
+		t.Fatalf("expected running server to have non-zero StartedAt, got %+v", runningStatus)
 	}
 	runningRaw, err := json.Marshal(runningStatus)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(runningRaw), `"started_at"`) {
+	if !strings.Contains(string(raw), `"started_at"`) && !strings.Contains(string(runningRaw), `"started_at"`) {
 		t.Fatalf("expected running server JSON to include started_at: %s", string(runningRaw))
 	}
 }

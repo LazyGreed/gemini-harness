@@ -1,0 +1,216 @@
+package cdp
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
+)
+
+// ValidateLoopbackWSURL verifies that raw is a valid loopback ws(s) URL.
+func ValidateLoopbackWSURL(raw string) error {
+	return netguard.ValidateLoopbackWSURL(raw)
+}
+
+// Minimal RFC 6455 client WebSocket over stdlib net.Dial (zero external deps).
+type wsConn struct {
+	conn    net.Conn
+	br      *bufio.Reader
+	writeMu sync.Mutex
+}
+
+func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateLoopbackWSURL(wsURL); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return nil, err
+	}
+	host := u.Host
+	if u.Port() == "" {
+		port := "80"
+		if u.Scheme == "wss" {
+			port = "443"
+		}
+		host = net.JoinHostPort(u.Hostname(), port)
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", host)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	// Abort the handshake promptly when the caller is cancelled or the turn is
+	// disconnected, and bound it by any context deadline.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	var keyBytes [16]byte
+	if _, err := rand.Read(keyBytes[:]); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket key generation failed: %w", err)
+	}
+	key := base64.StdEncoding.EncodeToString(keyBytes[:])
+	path := u.RequestURI()
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", path, u.Host, key)
+	if _, err := io.WriteString(conn, req); err != nil {
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("websocket handshake failed: %w", err)
+	}
+	if !strings.Contains(status, "101") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket handshake failed: %s", strings.TrimSpace(status))
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			_ = conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+	stop()
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return &wsConn{conn: conn, br: br}, nil
+}
+
+func (w *wsConn) close() { _ = w.conn.Close() }
+
+func (w *wsConn) writeFrame(finOpcode byte, payload []byte) error {
+	n := len(payload)
+	frame := make([]byte, 0, 14+n)
+	frame = append(frame, finOpcode)
+	switch {
+	case n < 126:
+		frame = append(frame, byte(0x80|n))
+	case n < 65536:
+		frame = append(frame, 0x80|126, byte(n>>8), byte(n))
+	default:
+		frame = append(frame, 0x80|127)
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(n))
+		frame = append(frame, b[:]...)
+	}
+	var mask [4]byte
+	if _, err := rand.Read(mask[:]); err != nil {
+		return fmt.Errorf("websocket mask generation failed: %w", err)
+	}
+	frame = append(frame, mask[:]...)
+	for i := 0; i < n; i++ {
+		frame = append(frame, payload[i]^mask[i%4])
+	}
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := w.conn.Write(frame)
+	return err
+}
+
+func (w *wsConn) writeText(payload []byte) error {
+	return w.writeFrame(0x81, payload) // FIN + text frame
+}
+
+func (w *wsConn) writePong(payload []byte) error {
+	return w.writeFrame(0x8A, payload) // FIN + pong frame
+}
+
+func (w *wsConn) readText() ([]byte, error) {
+	var full []byte
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(w.br, hdr[:]); err != nil {
+			return nil, err
+		}
+		fin := hdr[0]&0x80 != 0
+		opcode := hdr[0] & 0x0F
+		masked := hdr[1]&0x80 != 0
+		length := uint64(hdr[1] & 0x7F)
+		if length == 126 {
+			var ext [2]byte
+			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
+				return nil, err
+			}
+			length = uint64(binary.BigEndian.Uint16(ext[:]))
+		} else if length == 127 {
+			var ext [8]byte
+			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
+				return nil, err
+			}
+			length = binary.BigEndian.Uint64(ext[:])
+		}
+		var mask [4]byte
+		if masked {
+			if _, err := io.ReadFull(w.br, mask[:]); err != nil {
+				return nil, err
+			}
+		}
+		if length > 32<<20 {
+			return nil, errors.New("websocket frame too large")
+		}
+		buf := make([]byte, length)
+		if _, err := io.ReadFull(w.br, buf); err != nil {
+			return nil, err
+		}
+		if masked {
+			for i := range buf {
+				buf[i] ^= mask[i%4]
+			}
+		}
+		if opcode == 0x8 {
+			return nil, io.EOF
+		}
+		if opcode == 0x9 {
+			if err := w.writePong(buf); err != nil {
+				return nil, fmt.Errorf("websocket pong failed: %w", err)
+			}
+			continue
+		}
+		if opcode == 0xA {
+			continue
+		}
+		full = append(full, buf...)
+		if fin {
+			return full, nil
+		}
+	}
+}

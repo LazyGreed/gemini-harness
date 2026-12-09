@@ -21,6 +21,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 type serverSpec struct {
@@ -521,7 +522,7 @@ func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
 		}
 		text = text[:s] + e.NewText + text[en:]
 	}
-	return os.WriteFile(absPath, []byte(text), perm)
+	return safefs.WriteFileAtomic(absPath, []byte(text), perm)
 }
 
 func (m *Manager) resolveFile(rel string) (string, string, error) {
@@ -803,7 +804,9 @@ func (c *client) readLoop(r io.Reader) {
 			}
 			if strings.HasPrefix(strings.ToLower(line), "content-length:") {
 				val := strings.TrimSpace(line[len("content-length:"):])
-				length, _ = strconv.Atoi(val)
+				if n, convErr := strconv.Atoi(val); convErr == nil {
+					length = n
+				}
 			}
 		}
 		if length <= 0 || length > 32<<20 {

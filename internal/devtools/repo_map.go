@@ -3,6 +3,7 @@
 package devtools
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -15,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 var skipDirs = map[string]bool{
@@ -108,8 +110,11 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 
 	var files []string
 	truncated := false
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if p == root {
+				return walkErr
+			}
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)
@@ -139,6 +144,9 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 		files = append(files, p)
 		return nil
 	})
+	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
+		return RepoMapResult{}, fmt.Errorf("repo_map: walk %s: %w", relPath, walkErr)
+	}
 	sort.Strings(files)
 
 	var sb strings.Builder
@@ -211,7 +219,7 @@ func extractRegexSignatures(path string, re *regexp.Regexp) []string {
 		trimmed := strings.TrimSpace(line)
 		if m := re.FindString(trimmed); m != "" {
 			if len(m) > 100 {
-				m = m[:100] + "..."
+				m = safefs.TruncateUTF8(m, 100) + "..."
 			}
 			out = append(out, strings.TrimSpace(m))
 			if len(out) >= 20 {

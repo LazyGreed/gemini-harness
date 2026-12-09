@@ -31,7 +31,10 @@ type hardLinks struct {
 	total   uint64
 }
 
-const metadataInventory = ".harness/compute-metadata.json"
+const (
+	metadataInventory           = ".harness/compute-metadata.json"
+	defaultStagedCheckoutPrefix = ".harness/state/workflow-go-v1/clone-"
+)
 
 func (e *Engine) loadStartupMetadata() error {
 	// Only a full engine owns control-plane storage. A scoped engine performs
@@ -94,8 +97,14 @@ func (e *Engine) EnrollProjectMetadata(ctx context.Context, slug, stagedCheckout
 	e.metadataMu.Lock()
 	defer e.metadataMu.Unlock()
 	if stagedCheckout != "" {
-		// Match the protected staging layout used by workflow project imports.
-		id, ok := strings.CutPrefix(stagedCheckout, ".harness/state/workflow-go-v1/clone-")
+		prefix := strings.TrimSpace(e.cfg.StagedCheckoutPrefix)
+		if prefix == "" {
+			prefix = defaultStagedCheckoutPrefix
+		}
+		if !strings.HasPrefix(prefix, ".harness/state/") {
+			return errors.New("project metadata requires a trusted staged checkout prefix under .harness/state/")
+		}
+		id, ok := strings.CutPrefix(stagedCheckout, prefix)
 		id, hasCheckout := strings.CutSuffix(id, "/checkout")
 		if !ok || !hasCheckout || len(id) != 32 || id != strings.ToLower(id) {
 			return errors.New("project metadata requires a trusted staged checkout path")
@@ -150,6 +159,19 @@ func (e *Engine) writeMetadataInventory(paths []string, original os.FileInfo) er
 		return err
 	}
 	return dir.Sync()
+}
+
+// MetadataMaskPaths returns the discovered metadata mask paths for the engine.
+func (e *Engine) MetadataMaskPaths(ctx context.Context) ([]string, error) {
+	masks, err := e.metadataMasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(masks))
+	for i, m := range masks {
+		paths[i] = m.path
+	}
+	return paths, nil
 }
 
 // Discover metadata using no-follow descriptors. The caller must quiesce

@@ -1,12 +1,12 @@
-package cdp
+package cdp_test
 
 import (
 	"bufio"
 	"context"
-	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,11 +16,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestCDPValidationAndMockSession(t *testing.T) {
 	root := t.TempDir()
-	if _, err := New(root, "http://example.com:9222"); err == nil {
+	if _, err := cdp.New(root, "http://example.com:9222"); err == nil {
 		t.Fatal("expected non-loopback cdp_url to fail")
 	}
 
@@ -31,25 +34,15 @@ func TestCDPValidationAndMockSession(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "Chrome/130.0-test"})
 		case "/json/list":
 			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/page/T1"
-			_ = json.NewEncoder(w).Encode([]Target{
+			_ = json.NewEncoder(w).Encode([]cdp.Target{
 				{ID: "T1", Type: "page", Title: "Local App", URL: "http://localhost:3000", WebSocketDebuggerURL: wsURL},
 			})
 		case "/devtools/page/T1":
-			hj, ok := w.(http.Hijacker)
+			conn, rw, ok := acceptWebSocket(w, r)
 			if !ok {
-				http.Error(w, "no hijack", 500)
-				return
-			}
-			conn, rw, err := hj.Hijack()
-			if err != nil {
 				return
 			}
 			defer conn.Close()
-			key := r.Header.Get("Sec-WebSocket-Key")
-			sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-			accept := base64.StdEncoding.EncodeToString(sum[:])
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
-			_ = rw.Flush()
 			handleMockWS(rw.Reader, conn)
 		default:
 			http.NotFound(w, r)
@@ -57,10 +50,11 @@ func TestCDPValidationAndMockSession(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := New(root, srv.URL)
+	client, err := cdp.New(root, srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
 
 	snap := client.Snapshot(context.Background())
 	if !snap.Connected || snap.Browser != "Chrome/130.0-test" || len(snap.Targets) != 1 {
@@ -158,26 +152,15 @@ func TestCDPHardeningFixes(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "Chrome/130.0-hardening"})
 		case "/json/list":
 			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/page/T1"
-			_ = json.NewEncoder(w).Encode([]Target{
+			_ = json.NewEncoder(w).Encode([]cdp.Target{
 				{ID: "T1", Type: "page", Title: "Hardening", URL: "http://localhost:3000", WebSocketDebuggerURL: wsURL},
 			})
 		case "/devtools/page/T1":
-			hj, ok := w.(http.Hijacker)
+			conn, rw, ok := acceptWebSocket(w, r)
 			if !ok {
-				http.Error(w, "no hijack", 500)
-				return
-			}
-			conn, rw, err := hj.Hijack()
-			if err != nil {
 				return
 			}
 			defer conn.Close()
-			key := r.Header.Get("Sec-WebSocket-Key")
-			sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-			accept := base64.StdEncoding.EncodeToString(sum[:])
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
-			_ = rw.Flush()
-
 			n := dialCount.Add(1)
 			handleHardeningWS(rw.Reader, conn, n == 1, &pongReceived)
 		default:
@@ -186,7 +169,7 @@ func TestCDPHardeningFixes(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := New(root, srv.URL)
+	client, err := cdp.New(root, srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,14 +188,9 @@ func TestCDPHardeningFixes(t *testing.T) {
 	if dialCount.Load() < 2 {
 		t.Fatalf("expected at least 2 WS dials for retry, got %d", dialCount.Load())
 	}
-	// Give readLoop a brief moment if needed, though pong is sent before eval response.
-	deadline := time.Now().Add(2 * time.Second)
-	for !pongReceived.Load() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !pongReceived.Load() {
-		t.Fatal("expected client to reply with Pong (0x8A) to server Ping (0x9)")
-	}
+	testutil.WaitUntil(t, 2*time.Second, "client Pong (0x8A) reply to server Ping (0x9)", func() bool {
+		return pongReceived.Load()
+	})
 
 	// 2. Screenshot path validation: block traversal & .harness in workspace mode, allow external in host mode.
 	if _, err := client.Call(context.Background(), "browser_cdp", map[string]any{
@@ -238,21 +216,6 @@ func TestCDPHardeningFixes(t *testing.T) {
 	}
 	if _, err := os.Stat(extShot); err != nil {
 		t.Fatalf("expected host screenshot file to exist: %v", err)
-	}
-
-	// 3. Closing session evicts it from c.sessions via onClose.
-	client.mu.RLock()
-	sess := client.sessions["T1"]
-	client.mu.RUnlock()
-	if sess == nil {
-		t.Fatal("expected active session T1")
-	}
-	sess.close()
-	client.mu.RLock()
-	_, stillPresent := client.sessions["T1"]
-	client.mu.RUnlock()
-	if stillPresent {
-		t.Fatal("expected closed session to be evicted from c.sessions")
 	}
 }
 
@@ -327,33 +290,30 @@ func handleHardeningWS(br *bufio.Reader, conn io.Writer, dropOnEval bool, pongRe
 }
 
 func TestCDPClosedGuardAndDialWSLoopback(t *testing.T) {
-	client, err := New(t.TempDir(), "http://127.0.0.1:9222")
+	client, err := cdp.New(t.TempDir(), "http://127.0.0.1:9222")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.launchBrowser(context.Background()); err != errSessionClosed {
-		t.Fatalf("launchBrowser after Close = %v, want %v", err, errSessionClosed)
+	if _, err := client.Call(context.Background(), "browser_cdp", map[string]any{"action": "launch"}); !errors.Is(err, cdp.ErrSessionClosed) {
+		t.Fatalf("launch after Close = %v, want %v", err, cdp.ErrSessionClosed)
 	}
 
-	if _, err := dialWS(context.Background(), "ws://example.com:9222/devtools/page/1"); err == nil || !strings.Contains(err.Error(), "loopback") {
+	if err := cdp.ValidateLoopbackWSURL("ws://example.com:9222/devtools/page/1"); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("expected non-loopback ws rejection, got %v", err)
 	}
-	if _, err := dialWS(context.Background(), "http://127.0.0.1:9222/devtools/page/1"); err == nil {
+	if err := cdp.ValidateLoopbackWSURL("http://127.0.0.1:9222/devtools/page/1"); err == nil {
 		t.Fatal("expected non-ws scheme rejection")
 	}
-
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := dialWS(canceledCtx, "ws://127.0.0.1:9222/devtools/page/1"); err != context.Canceled {
-		t.Fatalf("dialWS canceled ctx = %v, want context.Canceled", err)
+	if err := cdp.ValidateLoopbackWSURL("ws://127.0.0.1:9222/devtools/page/1"); err != nil {
+		t.Fatalf("expected loopback ws URL accepted, got %v", err)
 	}
 }
 
 func TestCloseProjectEmptyProjectIDFallsBackToCloseBrowser(t *testing.T) {
-	client, err := New(t.TempDir(), "http://127.0.0.1:9222")
+	client, err := cdp.New(t.TempDir(), "http://127.0.0.1:9222")
 	if err != nil {
 		t.Fatal(err)
 	}

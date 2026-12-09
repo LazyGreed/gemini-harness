@@ -1,6 +1,6 @@
 //go:build linux
 
-package compute
+package compute_test
 
 import (
 	"context"
@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/compute"
 )
 
 func TestApplyPatchMultiFileAndGuards(t *testing.T) {
 	root := t.TempDir()
-	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +69,7 @@ func TestApplyPatchMultiFileAndGuards(t *testing.T) {
 
 func TestApplyPatchHeaderPrefixModeAndSandboxSymlink(t *testing.T) {
 	root := t.TempDir()
-	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +131,7 @@ func TestApplyPatchHeaderPrefixModeAndSandboxSymlink(t *testing.T) {
 	if err := os.Symlink(outsideDir, filepath.Join(sbRoot, "escape")); err != nil {
 		t.Fatal(err)
 	}
-	sb, err := New(Config{Root: sbRoot, ExecutionMode: "sandbox"})
+	sb, err := compute.New(compute.Config{Root: sbRoot, ExecutionMode: "sandbox"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +144,7 @@ func TestApplyPatchHeaderPrefixModeAndSandboxSymlink(t *testing.T) {
 
 func TestApplyPatchFuzzyContextShiftAndWhitespace(t *testing.T) {
 	root := t.TempDir()
-	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +185,7 @@ func TestApplyPatchFuzzyContextShiftAndWhitespace(t *testing.T) {
 
 func TestApplyPatchAmbiguousContextRejected(t *testing.T) {
 	root := t.TempDir()
-	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +219,7 @@ func TestApplyPatchAmbiguousContextRejected(t *testing.T) {
 
 func TestApplyPatchHintDisambiguatesDuplicateContext(t *testing.T) {
 	root := t.TempDir()
-	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +246,7 @@ func TestApplyPatchHintDisambiguatesDuplicateContext(t *testing.T) {
 
 func TestApplyPatchRejectsContextOutsideFuzzWindow(t *testing.T) {
 	root := t.TempDir()
-	e, err := New(Config{Root: root, ExecutionMode: "host"})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +272,7 @@ func TestApplyPatchRejectsContextOutsideFuzzWindow(t *testing.T) {
 
 func TestApplyPatchRejectsSymlinksHardlinksProtectedAndOversized(t *testing.T) {
 	root := t.TempDir()
-	e, err := New(Config{Root: root, ExecutionMode: "sandbox"})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "sandbox"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +317,7 @@ func TestApplyPatchRejectsSymlinksHardlinksProtectedAndOversized(t *testing.T) {
 
 	// 4. Oversized file (> maxFileSize) must be rejected.
 	bigPath := filepath.Join(root, "big.txt")
-	if err := os.WriteFile(bigPath, make([]byte, maxFileSize+1), 0o644); err != nil {
+	if err := os.WriteFile(bigPath, make([]byte, compute.MaxFileSize+1), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	bigDiff := "--- a/big.txt\n+++ b/big.txt\n@@ -1 +1 @@\n-a\n+b\n"
