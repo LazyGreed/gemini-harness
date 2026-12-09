@@ -154,7 +154,7 @@ func newFixture(t *testing.T) fixture {
 	f := fixture{root, filepath.Join(root, "app"), path, filepath.Join(private, "cloudflared-config.yml")}
 	put(t, f.app, fakeApp, 0o700)
 	put(t, filepath.Join(path, "cloudflared"), fakeTunnel, 0o700)
-	for _, binary := range []string{"git", "bwrap"} {
+	for _, binary := range []string{"git"} {
 		put(t, filepath.Join(path, binary), "#!/bin/sh\nexit 0\n", 0o700)
 	}
 	return f

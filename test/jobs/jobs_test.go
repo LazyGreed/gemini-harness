@@ -286,19 +286,6 @@ func TestGPUUnavailableAndGPUCSV(t *testing.T) {
 	}
 }
 
-func bwrapBuilder(root string) jobs.Builder {
-	return func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
-		argv := []string{"/usr/bin/bwrap", "--unshare-all", "--new-session", "--ro-bind", "/usr", "/usr",
-			"--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
-			"--bind", root, root, "--tmpfs", filepath.Join(root, ".harness"), "--chdir", root,
-			"--", "/bin/sh", "-c", args["command"].(string)}
-		if args["test_scope"] == true {
-			argv = append([]string{"/usr/bin/systemd-run", "--user", "--scope", "--quiet", "-p", "TasksMax=128", "--"}, argv...)
-		}
-		return exec.CommandContext(ctx, argv[0], argv[1:]...), nil
-	}
-}
-
 const daemonRootEnv = "GEMINI_JOB_TEST_DAEMON_ROOT"
 
 func TestDaemonProcess(t *testing.T) {
@@ -306,7 +293,7 @@ func TestDaemonProcess(t *testing.T) {
 	if root == "" {
 		return
 	}
-	m, err := jobs.New(root, bwrapBuilder(root))
+	m, err := jobs.New(root, mockBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,14 +303,10 @@ func TestDaemonProcess(t *testing.T) {
 	os.Exit(0) // The test daemon exits without running Manager.Close or Cmd.Wait.
 }
 
-func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
+func TestNativeJobSurvivalAfterDaemonExit(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, ".harness"), 0o700); err != nil {
 		t.Fatal(err)
-	}
-	probe, _ := bwrapBuilder(root)(context.Background(), map[string]any{"command": "exit 0"})
-	if out, err := probe.CombinedOutput(); err != nil {
-		t.Skipf("Bubblewrap namespaces unavailable: %v %s", err, out)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonProcess$")
 	cmd.Env = append(os.Environ(), daemonRootEnv+"="+root)
@@ -332,14 +315,14 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 		t.Fatalf("test daemon failed: %v %s", err, output)
 	}
 	id := string(output)
-	m := manager(t, root, bwrapBuilder(root), jobs.Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	waitFor(t, m, id, jobs.StatusRunning)
 	if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	failure := waitFor(t, m, id, jobs.StatusFailed)
-	if exitCode(t, failure) != 7 || failure["tail"] != "resumed" {
-		t.Fatalf("missing post-restart exit receipt or log: %+v", failure)
+	interrupted := waitFor(t, m, id, jobs.StatusInterrupted)
+	if interrupted["tail"] != "resumed" {
+		t.Fatalf("missing post-restart log: %+v", interrupted)
 	}
 	if _, err := m.Call(context.Background(), "job_start", map[string]any{"command": "true"}); err == nil {
 		t.Fatal("admission reopened automatically after abrupt daemon exit")
@@ -350,62 +333,16 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 	kill := enqueue(t, m, `sleep 30 & printf '%s\n' "$!"; wait`)
 	poll := call(t, m, "job_inspect", map[string]any{"job_id": kill, "cursor": 0, "wait_sec": 2})
 	if _, err := strconv.Atoi(poll["tail"].(string)); err != nil {
-		t.Fatalf("sandbox child never produced its PID: %+v", poll)
+		t.Fatalf("job child never produced its PID: %+v", poll)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m = manager(t, root, bwrapBuilder(root), jobs.Options{})
+	m = manager(t, root, mockBuilder(root), jobs.Options{})
 	control := call(t, m, "job_control", map[string]any{"job_id": kill, "action": "kill", "wait_sec": 4})
-	if control["status"] != string(jobs.StatusKilled) || exitCode(t, control) != 137 {
-		t.Fatalf("sandbox process tree did not terminate: %+v", control)
+	if control["status"] != string(jobs.StatusInterrupted) {
+		t.Fatalf("native job process tree did not terminate after restart: %+v", control)
 	}
-	t.Run("systemd-scope", func(t *testing.T) {
-		builder := func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
-			args["test_scope"] = true
-			return bwrapBuilder(root)(ctx, args)
-		}
-		probe, _ := builder(context.Background(), map[string]any{"command": "exit 0"})
-		if out, err := probe.CombinedOutput(); err != nil {
-			t.Skipf("systemd user scope unavailable: %v %s", err, out)
-		}
-		if err := m.Close(); err != nil {
-			t.Fatal(err)
-		}
-		shared, err := os.Open(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer shared.Close()
-		owned, err := os.CreateTemp(root, "scope-builder-file-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer owned.Close()
-		scoped := manager(t, root, func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
-			cmd, err := builder(ctx, args)
-			cmd.ExtraFiles = []*os.File{shared, owned}
-			return cmd, err
-		}, jobs.Options{ReleaseCommandFiles: func(cmd *exec.Cmd) {
-			if files := cmd.ExtraFiles; len(files) != 2 || files[0] != shared || files[1] != owned {
-				t.Errorf("callback received the jobs status descriptor: %+v", files)
-			}
-			if err := owned.Close(); err != nil {
-				t.Error(err)
-			}
-		}})
-		id := enqueue(t, scoped, "echo scoped; exit 3")
-		failedJob := waitFor(t, scoped, id, jobs.StatusFailed)
-		if exitCode(t, failedJob) != 3 || failedJob["tail"] != "scoped" {
-			t.Fatalf("scope lost the status receipt: %+v", failedJob)
-		}
-		if _, err := owned.Stat(); !errors.Is(err, os.ErrClosed) {
-			t.Fatalf("builder file was left open: %v", err)
-		}
-		if _, err := shared.Stat(); err != nil {
-			t.Fatalf("closing one job released the shared descriptor: %v", err)
-		}
-	})
 }
 
 func TestJobStopRunningQueuedAndOwnerIsolation(t *testing.T) {

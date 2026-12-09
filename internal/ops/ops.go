@@ -251,7 +251,7 @@ func flagResult(err error) (int, error) {
 }
 
 func checkDependencies() error {
-	for _, name := range []string{"bwrap", "git"} {
+	for _, name := range []string{"git"} {
 		if _, err := exec.LookPath(name); err != nil {
 			return fmt.Errorf("install %s and make it available on PATH: %w", name, err)
 		}
