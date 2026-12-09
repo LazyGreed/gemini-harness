@@ -1,0 +1,287 @@
+package workflow
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
+)
+
+const (
+	maxNestedGuidanceDepth      = 6
+	maxNestedGuidanceDirs       = 256
+	maxNestedGuidanceFiles      = 32
+	maxNestedGuidanceTotalBytes = 256 << 10
+	maxNestedGuidanceDirEntries = 512
+)
+
+var guidanceFilenames = []string{"AGENTS.md", "GEMINI.md", "CLAUDE.md"}
+
+var ignoredGuidanceDirs = map[string]bool{
+	"node_modules": true,
+	"vendor":       true,
+	"target":       true,
+	"__pycache__":  true,
+	"venv":         true,
+	"dist":         true,
+	"build":        true,
+	"out":          true,
+}
+
+func (ws workspaceService) loadEffectiveContext(root string) (map[string]ContextDocument, error) {
+	effective := map[string]ContextDocument{}
+	for _, name := range guidanceFilenames {
+		s, exists, err := ws.contextFile(name)
+		if err != nil {
+			return nil, fmt.Errorf("read workspace %s: %w", name, err)
+		}
+		if exists {
+			effective[name] = ContextDocument{Source: "root", Content: s}
+		}
+		if root == "." {
+			continue
+		}
+		s, exists, err = ws.contextFile(filepath.Join(root, name))
+		if err != nil {
+			return nil, fmt.Errorf("read project %s: %w", name, err)
+		}
+		if exists {
+			effective[name] = ContextDocument{Source: "project", Content: s}
+		}
+	}
+	return effective, nil
+}
+
+func (ws workspaceService) registeredProjectRoots(excludeRoot string) map[string]bool {
+	skip := map[string]bool{}
+	for _, p := range ws.m.store.state.Projects {
+		if p == nil || p.Root == "" || p.Root == "." || p.Root == excludeRoot {
+			continue
+		}
+		skip[filepath.Clean(p.Root)] = true
+	}
+	return skip
+}
+
+func (ws workspaceService) discoverNestedGuidance(root string, skipDirs map[string]bool) []NestedGuidanceDocument {
+	scope := "root"
+	if root != "." {
+		scope = "project"
+	}
+	var found []NestedGuidanceDocument
+	dirsVisited := 0
+	totalBytes := 0
+
+	var walk func(relDir string, depth int)
+	walk = func(relDir string, depth int) {
+		if depth > maxNestedGuidanceDepth || dirsVisited >= maxNestedGuidanceDirs || len(found) >= maxNestedGuidanceFiles {
+			return
+		}
+		wsDir := root
+		if relDir != "." {
+			wsDir = filepath.Join(root, relDir)
+		}
+		entries, err := ws.readDirBounded(wsDir, maxNestedGuidanceDirEntries)
+		if err != nil {
+			return
+		}
+		dirsVisited++
+
+		if depth > 0 {
+			for _, name := range guidanceFilenames {
+				if len(found) >= maxNestedGuidanceFiles || totalBytes >= maxNestedGuidanceTotalBytes {
+					break
+				}
+				wsPath := filepath.Join(wsDir, name)
+				content, exists, err := ws.contextFile(wsPath)
+				if err != nil || !exists {
+					continue
+				}
+				if totalBytes+len(content) > maxNestedGuidanceTotalBytes {
+					continue
+				}
+				totalBytes += len(content)
+				found = append(found, NestedGuidanceDocument{
+					Dir:     filepath.ToSlash(relDir),
+					Name:    name,
+					Path:    filepath.ToSlash(wsPath),
+					Scope:   scope,
+					Content: content,
+				})
+			}
+		}
+
+		if depth == maxNestedGuidanceDepth {
+			return
+		}
+		for _, entry := range entries {
+			if dirsVisited >= maxNestedGuidanceDirs || len(found) >= maxNestedGuidanceFiles {
+				break
+			}
+			name := entry.Name()
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+				continue
+			}
+			if strings.HasPrefix(name, ".") || ignoredGuidanceDirs[name] {
+				continue
+			}
+			childRel := name
+			if relDir != "." {
+				childRel = filepath.Join(relDir, name)
+			}
+			childWS := filepath.Join(root, childRel)
+			if skipDirs[filepath.Clean(childWS)] {
+				continue
+			}
+			walk(childRel, depth+1)
+		}
+	}
+
+	walk(".", 0)
+	slices.SortFunc(found, func(a, b NestedGuidanceDocument) int {
+		if c := strings.Compare(a.Dir, b.Dir); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return found
+}
+
+func (ws workspaceService) readDirBounded(path string, limit int) ([]os.DirEntry, error) {
+	if err := ws.m.store.noSymlinks(path); err != nil {
+		return nil, err
+	}
+	f, err := ws.m.store.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	items, err := f.ReadDir(limit + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	slices.SortFunc(items, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return items, nil
+}
+
+func (ws workspaceService) guidanceForPath(root, targetPath string) ([]NestedGuidanceDocument, error) {
+	raw := strings.TrimSpace(targetPath)
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return nil, errors.New("invalid guidance target path")
+	}
+	rel, wsPath, err := ws.resolveTargetUnderRoot(root, raw)
+	if err != nil {
+		return nil, err
+	}
+	if _, restricted := safefs.HasProtectedSegment(wsPath, ".wt"); restricted {
+		return nil, fmt.Errorf("restricted guidance path: %q", targetPath)
+	}
+	if err := ws.m.store.noSymlinks(wsPath); err != nil {
+		return nil, fmt.Errorf("guidance path symlink check: %w", err)
+	}
+
+	targetDir := rel
+	if fi, err := ws.m.store.files.Lstat(wsPath); err == nil {
+		if !fi.IsDir() {
+			targetDir = filepath.Dir(rel)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect guidance target %q: %w", targetPath, err)
+	} else if filepath.Ext(rel) != "" {
+		targetDir = filepath.Dir(rel)
+	}
+
+	scope := "root"
+	if root != "." {
+		scope = "project"
+	}
+	ancestors := ancestorDirs(targetDir)
+	docs := make([]NestedGuidanceDocument, 0, len(ancestors))
+	for _, dir := range ancestors {
+		wsDir := root
+		if dir != "." {
+			wsDir = filepath.Join(root, dir)
+		}
+		for _, name := range guidanceFilenames {
+			filePath := filepath.Join(wsDir, name)
+			content, exists, err := ws.contextFile(filePath)
+			if err != nil {
+				return nil, fmt.Errorf("read guidance %s: %w", filePath, err)
+			}
+			if !exists {
+				continue
+			}
+			docs = append(docs, NestedGuidanceDocument{
+				Dir:     filepath.ToSlash(dir),
+				Name:    name,
+				Path:    filepath.ToSlash(filePath),
+				Scope:   scope,
+				Content: content,
+			})
+		}
+	}
+	return docs, nil
+}
+
+func (ws workspaceService) resolveTargetUnderRoot(root, raw string) (string, string, error) {
+	candidate := raw
+	if filepath.IsAbs(candidate) {
+		wsRel, err := ws.m.store.relative(candidate)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve guidance path: %w", err)
+		}
+		candidate = wsRel
+	} else {
+		candidate = filepath.Clean(candidate)
+	}
+	if root == "." {
+		if !filepath.IsLocal(candidate) {
+			return "", "", fmt.Errorf("guidance path outside workspace: %q", raw)
+		}
+		return candidate, candidate, nil
+	}
+	// Accept either a workspace-relative path already prefixed with root or a root-relative path.
+	cleanRoot := filepath.Clean(root)
+	if candidate == cleanRoot {
+		return ".", cleanRoot, nil
+	}
+	if strings.HasPrefix(candidate, cleanRoot+string(filepath.Separator)) {
+		rel := strings.TrimPrefix(candidate, cleanRoot+string(filepath.Separator))
+		if !filepath.IsLocal(rel) {
+			return "", "", fmt.Errorf("guidance path outside project: %q", raw)
+		}
+		return rel, filepath.Join(cleanRoot, rel), nil
+	}
+	if !filepath.IsLocal(candidate) {
+		return "", "", fmt.Errorf("guidance path outside project: %q", raw)
+	}
+	return candidate, filepath.Join(cleanRoot, candidate), nil
+}
+
+func ancestorDirs(relDir string) []string {
+	clean := filepath.Clean(relDir)
+	if clean == "" || clean == "." {
+		return []string{"."}
+	}
+	parts := strings.Split(clean, string(filepath.Separator))
+	out := make([]string, 0, len(parts)+1)
+	out = append(out, ".")
+	var prefix string
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		prefix = filepath.Join(prefix, p)
+		out = append(out, prefix)
+	}
+	return out
+}

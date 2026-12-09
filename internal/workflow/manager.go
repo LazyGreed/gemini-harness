@@ -17,6 +17,7 @@ import (
 type Manager struct {
 	store            *stateStore
 	runner           Runner
+	homeDir          string
 	ctx              context.Context
 	cancel           context.CancelFunc
 	mu               sync.Mutex
@@ -55,6 +56,7 @@ func New(root string, runner Runner, opts ...Option) (*Manager, error) {
 	m := &Manager{
 		store:    store,
 		runner:   runner,
+		homeDir:  cfg.homeDir,
 		ctx:      ctx,
 		cancel:   cancel,
 		active:   map[string]context.CancelFunc{},
@@ -117,6 +119,25 @@ func (m *Manager) Project(id string) (Project, bool) {
 		return Project{}, false
 	}
 	return *p, true
+}
+
+// GuidanceForPath resolves directory-scoped guidance files (AGENTS.md, GEMINI.md,
+// CLAUDE.md) along the ancestor chain from the project or workspace root down to
+// targetPath in outermost-to-innermost order.
+func (m *Manager) GuidanceForPath(projectID, targetPath string) ([]NestedGuidanceDocument, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, ErrManagerStopped
+	}
+	if m.store.failure != nil {
+		return nil, m.store.failure
+	}
+	root, err := (projectService{m: m}).rootFor(projectID)
+	if err != nil {
+		return nil, err
+	}
+	return (workspaceService{m: m}).guidanceForPath(root, targetPath)
 }
 
 // SetGUIEvidenceValidator installs the app's validator for GUI evidence references.

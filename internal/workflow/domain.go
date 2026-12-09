@@ -321,6 +321,7 @@ type Option func(*managerConfig)
 type managerConfig struct {
 	maxStateBytes  int
 	maxStoredBytes int
+	homeDir        string
 }
 
 // WithStateLimits configures custom normal and terminal persistence capacity bounds in bytes.
@@ -332,6 +333,13 @@ func WithStateLimits(maxStateBytes, maxStoredBytes int) Option {
 		if maxStoredBytes > 0 {
 			cfg.maxStoredBytes = maxStoredBytes
 		}
+	}
+}
+
+// WithHomeDir overrides the user home directory used for global skill discovery.
+func WithHomeDir(dir string) Option {
+	return func(cfg *managerConfig) {
+		cfg.homeDir = strings.TrimSpace(dir)
 	}
 }
 
@@ -461,12 +469,22 @@ type BootstrapStateSummary struct {
 	Cursor      uint64              `json:"cursor"`
 }
 
+type NestedGuidanceDocument struct {
+	Dir     string `json:"dir"`
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Scope   string `json:"scope"`
+	Content string `json:"content"`
+}
+
 type BootstrapReport struct {
 	OK                bool                       `json:"ok"`
 	WorkspaceRoot     string                     `json:"workspace_root"`
 	ProjectID         string                     `json:"project_id"`
 	ProjectDir        string                     `json:"project_dir"`
 	EffectiveContext  map[string]ContextDocument `json:"effective_context"`
+	NestedGuidance    []NestedGuidanceDocument   `json:"nested_guidance,omitempty"`
+	PathGuidance      []NestedGuidanceDocument   `json:"path_guidance,omitempty"`
 	State             BootstrapStateSummary      `json:"state"`
 	LegacyQuarantined []string                   `json:"legacy_quarantined"`
 }
@@ -481,9 +499,18 @@ type SkillSummary struct {
 	DirName            string           `json:"dir_name"`
 	Description        string           `json:"description"`
 	Scope              string           `json:"scope"`
+	Source             string           `json:"source,omitempty"`
 	Path               string           `json:"path"`
 	Frontmatter        SkillFrontmatter `json:"frontmatter"`
 	OverridesWorkspace *bool            `json:"overrides_workspace,omitempty"`
+}
+
+type InvalidSkill struct {
+	DirName string `json:"dir_name"`
+	Scope   string `json:"scope"`
+	Source  string `json:"source,omitempty"`
+	Path    string `json:"path"`
+	Error   string `json:"error"`
 }
 
 type SkillListReport struct {
@@ -491,6 +518,9 @@ type SkillListReport struct {
 	Count          int            `json:"count"`
 	WorkspaceCount int            `json:"workspace_count"`
 	ProjectCount   int            `json:"project_count"`
+	UserCount      int            `json:"user_count"`
+	Warnings       []string       `json:"warnings,omitempty"`
+	InvalidSkills  []InvalidSkill `json:"invalid_skills,omitempty"`
 }
 
 type SkillDetail struct {
@@ -498,6 +528,7 @@ type SkillDetail struct {
 	DirName     string           `json:"dir_name"`
 	Description string           `json:"description"`
 	Scope       string           `json:"scope"`
+	Source      string           `json:"source,omitempty"`
 	Path        string           `json:"path"`
 	Frontmatter SkillFrontmatter `json:"frontmatter"`
 	Content     string           `json:"content"`

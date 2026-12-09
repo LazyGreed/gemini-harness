@@ -1,0 +1,480 @@
+package workflow
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"unicode/utf8"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
+)
+
+type skillRoot struct {
+	dir      string
+	scope    string
+	source   string
+	external bool
+}
+
+func (ws workspaceService) userHome() string {
+	if ws.m.homeDir != "" {
+		return ws.m.homeDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
+}
+
+// skillRoots returns all skill discovery roots ordered from highest to lowest precedence:
+// project/skills > project/.pi/skills > workspace/skills > workspace/.pi/skills >
+// ~/.pi/agent/skills > ~/.agents/skills > ~/.claude/skills.
+func (ws workspaceService) skillRoots(root string) []skillRoot {
+	roots := make([]skillRoot, 0, 7)
+	if root != "." {
+		roots = append(roots,
+			skillRoot{dir: filepath.Join(root, "skills"), scope: "project", source: "project_skills"},
+			skillRoot{dir: filepath.Join(root, ".pi", "skills"), scope: "project", source: "project_pi_skills"},
+		)
+	}
+	roots = append(roots,
+		skillRoot{dir: "skills", scope: "workspace", source: "workspace_skills"},
+		skillRoot{dir: filepath.Join(".pi", "skills"), scope: "workspace", source: "workspace_pi_skills"},
+	)
+	if home := ws.userHome(); home != "" {
+		roots = append(roots,
+			skillRoot{dir: filepath.Join(home, ".pi", "agent", "skills"), scope: "user", source: "user_pi_skills", external: true},
+			skillRoot{dir: filepath.Join(home, ".agents", "skills"), scope: "user", source: "user_agents_skills", external: true},
+			skillRoot{dir: filepath.Join(home, ".claude", "skills"), scope: "user", source: "user_claude_skills", external: true},
+		)
+	}
+	return roots
+}
+
+func parseFrontmatter(b []byte, path string) (SkillFrontmatter, error) {
+	if !utf8.Valid(b) {
+		return SkillFrontmatter{}, fmt.Errorf("expected UTF-8 text: %s", path)
+	}
+	if len(b) > 8192 {
+		b = b[:8192]
+	}
+	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	var meta SkillFrontmatter
+	if len(lines) == 0 || lines[0] != "---" {
+		return meta, nil
+	}
+	for _, line := range lines[1:] {
+		if line == "---" {
+			return meta, nil
+		}
+		key, value, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		trimmed := strings.Trim(strings.TrimSpace(value), "\"'")
+		switch key {
+		case "name":
+			meta.Name = trimmed
+		case "description":
+			meta.Description = trimmed
+		}
+	}
+	return SkillFrontmatter{}, errors.New("skill frontmatter exceeds discovery bounds or has no closing delimiter")
+}
+
+func (ws workspaceService) frontmatter(path string) (SkillFrontmatter, error) {
+	b, err := ws.m.store.readBound(path, maxContextFile)
+	if err != nil {
+		return SkillFrontmatter{}, err
+	}
+	return parseFrontmatter(b, path)
+}
+
+func noSymlinksInRoot(root *os.Root, rel string) error {
+	if !filepath.IsLocal(rel) {
+		return fmt.Errorf("invalid relative path: %q", rel)
+	}
+	if rel == "." {
+		return nil
+	}
+	var prefix string
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		prefix = filepath.Join(prefix, part)
+		fi, err := root.Lstat(prefix)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink is disallowed: %s", prefix)
+		}
+	}
+	return nil
+}
+
+func dirEntriesInRoot(root *os.Root, rel string, limit int) ([]os.DirEntry, error) {
+	if err := noSymlinksInRoot(root, rel); err != nil {
+		return nil, err
+	}
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	items, err := f.ReadDir(limit + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(items) > limit {
+		return nil, fmt.Errorf("directory entry limit exceeded: %s", rel)
+	}
+	slices.SortFunc(items, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return items, nil
+}
+
+func readFileInExternalRoot(root *os.Root, resolvedDir, rel string) ([]byte, error) {
+	if err := noSymlinksInRoot(root, rel); err != nil {
+		return nil, err
+	}
+	return safefs.ReadFileNoFollow(filepath.Join(resolvedDir, rel), maxContextFile)
+}
+
+func skillFilesInRoot(root *os.Root, baseDir string) ([]string, error) {
+	files := []string{}
+	seen := 0
+	var walk func(string, int) error
+	walk = func(rel string, depth int) error {
+		target := baseDir
+		if rel != "." {
+			target = filepath.Join(baseDir, rel)
+		}
+		entries, err := dirEntriesInRoot(root, target, maxSkillEntries-seen)
+		if err != nil {
+			return err
+		}
+		seen += len(entries)
+		for _, e := range entries {
+			path := e.Name()
+			if rel != "." {
+				path = filepath.Join(rel, e.Name())
+			}
+			if !safeSkillFile(path) {
+				continue
+			}
+			if e.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if e.IsDir() {
+				if depth < maxSkillDepth {
+					if err := walk(path, depth+1); err != nil {
+						return err
+					}
+				}
+			} else if e.Type().IsRegular() {
+				files = append(files, filepath.ToSlash(path))
+			}
+		}
+		return nil
+	}
+	err := walk(".", 1)
+	return files, err
+}
+
+func (ws workspaceService) skillFiles(dir string) ([]string, error) {
+	return skillFilesInRoot(ws.m.store.files, dir)
+}
+
+func resolveExternalSkillDir(entryPath string) (string, error) {
+	fi, err := os.Stat(entryPath)
+	if err != nil {
+		return "", err
+	}
+	if !fi.IsDir() {
+		return "", os.ErrNotExist
+	}
+	resolved, err := filepath.EvalSymlinks(entryPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve skill directory %s: %w", entryPath, err)
+	}
+	return resolved, nil
+}
+
+func (ws workspaceService) loadSkillMetadata(sr skillRoot, name string) (SkillSummary, error) {
+	dir := filepath.Join(sr.dir, name)
+	skillMD := filepath.Join(dir, "SKILL.md")
+	var meta SkillFrontmatter
+	var err error
+	if sr.external {
+		resolvedDir, resolveErr := resolveExternalSkillDir(dir)
+		if resolveErr != nil {
+			return SkillSummary{}, resolveErr
+		}
+		rootFS, openErr := safefs.OpenRoot(resolvedDir)
+		if openErr != nil {
+			return SkillSummary{}, fmt.Errorf("open skill directory %s: %w", dir, openErr)
+		}
+		defer rootFS.Close()
+		b, readErr := readFileInExternalRoot(rootFS, resolvedDir, "SKILL.md")
+		if readErr != nil {
+			return SkillSummary{}, readErr
+		}
+		meta, err = parseFrontmatter(b, skillMD)
+	} else {
+		meta, err = ws.frontmatter(skillMD)
+	}
+	if err != nil {
+		return SkillSummary{}, err
+	}
+	display := meta.Name
+	if display == "" {
+		display = name
+	}
+	return SkillSummary{
+		Name:        display,
+		DirName:     name,
+		Description: meta.Description,
+		Scope:       sr.scope,
+		Source:      sr.source,
+		Path:        skillMD,
+		Frontmatter: meta,
+	}, nil
+}
+
+func (ws workspaceService) listRootEntries(sr skillRoot) ([]os.DirEntry, error) {
+	if !sr.external {
+		return ws.dirEntries(sr.dir, maxSkillEntries)
+	}
+	entries, err := os.ReadDir(sr.dir)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	if len(entries) > maxSkillEntries {
+		return nil, fmt.Errorf("directory entry limit exceeded: %s", sr.dir)
+	}
+	return entries, nil
+}
+
+func (ws workspaceService) isSkillDirEntry(sr skillRoot, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if sr.external && entry.Type()&os.ModeSymlink != 0 {
+		fi, err := os.Stat(filepath.Join(sr.dir, entry.Name()))
+		return err == nil && fi.IsDir()
+	}
+	return false
+}
+
+func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, error) {
+	root, err := (projectService{m: ws.m}).rootFor(argutil.Str(args, "project_id", ""))
+	if err != nil {
+		return SkillListReport{}, err
+	}
+	roots := ws.skillRoots(root)
+	// Scan lowest-to-highest precedence so higher-precedence roots cleanly override lower ones.
+	slices.Reverse(roots)
+
+	items := map[string]SkillSummary{}
+	workspaceNames := map[string]bool{}
+	var warnings []string
+	var invalid []InvalidSkill
+
+	for _, sr := range roots {
+		entries, err := ws.listRootEntries(sr)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("skipping skill root %s: %v", sr.dir, err))
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !ValidID(name) || !ws.isSkillDirEntry(sr, entry) {
+				continue
+			}
+			meta, err := ws.loadSkillMetadata(sr, name)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				skillPath := filepath.Join(sr.dir, name, "SKILL.md")
+				invalid = append(invalid, InvalidSkill{
+					DirName: name,
+					Scope:   sr.scope,
+					Source:  sr.source,
+					Path:    skillPath,
+					Error:   err.Error(),
+				})
+				warnings = append(warnings, fmt.Sprintf("skipping invalid skill %q (%s): %v", name, skillPath, err))
+				continue
+			}
+			if sr.scope == "workspace" {
+				workspaceNames[name] = true
+			}
+			if sr.scope == "project" {
+				overrides := workspaceNames[name]
+				meta.OverridesWorkspace = &overrides
+			}
+			items[name] = meta
+		}
+	}
+
+	rows := make([]SkillSummary, 0, len(items))
+	counts := map[string]int{}
+	for _, item := range items {
+		rows = append(rows, item)
+		counts[item.Scope]++
+	}
+	slices.SortFunc(rows, func(a, b SkillSummary) int { return strings.Compare(a.DirName, b.DirName) })
+	slices.SortFunc(invalid, func(a, b InvalidSkill) int {
+		if c := strings.Compare(a.DirName, b.DirName); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return SkillListReport{
+		Skills:         rows,
+		Count:          len(rows),
+		WorkspaceCount: counts["workspace"],
+		ProjectCount:   counts["project"],
+		UserCount:      counts["user"],
+		Warnings:       warnings,
+		InvalidSkills:  invalid,
+	}, nil
+}
+
+func (ws workspaceService) readSkillFromRoot(sr skillRoot, name, act, file string) (SkillDetail, bool, error) {
+	meta, err := ws.loadSkillMetadata(sr, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return SkillDetail{}, false, nil
+	}
+	if err != nil {
+		return SkillDetail{}, true, err
+	}
+	dir := filepath.Join(sr.dir, name)
+	var content string
+	var refs []string
+	if sr.external {
+		resolvedDir, resolveErr := resolveExternalSkillDir(dir)
+		if resolveErr != nil {
+			return SkillDetail{}, true, resolveErr
+		}
+		rootFS, openErr := safefs.OpenRoot(resolvedDir)
+		if openErr != nil {
+			return SkillDetail{}, true, fmt.Errorf("open skill directory %s: %w", dir, openErr)
+		}
+		defer rootFS.Close()
+		b, readErr := readFileInExternalRoot(rootFS, resolvedDir, file)
+		if errors.Is(readErr, os.ErrNotExist) {
+			return SkillDetail{}, true, errors.New("skill file not found")
+		}
+		if readErr != nil {
+			return SkillDetail{}, true, readErr
+		}
+		if !utf8.Valid(b) {
+			return SkillDetail{}, true, fmt.Errorf("expected UTF-8 text: %s", filepath.Join(dir, file))
+		}
+		content = string(b)
+		if act == "read" {
+			files, listErr := skillFilesInRoot(rootFS, ".")
+			if listErr != nil {
+				return SkillDetail{}, true, listErr
+			}
+			refs = slices.DeleteFunc(files, func(f string) bool { return f == "SKILL.md" })
+		}
+	} else {
+		var exists bool
+		content, exists, err = ws.contextFile(filepath.Join(dir, file))
+		if err != nil {
+			return SkillDetail{}, true, err
+		}
+		if !exists {
+			return SkillDetail{}, true, errors.New("skill file not found")
+		}
+		if act == "read" {
+			files, listErr := ws.skillFiles(dir)
+			if listErr != nil {
+				return SkillDetail{}, true, listErr
+			}
+			refs = slices.DeleteFunc(files, func(f string) bool { return f == "SKILL.md" })
+		}
+	}
+	return SkillDetail{
+		Name:        meta.Name,
+		DirName:     meta.DirName,
+		Description: meta.Description,
+		Scope:       meta.Scope,
+		Source:      meta.Source,
+		Path:        filepath.Join(dir, file),
+		Frontmatter: meta.Frontmatter,
+		Content:     content,
+		References:  refs,
+	}, true, nil
+}
+
+func (ws workspaceService) manageSkill(args map[string]any) (any, error) {
+	name := argutil.Str(args, "name", "")
+	if !ValidID(name) {
+		return nil, errors.New("invalid skill name")
+	}
+	root, err := (projectService{m: ws.m}).rootFor(argutil.Str(args, "project_id", ""))
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(root, "skills", name)
+	act := actionArg(args, "read")
+	switch act {
+	case "read", "read_file":
+		file := "SKILL.md"
+		if act == "read_file" {
+			file = argutil.Str(args, "path", "")
+			if !safeSkillFile(file) {
+				return nil, errors.New("invalid skill-relative file path")
+			}
+		}
+		for _, sr := range ws.skillRoots(root) {
+			detail, matched, readErr := ws.readSkillFromRoot(sr, name, act, file)
+			if !matched {
+				continue
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+			return detail, nil
+		}
+		return nil, fmt.Errorf("skill %q not found: %w", name, os.ErrNotExist)
+	case "install_local":
+		return ws.installSkill(args, dir, name)
+	case "remove":
+		if _, err := ws.m.store.userDir(dir, false); err != nil {
+			return nil, err
+		}
+		if _, err := ws.frontmatter(filepath.Join(dir, "SKILL.md")); err != nil {
+			return nil, err
+		}
+		quarantine := filepath.Join(ws.m.store.dir, "quarantine")
+		if err := ws.m.store.makeDirs(quarantine); err != nil {
+			return nil, err
+		}
+		dest := filepath.Join(quarantine, name+"-"+uid())
+		if err := ws.m.store.files.Rename(dir, dest); err != nil {
+			return nil, err
+		}
+		return SkillRemovalResult{Action: act, Name: name, Removed: dir, QuarantinedAt: dest}, nil
+	case "install_git":
+		return nil, errors.New("remote skill installation is unavailable; stage a local workspace copy")
+	default:
+		return nil, fmt.Errorf("unsupported skill action %q", act)
+	}
+}

@@ -550,6 +550,7 @@ func TestBubblewrapCheckoutBoundary(t *testing.T) {
 }
 
 func TestContextSkillsAndRecovery(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root, _, _ := fixture(t)
 	testutil.WriteFile(t, filepath.Join(root, ".harness/state/harness.sqlite3"), "legacy")
 	testutil.WriteFile(t, filepath.Join(root, "skills/guide/SKILL.md"), "---\nname: guide\ndescription: general\n---\nWorkspace body")
