@@ -5,6 +5,7 @@ package jobs
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 const (
@@ -87,13 +89,7 @@ func (m *Manager) startRequest(args map[string]any) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	if filepath.IsAbs(cwd) {
-		cwd, err = filepath.Rel(m.root, cwd)
-		if err != nil {
-			return nil, err
-		}
-	}
-	r.CWD, err = workspacePath(cwd)
+	r.CWD, err = m.resolveCWD(cwd)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +164,32 @@ func (m *Manager) startRequest(args map[string]any) (*Record, error) {
 		}
 	}
 	return r, nil
+}
+
+func (m *Manager) resolveCWD(raw string) (string, error) {
+	allowHost := m.isHostMode()
+	resolved, err := hostpath.Resolve(m.root, raw, allowHost)
+	if err != nil {
+		return "", fmt.Errorf("invalid job cwd %q: %w", raw, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("invalid job cwd %q: %w", raw, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("job cwd %q is not a directory", raw)
+	}
+	rel, err := filepath.Rel(m.root, resolved)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel == "." {
+			return ".", nil
+		}
+		return filepath.ToSlash(rel), nil
+	}
+	if !allowHost {
+		return "", fmt.Errorf("job cwd %q escapes workspace root", raw)
+	}
+	return resolved, nil
 }
 
 func validProjectID(id string) bool {

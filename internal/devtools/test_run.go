@@ -52,9 +52,11 @@ var (
 	pytestFailRe      = regexp.MustCompile(`^FAILED\s+(\S+)`)
 	pytestPassCountRe = regexp.MustCompile(`\b(\d+)\s+passed\b`)
 	pytestFailCountRe = regexp.MustCompile(`\b(\d+)\s+(?:failed|errors?)\b`)
-	unittestPassRe    = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+ok$`)
-	unittestFailRe    = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+(?:FAIL|ERROR)$`)
-	unittestRanRe     = regexp.MustCompile(`^Ran\s+(\d+)\s+tests?\s+in\b`)
+	unittestPassRe          = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+ok$`)
+	unittestFailRe          = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+(?:FAIL|ERROR)$`)
+	unittestRanRe           = regexp.MustCompile(`^Ran\s+(\d+)\s+tests?\s+in\b`)
+	unittestFailedSummaryRe = regexp.MustCompile(`^FAILED\s+\(([^)]+)\)`)
+	unittestFailureCountRe  = regexp.MustCompile(`\b(?:failures|errors)=(\d+)`)
 	cargoFailRe       = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+FAILED`)
 	cargoPassRe       = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+ok`)
 	genericPassRe     = regexp.MustCompile(`(?i)\b(\d+)\s+(?:passed|passing)\b`)
@@ -100,7 +102,7 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 			}
 		}
 		var buildErr error
-		bin, cmdArgs, buildErr = buildTestCommand(ctx, runner, opts.Target, opts.Filter)
+		bin, cmdArgs, buildErr = buildTestCommand(ctx, dir, runner, opts.Target, opts.Filter)
 		if buildErr != nil {
 			return TestRunResult{}, buildErr
 		}
@@ -223,26 +225,44 @@ func detectTestRunner(ctx context.Context, dir string) string {
 			return c.runner
 		}
 	}
-	if entries, err := os.ReadDir(dir); err == nil {
-		for _, e := range entries {
-			n := e.Name()
-			if strings.HasPrefix(n, "test_") && strings.HasSuffix(n, ".py") || strings.HasSuffix(n, "_test.py") {
-				if _, _, ok := findPytest(ctx); ok {
-					return "pytest"
+	for _, checkDir := range []string{dir, filepath.Join(dir, "tests")} {
+		if entries, err := os.ReadDir(checkDir); err == nil {
+			for _, e := range entries {
+				n := e.Name()
+				if strings.HasPrefix(n, "test_") && strings.HasSuffix(n, ".py") || strings.HasSuffix(n, "_test.py") {
+					if _, _, ok := findPytest(ctx); ok {
+						return "pytest"
+					}
+					return "unittest"
 				}
-				return "unittest"
 			}
 		}
 	}
 	return ""
 }
 
-func buildUnittestArgs(target, filter string) []string {
+func shouldDiscoverTestsDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, "tests"))
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, "tests", "__init__.py"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func buildUnittestArgs(dir, target, filter string) []string {
 	var args []string
 	if target != "" {
 		args = []string{"-m", "unittest", "-v", target}
 	} else {
-		args = []string{"-m", "unittest", "discover", "-v"}
+		args = []string{"-m", "unittest", "discover"}
+		if shouldDiscoverTestsDir(dir) {
+			args = append(args, "-s", "tests")
+		}
+		args = append(args, "-v")
 	}
 	if filter != "" {
 		args = append(args, "-k", filter)
@@ -250,7 +270,7 @@ func buildUnittestArgs(target, filter string) []string {
 	return args
 }
 
-func buildTestCommand(ctx context.Context, runner, target, filter string) (string, []string, error) {
+func buildTestCommand(ctx context.Context, dir, runner, target, filter string) (string, []string, error) {
 	target = strings.TrimSpace(target)
 	filter = strings.TrimSpace(filter)
 	switch runner {
@@ -287,7 +307,7 @@ func buildTestCommand(ctx context.Context, runner, target, filter string) (strin
 		if err != nil {
 			return "", nil, errors.New("python3 binary not found in PATH")
 		}
-		return pyBin, buildUnittestArgs(target, filter), nil
+		return pyBin, buildUnittestArgs(dir, target, filter), nil
 	case "cargo":
 		bin, err := exec.LookPath("cargo")
 		if err != nil {
@@ -324,6 +344,10 @@ func buildTestCommand(ctx context.Context, runner, target, filter string) (strin
 
 func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTests []string) {
 	ranTotal := 0
+	unittestPassed := 0
+	unittestFailed := 0
+	summaryPassed := 0
+	summaryFailed := 0
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		switch runner {
@@ -358,6 +382,10 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 				if n, err := strconv.Atoi(m[1]); err == nil {
 					ranTotal = n
 				}
+			} else if m := unittestFailedSummaryRe.FindStringSubmatch(line); len(m) == 2 {
+				if n := parseUnittestFailureSummary(m[1]); n > summaryFailed {
+					summaryFailed = n
+				}
 			}
 		case "cargo":
 			if cargoPassRe.MatchString(line) {
@@ -367,29 +395,76 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 				failedTests = append(failedTests, m[1])
 			}
 		default: // npm, custom
+			if unittestPassRe.MatchString(line) {
+				unittestPassed++
+			} else if m := unittestFailRe.FindStringSubmatch(line); len(m) == 2 {
+				unittestFailed++
+				failedTests = append(failedTests, strings.TrimSpace(m[1]))
+			} else if m := unittestRanRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil {
+					ranTotal = n
+				}
+			} else if m := unittestFailedSummaryRe.FindStringSubmatch(line); len(m) == 2 {
+				if n := parseUnittestFailureSummary(m[1]); n > summaryFailed {
+					summaryFailed = n
+				}
+			} else if m := pytestFailRe.FindStringSubmatch(line); len(m) == 2 && !strings.HasPrefix(m[1], "(") {
+				failedTests = append(failedTests, m[1])
+			}
+			if m := pytestPassCountRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryPassed {
+					summaryPassed = n
+				}
+			}
+			if m := pytestFailCountRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryFailed {
+					summaryFailed = n
+				}
+			}
 			if m := genericPassRe.FindStringSubmatch(line); len(m) == 2 {
-				if n, err := strconv.Atoi(m[1]); err == nil && n > passed {
-					passed = n
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryPassed {
+					summaryPassed = n
 				}
 			}
 			if m := genericFailRe.FindStringSubmatch(line); len(m) == 2 {
-				if n, err := strconv.Atoi(m[1]); err == nil && n > failed {
-					failed = n
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryFailed {
+					summaryFailed = n
 				}
 			}
 		}
 	}
-	if runner == "pytest" && failed == 0 && len(failedTests) > 0 {
+	if runner != "go" && runner != "pytest" && runner != "unittest" && runner != "cargo" {
+		passed = max(unittestPassed, summaryPassed)
+		failed = max(unittestFailed, summaryFailed)
+	}
+	if runner == "unittest" && summaryFailed > failed {
+		failed = summaryFailed
+	}
+	if (runner == "pytest" || (runner != "go" && runner != "unittest" && runner != "cargo")) && failed == 0 && len(failedTests) > 0 {
 		failed = len(failedTests)
 	}
-	if runner == "unittest" && passed == 0 && failed == 0 && ranTotal > 0 {
-		if ok {
+	if (runner == "unittest" || (runner != "go" && runner != "pytest" && runner != "cargo")) && passed == 0 && ranTotal > 0 {
+		if ok && failed == 0 {
 			passed = ranTotal
-		} else {
+		} else if !ok && failed == 0 {
 			failed = ranTotal
+		} else if !ok && failed > 0 && ranTotal > failed {
+			passed = ranTotal - failed
 		}
 	}
 	return passed, failed, failedTests
+}
+
+func parseUnittestFailureSummary(details string) int {
+	total := 0
+	for _, m := range unittestFailureCountRe.FindAllStringSubmatch(details, -1) {
+		if len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil {
+				total += n
+			}
+		}
+	}
+	return total
 }
 
 func summarizeTestLines(raw string, ok bool) string {

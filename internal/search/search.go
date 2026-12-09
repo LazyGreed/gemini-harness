@@ -101,6 +101,10 @@ func (s *Searcher) SetHostMode(fn func() bool) {
 	s.hostMode = fn
 }
 
+func (s *Searcher) isHostMode() bool {
+	return s.hostMode != nil && s.hostMode()
+}
+
 // New creates a Searcher rooted at workspaceRoot.
 func New(workspaceRoot string) (*Searcher, error) {
 	return NewWithOptions(workspaceRoot, Options{})
@@ -271,7 +275,7 @@ func (s *Searcher) resolveSearchPath(raw string) (string, string, error) {
 	if raw == "" || raw == "." {
 		return s.root, ".", nil
 	}
-	isHost := s.hostMode != nil && s.hostMode()
+	isHost := s.isHostMode()
 	resolved, err := hostpath.Resolve(s.root, raw, isHost)
 	if err != nil {
 		return "", "", fmt.Errorf("path %q: %w", raw, err)
@@ -410,8 +414,8 @@ func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bo
 		if err != nil || file == nil {
 			return nil
 		}
-		rel, err := filepath.Rel(s.root, path)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		resultPath, ok := s.formatResultPath(path)
+		if !ok {
 			return nil
 		}
 		lines := strings.Split(string(data), "\n")
@@ -420,7 +424,7 @@ func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bo
 				return true
 			}
 			result.Matches = append(result.Matches, Match{
-				Path:      filepath.ToSlash(rel),
+				Path:      resultPath,
 				Kind:      kind,
 				Symbol:    name,
 				Line:      pos.Line,
@@ -610,7 +614,7 @@ func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, re *regexp.Regexp
 		if json.Unmarshal(line, &event) != nil || event.Type != "match" {
 			continue
 		}
-		path, ok := s.relativeResultPath(event.Data.Path.Text)
+		path, ok := s.formatResultPath(event.Data.Path.Text)
 		if !ok {
 			continue
 		}
@@ -650,19 +654,30 @@ func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, re *regexp.Regexp
 	return res, nil
 }
 
-func (s *Searcher) relativeResultPath(raw string) (string, bool) {
+func (s *Searcher) formatResultPath(raw string) (string, bool) {
 	cleaned := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(raw, "./")))
-	if filepath.IsAbs(cleaned) {
-		rel, err := filepath.Rel(s.root, cleaned)
-		if err != nil {
-			return "", false
-		}
-		cleaned = rel
-	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || cleaned == "." {
+	if cleaned == "" || cleaned == "." {
 		return "", false
 	}
-	return filepath.ToSlash(cleaned), true
+	abs := cleaned
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(s.root, cleaned)
+	}
+	abs = filepath.Clean(abs)
+	harnessDir := filepath.Join(s.root, ".harness")
+	if abs == harnessDir || strings.HasPrefix(abs, harnessDir+string(filepath.Separator)) {
+		return "", false
+	}
+	if rel, err := filepath.Rel(s.root, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel == "." {
+			return "", false
+		}
+		return filepath.ToSlash(rel), true
+	}
+	if !s.isHostMode() {
+		return "", false
+	}
+	return filepath.ToSlash(abs), true
 }
 
 func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp, searchRoot string, limit int) (Result, error) {
@@ -707,8 +722,8 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 		if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
 			return nil
 		}
-		rel, err := filepath.Rel(s.root, path)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		resultPath, ok := s.formatResultPath(path)
+		if !ok {
 			return nil
 		}
 		lines := strings.Split(string(data), "\n")
@@ -724,18 +739,20 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 				}
 			} else {
 				searchIn := line
+				needle := q.Text
 				if !q.CaseSensitive {
 					searchIn = strings.ToLower(line)
+					needle = lowerNeedle
 				}
 				offset := 0
 				for {
-					idx := strings.Index(searchIn[offset:], lowerNeedle)
+					idx := strings.Index(searchIn[offset:], needle)
 					if idx < 0 {
 						break
 					}
 					idx += offset
 					starts = append(starts, idx)
-					offset = idx + max(1, len(lowerNeedle))
+					offset = idx + max(1, len(needle))
 					if len(starts) >= limit {
 						break
 					}
@@ -746,7 +763,7 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 					continue
 				}
 				res.Matches = append(res.Matches, Match{
-					Path:    filepath.ToSlash(rel),
+					Path:    resultPath,
 					Kind:    "text",
 					Symbol:  q.Text,
 					Line:    i + 1,

@@ -334,6 +334,7 @@ type Manager struct {
 	gpuSlot   chan struct{}
 
 	mu          sync.Mutex
+	hostMode    func() bool
 	closed      bool
 	stopped     bool
 	stopDurable bool
@@ -450,6 +451,24 @@ func NewWithOptions(root string, build Builder, options Options) (*Manager, erro
 // BootID returns the Linux kernel boot ID observed when the manager opened.
 func (m *Manager) BootID() string {
 	return m.bootID
+}
+
+// SetHostMode configures whether job cwd resolution allows outside-workspace host paths.
+// When unset, host mode defaults to true to match the native Linux runtime policy.
+func (m *Manager) SetHostMode(fn func() bool) {
+	m.mu.Lock()
+	m.hostMode = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) isHostMode() bool {
+	m.mu.Lock()
+	fn := m.hostMode
+	m.mu.Unlock()
+	if fn == nil {
+		return true
+	}
+	return fn()
 }
 
 // SetSyncDirHook overrides store directory sync (pass nil to restore default sync).
