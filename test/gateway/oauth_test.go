@@ -1,4 +1,4 @@
-package gateway
+package gateway_test
 
 import (
 	"context"
@@ -15,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 const (
@@ -22,7 +25,7 @@ const (
 	testCallback = "https://oauth-redirect.googleusercontent.com/r/gemini-test?existing=1"
 )
 
-func testServer(t *testing.T, cfg Config) *Server {
+func testServer(t *testing.T, cfg gateway.Config) *gateway.Server {
 	t.Helper()
 	if cfg.Root == "" {
 		cfg.Root = t.TempDir()
@@ -30,7 +33,7 @@ func testServer(t *testing.T, cfg Config) *Server {
 	if cfg.PublicURL == "" {
 		cfg.PublicURL = testIssuer
 	}
-	s, err := New(cfg)
+	s, err := gateway.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +41,8 @@ func testServer(t *testing.T, cfg Config) *Server {
 	return s
 }
 
-func request(s *Server, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, s.publicURL+path, strings.NewReader(body))
+func request(s *gateway.Server, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, s.PublicURL()+path, strings.NewReader(body))
 	for name, value := range headers {
 		if name == "Host" {
 			r.Host = value
@@ -54,7 +57,7 @@ func request(s *Server, method, path, body string, headers map[string]string) *h
 	return w
 }
 
-func form(s *Server, path string, data url.Values, headers map[string]string) *httptest.ResponseRecorder {
+func form(s *gateway.Server, path string, data url.Values, headers map[string]string) *httptest.ResponseRecorder {
 	h := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
 	for name, value := range headers {
 		h[name] = value
@@ -112,19 +115,19 @@ func response[T any](t *testing.T, w *httptest.ResponseRecorder, status int) T {
 
 func oauthError(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
-	if got := response[oauthProblem](t, w, status).Code; got != code {
+	if got := response[oauth.Problem](t, w, status).Code; got != code {
 		t.Fatalf("error = %q, want %q", got, code)
 	}
 }
 
 func registrationBody(callback, method string) string {
-	body, _ := json.Marshal(registration{Name: "<Gemini>", Redirects: []string{callback}, AuthMethod: method})
+	body, _ := json.Marshal(gateway.Registration{Name: "<Gemini>", Redirects: []string{callback}, AuthMethod: method})
 	return string(body)
 }
 
-func registerTestClient(t *testing.T, s *Server, callback, method string) registeredClient {
+func registerTestClient(t *testing.T, s *gateway.Server, callback, method string) gateway.RegisteredClient {
 	t.Helper()
-	return response[registeredClient](t, request(s, http.MethodPost, "/register", registrationBody(callback, method),
+	return response[gateway.RegisteredClient](t, request(s, http.MethodPost, "/register", registrationBody(callback, method),
 		map[string]string{"Content-Type": "application/json"}), http.StatusCreated)
 }
 
@@ -139,7 +142,7 @@ func authorizationParams(clientID, verifier, callback string) url.Values {
 	}
 }
 
-func startConsent(t *testing.T, s *Server, params url.Values) (url.Values, map[string]string) {
+func startConsent(t *testing.T, s *gateway.Server, params url.Values) (url.Values, map[string]string) {
 	t.Helper()
 	started := request(s, http.MethodGet, "/authorize?"+params.Encode(), "", nil)
 	expectStatus(t, started, http.StatusFound)
@@ -186,7 +189,7 @@ func startConsent(t *testing.T, s *Server, params url.Values) (url.Values, map[s
 	return url.Values{"req": {loc.Query().Get("req")}, "csrf": {match[1]}}, map[string]string{"Cookie": cookies[0].Name + "=" + cookies[0].Value}
 }
 
-func approve(t *testing.T, s *Server, fields url.Values, cookie map[string]string) string {
+func approve(t *testing.T, s *gateway.Server, fields url.Values, cookie map[string]string) string {
 	t.Helper()
 	creds, _ := s.Credentials()
 	fields.Set("passphrase", creds["operator_passphrase"])
@@ -213,8 +216,8 @@ func TestConsentPolicyUsesValidatedCallbackOrigin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			pending := consentGrant{codeGrant: codeGrant{grant: grant{Redirect: tc.callback}}}
-			renderConsent(w, http.StatusOK, "request", "csrf", pending, client{}, "")
+			pending := gateway.ConsentGrantRecord{CodeGrantRecord: gateway.CodeGrantRecord{GrantRecord: gateway.GrantRecord{Redirect: tc.callback}}}
+			gateway.RenderConsent(w, http.StatusOK, "request", "csrf", pending, gateway.ClientRecord{}, "")
 			expectStatus(t, w, http.StatusOK)
 			expectConsentPolicy(t, w, true, tc.origin)
 		})
@@ -222,12 +225,15 @@ func TestConsentPolicyUsesValidatedCallbackOrigin(t *testing.T) {
 }
 
 func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
-	var caller = Config{Tools: []Tool{{Name: "whoami", ReadOnly: true}},
+	var caller = gateway.Config{Tools: []gateway.Tool{{Name: "whoami", ReadOnly: true}},
 		Call: func(ctx context.Context, _ string, _ map[string]any) (any, error) {
-			return map[string]string{"principal": Principal(ctx)}, nil
+			return map[string]string{"principal": gateway.Principal(ctx)}, nil
 		}}
 	s := testServer(t, caller)
-	caller.Root = s.cfg.Root
+	caller.Root = s.Root()
+	creds, _ := s.Credentials()
+	privateDir := filepath.Dir(filepath.Dir(creds["credentials_path"]))
+
 	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
 		meta := response[map[string]any](t, request(s, http.MethodGet, path, "", nil), http.StatusOK)
 		if meta["resource"] != testIssuer+"/mcp" {
@@ -241,22 +247,23 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 	}
 	const googlePath = "/.well-known/google-connected-apps"
 	oauthError(t, request(s, http.MethodGet, googlePath, "", nil), http.StatusNotFound, "not_configured")
-	if err := s.store.root.WriteFile("google-verification.json", []byte(`{"verified":true}`), 0600); err != nil {
+	verifyPath := filepath.Join(privateDir, "google-verification.json")
+	if err := os.WriteFile(verifyPath, []byte(`{"verified":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if !response[map[string]bool](t, request(s, http.MethodGet, googlePath, "", nil), http.StatusOK)["verified"] {
 		t.Fatal("verification metadata missing")
 	}
-	if err := s.store.root.WriteFile("google-verification.json", []byte(`{} {}`), 0600); err != nil {
+	if err := os.WriteFile(verifyPath, []byte(`{} {}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	oauthError(t, request(s, http.MethodGet, googlePath, "", nil), http.StatusInternalServerError, "invalid_verification_file")
 
-	c := registerTestClient(t, s, testCallback, authPost)
-	other := registerTestClient(t, s, testCallback, authPost)
-	verifier := randomToken(48)
+	c := registerTestClient(t, s, testCallback, gateway.AuthPost)
+	other := registerTestClient(t, s, testCallback, gateway.AuthPost)
+	verifier := oauth.RandomToken(48)
 	p := authorizationParams(c.ID, verifier, testCallback)
-	p.Set("resource", s.resource)
+	p.Set("resource", s.Resource())
 	fields, cookie := startConsent(t, s, p)
 	expectStatus(t, form(s, "/oauth/consent", fields, nil), http.StatusForbidden)
 	csrf := fields.Get("csrf")
@@ -290,26 +297,26 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 	oauthError(t, replay, http.StatusBadRequest, "invalid_request")
 	expectReferrerPolicy(t, replay, "no-referrer")
 	expectConsentPolicy(t, replay, false, "")
-	grant := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {grantCode},
-		"code": {code}, "code_verifier": {randomToken(48)}, "redirect_uri": {testCallback}}
+	grant := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {gateway.GrantCode},
+		"code": {code}, "code_verifier": {oauth.RandomToken(48)}, "redirect_uri": {testCallback}}
 	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
 	grant.Set("code_verifier", verifier)
 	grant.Set("resource", "https://else.example/mcp")
 	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_target")
-	grant.Set("resource", s.resource)
+	grant.Set("resource", s.Resource())
 	grant.Set("redirect_uri", strings.TrimSuffix(testCallback, "?existing=1"))
 	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
 	grant.Set("redirect_uri", testCallback)
-	first := response[tokenResponse](t, form(s, "/token", grant, nil), http.StatusOK)
-	if !validRandomToken(first.Access, 32) || !validRandomToken(first.Refresh, 48) || first.Type != "Bearer" ||
+	first := response[gateway.TokenResponse](t, form(s, "/token", grant, nil), http.StatusOK)
+	if !oauth.ValidRandomToken(first.Access, 32) || !oauth.ValidRandomToken(first.Refresh, 48) || first.Type != "Bearer" ||
 		first.Expires != 3600 || first.Scope != "mcp" {
 		t.Fatal("initial tokens are invalid")
 	}
 	oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_grant")
 
-	key := sha256Hex(first.Refresh)
+	key := oauth.SHA256Hex(first.Refresh)
 	shortExpiry := time.Now().Unix() + 30
-	if err := s.store.update(context.Background(), func(data *state) error {
+	if err := s.UpdateOAuthState(context.Background(), func(data *gateway.OAuthState) error {
 		g := data.Refresh[key]
 		g.Expires = shortExpiry
 		data.Refresh[key] = g
@@ -318,8 +325,8 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondServer := testServer(t, caller)
-	refresh := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {grantRefresh}, "refresh_token": {first.Refresh}}
-	wrongClient := url.Values{"client_id": {other.ID}, "client_secret": {other.Secret}, "grant_type": {grantRefresh}, "refresh_token": {first.Refresh}}
+	refresh := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "grant_type": {gateway.GrantRefresh}, "refresh_token": {first.Refresh}}
+	wrongClient := url.Values{"client_id": {other.ID}, "client_secret": {other.Secret}, "grant_type": {gateway.GrantRefresh}, "refresh_token": {first.Refresh}}
 	oauthError(t, form(secondServer, "/token", wrongClient, nil), http.StatusBadRequest, "invalid_grant")
 	refresh.Set("scope", "mcp other")
 	oauthError(t, form(secondServer, "/token", refresh, nil), http.StatusBadRequest, "invalid_scope")
@@ -327,7 +334,7 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 
 	ready, answers := make(chan struct{}), make(chan *httptest.ResponseRecorder, 8)
 	for i := range 8 {
-		endpoint := []*Server{s, secondServer}[i%2]
+		endpoint := []*gateway.Server{s, secondServer}[i%2]
 		go func() {
 			<-ready
 			answers <- form(endpoint, "/token", refresh, nil)
@@ -336,17 +343,17 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 	close(ready)
 	access := map[string]bool{first.Access: true}
 	for range 8 {
-		result := response[tokenResponse](t, <-answers, http.StatusOK)
+		result := response[gateway.TokenResponse](t, <-answers, http.StatusOK)
 		if result.Refresh != first.Refresh || access[result.Access] || result.Access == "" {
 			t.Fatal("refresh changed the linking token or repeated an access token")
 		}
 		access[result.Access] = true
 	}
-	data, err := s.store.load()
-	if err != nil || data.Refresh[key].Expires < time.Now().Unix()+refreshTTL-5 {
+	data, err := s.LoadOAuthState()
+	if err != nil || data.Refresh[key].Expires < time.Now().Unix()+gateway.RefreshTTL-5 {
 		t.Fatal("persistent refresh expiry did not slide")
 	}
-	stored, err := s.store.root.ReadFile(stateFile)
+	stored, err := os.ReadFile(creds["oauth_state_path"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +365,7 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 	var linkedPrincipal string
 	for token := range access {
 		res := response[struct {
-			Result struct{ Content []textContent } `json:"result"`
+			Result struct{ Content []gateway.TextContent } `json:"result"`
 		}](t, mcpTestRequest(secondServer, token, `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"whoami"}}`, nil), 200)
 		if len(res.Result.Content) != 1 || !strings.Contains(res.Result.Content[0].Text, `"principal":"link:`) {
 			t.Fatal("missing linking identity")
@@ -374,7 +381,7 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 	expectStatus(t, mcpTestRequest(s, first.Access, `{"jsonrpc":"2.0","method":"ping","id":1}`, nil), 200)
 	revoke := url.Values{"client_id": {c.ID}, "client_secret": {c.Secret}, "token": {first.Access}}
 	expectStatus(t, form(s, "/revoke", revoke, nil), http.StatusOK)
-	restarted := testServer(t, Config{Root: s.cfg.Root})
+	restarted := testServer(t, gateway.Config{Root: s.Root()})
 	for token := range access {
 		expectStatus(t, mcpTestRequest(restarted, token, `{"jsonrpc":"2.0","method":"ping","id":1}`, nil), 401)
 	}
@@ -382,10 +389,10 @@ func TestOAuthDiscoveryAndPersistentLinking(t *testing.T) {
 }
 
 func TestOAuthRedirectAndClientRejection(t *testing.T) {
-	s := testServer(t, Config{StaticRedirectURIs: []string{testCallback}})
+	s := testServer(t, gateway.Config{StaticRedirectURIs: []string{testCallback}})
 	for _, host := range []string{"oauth-redirect.googleusercontent.com", "oauth-redirect-sandbox.googleusercontent.com", "oauth-redirect-test.googleusercontent.com"} {
 		for _, prefix := range []string{"r", "a"} {
-			if _, ok := googleRedirect("https://" + host + "/" + prefix + "/app-id"); !ok {
+			if _, ok := oauth.GoogleRedirect("https://" + host + "/" + prefix + "/app-id"); !ok {
 				t.Fatalf("Google callback pattern rejected: %s/%s", host, prefix)
 			}
 		}
@@ -394,7 +401,7 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 		"https://oauth-redirect.googleusercontent.com:443/r/a", "https://oauth-redirect.googleusercontent.com/r/%2e%2e/a",
 		"https://oauth-redirect.googleusercontent.com/r/", "https://oauth-redirect.googleusercontent.com@evil.example/r/a",
 		"https://oauth-redirect.googleusercontent.com/r/a#fragment"} {
-		oauthError(t, request(s, http.MethodPost, "/register", registrationBody(uri, authPost),
+		oauthError(t, request(s, http.MethodPost, "/register", registrationBody(uri, gateway.AuthPost),
 			map[string]string{"Content-Type": "application/json"}), http.StatusBadRequest, "invalid_redirect_uri")
 	}
 	header := map[string]string{"Content-Type": "application/json"}
@@ -402,16 +409,16 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 	oauthError(t, request(s, http.MethodPost, "/register", register, header), http.StatusBadRequest, "invalid_client_metadata")
 	register = `{"redirect_uris":["` + testCallback + `"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`
 	oauthError(t, request(s, http.MethodPost, "/register", register, header), http.StatusBadRequest, "invalid_client_metadata")
-	c := registerTestClient(t, s, testCallback, authNone)
-	if c.Secret != "" || len(c.Grants) != 1 || c.Grants[0] != grantCode {
+	c := registerTestClient(t, s, testCallback, gateway.AuthNone)
+	if c.Secret != "" || len(c.Grants) != 1 || c.Grants[0] != gateway.GrantCode {
 		t.Fatal("public DCR unexpectedly received credentials or refresh access")
 	}
 	creds, _ := s.Credentials()
 	for _, id := range []string{c.ID, creds["client_id"]} {
-		p := authorizationParams(id, randomToken(48), testCallback+"&changed=1")
+		p := authorizationParams(id, oauth.RandomToken(48), testCallback+"&changed=1")
 		oauthError(t, request(s, http.MethodGet, "/authorize?"+p.Encode(), "", nil), http.StatusBadRequest, "invalid_request")
 	}
-	p := authorizationParams(creds["client_id"], randomToken(48), testCallback)
+	p := authorizationParams(creds["client_id"], oauth.RandomToken(48), testCallback)
 	p.Set("code_challenge_method", "plain")
 	oauthError(t, request(s, http.MethodGet, "/authorize?"+p.Encode(), "", nil), http.StatusBadRequest, "invalid_request")
 	p.Set("code_challenge_method", "S256")
@@ -429,37 +436,37 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 		t.Fatal("consent denial did not return the correct OAuth redirect")
 	}
 
-	cc := url.Values{"client_id": {creds["client_id"]}, "client_secret": {"wrong"}, "grant_type": {grantClient}}
+	cc := url.Values{"client_id": {creds["client_id"]}, "client_secret": {"wrong"}, "grant_type": {gateway.GrantClient}}
 	oauthError(t, form(s, "/token", cc, nil), http.StatusUnauthorized, "invalid_client")
 	cc.Set("client_secret", creds["client_secret"])
-	plain := response[tokenResponse](t, form(s, "/token", cc, nil), http.StatusOK)
+	plain := response[gateway.TokenResponse](t, form(s, "/token", cc, nil), http.StatusOK)
 	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte(creds["client_id"]+":"+creds["client_secret"]))
-	viaBasic := response[tokenResponse](t, form(s, "/token", url.Values{"grant_type": {grantClient}},
+	viaBasic := response[gateway.TokenResponse](t, form(s, "/token", url.Values{"grant_type": {gateway.GrantClient}},
 		map[string]string{"Authorization": basic}), http.StatusOK)
 	if plain.Refresh != "" || viaBasic.Refresh != "" || plain.Access == viaBasic.Access {
 		t.Fatal("incorrect static client credentials response")
 	}
 
-	verifier := randomToken(48)
+	verifier := oauth.RandomToken(48)
 	fields, cookie = startConsent(t, s, authorizationParams(creds["client_id"], verifier, testCallback))
 	code := approve(t, s, fields, cookie)
 	staticGrant := url.Values{"client_id": {creds["client_id"]}, "client_secret": {creds["client_secret"]},
-		"grant_type": {grantCode}, "code": {code}, "code_verifier": {verifier}, "redirect_uri": {testCallback}}
-	linked := response[tokenResponse](t, form(s, "/token", staticGrant, nil), 200)
-	changed := testServer(t, Config{Root: s.cfg.Root})
-	staticGrant.Set("grant_type", grantRefresh)
+		"grant_type": {gateway.GrantCode}, "code": {code}, "code_verifier": {verifier}, "redirect_uri": {testCallback}}
+	linked := response[gateway.TokenResponse](t, form(s, "/token", staticGrant, nil), 200)
+	changed := testServer(t, gateway.Config{Root: s.Root()})
+	staticGrant.Set("grant_type", gateway.GrantRefresh)
 	staticGrant.Set("refresh_token", linked.Refresh)
 	oauthError(t, form(changed, "/token", staticGrant, nil), http.StatusBadRequest, "invalid_grant")
 	expectStatus(t, mcpTestRequest(changed, linked.Access, `{"jsonrpc":"2.0","method":"ping","id":1}`, nil), 401)
 }
 
 func TestConsentRateLimitUsesPeerAddress(t *testing.T) {
-	s := testServer(t, Config{})
+	s := testServer(t, gateway.Config{})
 	callback := testCallback + "&next=%3Cexample%3E"
-	c := registerTestClient(t, s, callback, authPost)
-	fields, cookie := startConsent(t, s, authorizationParams(c.ID, randomToken(48), callback))
+	c := registerTestClient(t, s, callback, gateway.AuthPost)
+	fields, cookie := startConsent(t, s, authorizationParams(c.ID, oauth.RandomToken(48), callback))
 	fields.Set("passphrase", "incorrect")
-	for range maxConsentFailures {
+	for range gateway.MaxConsentFailures {
 		expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusUnauthorized)
 	}
 	cookie["CF-Connecting-IP"] = "192.0.2.3"
@@ -473,15 +480,21 @@ func TestConsentRateLimitUsesPeerAddress(t *testing.T) {
 }
 
 func TestLegacyCredentialReuse(t *testing.T) {
-	seed := testServer(t, Config{})
-	creds := seed.creds
+	seed := testServer(t, gateway.Config{})
+	seedCreds, err := seed.Credentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := os.ReadFile(seedCreds["credentials_path"])
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
-	private := filepath.Join(root, privatePath)
+	private := filepath.Join(root, ".harness", "private")
 	if err := os.MkdirAll(private, 0700); err != nil {
 		t.Fatal(err)
 	}
 	legacy := filepath.Join(private, "auth-credentials.json")
-	encoded, _ := json.Marshal(creds)
 	if err := os.WriteFile(legacy, encoded, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -489,11 +502,14 @@ func TestLegacyCredentialReuse(t *testing.T) {
 	if err := os.WriteFile(db, []byte("legacy sqlite fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s := testServer(t, Config{Root: root})
+	s := testServer(t, gateway.Config{Root: root})
 	actual, _ := s.Credentials()
-	if actual["operator_passphrase"] != creds.Passphrase || actual["client_secret"] != creds.Static.Secret ||
-		actual["client_id"] != creds.Static.ID || actual["operator_bearer_token"] == creds.Bearer ||
-		!validBearer(actual["operator_bearer_token"]) {
+	if actual["operator_passphrase"] != seedCreds["operator_passphrase"] ||
+		actual["client_secret"] != seedCreds["client_secret"] ||
+		actual["client_id"] != seedCreds["client_id"] ||
+		actual["operator_bearer_token"] == seedCreds["operator_bearer_token"] ||
+		!strings.HasPrefix(actual["operator_bearer_token"], "gmcp_") ||
+		!oauth.ValidRandomToken(strings.TrimPrefix(actual["operator_bearer_token"], "gmcp_"), 32) {
 		t.Fatal("legacy credentials were incorrectly reused or replaced")
 	}
 	for path, want := range map[string]string{legacy: string(encoded), db: "legacy sqlite fixture"} {
@@ -502,7 +518,7 @@ func TestLegacyCredentialReuse(t *testing.T) {
 			t.Fatalf("legacy file changed: %s", path)
 		}
 	}
-	for key, name := range map[string]string{"credentials_path": credentialsFile, "oauth_state_path": stateFile} {
+	for key, name := range map[string]string{"credentials_path": "go-oauth/credentials.json", "oauth_state_path": "go-oauth/grants.json"} {
 		if want := filepath.Join(private, name); actual[key] != want {
 			t.Fatalf("%s = %q, want %q", key, actual[key], want)
 		}
@@ -511,7 +527,7 @@ func TestLegacyCredentialReuse(t *testing.T) {
 			t.Fatalf("non-private or missing %s", key)
 		}
 	}
-	fresh := testServer(t, Config{Root: root})
+	fresh := testServer(t, gateway.Config{Root: root})
 	freshCreds, _ := fresh.Credentials()
 	if freshCreds["operator_bearer_token"] != actual["operator_bearer_token"] {
 		t.Fatal("Go loopback bearer changed on restart")

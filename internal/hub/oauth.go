@@ -1,160 +1,48 @@
 package hub
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
+	"context"
 	"crypto/subtle"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
-	"net"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 const (
-	oauthScope        = "mcp"
+	oauthScope        = oauth.ScopeMCP
 	authCodeTTL       = 5 * time.Minute
 	accessTokenTTL    = 24 * time.Hour
 	refreshTokenTTL   = 30 * 24 * time.Hour
 	csrfTokenTTL      = 15 * time.Minute
 	rateLimitWindow   = 5 * time.Minute
 	rateLimitMaxHits  = 25
-	csrfCookieName          = "ghub_csrf"
-	dashboardCSRFCookieName = "ghub_dash_csrf"
+	maxOAuthStateSize = 32 << 20
+
+	// CSRFCookieName is the cookie carrying the OAuth consent CSRF token.
+	CSRFCookieName = "ghub_csrf"
+	// DashboardCSRFCookieName is the cookie carrying the admin dashboard CSRF token.
+	DashboardCSRFCookieName = "ghub_dash_csrf"
 )
-
-func (s *Server) checkRateLimit(r *http.Request, bucket string) bool {
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(ip); err == nil {
-		ip = host
-	}
-	key := bucket + ":" + ip
-	now := time.Now()
-	cutoff := now.Add(-rateLimitWindow)
-
-	s.oauthMu.Lock()
-	defer s.oauthMu.Unlock()
-	if s.rateHits == nil {
-		s.rateHits = make(map[string][]time.Time)
-	}
-	kept := s.rateHits[key][:0]
-	for _, ts := range s.rateHits[key] {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
-		}
-	}
-	if len(kept) >= rateLimitMaxHits {
-		s.rateHits[key] = kept
-		return false
-	}
-	s.rateHits[key] = append(kept, now)
-	return true
-}
-
-func (s *Server) issueCSRFToken(w http.ResponseWriter) string {
-	tok := randomSecret(24)
-	s.oauthMu.Lock()
-	if s.csrfTokens == nil {
-		s.csrfTokens = make(map[string]time.Time)
-	}
-	now := time.Now()
-	for k, exp := range s.csrfTokens {
-		if now.After(exp) {
-			delete(s.csrfTokens, k)
-		}
-	}
-	s.csrfTokens[tok] = now.Add(csrfTokenTTL)
-	s.oauthMu.Unlock()
-	http.SetCookie(w, &http.Cookie{
-		Name:     csrfCookieName,
-		Value:    tok,
-		Path:     "/oauth/consent",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   int(csrfTokenTTL.Seconds()),
-	})
-	return tok
-}
-
-func (s *Server) verifyCSRFToken(r *http.Request, formTok string) bool {
-	formTok = strings.TrimSpace(formTok)
-	if formTok == "" {
-		return false
-	}
-	cookie, err := r.Cookie(csrfCookieName)
-	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(formTok)) != 1 {
-		return false
-	}
-	s.oauthMu.Lock()
-	defer s.oauthMu.Unlock()
-	exp, ok := s.csrfTokens[formTok]
-	if ok {
-		delete(s.csrfTokens, formTok)
-	}
-	return ok && time.Now().Before(exp)
-}
-
-func (s *Server) issueDashboardCSRFToken(w http.ResponseWriter) string {
-	tok := randomSecret(24)
-	key := "dash:" + tok
-	s.oauthMu.Lock()
-	if s.csrfTokens == nil {
-		s.csrfTokens = make(map[string]time.Time)
-	}
-	now := time.Now()
-	for k, exp := range s.csrfTokens {
-		if now.After(exp) {
-			delete(s.csrfTokens, k)
-		}
-	}
-	s.csrfTokens[key] = now.Add(csrfTokenTTL)
-	s.oauthMu.Unlock()
-	http.SetCookie(w, &http.Cookie{
-		Name:     dashboardCSRFCookieName,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   int(csrfTokenTTL.Seconds()),
-	})
-	return tok
-}
-
-func (s *Server) verifyDashboardCSRFToken(r *http.Request, formTok string) bool {
-	formTok = strings.TrimSpace(formTok)
-	if formTok == "" {
-		return false
-	}
-	cookie, err := r.Cookie(dashboardCSRFCookieName)
-	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(formTok)) != 1 {
-		return false
-	}
-	key := "dash:" + formTok
-	s.oauthMu.Lock()
-	defer s.oauthMu.Unlock()
-	exp, ok := s.csrfTokens[key]
-	if ok {
-		delete(s.csrfTokens, key)
-	}
-	return ok && time.Now().Before(exp)
-}
 
 type oauthClient struct {
 	ID           string   `json:"client_id"`
-	Secret       string   `json:"client_secret,omitempty"`
+	AuthMethod   string   `json:"token_endpoint_auth_method"`
+	SecretHash   string   `json:"secret_sha256,omitempty"`
 	Name         string   `json:"client_name,omitempty"`
 	RedirectURIs []string `json:"redirect_uris"`
 }
 
 type authCodeRecord struct {
-	Code          string    `json:"code"`
 	ClientID      string    `json:"client_id"`
 	RedirectURI   string    `json:"redirect_uri"`
 	CodeChallenge string    `json:"code_challenge"`
@@ -175,13 +63,7 @@ type oauthState struct {
 	Tokens  map[string]oauthTokenRecord `json:"tokens"` // keyed by token_hash
 }
 
-func randomSecret(n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func (s *Server) loadOAuthState() {
+func (s *Server) loadOAuthState() error {
 	s.oauthMu.Lock()
 	defer s.oauthMu.Unlock()
 	if s.oauth.Clients == nil {
@@ -194,15 +76,28 @@ func (s *Server) loadOAuthState() {
 		s.codes = make(map[string]authCodeRecord)
 	}
 	if s.cfg.StatePath == "" {
-		return
+		return nil
 	}
-	raw, err := os.ReadFile(s.cfg.StatePath)
+	if _, err := os.Lstat(s.cfg.StatePath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("hub: stat OAuth state %s: %w", s.cfg.StatePath, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, err := oauth.LockFile(ctx, s.cfg.StatePath+".lock")
 	if err != nil {
-		return
+		return fmt.Errorf("hub: lock OAuth state %s: %w", s.cfg.StatePath, err)
 	}
+	defer unlock()
+
 	var loaded oauthState
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return
+	if err := oauth.ReadJSONFile(s.cfg.StatePath, &loaded, true, maxOAuthStateSize); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("hub: load OAuth state %s: %w", s.cfg.StatePath, err)
 	}
 	if loaded.Clients != nil {
 		s.oauth.Clients = loaded.Clients
@@ -214,9 +109,10 @@ func (s *Server) loadOAuthState() {
 	} else {
 		s.oauth.Tokens = make(map[string]oauthTokenRecord)
 	}
+	return nil
 }
 
-func (s *Server) purgeDisallowedOAuthState(allowed map[string]bool) {
+func (s *Server) purgeDisallowedOAuthState(allowed map[string]bool) error {
 	s.oauthMu.Lock()
 	defer s.oauthMu.Unlock()
 	changed := false
@@ -232,28 +128,30 @@ func (s *Server) purgeDisallowedOAuthState(allowed map[string]bool) {
 		}
 	}
 	if changed {
-		s.saveOAuthStateLocked()
+		return s.saveOAuthStateLocked(context.Background())
 	}
+	return nil
 }
 
-func (s *Server) saveOAuthStateLocked() {
+func (s *Server) saveOAuthStateLocked(ctx context.Context) error {
 	if s.cfg.StatePath == "" {
-		return
+		return nil
 	}
-	_ = os.MkdirAll(filepath.Dir(s.cfg.StatePath), 0o700)
-	data, err := json.MarshalIndent(s.oauth, "", "  ")
+	lockCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	unlock, err := oauth.LockFile(lockCtx, s.cfg.StatePath+".lock")
 	if err != nil {
-		return
+		return fmt.Errorf("hub: lock OAuth state %s: %w", s.cfg.StatePath, err)
 	}
-	tmp := s.cfg.StatePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		_ = os.Rename(tmp, s.cfg.StatePath)
+	defer unlock()
+	if err := oauth.WriteJSONAtomic(s.cfg.StatePath, s.oauth, maxOAuthStateSize, nil); err != nil {
+		return fmt.Errorf("hub: save OAuth state %s: %w", s.cfg.StatePath, err)
 	}
+	return nil
 }
 
 func (s *Server) resolveOAuthToken(raw string) (string, bool) {
-	sum := sha256.Sum256([]byte(raw))
-	h := hex.EncodeToString(sum[:])
+	h := oauth.SHA256Hex(raw)
 	s.oauthMu.Lock()
 	defer s.oauthMu.Unlock()
 	rec, ok := s.oauth.Tokens[h]
@@ -262,126 +160,62 @@ func (s *Server) resolveOAuthToken(raw string) (string, bool) {
 	}
 	if time.Now().After(rec.ExpiresAt) {
 		delete(s.oauth.Tokens, h)
-		s.saveOAuthStateLocked()
+		if err := s.saveOAuthStateLocked(context.Background()); err != nil && !oauth.IsUncertainDurability(err) {
+			slog.Warn("hub: failed to persist expired token cleanup", "error", err)
+		}
 		return "", false
 	}
 	return rec.Username, true
 }
 
-func isTrustedGoogleUserContentHost(host string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	const suffix = ".googleusercontent.com"
-	return strings.HasSuffix(host, suffix) && len(host) > len(suffix) && !strings.HasPrefix(host, ".") && !strings.Contains(host, "..")
-}
-
-func isTrustedGoogleCallbackURI(rawURI string) bool {
-	u, err := url.Parse(rawURI)
-	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return false
-	}
-	if !strings.EqualFold(u.Scheme, "https") {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == "gemini.google.com" || isTrustedGoogleUserContentHost(host)
-}
-
-func isTrustedRedirectURI(rawURI string) bool {
-	u, err := url.Parse(rawURI)
-	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	if host == "127.0.0.1" || host == "localhost" {
-		return scheme == "http" || scheme == "https"
-	}
-	return scheme == "https" && (host == "gemini.google.com" || isTrustedGoogleUserContentHost(host))
-}
-
 func (s *Server) allowedCORSOrigin(origin string) bool {
-	origin = strings.TrimSpace(origin)
-	if origin == "" {
+	u, ok := oauth.ParseOrigin(strings.TrimSpace(origin))
+	if !ok {
 		return false
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return false
-	}
-	normOrigin := scheme + "://" + strings.ToLower(u.Host)
-
-	if pubRaw := strings.TrimSpace(s.cfg.PublicURL); pubRaw != "" {
-		if pubU, err := url.Parse(pubRaw); err == nil && pubU.Scheme != "" && pubU.Host != "" {
-			pubOrigin := strings.ToLower(pubU.Scheme) + "://" + strings.ToLower(pubU.Host)
-			if normOrigin == pubOrigin {
-				return true
-			}
-		}
-	}
-
-	if scheme == "https" && u.Port() == "" {
-		host := strings.ToLower(u.Hostname())
-		if host == "gemini.google.com" || host == "aistudio.google.com" || isTrustedGoogleUserContentHost(host) {
+	if pubU, ok := oauth.ParseOrigin(strings.TrimRight(strings.TrimSpace(s.cfg.PublicURL), "/")); ok {
+		if u.String() == pubU.String() {
 			return true
 		}
 	}
-	return false
+	return oauth.IsGoogleOrigin(u.String())
 }
 
 func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 	pub := strings.TrimRight(s.cfg.PublicURL, "/")
-	origin := r.Header.Get("Origin")
-	originAllowed := false
-	if origin != "" {
-		w.Header().Add("Vary", "Origin")
-		originAllowed = s.allowedCORSOrigin(origin)
-		if originAllowed {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
-		} else if r.Method == http.MethodOptions {
-			http.Error(w, "Origin not allowed", http.StatusForbidden)
+	if r.URL.Path != "/oauth/consent" {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			w.Header().Add("Vary", "Origin")
+			if s.allowedCORSOrigin(origin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
+			} else if r.Method == http.MethodOptions {
+				http.Error(w, "Origin not allowed", http.StatusForbidden)
+				return true
+			}
+		}
+		if r.Method == http.MethodOptions {
+			if origin != "" && s.allowedCORSOrigin(origin) {
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
+			}
+			w.WriteHeader(http.StatusNoContent)
 			return true
 		}
 	}
-	if r.Method == http.MethodOptions {
-		if originAllowed {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return true
-	}
 	switch r.URL.Path {
 	case "/.well-known/google-connected-apps":
-		writeJSONResp(w, http.StatusNotFound, map[string]string{"error": "not_configured"})
+		oauth.NoStore(w)
+		oauth.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "not_configured"})
 		return true
 	case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
-		writeJSONResp(w, http.StatusOK, map[string]any{
-			"resource":                 pub + "/mcp",
-			"authorization_servers":    []string{pub},
-			"scopes_supported":         []string{oauthScope},
-			"bearer_methods_supported": []string{"header"},
-		})
+		oauth.NoStore(w)
+		oauth.WriteJSON(w, http.StatusOK, oauth.ProtectedResourceMetadata(pub))
 		return true
 	case "/.well-known/oauth-authorization-server":
-		methods := []string{"client_secret_post", "client_secret_basic", "none"}
-		writeJSONResp(w, http.StatusOK, map[string]any{
-			"issuer":                                    pub,
-			"authorization_endpoint":                    pub + "/authorize",
-			"token_endpoint":                            pub + "/token",
-			"registration_endpoint":                     pub + "/register",
-			"revocation_endpoint":                       pub + "/revoke",
-			"response_types_supported":                  []string{"code"},
-			"grant_types_supported":                     []string{"authorization_code", "refresh_token", "client_credentials"},
-			"code_challenge_methods_supported":          []string{"S256"},
-			"token_endpoint_auth_methods_supported":     methods,
-			"revocation_endpoint_auth_methods_supported": methods,
-			"scopes_supported":                          []string{oauthScope},
-		})
+		oauth.NoStore(w)
+		oauth.WriteJSON(w, http.StatusOK, oauth.AuthorizationServerMetadata(pub, []string{oauth.GrantCode, oauth.GrantRefresh}))
 		return true
 	case "/register":
 		s.handleRegister(w, r)
@@ -403,13 +237,23 @@ func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	oauth.NoStore(w)
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.checkRateLimit(r, "register") {
+	if !s.limiter.Allow(r, "register") {
 		w.Header().Set("Retry-After", "60")
-		writeJSONResp(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		oauth.WriteJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
+	if !oauth.HasContentType(r, "application/json") {
+		oauth.WriteProblem(w, oauth.Problem{Status: http.StatusUnsupportedMediaType, Code: "invalid_request", Description: "Expected application/json"})
+		return
+	}
+	body, status := oauth.ReadBody(w, r, oauth.MaxDCRBody)
+	if status != 0 {
+		oauth.WriteProblem(w, oauth.Problem{Status: status, Code: "invalid_request", Description: "Could not read registration body"})
 		return
 	}
 	var req struct {
@@ -417,35 +261,47 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		RedirectURIs            []string `json:"redirect_uris"`
 		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
+	if err := json.Unmarshal(body, &req); err != nil {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_client_metadata", "Expected a registration object"))
 		return
 	}
-	if len(req.RedirectURIs) == 0 {
-		writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri"})
+	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > 8 {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_redirect_uri", "One to eight trusted callback URLs are required"))
 		return
 	}
 	for _, rawURI := range req.RedirectURIs {
-		if !isTrustedRedirectURI(rawURI) {
-			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri"})
+		if !oauth.IsTrustedRedirectURI(rawURI, true, true) {
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_redirect_uri", "Callback URL is outside the allowlist"))
 			return
 		}
 	}
 	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
 	if authMethod == "" {
-		authMethod = "client_secret_post"
+		authMethod = oauth.AuthPost
+	}
+	if !slices.Contains(oauth.SupportedMethods, authMethod) {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_client_metadata", "Unsupported token_endpoint_auth_method"))
+		return
 	}
 	client := oauthClient{
-		ID:           "gemini-hub-" + randomSecret(16),
+		ID:           "gemini-hub-" + oauth.RandomToken(16),
+		AuthMethod:   authMethod,
 		Name:         strings.TrimSpace(req.ClientName),
 		RedirectURIs: req.RedirectURIs,
 	}
-	if authMethod != "none" {
-		client.Secret = randomSecret(24)
+	var rawSecret string
+	if authMethod != oauth.AuthNone {
+		rawSecret = oauth.RandomToken(32)
+		client.SecretHash = oauth.SHA256Hex(rawSecret)
 	}
 	s.oauthMu.Lock()
 	s.oauth.Clients[client.ID] = client
-	s.saveOAuthStateLocked()
+	if err := s.saveOAuthStateLocked(r.Context()); err != nil && !oauth.IsUncertainDurability(err) {
+		delete(s.oauth.Clients, client.ID)
+		s.oauthMu.Unlock()
+		oauth.WriteProblem(w, oauth.Problem{Status: http.StatusInternalServerError, Code: "server_error", Description: "Could not persist client registration"})
+		return
+	}
 	s.oauthMu.Unlock()
 
 	resp := map[string]any{
@@ -453,43 +309,47 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"client_id_issued_at":        time.Now().Unix(),
 		"client_name":                client.Name,
 		"redirect_uris":              client.RedirectURIs,
-		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"grant_types":                []string{oauth.GrantCode, oauth.GrantRefresh},
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": authMethod,
 		"scope":                      oauthScope,
 	}
-	if client.Secret != "" {
-		resp["client_secret"] = client.Secret
+	if rawSecret != "" {
+		resp["client_secret"] = rawSecret
 		resp["client_secret_expires_at"] = 0
 	}
-	writeJSONResp(w, http.StatusCreated, resp)
+	oauth.WriteJSON(w, http.StatusCreated, resp)
 }
 
-func (s *Server) validClientRedirect(clientID, redirectURI string) bool {
-	if !isTrustedRedirectURI(redirectURI) {
+func (s *Server) validRegisteredRedirect(clientID, redirectURI string) bool {
+	if !oauth.IsTrustedRedirectURI(redirectURI, true, true) {
 		return false
 	}
 	s.oauthMu.Lock()
 	c, ok := s.oauth.Clients[clientID]
 	s.oauthMu.Unlock()
 	if !ok {
-		// Allow static Google OAuth callbacks even without prior /register.
-		return isTrustedGoogleCallbackURI(redirectURI)
+		return false
 	}
-	for _, allowed := range c.RedirectURIs {
-		if allowed == redirectURI {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(c.RedirectURIs, redirectURI)
 }
 
 func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+	oauth.NoStore(w)
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	q := r.URL.Query()
+	if len(r.URL.RawQuery) > oauth.MaxOAuthBody {
+		oauth.WriteProblem(w, oauth.Problem{Status: http.StatusRequestURITooLong, Code: "invalid_request", Description: "Authorization query too long"})
+		return
+	}
+	q, err := oauth.UniqueParams(r.URL.RawQuery)
+	if err != nil {
+		oauth.WriteProblem(w, err)
+		return
+	}
 	clientID := strings.TrimSpace(q.Get("client_id"))
 	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
 	responseType := strings.TrimSpace(q.Get("response_type"))
@@ -497,19 +357,24 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	method := strings.TrimSpace(q.Get("code_challenge_method"))
 	state := q.Get("state")
 
-	if responseType != "code" || clientID == "" || redirectURI == "" || !s.validClientRedirect(clientID, redirectURI) {
+	if responseType != "code" || clientID == "" || redirectURI == "" || !s.validRegisteredRedirect(clientID, redirectURI) {
 		http.Error(w, "Invalid OAuth authorization request", http.StatusBadRequest)
 		return
 	}
-	if codeChallenge == "" || (method != "" && method != "S256") {
+	if method != "S256" || !oauth.ValidRandomToken(codeChallenge, 32) || len(state) > 4096 {
 		http.Error(w, "PKCE S256 code_challenge is required", http.StatusBadRequest)
+		return
+	}
+	if !oauth.RequestedScope(q.Get("scope")) {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_scope", "Only the mcp scope is supported"))
 		return
 	}
 	s.renderConsentForm(w, clientID, redirectURI, codeChallenge, state, "")
 }
 
 func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI, codeChallenge, state, errMsg string) {
-	csrfTok := s.issueCSRFToken(w)
+	secure := strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.PublicURL)), "https://")
+	csrfTok := s.csrf.Issue(w, "oauth:", CSRFCookieName, "/oauth/consent", secure)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -569,32 +434,34 @@ button{margin-top:16px;width:100%%;padding:10px;background:#1d5c42;color:#fff;bo
 }
 
 func (s *Server) handleConsent(w http.ResponseWriter, r *http.Request) {
+	oauth.NoStore(w)
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.checkRateLimit(r, "consent") {
+	if !s.limiter.Allow(r, "consent") {
 		w.Header().Set("Retry-After", "60")
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Bad Request", http.StatusBadRequest)
+	params, err := oauth.ReadForm(w, r, oauth.MaxOAuthBody)
+	if err != nil {
+		oauth.WriteProblem(w, err)
 		return
 	}
-	clientID := strings.TrimSpace(r.FormValue("client_id"))
-	redirectURI := strings.TrimSpace(r.FormValue("redirect_uri"))
-	codeChallenge := strings.TrimSpace(r.FormValue("code_challenge"))
-	state := r.FormValue("state")
-	username := strings.TrimSpace(r.FormValue("username"))
-	secret := strings.TrimSpace(r.FormValue("token"))
-	csrfTok := r.FormValue("csrf_token")
+	clientID := strings.TrimSpace(params.Get("client_id"))
+	redirectURI := strings.TrimSpace(params.Get("redirect_uri"))
+	codeChallenge := strings.TrimSpace(params.Get("code_challenge"))
+	state := params.Get("state")
+	username := strings.TrimSpace(params.Get("username"))
+	secret := strings.TrimSpace(params.Get("token"))
+	csrfTok := params.Get("csrf_token")
 
-	if clientID == "" || redirectURI == "" || codeChallenge == "" || !s.validClientRedirect(clientID, redirectURI) {
+	if clientID == "" || redirectURI == "" || !oauth.ValidRandomToken(codeChallenge, 32) || !s.validRegisteredRedirect(clientID, redirectURI) {
 		http.Error(w, "Invalid OAuth consent request", http.StatusBadRequest)
 		return
 	}
-	if !s.verifyCSRFToken(r, csrfTok) {
+	if !s.csrf.Verify(r, "oauth:", CSRFCookieName, csrfTok) {
 		s.renderConsentForm(w, clientID, redirectURI, codeChallenge, state, "Session expired or invalid CSRF token. Please try again.")
 		return
 	}
@@ -603,15 +470,14 @@ func (s *Server) handleConsent(w http.ResponseWriter, r *http.Request) {
 		s.renderConsentForm(w, clientID, redirectURI, codeChallenge, state, "Invalid username or access secret.")
 		return
 	}
-	if err := s.authorizeUser(username); err != nil {
+	if err := s.AuthorizeUser(username); err != nil {
 		s.renderConsentForm(w, clientID, redirectURI, codeChallenge, state, err.Error())
 		return
 	}
 
-	code := randomSecret(32)
+	code := oauth.RandomToken(32)
 	s.oauthMu.Lock()
-	s.codes[code] = authCodeRecord{
-		Code:          code,
+	s.codes[oauth.SHA256Hex(code)] = authCodeRecord{
 		ClientID:      clientID,
 		RedirectURI:   redirectURI,
 		CodeChallenge: codeChallenge,
@@ -634,116 +500,121 @@ func (s *Server) handleConsent(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 
-func (s *Server) verifyClientSecretLocked(clientID, providedSecret string) bool {
-	c, ok := s.oauth.Clients[clientID]
-	if !ok || c.Secret == "" {
-		return true
+func (s *Server) authenticateClientLocked(r *http.Request, params url.Values) (string, oauthClient, error) {
+	id, secret, usedBasic, err := oauth.ExtractClientCredentials(r, params)
+	if err != nil {
+		return "", oauthClient{}, err
 	}
-	return subtle.ConstantTimeCompare([]byte(providedSecret), []byte(c.Secret)) == 1
+	c, ok := s.oauth.Clients[id]
+	if !ok {
+		return "", oauthClient{}, oauth.Unauthorized("invalid_client", "Client authentication failed")
+	}
+	if err := oauth.VerifyClientSecret(c.AuthMethod, c.SecretHash, secret, usedBasic, params.Has("client_secret")); err != nil {
+		return "", oauthClient{}, err
+	}
+	return id, c, nil
 }
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
+	oauth.NoStore(w)
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+	params, err := oauth.ReadForm(w, r, oauth.MaxOAuthBody)
+	if err != nil {
+		oauth.WriteProblem(w, err)
 		return
 	}
-	grantType := strings.TrimSpace(r.FormValue("grant_type"))
-	clientID := strings.TrimSpace(r.FormValue("client_id"))
-	clientSecret := strings.TrimSpace(r.FormValue("client_secret"))
-	if basicID, basicSecret, ok := r.BasicAuth(); ok {
-		basicID = strings.TrimSpace(basicID)
-		basicSecret = strings.TrimSpace(basicSecret)
-		if clientID != "" && basicID != "" && clientID != basicID {
-			writeJSONResp(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
-			return
-		}
-		if clientID == "" {
-			clientID = basicID
-		}
-		if clientSecret == "" {
-			clientSecret = basicSecret
-		}
-	}
+	grantType := strings.TrimSpace(params.Get("grant_type"))
 
 	switch grantType {
-	case "authorization_code":
-		if clientID == "" {
-			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+	case oauth.GrantCode:
+		id, _, usedBasic, err := oauth.ExtractClientCredentials(r, params)
+		if err != nil {
+			oauth.WriteProblem(w, err)
 			return
 		}
-		code := strings.TrimSpace(r.FormValue("code"))
-		redirectURI := strings.TrimSpace(r.FormValue("redirect_uri"))
-		verifier := strings.TrimSpace(r.FormValue("code_verifier"))
+		if id == "" && !usedBasic {
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_request", "client_id is required"))
+			return
+		}
+		code := strings.TrimSpace(params.Get("code"))
+		redirectURI := strings.TrimSpace(params.Get("redirect_uri"))
+		verifier := strings.TrimSpace(params.Get("code_verifier"))
+		codeKey := oauth.SHA256Hex(code)
 
 		s.oauthMu.Lock()
-		rec, ok := s.codes[code]
-		if ok {
-			delete(s.codes, code)
+		clientID, _, authErr := s.authenticateClientLocked(r, params)
+		if authErr != nil {
+			s.oauthMu.Unlock()
+			oauth.WriteProblem(w, authErr)
+			return
 		}
-		secretOK := ok && s.verifyClientSecretLocked(rec.ClientID, clientSecret)
+		rec, ok := s.codes[codeKey]
+		if ok {
+			delete(s.codes, codeKey)
+		}
 		s.oauthMu.Unlock()
 
 		if !ok || time.Now().After(rec.ExpiresAt) || rec.RedirectURI != redirectURI || rec.ClientID != clientID {
-			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "Authorization code is invalid, expired, or already used"))
 			return
 		}
-		if !secretOK {
-			writeJSONResp(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		if !oauth.VerifyPKCE(verifier, rec.CodeChallenge) {
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "PKCE verification failed"))
 			return
 		}
-		sum := sha256.Sum256([]byte(verifier))
-		computed := base64.RawURLEncoding.EncodeToString(sum[:])
-		if subtle.ConstantTimeCompare([]byte(computed), []byte(rec.CodeChallenge)) != 1 {
-			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		if err := s.AuthorizeUser(rec.Username); err != nil {
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "User is no longer authorized"))
 			return
 		}
-		if err := s.authorizeUser(rec.Username); err != nil {
-			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
-			return
-		}
-		s.issueTokenPair(w, rec.Username, rec.ClientID)
-	case "refresh_token":
-		refreshRaw := strings.TrimSpace(r.FormValue("refresh_token"))
-		sum := sha256.Sum256([]byte(refreshRaw))
-		h := hex.EncodeToString(sum[:])
+		s.issueTokenPair(r.Context(), w, rec.Username, rec.ClientID)
+	case oauth.GrantRefresh:
+		refreshRaw := strings.TrimSpace(params.Get("refresh_token"))
+		h := oauth.SHA256Hex(refreshRaw)
 
 		s.oauthMu.Lock()
-		rec, ok := s.oauth.Tokens[h]
-		if !ok || rec.Kind != "refresh" || time.Now().After(rec.ExpiresAt) {
-			if ok && time.Now().After(rec.ExpiresAt) {
-				delete(s.oauth.Tokens, h)
-				s.saveOAuthStateLocked()
-			}
+		clientID, _, authErr := s.authenticateClientLocked(r, params)
+		if authErr != nil {
 			s.oauthMu.Unlock()
-			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			oauth.WriteProblem(w, authErr)
 			return
 		}
-		if (clientID != "" && rec.ClientID != clientID) || !s.verifyClientSecretLocked(rec.ClientID, clientSecret) {
+		rec, ok := s.oauth.Tokens[h]
+		if !ok || rec.Kind != "refresh" || time.Now().After(rec.ExpiresAt) || rec.ClientID != clientID {
+			if ok && time.Now().After(rec.ExpiresAt) {
+				delete(s.oauth.Tokens, h)
+				if err := s.saveOAuthStateLocked(r.Context()); err != nil && !oauth.IsUncertainDurability(err) {
+					slog.Warn("hub: failed to persist expired refresh cleanup", "error", err)
+				}
+			}
 			s.oauthMu.Unlock()
-			writeJSONResp(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "Refresh token is invalid or expired"))
 			return
 		}
 		delete(s.oauth.Tokens, h)
-		s.saveOAuthStateLocked()
-		s.oauthMu.Unlock()
-
-		if err := s.authorizeUser(rec.Username); err != nil {
-			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		if err := s.saveOAuthStateLocked(r.Context()); err != nil && !oauth.IsUncertainDurability(err) {
+			s.oauth.Tokens[h] = rec
+			s.oauthMu.Unlock()
+			oauth.WriteProblem(w, oauth.Problem{Status: http.StatusInternalServerError, Code: "server_error", Description: "Could not persist refresh token rotation"})
 			return
 		}
-		s.issueTokenPair(w, rec.Username, rec.ClientID)
+		s.oauthMu.Unlock()
+
+		if err := s.AuthorizeUser(rec.Username); err != nil {
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "User is no longer authorized"))
+			return
+		}
+		s.issueTokenPair(r.Context(), w, rec.Username, rec.ClientID)
 	default:
-		writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "unsupported_grant_type"})
+		oauth.WriteProblem(w, oauth.BadRequest("unsupported_grant_type", "Grant type is unsupported"))
 	}
 }
 
-func (s *Server) issueTokenPair(w http.ResponseWriter, username, clientID string) {
-	accessRaw := "ghub_" + randomSecret(32)
-	refreshRaw := "ghubr_" + randomSecret(32)
+func (s *Server) issueTokenPair(ctx context.Context, w http.ResponseWriter, username, clientID string) {
+	accessRaw := "ghub_" + oauth.RandomToken(32)
+	refreshRaw := "ghubr_" + oauth.RandomToken(32)
 	accessHash := HashToken(accessRaw)
 	refreshHash := HashToken(refreshRaw)
 	now := time.Now()
@@ -755,11 +626,17 @@ func (s *Server) issueTokenPair(w http.ResponseWriter, username, clientID string
 	s.oauth.Tokens[refreshHash] = oauthTokenRecord{
 		TokenHash: refreshHash, Username: username, ClientID: clientID, Kind: "refresh", ExpiresAt: now.Add(refreshTokenTTL),
 	}
-	s.saveOAuthStateLocked()
+	if err := s.saveOAuthStateLocked(ctx); err != nil && !oauth.IsUncertainDurability(err) {
+		delete(s.oauth.Tokens, accessHash)
+		delete(s.oauth.Tokens, refreshHash)
+		s.oauthMu.Unlock()
+		oauth.WriteProblem(w, oauth.Problem{Status: http.StatusInternalServerError, Code: "server_error", Description: "Could not persist issued tokens"})
+		return
+	}
 	s.oauthMu.Unlock()
 
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSONResp(w, http.StatusOK, map[string]any{
+	oauth.NoStore(w)
+	oauth.WriteJSON(w, http.StatusOK, map[string]any{
 		"access_token":  accessRaw,
 		"token_type":    "Bearer",
 		"expires_in":    int(accessTokenTTL.Seconds()),
@@ -769,24 +646,44 @@ func (s *Server) issueTokenPair(w http.ResponseWriter, username, clientID string
 }
 
 func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	oauth.NoStore(w)
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	_ = r.ParseForm()
-	if tok := strings.TrimSpace(r.FormValue("token")); tok != "" {
-		h := HashToken(tok)
-		s.oauthMu.Lock()
-		delete(s.oauth.Tokens, h)
-		s.saveOAuthStateLocked()
-		s.oauthMu.Unlock()
+	params, err := oauth.ReadForm(w, r, oauth.MaxOAuthBody)
+	if err != nil {
+		oauth.WriteProblem(w, err)
+		return
 	}
+	tok := strings.TrimSpace(params.Get("token"))
+	if tok == "" {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_request", "Token is required"))
+		return
+	}
+	h := HashToken(tok)
+	s.oauthMu.Lock()
+	clientID, _, authErr := s.authenticateClientLocked(r, params)
+	if authErr != nil {
+		s.oauthMu.Unlock()
+		oauth.WriteProblem(w, authErr)
+		return
+	}
+	if rec, ok := s.oauth.Tokens[h]; ok && rec.ClientID == clientID {
+		delete(s.oauth.Tokens, h)
+		if err := s.saveOAuthStateLocked(r.Context()); err != nil {
+			if oauth.IsUncertainDurability(err) {
+				s.oauthMu.Unlock()
+				w.Header().Set("Retry-After", "1")
+				oauth.WriteProblem(w, oauth.Capacity("Revocation durability could not be confirmed. Retry revocation."))
+				return
+			}
+			s.oauth.Tokens[h] = rec
+			s.oauthMu.Unlock()
+			oauth.WriteProblem(w, oauth.Problem{Status: http.StatusInternalServerError, Code: "server_error", Description: "Could not persist token revocation"})
+			return
+		}
+	}
+	s.oauthMu.Unlock()
 	w.WriteHeader(http.StatusOK)
-}
-
-func writeJSONResp(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
 }

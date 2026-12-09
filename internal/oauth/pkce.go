@@ -1,0 +1,214 @@
+package oauth
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+const (
+	ScopeMCP     = "mcp"
+	GrantCode    = "authorization_code"
+	GrantRefresh = "refresh_token"
+	GrantClient  = "client_credentials"
+	AuthPost     = "client_secret_post"
+	AuthBasic    = "client_secret_basic"
+	AuthNone     = "none"
+
+	MaxOAuthBody = 32 << 10
+	MaxDCRBody   = 8 << 10
+)
+
+var (
+	SupportedGrants  = []string{GrantCode, GrantRefresh, GrantClient}
+	SupportedMethods = []string{AuthPost, AuthBasic, AuthNone}
+)
+
+// RandomToken returns a URL-safe base64 token encoding size cryptographically random bytes.
+func RandomToken(size int) string {
+	b := make([]byte, size)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ValidRandomToken reports whether raw is a strict unpadded base64url encoding of size bytes.
+func ValidRandomToken(raw string, size int) bool {
+	data, err := base64.RawURLEncoding.Strict().DecodeString(raw)
+	return err == nil && len(data) == size && len(raw) == base64.RawURLEncoding.EncodedLen(size)
+}
+
+// SHA256Hex returns the lowercase hex SHA-256 digest of raw.
+func SHA256Hex(raw string) string {
+	digest := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(digest[:])
+}
+
+// SameSecret compares two strings in constant time.
+func SameSecret(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// VerifyPKCE verifies an RFC 7636 S256 code_verifier against a base64url code_challenge.
+func VerifyPKCE(verifier, challenge string) bool {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+	for _, r := range verifier {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-._~", r)) {
+			return false
+		}
+	}
+	digest := sha256.Sum256([]byte(verifier))
+	return SameSecret(base64.RawURLEncoding.EncodeToString(digest[:]), challenge)
+}
+
+// IsGoogleRedirectHost reports whether host is one of the exact Google OAuth callback hosts.
+func IsGoogleRedirectHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "oauth-redirect.googleusercontent.com",
+		"oauth-redirect-sandbox.googleusercontent.com",
+		"oauth-redirect-test.googleusercontent.com":
+		return true
+	default:
+		return false
+	}
+}
+
+// GoogleRedirect validates an exact Google OAuth callback URL.
+func GoogleRedirect(raw string) (*url.URL, bool) {
+	if raw == "" || len(raw) > 2048 || strings.ContainsAny(raw, "#\\ \t\r\n") {
+		return nil, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || !IsGoogleRedirectHost(u.Host) {
+		return nil, false
+	}
+	path := u.EscapedPath()
+	if !(strings.HasPrefix(path, "/r/") || strings.HasPrefix(path, "/a/")) || len(path) <= 3 {
+		return nil, false
+	}
+	for _, segment := range strings.Split(path[3:], "/") {
+		part, err := url.PathUnescape(segment)
+		if err != nil || part == "" || part == "." || part == ".." || strings.ContainsAny(part, "/\\") {
+			return nil, false
+		}
+	}
+	_, err = url.ParseQuery(u.RawQuery)
+	return u, err == nil
+}
+
+// IsGoogleOrigin reports whether origin is an allowed Google web origin for OAuth/MCP CORS.
+func IsGoogleOrigin(origin string) bool {
+	u, ok := ParseOrigin(origin)
+	if !ok || u.Scheme != "https" || u.Port() != "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "gemini.google.com" || host == "aistudio.google.com" || IsGoogleRedirectHost(host)
+}
+
+// IsTrustedRedirectURI validates redirect URIs for dynamic client registration.
+// Google callbacks must satisfy GoogleRedirect; if allowGeminiHost is true, https://gemini.google.com/... is allowed;
+// if allowLoopback is true, http/https loopback URLs (127.0.0.1 or localhost) are allowed.
+func IsTrustedRedirectURI(rawURI string, allowLoopback, allowGeminiHost bool) bool {
+	if rawURI == "" || len(rawURI) > 2048 || strings.ContainsAny(rawURI, "#\\ \t\r\n") {
+		return false
+	}
+	if _, ok := GoogleRedirect(rawURI); ok {
+		return true
+	}
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if allowLoopback && IsPrimaryLoopbackHost(host) {
+		if _, ok := ParseAuthority(strings.ToLower(u.Host)); !ok {
+			return false
+		}
+		return scheme == "http" || scheme == "https"
+	}
+	if allowGeminiHost && scheme == "https" && host == "gemini.google.com" && u.Port() == "" {
+		return true
+	}
+	return false
+}
+
+// RequestedScope reports whether raw is empty or specifies only the "mcp" scope.
+func RequestedScope(raw string) bool {
+	fields := strings.Fields(raw)
+	return len(fields) == 0 || (len(fields) == 1 && fields[0] == ScopeMCP)
+}
+
+// ExtractClientCredentials separates HTTP Basic Auth credentials from form parameters.
+// Mixing Basic Auth with a form client_secret or a mismatched form client_id is rejected.
+func ExtractClientCredentials(r *http.Request, params url.Values) (id, secret string, usedBasic bool, err error) {
+	invalid := Unauthorized("invalid_client", "Client authentication failed")
+	id, secret = params.Get("client_id"), params.Get("client_secret")
+	headers := r.Header.Values("Authorization")
+	if len(headers) == 0 {
+		return id, secret, false, nil
+	}
+	user, pass, ok := r.BasicAuth()
+	user, userErr := url.QueryUnescape(user)
+	pass, passErr := url.QueryUnescape(pass)
+	if len(headers) != 1 || !ok || userErr != nil || passErr != nil ||
+		(params.Has("client_id") && user != id) || params.Has("client_secret") {
+		return "", "", false, invalid
+	}
+	return user, pass, true, nil
+}
+
+// VerifyClientSecret enforces token_endpoint_auth_method and constant-time SHA-256 secret checks.
+func VerifyClientSecret(authMethod, secretHash, secret string, usedBasic, hasFormSecret bool) error {
+	invalid := Unauthorized("invalid_client", "Client authentication failed")
+	if !slices.Contains(SupportedMethods, authMethod) {
+		return invalid
+	}
+	if authMethod == AuthNone {
+		if usedBasic || hasFormSecret {
+			return invalid
+		}
+		return nil
+	}
+	if (authMethod == AuthBasic && !usedBasic) || secret == "" || secretHash == "" || !SameSecret(secretHash, SHA256Hex(secret)) {
+		return invalid
+	}
+	return nil
+}
+
+// ProtectedResourceMetadata returns RFC 9728 metadata for the MCP protected resource.
+func ProtectedResourceMetadata(publicURL string) map[string]any {
+	pub := strings.TrimRight(publicURL, "/")
+	return map[string]any{
+		"resource":                 pub + "/mcp",
+		"authorization_servers":    []string{pub},
+		"scopes_supported":         []string{ScopeMCP},
+		"bearer_methods_supported": []string{"header"},
+	}
+}
+
+// AuthorizationServerMetadata returns RFC 8414 metadata for the OAuth 2.1 authorization server.
+func AuthorizationServerMetadata(publicURL string, grantTypes []string) map[string]any {
+	pub := strings.TrimRight(publicURL, "/")
+	return map[string]any{
+		"issuer":                                    pub,
+		"authorization_endpoint":                    pub + "/authorize",
+		"token_endpoint":                            pub + "/token",
+		"registration_endpoint":                     pub + "/register",
+		"revocation_endpoint":                       pub + "/revoke",
+		"scopes_supported":                          []string{ScopeMCP},
+		"response_types_supported":                  []string{"code"},
+		"grant_types_supported":                     grantTypes,
+		"code_challenge_methods_supported":          []string{"S256"},
+		"token_endpoint_auth_methods_supported":     SupportedMethods,
+		"revocation_endpoint_auth_methods_supported": SupportedMethods,
+	}
+}

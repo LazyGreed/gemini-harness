@@ -12,13 +12,15 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 const (
 	rateLimitWindow    = 300
-	maxConsentFailures = 10
-	maxConsentAttempts = 120
-	globalConsentLimit = "global"
+	MaxConsentFailures = 10
+	MaxConsentAttempts = 120
+	GlobalConsentLimit = "global"
 	consentPolicy      = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 
@@ -180,8 +182,8 @@ var consentPage = template.Must(template.New("consent").Parse(`<!doctype html>
 </html>`))
 
 var (
-	consentExpired = oauthBad("invalid_request", "Authorization request expired or not found")
-	consentLimited = oauthProblem{http.StatusTooManyRequests, "access_denied", "Too many failed attempts. Try again later."}
+	consentExpired = oauth.BadRequest("invalid_request", "Authorization request expired or not found")
+	consentLimited = oauth.Problem{Status: http.StatusTooManyRequests, Code: "access_denied", Description: "Too many failed attempts. Try again later."}
 )
 
 func (s *Server) csrfToken(request string) string {
@@ -190,7 +192,9 @@ func (s *Server) csrfToken(request string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func consentCookieName(request string) string { return "gemini_consent_" + sha256Hex(request)[:24] }
+func consentCookieName(request string) string {
+	return "gemini_consent_" + oauth.SHA256Hex(request)[:24]
+}
 
 func (s *Server) consentCookie(w http.ResponseWriter, request, token string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
@@ -200,7 +204,7 @@ func (s *Server) consentCookie(w http.ResponseWriter, request, token string, max
 }
 
 func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
-	noStore(w)
+	oauth.NoStore(w)
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", consentPolicy)
@@ -208,19 +212,19 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		s.showConsent(w, r)
 		return
 	}
-	params, err := oauthForm(w, r)
+	params, err := oauth.ReadForm(w, r, oauth.MaxOAuthBody)
 	if err != nil {
-		writeOAuthProblem(w, err)
+		oauth.WriteProblem(w, err)
 		return
 	}
 	request := params.Get("req")
-	if !validRandomToken(request, 32) {
-		writeOAuthProblem(w, consentExpired)
+	if !oauth.ValidRandomToken(request, 32) {
+		oauth.WriteProblem(w, consentExpired)
 		return
 	}
 	csrf := s.csrfToken(request)
 	cookies := r.CookiesNamed(consentCookieName(request))
-	if len(cookies) != 1 || !sameSecret(cookies[0].Value, csrf) || !sameSecret(params.Get("csrf"), csrf) {
+	if len(cookies) != 1 || !oauth.SameSecret(cookies[0].Value, csrf) || !oauth.SameSecret(params.Get("csrf"), csrf) {
 		http.Error(w, "Invalid CSRF token", http.StatusForbidden)
 		return
 	}
@@ -229,30 +233,30 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		decision = "approve"
 	}
 	if decision != "approve" && decision != "deny" {
-		writeOAuthProblem(w, oauthBad("invalid_request", "Unknown consent decision"))
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_request", "Unknown consent decision"))
 		return
 	}
-	key := sha256Hex(request)
-	ip := s.requestIP(r)
+	key := oauth.SHA256Hex(request)
+	ip := s.RequestIP(r)
 	if decision == "approve" {
 		pending, c, err := s.reserveConsentAttempt(r, key, ip)
-		if err != nil && !uncertainDurability(err) {
+		if err != nil && !oauth.IsUncertainDurability(err) {
 			if errors.Is(err, consentLimited) {
 				w.Header().Set("Retry-After", "300")
 			}
-			writeOAuthProblem(w, err)
+			oauth.WriteProblem(w, err)
 			return
 		}
 		if !s.creds.verifyPassphrase(params.Get("passphrase")) {
-			renderConsent(w, http.StatusUnauthorized, request, csrf, pending, c, "Invalid operator passphrase.")
+			RenderConsent(w, http.StatusUnauthorized, request, csrf, pending, c, "Invalid operator passphrase.")
 			return
 		}
 	}
 	var redirect string
-	err = s.store.update(r.Context(), func(data *state) error {
+	err = s.store.update(r.Context(), func(data *OAuthState) error {
 		p := data.Pending[key]
 		c, registered := s.lookupClient(*data, p.ClientID)
-		if !registered || !s.validGrant(p.grant, p.ClientID) || !c.allowsRedirect(p.Redirect) {
+		if !registered || !s.validGrant(p.GrantRecord, p.ClientID) || !c.allowsRedirect(p.Redirect) {
 			return consentExpired
 		}
 		u, _ := url.Parse(p.Redirect)
@@ -269,13 +273,13 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 			query.Set("error_description", "Authorization request denied by operator")
 		} else {
 			if len(data.Codes) >= maxActiveCodes {
-				return oauthCapacity("Authorization code capacity reached")
+				return oauth.Capacity("Authorization code capacity reached")
 			}
 			delete(data.Limits, ip)
-			code := randomToken(32)
+			code := oauth.RandomToken(32)
 			now := time.Now().Unix()
 			p.Expires = now + codeTTL
-			data.Codes[sha256Hex(code)] = p.codeGrant
+			data.Codes[oauth.SHA256Hex(code)] = p.CodeGrantRecord
 			data.markApproved(p.ClientID, now)
 			query.Set("code", code)
 		}
@@ -283,8 +287,8 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		redirect = u.String()
 		return nil
 	})
-	if err != nil && !uncertainDurability(err) {
-		writeOAuthProblem(w, err)
+	if err != nil && !oauth.IsUncertainDurability(err) {
+		oauth.WriteProblem(w, err)
 		return
 	}
 	s.consentCookie(w, request, "", -1)
@@ -293,52 +297,53 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) showConsent(w http.ResponseWriter, r *http.Request) {
 	request := r.URL.Query().Get("req")
-	if !validRandomToken(request, 32) {
-		writeOAuthProblem(w, consentExpired)
+	if !oauth.ValidRandomToken(request, 32) {
+		oauth.WriteProblem(w, consentExpired)
 		return
 	}
 	data, err := s.store.load()
 	if err != nil {
-		writeOAuthProblem(w, err)
+		oauth.WriteProblem(w, err)
 		return
 	}
-	p := data.Pending[sha256Hex(request)]
+	p := data.Pending[oauth.SHA256Hex(request)]
 	c, ok := s.lookupClient(data, p.ClientID)
-	if !ok || !s.validGrant(p.grant, p.ClientID) || !c.allowsRedirect(p.Redirect) {
-		writeOAuthProblem(w, consentExpired)
+	if !ok || !s.validGrant(p.GrantRecord, p.ClientID) || !c.allowsRedirect(p.Redirect) {
+		oauth.WriteProblem(w, consentExpired)
 		return
 	}
 	csrf := s.csrfToken(request)
-	s.consentCookie(w, request, csrf, consentTTL)
-	renderConsent(w, http.StatusOK, request, csrf, p, c, "")
+	s.consentCookie(w, request, csrf, ConsentTTL)
+	RenderConsent(w, http.StatusOK, request, csrf, p, c, "")
 }
 
-func (s *Server) reserveConsentAttempt(r *http.Request, key, ip string) (consentGrant, client, error) {
-	var pending consentGrant
-	var c client
-	err := s.store.update(r.Context(), func(data *state) error {
+func (s *Server) reserveConsentAttempt(r *http.Request, key, ip string) (ConsentGrantRecord, ClientRecord, error) {
+	var pending ConsentGrantRecord
+	var c ClientRecord
+	err := s.store.update(r.Context(), func(data *OAuthState) error {
 		pending = data.Pending[key]
 		var ok bool
 		c, ok = s.lookupClient(*data, pending.ClientID)
-		if !ok || !s.validGrant(pending.grant, pending.ClientID) || !c.allowsRedirect(pending.Redirect) {
+		if !ok || !s.validGrant(pending.GrantRecord, pending.ClientID) || !c.allowsRedirect(pending.Redirect) {
 			return consentExpired
 		}
 		now := time.Now().Unix()
-		global := data.Limits[globalConsentLimit]
+		global := data.Limits[GlobalConsentLimit]
 		peer := data.Limits[ip]
-		if global.Count >= maxConsentAttempts || peer.Count >= maxConsentFailures {
+		if global.Count >= MaxConsentAttempts || peer.Count >= MaxConsentFailures {
 			return consentLimited
 		}
-		data.Limits[globalConsentLimit] = global.next(now, rateLimitWindow)
-		data.Limits[ip] = peer.next(now, rateLimitWindow)
+		data.Limits[GlobalConsentLimit] = global.Next(now, rateLimitWindow)
+		data.Limits[ip] = peer.Next(now, rateLimitWindow)
 		return nil
 	})
 	return pending, c, err
 }
 
-func renderConsent(w http.ResponseWriter, status int, request, csrf string, p consentGrant, c client, message string) {
+// RenderConsent renders the OAuth operator consent HTML page with validated form-action CSP.
+func RenderConsent(w http.ResponseWriter, status int, request, csrf string, p ConsentGrantRecord, c ClientRecord, message string) {
 	policy := consentPolicy
-	if callback, ok := googleRedirect(p.Redirect); ok {
+	if callback, ok := oauth.GoogleRedirect(p.Redirect); ok {
 		// Chromium applies form-action to the callback reached after the form POST redirects.
 		policy += " " + callback.Scheme + "://" + strings.ToLower(callback.Host)
 	}
@@ -356,8 +361,9 @@ func renderConsent(w http.ResponseWriter, status int, request, csrf string, p co
 	})
 }
 
-func (s *Server) requestIP(r *http.Request) string {
-	peer := requestPeer(r)
+// RequestIP extracts the peer IP address, honoring Cloudflare visitor headers when TrustCloudflare is enabled.
+func (s *Server) RequestIP(r *http.Request) string {
+	peer := oauth.RequestPeer(r)
 	if s.cfg.TrustCloudflare && peer.IsLoopback() && strings.EqualFold(r.Host, s.authority) {
 		if visitor := cloudflareVisitor(r.Header); visitor.IsValid() {
 			return visitor.String()
@@ -389,17 +395,4 @@ func cloudflareVisitor(header http.Header) netip.Addr {
 		return netip.Addr{}
 	}
 	return visitor
-}
-
-func verifyPKCE(verifier, challenge string) bool {
-	if len(verifier) < 43 || len(verifier) > 128 {
-		return false
-	}
-	for _, r := range verifier {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-._~", r)) {
-			return false
-		}
-	}
-	digest := sha256.Sum256([]byte(verifier))
-	return sameSecret(base64.RawURLEncoding.EncodeToString(digest[:]), challenge)
 }

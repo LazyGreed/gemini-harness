@@ -3,20 +3,16 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
-	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
+	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 // Config binds the gateway to a workspace and an OAuth issuer origin.
@@ -25,6 +21,7 @@ import (
 // Health can supply the application's /healthz payload. An error yields 503.
 // TrustCloudflare uses the visitor IP for OAuth admission and consent limits.
 // Enable it only for a private loopback listener reserved for a trusted Cloudflare tunnel.
+// StoreSyncHook optionally overrides directory fsync in tests.
 type Config struct {
 	Root               string
 	PublicURL          string
@@ -37,6 +34,7 @@ type Config struct {
 	StaticRedirectURIs []string
 	TrustCloudflare    bool
 	TrustedProxy       bool
+	StoreSyncHook      func(*os.File) error
 }
 
 // Server is an HTTP handler backed by workspace-local credentials and grants.
@@ -59,11 +57,11 @@ type Server struct {
 }
 
 func New(cfg Config) (*Server, error) {
-	origin, ok := parseOrigin(strings.TrimRight(cfg.PublicURL, "/"))
-	if !ok || cfg.Root == "" || (origin.Scheme != "https" && !loopbackHost(origin.Hostname())) {
+	origin, ok := oauth.ParseOrigin(strings.TrimRight(cfg.PublicURL, "/"))
+	if !ok || cfg.Root == "" || (origin.Scheme != "https" && !oauth.IsPrimaryLoopbackHost(origin.Hostname())) {
 		return nil, errors.New("gateway requires a workspace root and an HTTPS origin or HTTP loopback origin")
 	}
-	if cfg.TrustCloudflare && (origin.Scheme != "https" || !publicHost(origin.Hostname())) {
+	if cfg.TrustCloudflare && (origin.Scheme != "https" || !oauth.IsPublicHost(origin.Hostname())) {
 		return nil, errors.New("TrustCloudflare requires a nonlocal HTTPS public origin")
 	}
 	root, err := filepath.Abs(cfg.Root)
@@ -77,11 +75,11 @@ func New(cfg Config) (*Server, error) {
 	}
 	for _, host := range cfg.Hosts {
 		host = strings.ToLower(strings.TrimSpace(host))
-		if _, ok := parseAuthority(strings.TrimSuffix(host, ":*")); !ok {
+		if _, ok := oauth.ParseAuthority(strings.TrimSuffix(host, ":*")); !ok {
 			return nil, fmt.Errorf("invalid gateway host %q", host)
 		}
 		if strings.HasSuffix(host, ":*") {
-			authority, _ := parseAuthority(strings.TrimSuffix(host, ":*"))
+			authority, _ := oauth.ParseAuthority(strings.TrimSuffix(host, ":*"))
 			if authority.Port() != "" {
 				return nil, fmt.Errorf("invalid gateway host wildcard %q", host)
 			}
@@ -96,7 +94,7 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 	for _, uri := range s.cfg.StaticRedirectURIs {
-		if _, ok := googleRedirect(uri); !ok {
+		if _, ok := oauth.GoogleRedirect(uri); !ok {
 			return nil, errors.New("invalid static Google callback URL")
 		}
 	}
@@ -105,13 +103,22 @@ func New(cfg Config) (*Server, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.store, s.creds, err = openStore(ctx, cfg.Root)
+	s.store, s.creds, err = openStore(ctx, cfg.Root, cfg.StoreSyncHook)
 	if err != nil {
 		return nil, fmt.Errorf("open gateway OAuth store: %w", err)
 	}
-	s.bearerHash = sha256Hex(s.creds.Bearer)
+	s.bearerHash = oauth.SHA256Hex(s.creds.Bearer)
 	return s, nil
 }
+
+// Root returns the resolved workspace root path.
+func (s *Server) Root() string { return s.cfg.Root }
+
+// PublicURL returns the normalized OAuth issuer / public origin URL.
+func (s *Server) PublicURL() string { return s.publicURL }
+
+// Resource returns the MCP protected resource URL.
+func (s *Server) Resource() string { return s.resource }
 
 // Credentials returns private operator bootstrap details for local commands.
 func (s *Server) Credentials() (map[string]string, error) {
@@ -156,16 +163,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path != "/oauth/consent" {
-		w.Header().Add("Vary", "Origin")
-		if len(origins) == 1 {
-			w.Header().Set("Access-Control-Allow-Origin", origins[0])
-			w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
-		}
-		if r.Method == http.MethodOptions && len(origins) == 1 &&
-			methodAllowed(methods, r.Header.Get("Access-Control-Request-Method")) {
-			w.Header().Set("Access-Control-Allow-Methods", methods)
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
-			w.WriteHeader(http.StatusNoContent)
+		if oauth.ApplyCORS(w, r, methods, func(origin string) bool {
+			return s.allowedOrigin(origin, r.URL.Path)
+		}) {
 			return
 		}
 	}
@@ -173,7 +173,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mcp(w, r)
 		return
 	}
-	if !methodAllowed(methods, r.Method) {
+	if !oauth.MethodAllowed(methods, r.Method) {
 		w.Header().Set("Allow", methods)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
@@ -184,10 +184,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/.well-known/google-connected-apps":
 		s.googleMetadata(w)
 	case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
-		writeJSON(w, http.StatusOK, map[string]any{
-			"resource": s.resource, "authorization_servers": []string{s.publicURL},
-			"scopes_supported": []string{mcpScope}, "bearer_methods_supported": []string{"header"},
-		})
+		oauth.WriteJSON(w, http.StatusOK, oauth.ProtectedResourceMetadata(s.publicURL))
 	case "/.well-known/oauth-authorization-server":
 		s.authorityMetadata(w)
 	case "/register":
@@ -218,66 +215,17 @@ func routeMethods(path string) string {
 	}
 }
 
-func methodAllowed(allowed, method string) bool {
-	return method != "" && (allowed == method || (allowed == "GET, POST" && (method == "GET" || method == "POST")))
-}
-
-func parseAuthority(raw string) (*url.URL, bool) {
-	u, err := url.Parse("http://" + raw)
-	if err != nil || u.Host != raw || u.Hostname() == "" || u.User != nil ||
-		strings.ContainsAny(raw, "/?#@% \t\r\n") || strings.HasSuffix(raw, ":") {
-		return nil, false
-	}
-	name := u.Hostname()
-	if u.Port() != "" {
-		port, err := strconv.ParseUint(u.Port(), 10, 16)
-		if err != nil || port == 0 {
-			return nil, false
-		}
-	}
-	if strings.ContainsAny(name, "[]:") || strings.HasPrefix(raw, "[") {
-		ip, err := netip.ParseAddr(name)
-		if err != nil || !ip.Is6() || !strings.HasPrefix(raw, "[") {
-			return nil, false
-		}
-	} else {
-		for _, r := range strings.ToLower(name) {
-			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.') {
-				return nil, false
-			}
-		}
-	}
-	return u, true
-}
-
-func parseOrigin(raw string) (*url.URL, bool) {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" ||
-		strings.ContainsAny(raw, "?#") {
-		return nil, false
-	}
-	if _, ok := parseAuthority(u.Host); !ok {
-		return nil, false
-	}
-	u.Host = strings.ToLower(u.Host)
-	return u, true
-}
-
-func loopbackHost(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
-}
-
 func (s *Server) allowedHost(raw string) bool {
-	u, ok := parseAuthority(strings.ToLower(raw))
+	u, ok := oauth.ParseAuthority(strings.ToLower(raw))
 	if !ok {
 		return false
 	}
-	return loopbackHost(u.Hostname()) || s.hosts[u.Host] ||
+	return oauth.IsPrimaryLoopbackHost(u.Hostname()) || s.hosts[u.Host] ||
 		s.hosts[strings.TrimSuffix(u.Host, ":"+u.Port())+":*"]
 }
 
 func (s *Server) allowedOrigin(raw, path string) bool {
-	u, ok := parseOrigin(raw)
+	u, ok := oauth.ParseOrigin(raw)
 	if !ok {
 		return false
 	}
@@ -291,88 +239,12 @@ func (s *Server) allowedOrigin(raw, path string) bool {
 	case "https://gemini.google.com", "https://aistudio.google.com":
 		return true
 	}
-	return u.Scheme == "http" && loopbackHost(u.Hostname())
-}
-
-func publicHost(host string) bool {
-	host = strings.TrimSuffix(host, ".")
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.IsGlobalUnicast() && !ip.IsPrivate()
-	}
-	return strings.Contains(host, ".") && !strings.HasSuffix(host, ".localhost") && !strings.HasSuffix(host, ".local")
-}
-
-func requestPeer(r *http.Request) netip.Addr {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return netip.Addr{}
-	}
-	ip, _ := netip.ParseAddr(host)
-	return ip.Unmap().WithZone("")
-}
-
-func loopbackRequest(r *http.Request) bool {
-	u, ok := parseAuthority(strings.ToLower(r.Host))
-	if !ok || !requestPeer(r).IsLoopback() {
-		return false
-	}
-	host := u.Hostname()
-	ip, _ := netip.ParseAddr(host)
-	if host != "localhost" && !ip.IsLoopback() {
-		return false
-	}
-	for _, header := range []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "X-Forwarded-Host"} {
-		if len(r.Header.Values(header)) != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func noStore(w http.ResponseWriter) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		http.Error(w, "Response encoding failed", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
-}
-
-func contentType(r *http.Request, want string) bool {
-	values := r.Header.Values("Content-Type")
-	if len(values) != 1 {
-		return false
-	}
-	mediaType, params, err := mime.ParseMediaType(values[0])
-	charset := strings.ToLower(params["charset"])
-	return err == nil && mediaType == want && (charset == "" || charset == "utf-8")
-}
-
-func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, int) {
-	if r.ContentLength > limit {
-		return nil, http.StatusRequestEntityTooLarge
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		return nil, http.StatusRequestEntityTooLarge
-	}
-	if err != nil || (r.ContentLength >= 0 && int64(len(body)) != r.ContentLength) {
-		return nil, http.StatusBadRequest
-	}
-	return body, 0
+	return u.Scheme == "http" && oauth.IsPrimaryLoopbackHost(u.Hostname())
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.store.load(); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]bool{"ok": false})
+		oauth.WriteJSON(w, http.StatusServiceUnavailable, map[string]bool{"ok": false})
 		return
 	}
 	if s.cfg.Health != nil {
@@ -381,11 +253,11 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			if result == nil {
 				result = map[string]bool{"ok": false}
 			}
-			writeJSON(w, http.StatusServiceUnavailable, result)
+			oauth.WriteJSON(w, http.StatusServiceUnavailable, result)
 			return
 		}
-		writeJSON(w, http.StatusOK, result)
+		oauth.WriteJSON(w, http.StatusOK, result)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ok"})
+	oauth.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ok"})
 }

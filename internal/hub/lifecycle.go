@@ -5,17 +5,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 func systemdStopUser(ctx context.Context, username string) error {
@@ -58,9 +60,10 @@ func (s *Server) ReloadConfig(path string) error {
 	}
 	s.mu.Unlock()
 
-	s.loadOAuthState()
-	s.purgeDisallowedOAuthState(allowed)
-	return nil
+	if err := s.loadOAuthState(); err != nil {
+		return err
+	}
+	return s.purgeDisallowedOAuthState(allowed)
 }
 
 func (s *Server) workerIsIdle(ctx context.Context, sockPath string) bool {
@@ -99,7 +102,7 @@ func (s *Server) ReapIdle(ctx context.Context) []string {
 		s.mu.Unlock()
 		return nil
 	}
-	cutoff := time.Now().Add(-time.Duration(idleMin) * time.Minute)
+	cutoff := s.now().Add(-time.Duration(idleMin) * time.Minute)
 	candidates := make([]string, 0)
 	for user, last := range s.lastActive {
 		if last.Before(cutoff) {
@@ -131,6 +134,8 @@ func (s *Server) ReapIdle(ctx context.Context) []string {
 			delete(s.lastActive, u)
 			s.mu.Unlock()
 			reaped = append(reaped, u)
+		} else {
+			slog.Warn("hub: failed to stop idle worker", "user", u, "error", err)
 		}
 	}
 	return reaped
@@ -150,6 +155,14 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 	if !validLinuxUsername(username) || username == "root" {
 		return ManageUserResult{}, fmt.Errorf("hub: invalid username %q", username)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlockCfg, err := oauth.LockFile(ctx, configPath+".lock")
+	if err != nil {
+		return ManageUserResult{}, fmt.Errorf("hub: lock config %s: %w", configPath, err)
+	}
+	defer unlockCfg()
+
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
 		return ManageUserResult{}, err
@@ -166,7 +179,7 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 				delete(cfg.Tokens, tok)
 			}
 		}
-		newTok := "ghs_" + randomSecret(32)
+		newTok := "ghs_" + oauth.RandomToken(32)
 		cfg.Tokens[newTok] = username
 		if !slices.Contains(cfg.AllowUsers, username) {
 			cfg.AllowUsers = append(cfg.AllowUsers, username)
@@ -186,24 +199,8 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 			}
 		}
 		cfg.AllowUsers = filtered
-		// Also purge OAuth grants for this user if state file exists.
-		if cfg.StatePath != "" {
-			if raw, rErr := os.ReadFile(cfg.StatePath); rErr == nil {
-				var st oauthState
-				if json.Unmarshal(raw, &st) == nil && st.Tokens != nil {
-					for k, rec := range st.Tokens {
-						if rec.Username == username {
-							delete(st.Tokens, k)
-						}
-					}
-					if out, mErr := json.MarshalIndent(st, "", "  "); mErr == nil {
-						tmp := cfg.StatePath + ".tmp"
-						if os.WriteFile(tmp, out, 0o600) == nil {
-							_ = os.Rename(tmp, cfg.StatePath)
-						}
-					}
-				}
-			}
+		if err := purgeUserFromStateFile(ctx, cfg.StatePath, username); err != nil {
+			return ManageUserResult{}, fmt.Errorf("hub: purge OAuth state for %s: %w", username, err)
 		}
 	default:
 		return ManageUserResult{}, fmt.Errorf("hub: unknown user action %q", action)
@@ -213,16 +210,47 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return ManageUserResult{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		return ManageUserResult{}, err
-	}
-	tmp := configPath + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
-		return ManageUserResult{}, err
-	}
-	if err := os.Rename(tmp, configPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := oauth.WriteBytesAtomic(configPath, buf.Bytes(), 0o755, 0o600, nil); err != nil {
 		return ManageUserResult{}, err
 	}
 	return res, nil
+}
+
+func purgeUserFromStateFile(ctx context.Context, statePath, username string) error {
+	if statePath == "" {
+		return nil
+	}
+	if _, err := os.Lstat(statePath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	unlock, err := oauth.LockFile(ctx, statePath+".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	var st oauthState
+	if err := oauth.ReadJSONFile(statePath, &st, true, maxOAuthStateSize); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if st.Tokens == nil {
+		return nil
+	}
+	changed := false
+	for k, rec := range st.Tokens {
+		if rec.Username == username {
+			delete(st.Tokens, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return oauth.WriteJSONAtomic(statePath, st, maxOAuthStateSize, nil)
 }

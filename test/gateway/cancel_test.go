@@ -1,4 +1,4 @@
-package gateway
+package gateway_test
 
 import (
 	"context"
@@ -9,14 +9,16 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 )
 
-func newCancellationServer(t *testing.T) (*Server, *httptest.Server, string, <-chan struct{}, <-chan error) {
+func newCancellationServer(t *testing.T) (*gateway.Server, *httptest.Server, string, <-chan struct{}, <-chan error) {
 	t.Helper()
 	started := make(chan struct{}, 1)
 	canceled := make(chan error, 1)
-	s := testServer(t, Config{
-		Tools: []Tool{{Name: "block"}},
+	s := testServer(t, gateway.Config{
+		Tools: []gateway.Tool{{Name: "block"}},
 		Call: func(ctx context.Context, _ string, _ map[string]any) (any, error) {
 			select {
 			case started <- struct{}{}:
@@ -127,10 +129,7 @@ func TestMCPNotificationCancelsInflightRequest(t *testing.T) {
 		t.Fatal("cancelled request did not finish")
 	}
 
-	s.inflightMu.Lock()
-	remaining := len(s.inflight)
-	s.inflightMu.Unlock()
-	if remaining != 0 {
+	if remaining := s.InflightCount(); remaining != 0 {
 		t.Fatalf("%d inflight entries remain after cancellation", remaining)
 	}
 }

@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 // HubUserStatus summarizes one allowed user for the admin dashboard.
@@ -24,18 +27,25 @@ type HubUserStatus struct {
 func (s *Server) DashboardHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		writeJSONResp(w, http.StatusOK, s.dashboardSnapshot())
+		oauth.NoStore(w)
+		oauth.WriteJSON(w, http.StatusOK, s.dashboardSnapshot())
 	})
 	mux.HandleFunc("/action/reload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, oauth.MaxOAuthBody)
 		if err := r.ParseForm(); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "Payload Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		if !s.verifyDashboardCSRFToken(r, r.FormValue("csrf_token")) {
+		if !s.csrf.Verify(r, "dash:", DashboardCSRFCookieName, r.FormValue("csrf_token")) {
 			http.Error(w, "Forbidden: invalid CSRF token", http.StatusForbidden)
 			return
 		}
@@ -57,21 +67,29 @@ func (s *Server) DashboardHandler() http.Handler {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, oauth.MaxOAuthBody)
 		if err := r.ParseForm(); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "Payload Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		if !s.verifyDashboardCSRFToken(r, r.FormValue("csrf_token")) {
+		if !s.csrf.Verify(r, "dash:", DashboardCSRFCookieName, r.FormValue("csrf_token")) {
 			http.Error(w, "Forbidden: invalid CSRF token", http.StatusForbidden)
 			return
 		}
 		user := strings.TrimSpace(r.FormValue("username"))
-		if err := s.authorizeUser(user); err != nil {
+		if err := s.AuthorizeUser(user); err != nil {
 			http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
 			return
 		}
 		if s.stopUser != nil {
-			_ = s.stopUser(r.Context(), user)
+			if err := s.stopUser(r.Context(), user); err != nil {
+				slog.Warn("hub: dashboard stop user failed", "user", user, "error", err)
+			}
 		}
 		s.mu.Lock()
 		delete(s.proxies, user)
@@ -81,7 +99,7 @@ func (s *Server) DashboardHandler() http.Handler {
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		snap := s.dashboardSnapshot()
-		csrfTok := html.EscapeString(s.issueDashboardCSRFToken(w))
+		csrfTok := html.EscapeString(s.csrf.Issue(w, "dash:", DashboardCSRFCookieName, "/", false))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		var rows strings.Builder
@@ -118,30 +136,12 @@ button{background:#1d5c42;color:#fff;border:0;border-radius:4px;padding:6px 12px
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'")
-		if !isLoopbackHost(r.Host) {
-			http.Error(w, "Forbidden: non-loopback Host header", http.StatusForbidden)
+		if !oauth.IsLoopbackRequest(r) {
+			http.Error(w, "Forbidden: loopback request required", http.StatusForbidden)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
-}
-
-func isLoopbackHost(hostHeader string) bool {
-	h := strings.TrimSpace(hostHeader)
-	if h == "" {
-		return false
-	}
-	host := h
-	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
-		host = parsedHost
-	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		host = h[1 : len(h)-1]
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 type dashboardStatus struct {
@@ -196,32 +196,18 @@ func (s *Server) dashboardSnapshot() dashboardStatus {
 	}
 }
 
-func validateLoopbackListen(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("hub: invalid dashboard_listen %q: %w", addr, err)
-	}
-	if host == "localhost" {
-		return nil
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("hub: dashboard_listen %q must be loopback", addr)
-	}
-	return nil
-}
-
-func (s *Server) startDashboard(ctx context.Context) (*http.Server, error) {
+func (s *Server) startDashboard(ctx context.Context) (*http.Server, <-chan error, error) {
+	errCh := make(chan error, 1)
 	addr := strings.TrimSpace(s.cfg.DashboardListen)
 	if addr == "" {
-		return nil, nil
+		return nil, errCh, nil
 	}
-	if err := validateLoopbackListen(addr); err != nil {
-		return nil, err
+	if err := oauth.ValidateLoopbackListen(addr); err != nil {
+		return nil, nil, fmt.Errorf("hub: %w", err)
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("hub: listen dashboard %s: %w", addr, err)
+		return nil, nil, fmt.Errorf("hub: listen dashboard %s: %w", addr, err)
 	}
 	srv := &http.Server{
 		Handler:           s.DashboardHandler(),
@@ -230,7 +216,8 @@ func (s *Server) startDashboard(ctx context.Context) (*http.Server, error) {
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_ = err
+			slog.Error("hub: dashboard server exited unexpectedly", "addr", addr, "error", err)
+			errCh <- fmt.Errorf("hub: dashboard serve %s: %w", addr, err)
 		}
 	}()
 	go func() {
@@ -239,5 +226,5 @@ func (s *Server) startDashboard(ctx context.Context) (*http.Server, error) {
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
-	return srv, nil
+	return srv, errCh, nil
 }

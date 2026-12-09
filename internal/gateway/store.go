@@ -1,22 +1,19 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
-	"syscall"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 const (
@@ -60,10 +57,11 @@ func (c credentials) verifyPassphrase(input string) bool {
 		return false
 	}
 	digest, err := pbkdf2.Key(sha256.New, input, salt, c.Verifier.Iterations, sha256.Size)
-	return err == nil && sameSecret(hex.EncodeToString(digest), c.Verifier.Hash)
+	return err == nil && oauth.SameSecret(hex.EncodeToString(digest), c.Verifier.Hash)
 }
 
-type client struct {
+// ClientRecord stores a registered OAuth client in the gateway grant store.
+type ClientRecord struct {
 	Name          string   `json:"client_name"`
 	Redirects     []string `json:"redirect_uris"`
 	Grants        []string `json:"grant_types"`
@@ -73,14 +71,16 @@ type client struct {
 	Approved      bool     `json:"approved,omitempty"`
 }
 
-type revocationRetry struct {
+// RevocationRetry tracks short-lived credentials for idempotent revocation retries after client pruning.
+type RevocationRetry struct {
 	AuthMethod  string `json:"token_endpoint_auth_method"`
 	SecretHash  string `json:"secret_sha256,omitempty"`
 	TokenDigest string `json:"token_digest,omitempty"`
 	Until       int64  `json:"until"`
 }
 
-type grant struct {
+// GrantRecord stores an issued access or refresh grant.
+type GrantRecord struct {
 	ClientID  string `json:"client_id"`
 	Principal string `json:"principal"`
 	Scope     string `json:"scope"`
@@ -90,58 +90,51 @@ type grant struct {
 	Expires   int64  `json:"expires_at"`
 }
 
-type codeGrant struct {
-	grant
+// CodeGrantRecord stores a pending authorization code grant with its PKCE challenge.
+type CodeGrantRecord struct {
+	GrantRecord
 	RedirectExplicit bool   `json:"redirect_uri_explicit"`
 	Challenge        string `json:"code_challenge"`
 }
 
-type consentGrant struct {
-	codeGrant
+// ConsentGrantRecord stores an awaiting-consent authorization request.
+type ConsentGrantRecord struct {
+	CodeGrantRecord
 	State string `json:"state,omitempty"`
 	Peer  string `json:"peer,omitempty"`
 }
 
-type attemptWindow struct {
-	Count int   `json:"count"`
-	Until int64 `json:"until"`
-}
+// AttemptWindow tracks a fixed-duration rate-limit counter.
+type AttemptWindow = oauth.AttemptWindow
 
-func (window attemptWindow) next(now, seconds int64) attemptWindow {
-	if window.Until <= now {
-		window = attemptWindow{Until: now + seconds}
-	}
-	window.Count++
-	return window
-}
-
-type state struct {
+// OAuthState represents the persisted gateway OAuth grant store.
+type OAuthState struct {
 	Version           int                        `json:"version"`
-	Clients           map[string]client          `json:"clients"`
-	Pending           map[string]consentGrant    `json:"pending_consent"`
-	Codes             map[string]codeGrant       `json:"authorization_codes"`
-	Access            map[string]grant           `json:"access_tokens"`
-	Refresh           map[string]grant           `json:"refresh_tokens"`
-	Limits            map[string]attemptWindow   `json:"consent_rate_limits"`
-	DCR               attemptWindow              `json:"registration_rate_limit"`
-	DCRPeer           map[string]attemptWindow   `json:"registration_peer_limits,omitempty"`
-	RevocationRetries map[string]revocationRetry `json:"revocation_retries,omitempty"`
+	Clients           map[string]ClientRecord    `json:"clients"`
+	Pending           map[string]ConsentGrantRecord `json:"pending_consent"`
+	Codes             map[string]CodeGrantRecord `json:"authorization_codes"`
+	Access            map[string]GrantRecord     `json:"access_tokens"`
+	Refresh           map[string]GrantRecord     `json:"refresh_tokens"`
+	Limits            map[string]AttemptWindow   `json:"consent_rate_limits"`
+	DCR               AttemptWindow              `json:"registration_rate_limit"`
+	DCRPeer           map[string]AttemptWindow   `json:"registration_peer_limits,omitempty"`
+	RevocationRetries map[string]RevocationRetry `json:"revocation_retries,omitempty"`
 }
 
-func emptyState() state {
-	return state{
+func emptyState() OAuthState {
+	return OAuthState{
 		Version: 1,
-		Clients: make(map[string]client),
-		Pending: make(map[string]consentGrant),
-		Codes:   make(map[string]codeGrant),
-		Access:  make(map[string]grant),
-		Refresh: make(map[string]grant),
-		Limits:  make(map[string]attemptWindow),
-		DCRPeer: make(map[string]attemptWindow),
+		Clients: make(map[string]ClientRecord),
+		Pending: make(map[string]ConsentGrantRecord),
+		Codes:   make(map[string]CodeGrantRecord),
+		Access:  make(map[string]GrantRecord),
+		Refresh: make(map[string]GrantRecord),
+		Limits:  make(map[string]AttemptWindow),
+		DCRPeer: make(map[string]AttemptWindow),
 	}
 }
 
-func (s *state) prune(now int64) {
+func (s *OAuthState) prune(now int64) {
 	for key, value := range s.Pending {
 		if value.Expires <= now {
 			delete(s.Pending, key)
@@ -155,7 +148,7 @@ func (s *state) prune(now int64) {
 			live[value.ClientID] = true
 		}
 	}
-	for _, tokens := range []map[string]grant{s.Access, s.Refresh} {
+	for _, tokens := range []map[string]GrantRecord{s.Access, s.Refresh} {
 		for key, value := range tokens {
 			if value.Expires <= now {
 				delete(tokens, key)
@@ -183,7 +176,7 @@ func (s *state) prune(now int64) {
 			delete(s.RevocationRetries, id)
 		}
 	}
-	for _, windows := range []map[string]attemptWindow{s.Limits, s.DCRPeer} {
+	for _, windows := range []map[string]AttemptWindow{s.Limits, s.DCRPeer} {
 		for key, value := range windows {
 			if value.Until <= now {
 				delete(windows, key)
@@ -194,24 +187,18 @@ func (s *state) prune(now int64) {
 
 var confirmState = errors.New("confirm current OAuth state durability")
 
-type durabilityError struct{ err error }
-
-func (e durabilityError) Error() string {
-	return "OAuth directory durability unconfirmed: " + e.err.Error()
-}
-func (e durabilityError) Unwrap() error { return e.err }
-
-func uncertainDurability(err error) bool {
-	var target durabilityError
-	return errors.As(err, &target)
-}
-
 type store struct {
 	root          *os.Root
 	syncDirectory func(*os.File) error
+
+	cacheMu   sync.Mutex
+	cached    OAuthState
+	cacheInfo os.FileInfo
+	hasCache  bool
+	diskReads atomic.Int64
 }
 
-func openStore(ctx context.Context, root string) (*store, credentials, error) {
+func openStore(ctx context.Context, root string, syncHook func(*os.File) error) (*store, credentials, error) {
 	var creds credentials
 	workspace, err := os.OpenRoot(root)
 	if err != nil {
@@ -238,7 +225,10 @@ func openStore(ctx context.Context, root string) (*store, credentials, error) {
 	if err != nil {
 		return nil, creds, err
 	}
-	s := &store{root: private, syncDirectory: (*os.File).Sync}
+	if syncHook == nil {
+		syncHook = (*os.File).Sync
+	}
+	s := &store{root: private, syncDirectory: syncHook}
 	err = s.initialize(ctx, &creds)
 	if err != nil {
 		private.Close()
@@ -275,7 +265,7 @@ func (s *store) initialize(ctx context.Context, creds *credentials) error {
 	if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
 		return stateErr
 	}
-	err = s.readJSON(credentialsFile, creds, true, 64<<10)
+	err = oauth.ReadJSONRoot(s.root, credentialsFile, creds, true, 64<<10)
 	if errors.Is(err, os.ErrNotExist) && errors.Is(stateErr, os.ErrNotExist) {
 		if err := s.initCredentials(creds); err != nil {
 			return err
@@ -283,7 +273,7 @@ func (s *store) initialize(ctx context.Context, creds *credentials) error {
 	} else if err != nil {
 		return err
 	}
-	if creds.Version != 1 || !validCredentialParts(*creds) || !validRandomToken(creds.ConsentKey, 32) ||
+	if creds.Version != 1 || !validCredentialParts(*creds) || !oauth.ValidRandomToken(creds.ConsentKey, 32) ||
 		!validBearer(creds.Bearer) {
 		return errors.New("invalid Go OAuth credentials")
 	}
@@ -294,7 +284,7 @@ func (s *store) initialize(ctx context.Context, creds *credentials) error {
 }
 
 func (s *store) initCredentials(creds *credentials) error {
-	err := s.readJSON("auth-credentials.json", creds, true, 64<<10)
+	err := oauth.ReadJSONRoot(s.root, "auth-credentials.json", creds, true, 64<<10)
 	switch {
 	case err == nil:
 		if creds.Version != 1 || !validCredentialParts(*creds) {
@@ -303,7 +293,7 @@ func (s *store) initCredentials(creds *credentials) error {
 	case errors.Is(err, os.ErrNotExist):
 		creds.Version = 1
 		creds.CreatedAt = time.Now().UTC().Format(time.RFC3339)
-		creds.Passphrase = randomToken(18)
+		creds.Passphrase = oauth.RandomToken(18)
 		salt := make([]byte, 16)
 		_, _ = rand.Read(salt)
 		key, err := pbkdf2.Key(sha256.New, creds.Passphrase, salt, pbkdf2Iterations, sha256.Size)
@@ -314,97 +304,96 @@ func (s *store) initCredentials(creds *credentials) error {
 			Algorithm: "pbkdf2_hmac_sha256", Iterations: pbkdf2Iterations,
 			Salt: hex.EncodeToString(salt), Hash: hex.EncodeToString(key),
 		}
-		creds.Static.ID = "gemini-static-" + randomToken(12)
-		creds.Static.Secret = randomToken(32)
+		creds.Static.ID = "gemini-static-" + oauth.RandomToken(12)
+		creds.Static.Secret = oauth.RandomToken(32)
 		creds.Static.IssuedAt = time.Now().Unix()
 	default:
 		return err
 	}
 	// The legacy grant store may have revoked its default bearer.
-	creds.Bearer = "gmcp_" + randomToken(32)
-	creds.ConsentKey = randomToken(32)
+	creds.Bearer = "gmcp_" + oauth.RandomToken(32)
+	creds.ConsentKey = oauth.RandomToken(32)
 	return s.writeJSON(credentialsFile, creds)
 }
 
 func validCredentialParts(creds credentials) bool {
 	return creds.Static.ID != "" && len(creds.Static.ID) <= 256 &&
-		validRandomToken(creds.Static.Secret, 32) && creds.verifyPassphrase(creds.Passphrase)
+		oauth.ValidRandomToken(creds.Static.Secret, 32) && creds.verifyPassphrase(creds.Passphrase)
 }
 
 func validBearer(raw string) bool {
-	return len(raw) > 5 && raw[:5] == "gmcp_" && validRandomToken(raw[5:], 32)
-}
-
-func validRandomToken(raw string, size int) bool {
-	data, err := base64.RawURLEncoding.Strict().DecodeString(raw)
-	return err == nil && len(data) == size && len(raw) == base64.RawURLEncoding.EncodedLen(size)
-}
-
-func randomToken(size int) string {
-	bytes := make([]byte, size)
-	_, _ = rand.Read(bytes)
-	return base64.RawURLEncoding.EncodeToString(bytes)
-}
-
-func sha256Hex(raw string) string {
-	digest := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(digest[:])
-}
-
-func sameSecret(a, b string) bool {
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	return len(raw) > 5 && raw[:5] == "gmcp_" && oauth.ValidRandomToken(raw[5:], 32)
 }
 
 func (s *store) lock(ctx context.Context) (func(), error) {
-	f, err := s.root.OpenFile(lockFile, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		if err = ctx.Err(); err != nil {
-			break
-		}
-		// Separate opens serialize both goroutines and processes sharing this workspace.
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() { _ = f.Close() }, nil
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	f.Close()
-	return nil, err
+	return oauth.LockRootFile(ctx, s.root, lockFile)
 }
 
-func (s *store) load() (state, error) {
-	var data state
-	if err := s.readJSON(stateFile, &data, true, maxStoreSize); err != nil {
-		return data, err
+func (s *store) invalidateCache() {
+	s.cacheMu.Lock()
+	s.cached = OAuthState{}
+	s.cacheInfo = nil
+	s.hasCache = false
+	s.cacheMu.Unlock()
+}
+
+func (s *store) loadFromDisk() (OAuthState, os.FileInfo, error) {
+	var data OAuthState
+	info, err := oauth.ReadJSONRootWithInfo(s.root, stateFile, &data, true, maxStoreSize)
+	if err != nil {
+		return data, nil, err
 	}
+	s.diskReads.Add(1)
 	if data.Version != 1 || data.Clients == nil || data.Pending == nil || data.Codes == nil ||
 		data.Access == nil || data.Refresh == nil || data.Limits == nil {
-		return data, errors.New("invalid Go OAuth grant store")
+		return data, nil, errors.New("invalid Go OAuth grant store")
 	}
 	if data.DCRPeer == nil {
-		data.DCRPeer = make(map[string]attemptWindow)
+		data.DCRPeer = make(map[string]AttemptWindow)
 	}
+	return data, info, nil
+}
+
+func (s *store) load() (OAuthState, error) {
+	info, err := s.root.Lstat(stateFile)
+	if err != nil {
+		s.invalidateCache()
+		return OAuthState{}, err
+	}
+	if info.Mode().IsRegular() && info.Mode().Perm()&0077 == 0 {
+		s.cacheMu.Lock()
+		if s.hasCache && os.SameFile(s.cacheInfo, info) &&
+			s.cacheInfo.ModTime().Equal(info.ModTime()) &&
+			s.cacheInfo.Size() == info.Size() &&
+			s.cacheInfo.Mode() == info.Mode() {
+			cached := s.cached
+			s.cacheMu.Unlock()
+			return cached, nil
+		}
+		s.cacheMu.Unlock()
+	}
+	data, fileInfo, err := s.loadFromDisk()
+	if err != nil {
+		s.invalidateCache()
+		return OAuthState{}, err
+	}
+	s.cacheMu.Lock()
+	s.cached = data
+	s.cacheInfo = fileInfo
+	s.hasCache = true
+	s.cacheMu.Unlock()
 	return data, nil
 }
 
 // A change error leaves the current generation untouched. confirmState asks
 // for a sync of that generation, including on an idempotent revoke retry.
-func (s *store) update(ctx context.Context, change func(*state) error) error {
+func (s *store) update(ctx context.Context, change func(*OAuthState) error) error {
 	unlock, err := s.lock(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	data, err := s.load()
+	data, _, err := s.loadFromDisk()
 	if err != nil {
 		return err
 	}
@@ -422,79 +411,28 @@ func (s *store) update(ctx context.Context, change func(*state) error) error {
 			return err
 		}
 		defer dir.Close()
-		return s.confirmDirectory(dir)
+		return oauth.ConfirmDirectory(dir, s.syncDirectory)
 	}
-	return s.writeJSON(stateFile, data)
-}
-
-func (s *store) readJSON(name string, dest any, secret bool, max int64) error {
-	f, err := s.root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || (secret && info.Mode().Perm()&0077 != 0) {
-		return fmt.Errorf("invalid permissions or file type for %s", name)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, max+1))
-	if err != nil {
-		return err
-	}
-	if int64(len(data)) > max || !json.Valid(data) {
-		return fmt.Errorf("invalid or oversized JSON in %s", name)
-	}
-	if err := json.Unmarshal(data, dest); err != nil {
-		return fmt.Errorf("invalid JSON structure in %s", name)
-	}
-	return nil
+	err = s.writeJSON(stateFile, data)
+	s.invalidateCache()
+	return err
 }
 
 func (s *store) writeJSON(name string, data any) error {
-	var encoded bytes.Buffer
-	encoder := json.NewEncoder(&encoded)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(data); err != nil {
-		return err
-	}
-	if encoded.Len() > maxStoreSize {
-		return errors.New("Go OAuth grant store limit reached")
-	}
-	dir, err := s.root.Open(storePath)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	tmp := storePath + "/.tmp-" + randomToken(12)
-	f, err := s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer s.root.Remove(tmp)
-	_, writeErr := f.Write(encoded.Bytes())
-	syncErr := f.Sync()
-	if err := errors.Join(writeErr, syncErr, f.Close()); err != nil {
-		return err
-	}
-	if err := s.root.Rename(tmp, name); err != nil {
-		return err
-	}
-	if err := s.confirmDirectory(dir); err != nil {
-		slog.Warn("OAuth state published with unconfirmed directory durability", "file", name, "error", err)
-		return err
-	}
-	return nil
+	return oauth.WriteJSONRoot(s.root, storePath, name, data, maxStoreSize, s.syncDirectory)
 }
 
-func (s *store) confirmDirectory(dir *os.File) error {
-	var err error
-	for range 3 {
-		if err = s.syncDirectory(dir); err == nil {
-			return nil
-		}
-	}
-	return durabilityError{err}
+// GrantsReadCount returns the number of times grants.json has been read from disk.
+func (s *Server) GrantsReadCount() int64 {
+	return s.store.diskReads.Load()
+}
+
+// LoadOAuthState returns the current OAuth grant store snapshot.
+func (s *Server) LoadOAuthState() (OAuthState, error) {
+	return s.store.load()
+}
+
+// UpdateOAuthState atomically reads, mutates, and persists the OAuth grant store.
+func (s *Server) UpdateOAuthState(ctx context.Context, change func(*OAuthState) error) error {
+	return s.store.update(ctx, change)
 }

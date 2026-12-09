@@ -1,4 +1,4 @@
-package gateway
+package gateway_test
 
 import (
 	"context"
@@ -11,9 +11,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
-func mcpTestRequest(s *Server, auth, body string, extra map[string]string) *httptest.ResponseRecorder {
+func mcpTestRequest(s *gateway.Server, auth, body string, extra map[string]string) *httptest.ResponseRecorder {
 	headers := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 	if auth != "" {
 		headers["Authorization"] = "Bearer " + auth
@@ -27,20 +30,23 @@ func mcpTestRequest(s *Server, auth, body string, extra map[string]string) *http
 var localHeaders = map[string]string{"Host": "localhost:8765", "RemoteAddr": "127.0.0.1:49439"}
 
 func TestMCPJSONFixtures(t *testing.T) {
-	s := testServer(t, Config{
-		Tools: []Tool{
+	s := testServer(t, gateway.Config{
+		Tools: []gateway.Tool{
 			{Name: "update", Description: "Write workspace data.", Properties: map[string]string{"value": "integer", "path": "string"}, Required: []string{"value", "path"}},
 			{Name: "look", Description: "Read workspace data.", ReadOnly: true},
 		},
-		Resources: []Resource{{URI: "harness://workspace/identity", Name: "identity", MIMEType: "text/markdown"}},
+		Resources: []gateway.Resource{{URI: "harness://workspace/identity", Name: "identity", MIMEType: "text/markdown"}},
 		Call: func(ctx context.Context, name string, args map[string]any) (any, error) {
 			if name == "look" {
 				return nil, errors.New("workspace path unavailable")
 			}
-			return map[string]any{"ok": true, "principal": Principal(ctx), "value": args["value"]}, nil
+			return map[string]any{"ok": true, "principal": gateway.Principal(ctx), "value": args["value"]}, nil
 		},
 		ReadResource: func(ctx context.Context, uri string) (string, error) {
-			return "Workspace identity for " + Principal(ctx), nil
+			if uri == "harness://workspace/missing" {
+				return "", errors.New("not found")
+			}
+			return "Workspace identity for " + gateway.Principal(ctx), nil
 		},
 	})
 	creds, _ := s.Credentials()
@@ -89,15 +95,56 @@ func TestMCPJSONFixtures(t *testing.T) {
 			}
 		})
 	}
-	if got := Principal(context.Background()); got != "" {
+	if got := gateway.Principal(context.Background()); got != "" {
 		t.Fatalf("unauthenticated principal %q is unexpected", got)
+	}
+}
+
+func TestMCPReadResourceSurfacesError(t *testing.T) {
+	s := testServer(t, gateway.Config{
+		Resources: []gateway.Resource{{URI: "harness://workspace/broken", Name: "broken", MIMEType: "text/plain"}},
+		ReadResource: func(context.Context, string) (string, error) {
+			return "", errors.New("permission denied on workspace file")
+		},
+	})
+	creds, _ := s.Credentials()
+	w := mcpTestRequest(s, creds["operator_bearer_token"], `{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"harness://workspace/broken"}}`, localHeaders)
+	expectStatus(t, w, http.StatusOK)
+	if !strings.Contains(w.Body.String(), "permission denied on workspace file") {
+		t.Fatalf("ReadResource masked underlying error: %s", w.Body.String())
+	}
+}
+
+func TestMCPGrantsCacheAvoidsRepeatedDiskReads(t *testing.T) {
+	s := testServer(t, gateway.Config{})
+	creds, _ := s.Credentials()
+	fields := url.Values{"client_id": {creds["client_id"]}, "client_secret": {creds["client_secret"]}, "grant_type": {gateway.GrantClient}}
+	token := response[gateway.TokenResponse](t, form(s, "/token", fields, nil), http.StatusOK).Access
+
+	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	expectStatus(t, mcpTestRequest(s, token, ping, nil), http.StatusOK)
+	readsAfterFirst := s.GrantsReadCount()
+
+	for range 10 {
+		expectStatus(t, mcpTestRequest(s, token, ping, nil), http.StatusOK)
+	}
+	if got := s.GrantsReadCount(); got != readsAfterFirst {
+		t.Fatalf("grants.json reloaded on unchanged requests: before=%d after=%d", readsAfterFirst, got)
+	}
+
+	// Revoking the token updates grants.json on disk and invalidates the cache.
+	revoke := url.Values{"client_id": {creds["client_id"]}, "client_secret": {creds["client_secret"]}, "token": {token}}
+	expectStatus(t, form(s, "/revoke", revoke, nil), http.StatusOK)
+	expectStatus(t, mcpTestRequest(s, token, ping, nil), http.StatusUnauthorized)
+	if s.GrantsReadCount() <= readsAfterFirst {
+		t.Fatal("grants.json was not reloaded after revocation")
 	}
 }
 
 func TestMCPStrictNativeArguments(t *testing.T) {
 	calls := 0
-	s := testServer(t, Config{
-		Tools: []Tool{{Name: "native", Properties: map[string]string{"args": "object"}}},
+	s := testServer(t, gateway.Config{
+		Tools: []gateway.Tool{{Name: "native", Properties: map[string]string{"args": "object"}}},
 		Call: func(_ context.Context, _ string, args map[string]any) (any, error) {
 			calls++
 			return args["args"], nil
@@ -128,8 +175,8 @@ func TestMCPStrictNativeArguments(t *testing.T) {
 
 func TestMCPRejectsDuplicateEnvelopeKeys(t *testing.T) {
 	calls := 0
-	s := testServer(t, Config{
-		Tools: []Tool{{Name: "look"}},
+	s := testServer(t, gateway.Config{
+		Tools: []gateway.Tool{{Name: "look"}},
 		Call: func(context.Context, string, map[string]any) (any, error) {
 			calls++
 			return "ok", nil
@@ -155,9 +202,11 @@ func TestMCPRejectsDuplicateEnvelopeKeys(t *testing.T) {
 	}
 }
 
-type mcpToolResponseFixture ToolResponse
+type mcpToolResponseFixture gateway.ToolResponse
 
-func (r mcpToolResponseFixture) MCPToolResponse() ToolResponse { return ToolResponse(r) }
+func (r mcpToolResponseFixture) MCPToolResponse() gateway.ToolResponse {
+	return gateway.ToolResponse(r)
+}
 
 type mcpToolStatusFixture struct {
 	OK    bool   `json:"ok"`
@@ -185,7 +234,7 @@ func TestMCPToolResults(t *testing.T) {
 		{
 			name: "desktop error",
 			result: mcpToolResponseFixture{
-				Content: []textContent{{Type: "text", Text: "display unavailable"}},
+				Content: []gateway.TextContent{{Type: "text", Text: "display unavailable"}},
 				IsError: true,
 			},
 			want: `{"content":[{"type":"text","text":"display unavailable"}],"isError":true}`,
@@ -209,8 +258,8 @@ func TestMCPToolResults(t *testing.T) {
 	}
 	for _, item := range tests {
 		t.Run(item.name, func(t *testing.T) {
-			s := testServer(t, Config{
-				Tools: []Tool{{Name: "fixture"}},
+			s := testServer(t, gateway.Config{
+				Tools: []gateway.Tool{{Name: "fixture"}},
 				Call: func(context.Context, string, map[string]any) (any, error) {
 					return item.result, item.err
 				},
@@ -218,7 +267,7 @@ func TestMCPToolResults(t *testing.T) {
 			creds, _ := s.Credentials()
 			const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fixture"}}`
 			w := mcpTestRequest(s, creds["operator_bearer_token"], call, localHeaders)
-			got := response[rpcMessage](t, w, http.StatusOK)
+			got := response[gateway.RPCMessage](t, w, http.StatusOK)
 			if string(got.Result) != item.want {
 				t.Fatalf("tool result mismatch\n got: %s\nwant: %s", w.Body.String(), item.want)
 			}
@@ -229,8 +278,8 @@ func TestMCPToolResults(t *testing.T) {
 func TestMCPStructuredResultsWithOutputSchema(t *testing.T) {
 	var result any
 	var callErr error
-	s := testServer(t, Config{
-		Tools: []Tool{{Name: "fixture", OutputSchema: json.RawMessage(`{"type":"object"}`)}},
+	s := testServer(t, gateway.Config{
+		Tools: []gateway.Tool{{Name: "fixture", OutputSchema: json.RawMessage(`{"type":"object"}`)}},
 		Call: func(context.Context, string, map[string]any) (any, error) {
 			return result, callErr
 		},
@@ -284,7 +333,7 @@ func TestMCPStructuredResultsWithOutputSchema(t *testing.T) {
 }
 
 func TestMCPOperatorOnAlternateLoopback(t *testing.T) {
-	s := testServer(t, Config{Hosts: []string{"127.0.0.2:8765"}})
+	s := testServer(t, gateway.Config{Hosts: []string{"127.0.0.2:8765"}})
 	creds, _ := s.Credentials()
 	bearer := creds["operator_bearer_token"]
 	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
@@ -307,7 +356,7 @@ func TestMCPOperatorOnAlternateLoopback(t *testing.T) {
 	headers["RemoteAddr"] = "192.0.2.1:49439"
 	expectStatus(t, mcpTestRequest(s, bearer, ping, headers), http.StatusUnauthorized)
 
-	if alternate, err := New(Config{Root: t.TempDir(), PublicURL: "http://127.0.0.2:8765"}); err == nil {
+	if alternate, err := gateway.New(gateway.Config{Root: t.TempDir(), PublicURL: "http://127.0.0.2:8765"}); err == nil {
 		_ = alternate.Close()
 		t.Fatal("accepted an alternate loopback HTTP public URL")
 	}
@@ -318,13 +367,13 @@ func TestLoopbackRequest(t *testing.T) {
 	r.RemoteAddr = "127.0.0.1:49439"
 	for _, host := range []string{"localhost", "127.0.0.1", "127.0.0.2", "127.255.255.254", "[::1]", "[0:0:0:0:0:0:0:1]", "[::ffff:127.0.0.2]"} {
 		r.Host = host
-		if !loopbackRequest(r) {
+		if !oauth.IsLoopbackRequest(r) {
 			t.Errorf("loopback request host rejected: %q", host)
 		}
 	}
 	for _, host := range []string{"localhost.example", "localhost.", "127.0.0.2.example", "127.1", "192.0.2.1", "[::]", "[::ffff:192.0.2.1]"} {
 		r.Host = host
-		if loopbackRequest(r) {
+		if oauth.IsLoopbackRequest(r) {
 			t.Errorf("non-loopback request host accepted: %q", host)
 		}
 	}
@@ -332,8 +381,8 @@ func TestLoopbackRequest(t *testing.T) {
 
 func TestMCPHTTPChecksBeforeToolEffects(t *testing.T) {
 	var calls atomic.Int64
-	s := testServer(t, Config{
-		Hosts: []string{"mcp-alt.example:*"}, Tools: []Tool{{Name: "mutate"}},
+	s := testServer(t, gateway.Config{
+		Hosts: []string{"mcp-alt.example:*"}, Tools: []gateway.Tool{{Name: "mutate"}},
 		Call: func(context.Context, string, map[string]any) (any, error) {
 			calls.Add(1)
 			return "{}", nil
@@ -396,7 +445,7 @@ func TestMCPHTTPChecksBeforeToolEffects(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"tools/call","id":null,"params":{"name":"mutate"}}`} {
 		expectStatus(t, mcpTestRequest(s, bearer, invalid, localHeaders), 400)
 	}
-	for _, body := range []string{call + strings.Repeat(" ", maxMCPBody), call} {
+	for _, body := range []string{call + strings.Repeat(" ", gateway.MaxMCPBody), call} {
 		r := httptest.NewRequest(http.MethodPost, "http://localhost:8765/mcp", strings.NewReader(body))
 		r.ContentLength = -1
 		r.RemoteAddr = "127.0.0.1:49439"
@@ -413,7 +462,7 @@ func TestMCPHTTPChecksBeforeToolEffects(t *testing.T) {
 	}
 	w := mcpTestRequest(s, bearer, `{"jsonrpc":"2.0","method":"tools/call","id":12,"params":{"name":"mutate","arguments":{"unknown":1}}}`, localHeaders)
 	rpc := response[struct {
-		Error rpcFailure `json:"error"`
+		Error gateway.RPCFailure `json:"error"`
 	}](t, w, 200)
 	if rpc.Error.Code != -32602 {
 		t.Fatal("invalid arguments did not return JSON-RPC invalid params")
@@ -433,22 +482,22 @@ type unexpectedEOF struct{}
 func (unexpectedEOF) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 func TestOAuthAudienceAndPrincipal(t *testing.T) {
-	cfg := Config{
-		Tools: []Tool{{Name: "whoami", ReadOnly: true}},
+	cfg := gateway.Config{
+		Tools: []gateway.Tool{{Name: "whoami", ReadOnly: true}},
 		Call: func(ctx context.Context, _ string, _ map[string]any) (any, error) {
-			return map[string]string{"principal": Principal(ctx)}, nil
+			return map[string]string{"principal": gateway.Principal(ctx)}, nil
 		},
 	}
 	s := testServer(t, cfg)
 	creds, _ := s.Credentials()
-	params := url.Values{"grant_type": {grantClient}, "client_id": {creds["client_id"]}, "client_secret": {creds["client_secret"]}}
+	params := url.Values{"grant_type": {gateway.GrantClient}, "client_id": {creds["client_id"]}, "client_secret": {creds["client_secret"]}}
 	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami"}}`
 	for range 2 {
-		token := response[tokenResponse](t, form(s, "/token", params, nil), 200).Access
+		token := response[gateway.TokenResponse](t, form(s, "/token", params, nil), 200).Access
 		w := mcpTestRequest(s, token, call, nil)
 		expectStatus(t, w, 200)
 		var result struct {
-			Result struct{ Content []textContent } `json:"result"`
+			Result struct{ Content []gateway.TextContent } `json:"result"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Result.Content) != 1 {
 			t.Fatal("no tool text content")
@@ -457,7 +506,7 @@ func TestOAuthAudienceAndPrincipal(t *testing.T) {
 		if actual != `{"principal":"client:`+creds["client_id"]+`"}` {
 			t.Fatal("principal is unstable or missing")
 		}
-		other := testServer(t, Config{Root: s.cfg.Root, PublicURL: "https://other.example"})
+		other := testServer(t, gateway.Config{Root: s.Root(), PublicURL: "https://other.example"})
 		expectStatus(t, mcpTestRequest(other, token, call, nil), 401)
 	}
 }

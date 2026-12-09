@@ -11,9 +11,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -30,15 +30,19 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 const (
-	defaultListen     = "127.0.0.1:8765"
-	defaultSocketDir  = "/run/gemini-harness"
-	defaultMinUID     = 1000
-	defaultWakeWait   = 5 * time.Second
-	socketFilename    = "mcp.sock"
-	principalHeader   = "X-Harness-Principal"
+	defaultListen    = "127.0.0.1:8765"
+	defaultSocketDir = "/run/gemini-harness"
+	defaultMinUID    = 1000
+	defaultWakeWait  = 5 * time.Second
+
+	// SocketFilename is the per-user Unix domain socket filename inside SocketDir/<user>.
+	SocketFilename = "mcp.sock"
+	// PrincipalHeader carries the authenticated hub principal to worker processes.
+	PrincipalHeader = "X-Harness-Principal"
 )
 
 // Config configures the single-port multi-user hub.
@@ -46,13 +50,20 @@ type Config struct {
 	Listen          string            `toml:"listen"`
 	DashboardListen string            `toml:"dashboard_listen"`
 	PublicURL       string            `toml:"public_url"`
-	SocketDir      string            `toml:"socket_dir"`
-	StatePath      string            `toml:"state_path"`
-	AllowUsers     []string          `toml:"allow_users"`
-	Tokens         map[string]string `toml:"tokens"` // bearer_token -> linux_username
-	MinUID         int               `toml:"min_uid"`
-	IdleTimeoutMin int               `toml:"idle_timeout_min"`
-	WakeTimeoutSec int               `toml:"wake_timeout_sec"`
+	SocketDir       string            `toml:"socket_dir"`
+	StatePath       string            `toml:"state_path"`
+	AllowUsers      []string          `toml:"allow_users"`
+	Tokens          map[string]string `toml:"tokens"` // bearer_token -> linux_username
+	MinUID          int               `toml:"min_uid"`
+	IdleTimeoutMin  int               `toml:"idle_timeout_min"`
+	WakeTimeoutSec  int               `toml:"wake_timeout_sec"`
+
+	// Optional dependency hooks for testing; ignored by TOML encoding/decoding.
+	LookupUID   func(username string) (int, error)          `toml:"-"`
+	WakeUser    func(ctx context.Context, username string) error `toml:"-"`
+	StopUser    func(ctx context.Context, username string) error `toml:"-"`
+	DisableWake bool                                         `toml:"-"`
+	Now         func() time.Time                             `toml:"-"`
 }
 
 // DefaultConfig returns safe defaults for /etc/gemini-harness/hub.toml.
@@ -92,6 +103,11 @@ func (c *Config) Validate() error {
 	}
 	if c.WakeTimeoutSec <= 0 {
 		c.WakeTimeoutSec = 5
+	}
+	if dash := strings.TrimSpace(c.DashboardListen); dash != "" {
+		if err := oauth.ValidateLoopbackListen(dash); err != nil {
+			return fmt.Errorf("hub: invalid dashboard_listen: %w", err)
+		}
 	}
 	for _, u := range c.AllowUsers {
 		if !validLinuxUsername(u) {
@@ -142,14 +158,15 @@ type Server struct {
 	lookupUID  func(username string) (int, error)
 	wakeUser   func(ctx context.Context, username string) error
 	stopUser   func(ctx context.Context, username string) error
+	now        func() time.Time
 	mu         sync.Mutex
 	proxies    map[string]*httputil.ReverseProxy
 	lastActive map[string]time.Time
 	oauthMu    sync.Mutex
 	oauth      oauthState
 	codes      map[string]authCodeRecord
-	csrfTokens map[string]time.Time
-	rateHits   map[string][]time.Time
+	csrf       *oauth.CSRFStore
+	limiter    *oauth.RateLimiter
 }
 
 // New creates a validated hub Server.
@@ -166,19 +183,40 @@ func New(cfg Config) (*Server, error) {
 		sum := sha256.Sum256([]byte(tok))
 		bindings = append(bindings, tokenBinding{hash: sum[:], user: u})
 	}
+	lookupUID := cfg.LookupUID
+	if lookupUID == nil {
+		lookupUID = systemLookupUID
+	}
+	wakeUser := cfg.WakeUser
+	if cfg.DisableWake {
+		wakeUser = nil
+	} else if wakeUser == nil {
+		wakeUser = systemdWakeUser
+	}
+	stopUser := cfg.StopUser
+	if stopUser == nil {
+		stopUser = systemdStopUser
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	srv := &Server{
 		cfg:        cfg,
 		allowed:    allowed,
 		tokens:     bindings,
-		lookupUID:  systemLookupUID,
-		wakeUser:   systemdWakeUser,
-		stopUser:   systemdStopUser,
+		lookupUID:  lookupUID,
+		wakeUser:   wakeUser,
+		stopUser:   stopUser,
+		now:        nowFn,
 		proxies:    make(map[string]*httputil.ReverseProxy),
 		lastActive: make(map[string]time.Time),
-		csrfTokens: make(map[string]time.Time),
-		rateHits:   make(map[string][]time.Time),
+		csrf:       oauth.NewCSRFStore(csrfTokenTTL),
+		limiter:    oauth.NewRateLimiter(rateLimitWindow, rateLimitMaxHits),
 	}
-	srv.loadOAuthState()
+	if err := srv.loadOAuthState(); err != nil {
+		return nil, err
+	}
 	return srv, nil
 }
 
@@ -209,7 +247,7 @@ func systemdWakeUser(ctx context.Context, username string) error {
 
 // SocketPath returns the confined per-user Unix socket path.
 func (s *Server) SocketPath(username string) string {
-	return filepath.Join(s.cfg.SocketDir, username, socketFilename)
+	return filepath.Join(s.cfg.SocketDir, username, SocketFilename)
 }
 
 func (s *Server) resolveToken(raw string) (string, bool) {
@@ -228,7 +266,8 @@ func (s *Server) resolveToken(raw string) (string, bool) {
 	return matchedUser, matched == 1
 }
 
-func (s *Server) authorizeUser(username string) error {
+// AuthorizeUser verifies that username is valid, listed in allow_users, and meets min_uid.
+func (s *Server) AuthorizeUser(username string) error {
 	if !validLinuxUsername(username) || username == "root" {
 		return fmt.Errorf("user %q is not allowed", username)
 	}
@@ -283,7 +322,7 @@ func (s *Server) ensureSocket(ctx context.Context, username string) (string, err
 func (s *Server) proxyFor(username, sockPath string) *httputil.ReverseProxy {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lastActive[username] = time.Now()
+	s.lastActive[username] = s.now()
 	if p, ok := s.proxies[username]; ok {
 		return p
 	}
@@ -300,13 +339,14 @@ func (s *Server) proxyFor(username, sockPath string) *httputil.ReverseProxy {
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)
-		req.Header.Del(principalHeader)
-		req.Header.Set(principalHeader, "hub:"+username)
+		req.Header.Del(PrincipalHeader)
+		req.Header.Set(PrincipalHeader, "hub:"+username)
 		req.Header.Del("Authorization")
 		req.Host = "127.0.0.1"
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		http.Error(w, fmt.Sprintf("worker proxy error for %s: %v", username, err), http.StatusBadGateway)
+		wrapped := fmt.Errorf("worker proxy error for %s: %w", username, err)
+		http.Error(w, wrapped.Error(), http.StatusBadGateway)
 	}
 	s.proxies[username] = proxy
 	return proxy
@@ -339,7 +379,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if err := s.authorizeUser(username); err != nil {
+	if err := s.AuthorizeUser(username); err != nil {
 		http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
 		return
 	}
@@ -363,8 +403,8 @@ func (s *Server) serveHealth(w http.ResponseWriter) {
 			active = append(active, u)
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	oauth.NoStore(w)
+	oauth.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"mode":           "hub",
 		"listen":         listen,
@@ -387,7 +427,8 @@ func (s *Server) Serve(ctx context.Context) error {
 		return fmt.Errorf("hub: listen %s: %w", s.cfg.Listen, err)
 	}
 	defer ln.Close()
-	if _, dErr := s.startDashboard(ctx); dErr != nil {
+	_, dashErrCh, dErr := s.startDashboard(ctx)
+	if dErr != nil {
 		return dErr
 	}
 	srv := &http.Server{
@@ -408,7 +449,9 @@ func (s *Server) Serve(ctx context.Context) error {
 				path := s.configPath
 				s.mu.Unlock()
 				if path != "" {
-					_ = s.ReloadConfig(path)
+					if err := s.ReloadConfig(path); err != nil {
+						slog.Error("hub: SIGHUP config reload failed", "path", path, "error", err)
+					}
 				}
 			}
 		}
@@ -439,6 +482,11 @@ func (s *Server) Serve(ctx context.Context) error {
 		defer cancel()
 		return srv.Shutdown(shutCtx)
 	case err := <-errCh:
+		return err
+	case err := <-dashErrCh:
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
 		return err
 	}
 }

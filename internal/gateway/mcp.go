@@ -15,11 +15,14 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 const (
 	currentProtocol = "2025-11-25"
-	maxMCPBody      = 1 << 20
+	// MaxMCPBody is the maximum accepted JSON-RPC request body size in bytes.
+	MaxMCPBody = 1 << 20
 )
 
 // Tool describes the arguments and side effects of a callable MCP tool.
@@ -262,17 +265,17 @@ func (s *Server) authenticated(r *http.Request) (string, error) {
 		return "", nil
 	}
 	token := parts[1]
-	if validBearer(token) && loopbackRequest(r) && sameSecret(s.bearerHash, sha256Hex(token)) {
+	if validBearer(token) && oauth.IsLoopbackRequest(r) && oauth.SameSecret(s.bearerHash, oauth.SHA256Hex(token)) {
 		return "operator", nil
 	}
-	if !validRandomToken(token, 32) {
+	if !oauth.ValidRandomToken(token, 32) {
 		return "", nil
 	}
 	data, err := s.store.load()
 	if err != nil {
 		return "", err
 	}
-	g := data.Access[sha256Hex(token)]
+	g := data.Access[oauth.SHA256Hex(token)]
 	if !s.validGrant(g, g.ClientID) {
 		return "", nil
 	}
@@ -310,8 +313,8 @@ func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, b
 }
 
 func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
-	noStore(w)
-	beforeStat, beforeErr := s.store.root.Stat(stateFile)
+	oauth.NoStore(w)
+	beforeStat, beforeErr := s.store.root.Lstat(stateFile)
 	principal, ok := s.mcpPrincipal(w, r)
 	if !ok {
 		return
@@ -325,7 +328,7 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		rpcError(w, http.StatusNotAcceptable, nil, -32000, "Accept must allow application/json and text/event-stream")
 		return
 	}
-	if !contentType(r, "application/json") {
+	if !oauth.HasContentType(r, "application/json") {
 		rpcError(w, http.StatusUnsupportedMediaType, nil, -32000, "Content-Type must be application/json")
 		return
 	}
@@ -334,7 +337,7 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		rpcError(w, http.StatusBadRequest, nil, -32600, "Unsupported MCP-Protocol-Version")
 		return
 	}
-	body, status := readBody(w, r, maxMCPBody)
+	body, status := oauth.ReadBody(w, r, MaxMCPBody)
 	if status != 0 {
 		rpcError(w, status, nil, -32700, "Could not read request body")
 		return
@@ -349,7 +352,7 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		rpcError(w, http.StatusBadRequest, nil, -32700, "Parse error")
 		return
 	}
-	var message rpcMessage
+	var message RPCMessage
 	if !hasUniqueRPCKeys(body) || json.Unmarshal(body, &message) != nil || !message.valid() {
 		rpcError(w, http.StatusBadRequest, nil, -32600, "Invalid JSON-RPC request")
 		return
@@ -374,6 +377,13 @@ type inflightRequest struct {
 
 func inflightKey(principal string, id json.RawMessage) string {
 	return principal + "\x00" + string(id)
+}
+
+// InflightCount returns the number of active cancellable RPC keys currently tracked.
+func (s *Server) InflightCount() int {
+	s.inflightMu.Lock()
+	defer s.inflightMu.Unlock()
+	return len(s.inflight)
 }
 
 func (s *Server) registerInflight(principal string, id json.RawMessage, cancel context.CancelFunc) *inflightRequest {
@@ -437,7 +447,7 @@ func (s *Server) grantsChanged(before os.FileInfo, beforeErr error) bool {
 	if beforeErr != nil {
 		return true
 	}
-	after, afterErr := s.store.root.Stat(stateFile)
+	after, afterErr := s.store.root.Lstat(stateFile)
 	if afterErr != nil {
 		return true
 	}
@@ -519,7 +529,8 @@ func hasUniqueRPCKeys(body []byte) bool {
 	return true
 }
 
-type rpcMessage struct {
+// RPCMessage represents a JSON-RPC 2.0 request, notification, or response envelope.
+type RPCMessage struct {
 	Version string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
@@ -528,7 +539,7 @@ type rpcMessage struct {
 	Error   json.RawMessage `json:"error,omitempty"`
 }
 
-func (m rpcMessage) valid() bool {
+func (m RPCMessage) valid() bool {
 	if m.Version != "2.0" || (len(m.ID) != 0 && !validID(m.ID)) {
 		return false
 	}
@@ -551,28 +562,29 @@ func validID(id json.RawMessage) bool {
 	return true
 }
 
-type rpcFailure struct {
+// RPCFailure represents a JSON-RPC 2.0 error object.
+type RPCFailure struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
 func rpcError(w http.ResponseWriter, status int, id json.RawMessage, code int, message string) {
-	writeJSON(w, status, struct {
+	oauth.WriteJSON(w, status, struct {
 		Version string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
-		Error   rpcFailure      `json:"error"`
-	}{"2.0", id, rpcFailure{code, message}})
+		Error   RPCFailure      `json:"error"`
+	}{"2.0", id, RPCFailure{code, message}})
 }
 
 func rpcResult(w http.ResponseWriter, id json.RawMessage, result any) {
-	writeJSON(w, http.StatusOK, struct {
+	oauth.WriteJSON(w, http.StatusOK, struct {
 		Version string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
 		Result  any             `json:"result"`
 	}{"2.0", id, result})
 }
 
-func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call rpcMessage, principal string) {
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call RPCMessage, principal string) {
 	if len(call.ID) != 0 {
 		ctx, cancel := context.WithCancel(r.Context())
 		entry := s.registerInflight(principal, call.ID, cancel)
@@ -622,12 +634,13 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call rpcMessag
 	}
 }
 
-type textContent struct {
+// TextContent represents a single text content block in an MCP ToolResponse.
+type TextContent struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
 }
 
-func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessage, principal string) {
+func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessage, principal string) {
 	// The two wrapper objects leave up to 32 levels in an inner tool payload.
 	value, err := DecodeJSON(bytes.NewReader(call.Params), 34)
 	if err != nil {
@@ -693,7 +706,7 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call rpcMessag
 			structured = structuredObject(encoded)
 		}
 	}
-	rpcResult(w, call.ID, ToolResponse{Content: []textContent{{"text", text}}, StructuredContent: structured, IsError: isError})
+	rpcResult(w, call.ID, ToolResponse{Content: []TextContent{{"text", text}}, StructuredContent: structured, IsError: isError})
 }
 
 func structuredObject(encoded json.RawMessage) any {
@@ -738,7 +751,7 @@ func validateArguments(spec Tool, args map[string]any) error {
 	return nil
 }
 
-func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call rpcMessage, principal string) {
+func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call RPCMessage, principal string) {
 	var params struct {
 		URI string `json:"uri"`
 	}
@@ -758,7 +771,7 @@ func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call rpcMe
 	ctx := context.WithValue(r.Context(), principalKey{}, principal)
 	text, err := s.cfg.ReadResource(ctx, params.URI)
 	if err != nil {
-		rpcError(w, http.StatusOK, call.ID, -32603, "Resource could not be read")
+		rpcError(w, http.StatusOK, call.ID, -32603, "Resource could not be read: "+err.Error())
 		return
 	}
 	rpcResult(w, call.ID, map[string]any{"contents": []map[string]string{
