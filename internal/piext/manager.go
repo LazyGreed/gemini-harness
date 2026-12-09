@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -157,13 +156,23 @@ func New(cfg Config) (*Manager, error) {
 }
 
 func (m *Manager) writeHarness() error {
-	hostPath := filepath.Join(m.runtimeDir, hostScriptName)
-	shimPath := filepath.Join(m.runtimeDir, shimScriptName)
-	if err := safefs.WriteFileAtomic(hostPath, []byte(jsHostHarness), 0o600); err != nil {
-		return fmt.Errorf("piext: write host harness: %w", err)
+	files := []struct {
+		name    string
+		content string
+		label   string
+	}{
+		{hostScriptName, jsHostHarness, "host harness"},
+		{shimScriptName, jsAPIShim, "api shim"},
+		{tuiShimScriptName, jsTUIShim, "tui shim"},
+		{aiShimScriptName, jsAIShim, "ai shim"},
+		{agentCoreShimScriptName, jsAgentCoreShim, "agent-core shim"},
+		{typeboxShimScriptName, jsTypeBoxShim, "typebox shim"},
 	}
-	if err := safefs.WriteFileAtomic(shimPath, []byte(jsAPIShim), 0o600); err != nil {
-		return fmt.Errorf("piext: write api shim: %w", err)
+	for _, f := range files {
+		target := filepath.Join(m.runtimeDir, f.name)
+		if err := safefs.WriteFileAtomic(target, []byte(f.content), 0o600); err != nil {
+			return fmt.Errorf("piext: write %s: %w", f.label, err)
+		}
 	}
 	return nil
 }
@@ -387,19 +396,11 @@ func (m *Manager) Status() Status {
 }
 
 func (m *Manager) runtimeName() string {
-	if m.cfg.NodePath != "" {
-		return "node:" + m.cfg.NodePath
+	kind, path, err := m.resolveRuntime()
+	if err != nil {
+		return "unavailable"
 	}
-	if path, err := exec.LookPath("node"); err == nil {
-		return "node:" + path
-	}
-	if m.cfg.BunPath != "" {
-		return "bun:" + m.cfg.BunPath
-	}
-	if path, err := exec.LookPath("bun"); err == nil {
-		return "bun:" + path
-	}
-	return "unavailable"
+	return kind + ":" + path
 }
 
 func cloneExtensions(in []ExtensionStatus) []ExtensionStatus {

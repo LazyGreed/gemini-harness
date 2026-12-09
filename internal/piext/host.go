@@ -29,9 +29,13 @@ const (
 	maxRPCOutput   = 4 << 20
 	maxExecOutput  = 1 << 20
 	maxLogLines    = 400
-	readyPrefix    = "PIEXT_READY "
-	hostScriptName = "host.cjs"
-	shimScriptName = "shim.mjs"
+	readyPrefix             = "PIEXT_READY "
+	hostScriptName          = "host.cjs"
+	shimScriptName          = "shim.mjs"
+	tuiShimScriptName       = "tui-shim.mjs"
+	aiShimScriptName        = "ai-shim.mjs"
+	agentCoreShimScriptName = "agent-core-shim.mjs"
+	typeboxShimScriptName   = "typebox-shim.mjs"
 )
 
 type sidecar struct {
@@ -538,20 +542,25 @@ func writeRPC(w http.ResponseWriter, ok bool, result any, errMsg string) {
 	})
 }
 
-func (m *Manager) runtimeCommand() (string, error) {
-	if m.cfg.NodePath != "" {
-		return m.cfg.NodePath, nil
-	}
-	if path, err := exec.LookPath("node"); err == nil {
-		return path, nil
-	}
+func (m *Manager) resolveRuntime() (kind, path string, err error) {
 	if m.cfg.BunPath != "" {
-		return m.cfg.BunPath, nil
+		return "bun", m.cfg.BunPath, nil
 	}
-	if path, err := exec.LookPath("bun"); err == nil {
-		return path, nil
+	if m.cfg.NodePath != "" {
+		return "node", m.cfg.NodePath, nil
 	}
-	return "", errors.New("a Node.js or Bun runtime is required for Pi extension hosts")
+	if found, lookErr := exec.LookPath("bun"); lookErr == nil {
+		return "bun", found, nil
+	}
+	if found, lookErr := exec.LookPath("node"); lookErr == nil {
+		return "node", found, nil
+	}
+	return "", "", errors.New("a Bun or Node.js runtime is required for Pi extension hosts")
+}
+
+func (m *Manager) runtimeCommand() (string, error) {
+	_, path, err := m.resolveRuntime()
+	return path, err
 }
 
 // ScopedExecEnv returns a minimal allowlisted environment for extension exec

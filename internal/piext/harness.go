@@ -1,9 +1,14 @@
 package piext
 
-// jsAPIShim is injected into the isolated host runtime. Both supported Pi
-// package aliases resolve to this module.
+// jsAPIShim is injected into the isolated host runtime for
+// @earendil-works/pi-coding-agent and @mariozechner/pi-coding-agent.
 const jsAPIShim = `
+import os from 'node:os';
+import path from 'node:path';
+
 const api = () => globalThis.__PIEXT_API__;
+export const CONFIG_DIR_NAME = '.pi';
+export const getAgentDir = () => process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
 export const ExtensionAPI = class ExtensionAPI {};
 export const AbortSignal = globalThis.AbortSignal;
 export const exec = (...args) => api().exec(...args);
@@ -17,7 +22,339 @@ export const events = {
   emit: (...args) => api().events.emit(...args),
 };
 export const tool = (spec) => spec;
-export default { ExtensionAPI, AbortSignal, exec, registerTool, registerCommand, on, events, tool };
+export const defineTool = (spec) => spec;
+export const convertToLlm = (messages) => Array.isArray(messages) ? messages : [];
+export const estimateTokens = (value) => {
+  const s = typeof value === 'string' ? value : JSON.stringify(value || '');
+  return Math.ceil(s.length / 4);
+};
+export const calculateContextTokens = (usage) => {
+  if (!usage || typeof usage !== 'object') return 0;
+  if (typeof usage.totalTokens === 'number') return usage.totalTokens;
+  return (Number(usage.input) || 0) + (Number(usage.output) || 0) + (Number(usage.cacheRead) || 0) + (Number(usage.cacheWrite) || 0);
+};
+export const buildSessionContext = (entries, leafId) => ({
+  messages: Array.isArray(entries) ? entries.filter((e) => e && e.type === 'message' && e.message).map((e) => e.message) : [],
+  thinkingLevel: 'off',
+  model: null,
+  leafId: leafId || null,
+});
+export const getMarkdownTheme = () => ({});
+export const getSelectListTheme = () => ({});
+export const parseFrontmatter = (raw) => {
+  const text = String(raw || '');
+  if (!text.startsWith('---')) return { frontmatter: {}, body: text };
+  const end = text.indexOf('\n---', 3);
+  if (end < 0) return { frontmatter: {}, body: text };
+  const frontmatter = {};
+  for (const line of text.slice(3, end).split('\n')) {
+    const idx = line.indexOf(':');
+    if (idx > 0) {
+      frontmatter[line.slice(0, idx).trim()] = line.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+    }
+  }
+  return { frontmatter, body: text.slice(end + 4).replace(/^\r?\n/, '') };
+};
+export class AgentSession {}
+export class SessionManager {
+  static inMemory() { return new SessionManager(); }
+  static create() { return new SessionManager(); }
+  getEntries() { return []; }
+  getBranch() { return []; }
+  getLeafId() { return null; }
+  getSessionFile() { return null; }
+}
+export class SettingsManager {
+  static inMemory() { return new SettingsManager(); }
+  static create() { return new SettingsManager(); }
+  get() { return undefined; }
+}
+export class DefaultResourceLoader {}
+export class DefaultPackageManager {}
+export class ProjectTrustStore {}
+export const createAgentSession = async () => { throw new Error('tier 3 unsupported: createAgentSession'); };
+export const createCodemodeExtension = () => () => {};
+export const createMcpExtension = () => () => {};
+export const createToolSearchExtension = () => () => {};
+export const createCodingTools = () => [];
+export const createReadOnlyTools = () => [];
+
+export default {
+  CONFIG_DIR_NAME,
+  getAgentDir,
+  ExtensionAPI,
+  AbortSignal,
+  exec,
+  registerTool,
+  registerCommand,
+  on,
+  events,
+  tool,
+  defineTool,
+  convertToLlm,
+  estimateTokens,
+  calculateContextTokens,
+  buildSessionContext,
+  getMarkdownTheme,
+  getSelectListTheme,
+  parseFrontmatter,
+  AgentSession,
+  SessionManager,
+  SettingsManager,
+  DefaultResourceLoader,
+  DefaultPackageManager,
+  ProjectTrustStore,
+  createAgentSession,
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
+  createCodingTools,
+  createReadOnlyTools,
+};
+`
+
+// jsTUIShim provides a headless compatibility shim for @earendil-works/pi-tui
+// and @mariozechner/pi-tui so Pi 1.8.0 extensions that import TUI components
+// load cleanly without a terminal UI.
+const jsTUIShim = `
+export const stripTerminalSequences = (text) => String(text == null ? '' : text).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+export const visibleWidth = (text) => stripTerminalSequences(text).length;
+export const truncateToWidth = (text, maxWidth, ellipsis = '...') => {
+  const s = String(text == null ? '' : text);
+  if (!maxWidth || maxWidth <= 0 || s.length <= maxWidth) return s;
+  const cut = Math.max(0, maxWidth - ellipsis.length);
+  return s.slice(0, cut) + ellipsis;
+};
+export const wrapTextWithAnsi = (text, width) => {
+  const s = String(text == null ? '' : text);
+  if (!width || width <= 0) return s.split('\n');
+  const out = [];
+  for (const line of s.split('\n')) {
+    if (line.length <= width) { out.push(line); continue; }
+    for (let i = 0; i < line.length; i += width) out.push(line.slice(i, i + width));
+  }
+  return out;
+};
+export const matchesKey = () => false;
+export const isKeyRelease = () => false;
+export const decodeKittyPrintable = () => null;
+export const fuzzyMatch = (query, target) => {
+  const q = String(query == null ? '' : query).toLowerCase();
+  const t = String(target == null ? '' : target).toLowerCase();
+  return { matched: t.includes(q), score: t.includes(q) ? 1 : 0 };
+};
+export const fuzzyFilter = (items, query, getText) => {
+  const list = Array.isArray(items) ? items : [];
+  const q = String(query == null ? '' : query).toLowerCase();
+  if (!q) return list;
+  return list.filter((item) => String(getText ? getText(item) : item).toLowerCase().includes(q));
+};
+export class Text {
+  constructor(text = '', paddingX = 0, paddingY = 0) {
+    this.text = String(text == null ? '' : text);
+    this.paddingX = paddingX;
+    this.paddingY = paddingY;
+  }
+  render() { return this.text.split('\n'); }
+  invalidate() {}
+}
+export class Box {
+  constructor(...args) { this.children = []; this.args = args; }
+  addChild(child) { this.children.push(child); }
+  removeChild(child) { this.children = this.children.filter((c) => c !== child); }
+  clear() { this.children = []; }
+  render() { return []; }
+  invalidate() {}
+}
+export class Container {
+  constructor() { this.children = []; }
+  addChild(child) { this.children.push(child); }
+  removeChild(child) { this.children = this.children.filter((c) => c !== child); }
+  clear() { this.children = []; }
+  render() { return []; }
+  invalidate() {}
+}
+export class Markdown {
+  constructor(text = '') { this.text = String(text == null ? '' : text); }
+  render() { return this.text.split('\n'); }
+  invalidate() {}
+}
+export class SelectList {
+  constructor(items = []) { this.items = items; }
+  render() { return []; }
+  handleInput() {}
+  invalidate() {}
+}
+export class SettingsList {
+  constructor(items = []) { this.items = items; }
+  render() { return []; }
+  handleInput() {}
+  invalidate() {}
+}
+export class Editor {
+  constructor() { this.text = ''; }
+  getText() { return this.text; }
+  setText(text) { this.text = String(text == null ? '' : text); }
+  render() { return []; }
+  handleInput() {}
+  invalidate() {}
+}
+export class Input {
+  constructor() { this.value = ''; }
+  getValue() { return this.value; }
+  setValue(val) { this.value = String(val == null ? '' : val); }
+  render() { return []; }
+  handleInput() {}
+  invalidate() {}
+}
+export class Spacer {
+  constructor(lines = 1) { this.lines = lines; }
+  render() { return Array(Math.max(0, Number(this.lines) || 0)).fill(''); }
+  invalidate() {}
+}
+export default {
+  stripTerminalSequences,
+  visibleWidth,
+  truncateToWidth,
+  wrapTextWithAnsi,
+  matchesKey,
+  isKeyRelease,
+  decodeKittyPrintable,
+  fuzzyMatch,
+  fuzzyFilter,
+  Text,
+  Box,
+  Container,
+  Markdown,
+  SelectList,
+  SettingsList,
+  Editor,
+  Input,
+  Spacer,
+};
+`
+
+// jsAIShim provides a compatibility shim for @earendil-works/pi-ai (and /compat).
+const jsAIShim = `
+export const createAssistantMessageEventStream = () => ({
+  push() {},
+  end() {},
+  [Symbol.asyncIterator]: async function* () {},
+});
+export const isContextOverflow = () => false;
+export const streamSimple = async () => { throw new Error('tier 3 unsupported: pi-ai streamSimple'); };
+export const stream = async () => { throw new Error('tier 3 unsupported: pi-ai stream'); };
+export const completeSimple = async () => { throw new Error('tier 3 unsupported: pi-ai completeSimple'); };
+export const complete = async () => { throw new Error('tier 3 unsupported: pi-ai complete'); };
+export default {
+  createAssistantMessageEventStream,
+  isContextOverflow,
+  streamSimple,
+  stream,
+  completeSimple,
+  complete,
+};
+`
+
+// jsAgentCoreShim provides a compatibility shim for @earendil-works/pi-agent-core.
+const jsAgentCoreShim = `
+export const agentLoop = async () => { throw new Error('tier 3 unsupported: pi-agent-core agentLoop'); };
+export default { agentLoop };
+`
+
+// jsTypeBoxShim provides a lightweight JSON Schema builder fallback when a Pi
+// package imports "typebox" or "@sinclair/typebox" as a peer dependency that is
+// not installed in node_modules.
+const jsTypeBoxShim = `
+const OPTIONAL = Symbol('piext.typebox.optional');
+function merge(base, opts) {
+  return opts && typeof opts === 'object' ? Object.assign({}, base, opts) : base;
+}
+const typeTarget = {
+  Object(properties, opts) {
+    const props = {};
+    const required = [];
+    if (properties && typeof properties === 'object') {
+      for (const [key, schema] of Object.entries(properties)) {
+        if (schema && typeof schema === 'object' && schema[OPTIONAL]) {
+          const copy = Object.assign({}, schema);
+          delete copy[OPTIONAL];
+          props[key] = copy;
+        } else {
+          props[key] = schema;
+          required.push(key);
+        }
+      }
+    }
+    const out = merge({ type: 'object', properties: props }, opts);
+    if (required.length > 0 && !out.required) out.required = required;
+    return out;
+  },
+  String(opts) { return merge({ type: 'string' }, opts); },
+  Number(opts) { return merge({ type: 'number' }, opts); },
+  Integer(opts) { return merge({ type: 'integer' }, opts); },
+  Boolean(opts) { return merge({ type: 'boolean' }, opts); },
+  Null(opts) { return merge({ type: 'null' }, opts); },
+  Any(opts) { return merge({}, opts); },
+  Unknown(opts) { return merge({}, opts); },
+  Never(opts) { return merge({ not: {} }, opts); },
+  Array(items, opts) { return merge({ type: 'array', items }, opts); },
+  Tuple(items, opts) { return merge({ type: 'array', items }, opts); },
+  Optional(schema) {
+    const out = schema && typeof schema === 'object' ? Object.assign({}, schema) : { type: 'string' };
+    out[OPTIONAL] = true;
+    return out;
+  },
+  Readonly(schema) { return schema && typeof schema === 'object' ? Object.assign({}, schema) : {}; },
+  Literal(value, opts) { return merge({ const: value }, opts); },
+  Union(anyOf, opts) { return merge({ anyOf: Array.isArray(anyOf) ? anyOf : [] }, opts); },
+  Intersect(allOf, opts) { return merge({ allOf: Array.isArray(allOf) ? allOf : [] }, opts); },
+  Enum(enumObj, opts) {
+    const values = Array.isArray(enumObj) ? enumObj : (enumObj && typeof enumObj === 'object' ? Object.values(enumObj) : []);
+    return merge({ enum: values }, opts);
+  },
+  Record(_key, value, opts) { return merge({ type: 'object', additionalProperties: value }, opts); },
+  Partial(schema, opts) {
+    const out = schema && typeof schema === 'object' ? Object.assign({}, schema) : { type: 'object' };
+    delete out.required;
+    return merge(out, opts);
+  },
+  Required(schema, opts) {
+    const out = schema && typeof schema === 'object' ? Object.assign({}, schema) : { type: 'object' };
+    if (out.properties && typeof out.properties === 'object') out.required = Object.keys(out.properties);
+    return merge(out, opts);
+  },
+  Pick(schema, keys, opts) {
+    const props = {};
+    const keyList = Array.isArray(keys) ? keys : [];
+    for (const k of keyList) {
+      if (schema && schema.properties && k in schema.properties) props[k] = schema.properties[k];
+    }
+    return merge({ type: 'object', properties: props }, opts);
+  },
+  Omit(schema, keys, opts) {
+    const omit = new Set(Array.isArray(keys) ? keys : []);
+    const props = {};
+    if (schema && schema.properties) {
+      for (const [k, v] of Object.entries(schema.properties)) {
+        if (!omit.has(k)) props[k] = v;
+      }
+    }
+    return merge({ type: 'object', properties: props }, opts);
+  },
+  Ref(id, opts) { return merge({ $ref: id }, opts); },
+  Recursive(fn, opts) { return merge(typeof fn === 'function' ? fn({ $ref: '#' }) : { type: 'object' }, opts); },
+};
+export const Type = new Proxy(typeTarget, {
+  get(obj, prop) {
+    if (prop in obj) return obj[prop];
+    if (typeof prop === 'string') return (opts) => merge({ type: 'object' }, opts);
+    return undefined;
+  },
+});
+export const Kind = Symbol.for('TypeBox.Kind');
+export const OptionalKind = OPTIONAL;
+export default { Type, Kind, OptionalKind };
 `
 
 // jsHostHarness loads one extension, exposes its registered surface to the Go
@@ -131,12 +468,32 @@ function rejectTier3(feature) {
   return Promise.reject(new Error('tier 3 unsupported: ' + feature));
 }
 
+const flags = new Map();
 const target = {
   name: NAME,
   cwd: WORKSPACE,
   permissions: PERMISSIONS,
   events,
   AbortSignal: globalThis.AbortSignal,
+  getActiveTools() { return Array.from(tools.keys()); },
+  getAllTools() { return toolMetadata(); },
+  getCommands() { return commandMetadata(); },
+  setActiveTools() { return undefined; },
+  registerFlag(name, spec) { flags.set(String(name || ''), spec && spec.default); },
+  getFlag(name) { return flags.get(String(name || '')); },
+  registerShortcut() {
+    warn('registerShortcut', 3, 'shortcut registration is unsupported and was ignored');
+    return () => {};
+  },
+  appendEntry() {
+    warn('appendEntry', 3, 'session appendEntry is unsupported and was ignored');
+  },
+  sendMessage() {
+    warn('sendMessage', 3, 'sendMessage is unsupported and was ignored');
+  },
+  sendUserMessage() {
+    warn('sendUserMessage', 3, 'sendUserMessage is unsupported and was ignored');
+  },
   on(event, handler) {
     if (typeof handler !== 'function') throw new TypeError('pi.on requires a handler function');
     if (TIER3_HOOKS.has(event)) {
@@ -238,6 +595,7 @@ function stripTypes(code) {
   try {
     const mod = require('node:module');
     if (typeof mod.stripTypeScriptTypes === 'function') {
+      try { return mod.stripTypeScriptTypes(code, { mode: 'transform' }); } catch (_) {}
       return mod.stripTypeScriptTypes(code, { mode: 'strip' });
     }
   } catch (_) {}
@@ -255,52 +613,129 @@ function naiveStrip(code) {
   return code;
 }
 
-function resolveSpecifier(spec, dir, shimURL) {
-  if (spec === '@earendil-works/pi-coding-agent' || spec.startsWith('@earendil-works/pi-coding-agent/')) return shimURL;
-  if (spec === '@mariozechner/pi-coding-agent' || spec.startsWith('@mariozechner/pi-coding-agent/')) return shimURL;
-  if (spec.startsWith('node:') || spec.startsWith('data:') || spec.startsWith('file:')) return spec;
-  if (spec.startsWith('.')) return pathToFileURL(path.resolve(dir, spec)).href;
-  if (path.isAbsolute(spec)) return pathToFileURL(spec).href;
-  try {
-    const resolved = require.resolve(spec, { paths: [dir, process.cwd()] });
-    if (path.isAbsolute(resolved)) return pathToFileURL(resolved).href;
-  } catch (_) {}
-  return spec;
+function shimPathForSpecifier(spec) {
+  if (spec === '@earendil-works/pi-coding-agent' || spec.startsWith('@earendil-works/pi-coding-agent/') ||
+      spec === '@mariozechner/pi-coding-agent' || spec.startsWith('@mariozechner/pi-coding-agent/')) {
+    return path.join(RUNTIME_DIR, 'shim.mjs');
+  }
+  if (spec === '@earendil-works/pi-tui' || spec.startsWith('@earendil-works/pi-tui/') ||
+      spec === '@mariozechner/pi-tui' || spec.startsWith('@mariozechner/pi-tui/')) {
+    return path.join(RUNTIME_DIR, 'tui-shim.mjs');
+  }
+  if (spec === '@earendil-works/pi-ai' || spec.startsWith('@earendil-works/pi-ai/') ||
+      spec === '@mariozechner/pi-ai' || spec.startsWith('@mariozechner/pi-ai/')) {
+    return path.join(RUNTIME_DIR, 'ai-shim.mjs');
+  }
+  if (spec === '@earendil-works/pi-agent-core' || spec.startsWith('@earendil-works/pi-agent-core/') ||
+      spec === '@mariozechner/pi-agent-core' || spec.startsWith('@mariozechner/pi-agent-core/')) {
+    return path.join(RUNTIME_DIR, 'agent-core-shim.mjs');
+  }
+  return null;
 }
 
-function rewriteESM(code, entry) {
-  const dir = path.dirname(entry);
-  const shimURL = pathToFileURL(path.join(RUNTIME_DIR, 'shim.mjs')).href;
-  return code.replace(/(\bfrom\s*|\bimport\s*\(\s*|\bimport\s*)(['"])([^'"]+)\2/g, (match, prefix, quote, spec) => {
-    return prefix + quote + resolveSpecifier(spec, dir, shimURL) + quote;
-  });
+function isTypeBoxSpecifier(spec) {
+  return spec === 'typebox' || spec.startsWith('typebox/') ||
+    spec === '@sinclair/typebox' || spec.startsWith('@sinclair/typebox/');
 }
 
-function isAlias(spec) {
-  return spec === '@earendil-works/pi-coding-agent' || spec.startsWith('@earendil-works/pi-coding-agent/') ||
-    spec === '@mariozechner/pi-coding-agent' || spec.startsWith('@mariozechner/pi-coding-agent/');
+let moduleHooksRegistered = false;
+async function registerModuleHooks() {
+  if (moduleHooksRegistered) return;
+  moduleHooksRegistered = true;
+
+  if (globalThis.Bun && typeof globalThis.Bun.plugin === 'function') {
+    const [apiMod, tuiMod, aiMod, coreMod, typeboxMod] = await Promise.all([
+      import(pathToFileURL(path.join(RUNTIME_DIR, 'shim.mjs')).href),
+      import(pathToFileURL(path.join(RUNTIME_DIR, 'tui-shim.mjs')).href),
+      import(pathToFileURL(path.join(RUNTIME_DIR, 'ai-shim.mjs')).href),
+      import(pathToFileURL(path.join(RUNTIME_DIR, 'agent-core-shim.mjs')).href),
+      import(pathToFileURL(path.join(RUNTIME_DIR, 'typebox-shim.mjs')).href),
+    ]);
+    const entryReq = Module.createRequire(ENTRY || __filename);
+    const hasPackage = (spec) => {
+      try { entryReq.resolve(spec); return true; } catch (_) { return false; }
+    };
+    const asExports = (mod) => Object.assign({}, mod);
+    await globalThis.Bun.plugin({
+      name: 'piext-peer-shims',
+      setup(build) {
+        for (const spec of ['@earendil-works/pi-coding-agent', '@mariozechner/pi-coding-agent']) {
+          build.module(spec, () => ({ exports: asExports(apiMod), loader: 'object' }));
+        }
+        for (const spec of ['@earendil-works/pi-tui', '@mariozechner/pi-tui']) {
+          build.module(spec, () => ({ exports: asExports(tuiMod), loader: 'object' }));
+        }
+        for (const spec of ['@earendil-works/pi-ai', '@earendil-works/pi-ai/compat', '@mariozechner/pi-ai', '@mariozechner/pi-ai/compat']) {
+          build.module(spec, () => ({ exports: asExports(aiMod), loader: 'object' }));
+        }
+        for (const spec of ['@earendil-works/pi-agent-core', '@mariozechner/pi-agent-core']) {
+          build.module(spec, () => ({ exports: asExports(coreMod), loader: 'object' }));
+        }
+        for (const spec of ['typebox', '@sinclair/typebox']) {
+          if (!hasPackage(spec)) {
+            build.module(spec, () => ({ exports: asExports(typeboxMod), loader: 'object' }));
+          }
+        }
+      },
+    });
+    return;
+  }
+
+  if (typeof Module.registerHooks === 'function') {
+    const { fileURLToPath } = require('node:url');
+    Module.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const shim = shimPathForSpecifier(specifier);
+        if (shim) {
+          return { url: pathToFileURL(shim).href, shortCircuit: true };
+        }
+        if (isTypeBoxSpecifier(specifier)) {
+          try { return nextResolve(specifier, context); }
+          catch (_) {
+            return { url: pathToFileURL(path.join(RUNTIME_DIR, 'typebox-shim.mjs')).href, shortCircuit: true };
+          }
+        }
+        try {
+          return nextResolve(specifier, context);
+        } catch (err) {
+          if (specifier.startsWith('.') && context && context.parentURL && context.parentURL.startsWith('file://')) {
+            const parentDir = path.dirname(fileURLToPath(context.parentURL));
+            const base = path.resolve(parentDir, specifier);
+            for (const candidate of [base + '.ts', base + '.mts', base + '.js', base + '.mjs', path.join(base, 'index.ts'), path.join(base, 'index.js')]) {
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                return { url: pathToFileURL(candidate).href, shortCircuit: true };
+              }
+            }
+          }
+          throw err;
+        }
+      },
+      load(url, context, nextLoad) {
+        if (url.startsWith('file://')) {
+          const filePath = fileURLToPath(url);
+          const ext = path.extname(filePath).toLowerCase();
+          if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
+            const raw = fs.readFileSync(filePath, 'utf8');
+            const stripped = stripTypes(raw);
+            const format = ext === '.cts' ? 'commonjs' : 'module';
+            return { format, source: stripped, shortCircuit: true };
+          }
+        }
+        return nextLoad(url, context);
+      },
+    });
+  }
 }
 
 async function loadExtension(entry) {
+  await registerModuleHooks();
   const extension = path.extname(entry).toLowerCase();
-  const isTS = extension === '.ts' || extension === '.mts' || extension === '.cts';
-  let source = fs.readFileSync(entry, 'utf8');
-  if (isTS) source = stripTypes(source);
-  const esm = extension === '.mjs' || extension === '.mts' ||
-    (extension !== '.cjs' && extension !== '.cts' &&
-      /\bexport\s+(default|const|function|async|class|let|var)\b/.test(source));
-  if (esm) {
-    const transformed = rewriteESM(source, entry);
-    const url = 'data:text/javascript;base64,' + Buffer.from(transformed, 'utf8').toString('base64');
-    return await import(url);
+  if (extension === '.cjs' || extension === '.cts') {
+    const realRequire = Module.createRequire(entry);
+    return realRequire(entry);
   }
-  const mod = new Module(entry, module);
-  mod.filename = entry;
-  mod.paths = Module._nodeModulePaths(path.dirname(entry));
-  const realRequire = Module.createRequire(entry);
-  mod.require = (spec) => isAlias(spec) ? globalThis.__PIEXT_SHIM__ : realRequire(spec);
-  mod._compile(source, entry);
-  return mod.exports;
+  const url = pathToFileURL(entry).href;
+  return await import(url);
 }
 
 function pickActivate(exported) {
@@ -337,6 +772,27 @@ function abortController() {
   return { signal: undefined, abort() {} };
 }
 
+function baseContext(controller, extra) {
+  return Object.assign({
+    cwd: WORKSPACE,
+    pi: api,
+    signal: controller.signal,
+    hasUI: false,
+    ui: api.ui,
+    isProjectTrusted() { return true; },
+    isIdle() { return true; },
+    hasPendingMessages() { return false; },
+    model: null,
+    modelRegistry: { getAvailable() { return []; }, find() { return null; } },
+    sessionManager: {
+      getEntries() { return []; },
+      getBranch() { return []; },
+      getLeafId() { return null; },
+      getSessionFile() { return null; },
+    },
+  }, extra || {});
+}
+
 async function invokeTool(payload) {
   const name = String(payload.name || '');
   const tool = tools.get(name);
@@ -348,11 +804,11 @@ async function invokeTool(payload) {
     updates.push(update);
     const list = hooks.get('tool_execution_update') || [];
     for (const handler of list) {
-      try { handler({ tool: name, update, event: 'tool_execution_update' }, { cwd: WORKSPACE, pi: api, signal: controller.signal }); }
+      try { handler({ tool: name, update, event: 'tool_execution_update' }, baseContext(controller)); }
       catch (err) { warn('tool_execution_update', 0, String(err && err.message || err)); }
     }
   };
-  const context = { cwd: WORKSPACE, pi: api, signal: controller.signal, onUpdate, callId: payload.callId || '' };
+  const context = baseContext(controller, { onUpdate, callId: payload.callId || '' });
   let result;
   if (tool.arity >= 2) {
     result = await tool.execute(payload.callId || ('call-' + Date.now()), args, controller.signal, onUpdate, context);
@@ -368,7 +824,7 @@ async function invokeCommand(payload) {
   if (!command) throw new Error('unknown command: ' + name);
   const args = payload.args && typeof payload.args === 'object' ? payload.args : {};
   const controller = abortController();
-  const context = { cwd: WORKSPACE, pi: api, signal: controller.signal };
+  const context = baseContext(controller);
   if (command.arity >= 2) return await command.handler(args, context);
   if (command.arity === 1) return await command.handler(args);
   return await command.handler();
@@ -434,7 +890,7 @@ async function invokeHook(payload) {
   };
   for (const handler of list) {
     const controller = abortController();
-    const context = { cwd: WORKSPACE, pi: api, signal: controller.signal, event };
+    const context = baseContext(controller, { event });
     const eventObject = Object.assign({}, payload.payload || {}, { event, signal: controller.signal });
     try {
       const value = handler.length >= 2 ? await handler(eventObject, context) : await handler(eventObject);

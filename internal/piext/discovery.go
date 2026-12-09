@@ -19,8 +19,13 @@ const (
 
 type packageManifest struct {
 	Name       string     `json:"name"`
+	Main       string     `json:"main"`
 	Extensions []string   `json:"extensions"`
 	Pi         piManifest `json:"pi"`
+}
+
+type piAgentSettings struct {
+	Packages []json.RawMessage `json:"packages"`
 }
 
 type piManifest struct {
@@ -83,6 +88,9 @@ func (m *Manager) discover() ([]DiscoveredExtension, []HookWarning, error) {
 	scanPackages(filepath.Join(home, ".pi", "agent", "packages"), "package")
 	scanPackages(filepath.Join(home, ".pi", "packages"), "package")
 	scanPackages(filepath.Join(m.cfg.WorkspaceRoot, ".pi", "packages"), "package")
+	for _, pkgDir := range discoverAgentNPMPackages(home, &warnings) {
+		scanPackageOrFiles(pkgDir.path, "package", addExt, &warnings)
+	}
 
 	for _, raw := range m.cfg.ExtensionPaths {
 		path := strings.TrimSpace(raw)
@@ -102,6 +110,17 @@ func (m *Manager) discover() ([]DiscoveredExtension, []HookWarning, error) {
 		}
 		if info.IsDir() {
 			scanPackageOrFiles(path, "config", addExt, &warnings)
+			continue
+		}
+		if strings.EqualFold(filepath.Base(path), "package.json") {
+			found, err := readManifest(filepath.Dir(path), "config")
+			if err != nil {
+				warnings = append(warnings, HookWarning{Event: "discovery", Message: fmt.Sprintf("%s: %v", raw, err)})
+				continue
+			}
+			for _, ext := range found {
+				addExt(ext)
+			}
 			continue
 		}
 		addFile(path, "config")
@@ -224,6 +243,9 @@ func readManifest(dir, source string) ([]DiscoveredExtension, error) {
 	if len(entries) == 0 {
 		entries = manifest.Extensions
 	}
+	if len(entries) == 0 && strings.TrimSpace(manifest.Main) != "" {
+		entries = []string{manifest.Main}
+	}
 	name := sanitizeName(manifest.Name)
 	if name == "" {
 		name = sanitizeName(filepath.Base(dir))
@@ -267,7 +289,7 @@ func resolvePackageEntry(dir, entry string) (string, error) {
 	}
 	info, err := os.Stat(absolute)
 	if err == nil && info.IsDir() {
-		for _, index := range []string{"index.js", "index.mjs", "index.cjs", "index.ts"} {
+		for _, index := range []string{"index.js", "index.mjs", "index.cjs", "index.ts", "index.mts", "index.cts"} {
 			indexPath := filepath.Join(absolute, index)
 			if fi, err := os.Stat(indexPath); err == nil && fi.Mode().IsRegular() {
 				return confinedEntry(base, indexPath)
@@ -448,6 +470,155 @@ func listPackageDirs(root string, warnings *[]HookWarning) []packageDirEntry {
 	return out
 }
 
+// discoverAgentNPMPackages resolves Pi packages declared in ~/.pi/agent/settings.json
+// and scans ~/.pi/agent/npm/node_modules/ for packages that explicitly declare pi.extensions.
+func discoverAgentNPMPackages(home string, warnings *[]HookWarning) []packageDirEntry {
+	if strings.TrimSpace(home) == "" {
+		return nil
+	}
+	agentDir := filepath.Join(home, ".pi", "agent")
+	npmNodeModules := filepath.Join(agentDir, "npm", "node_modules")
+
+	var out []packageDirEntry
+	seenPath := map[string]bool{}
+	addDir := func(name, dir string) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return
+		}
+		if seenPath[abs] {
+			return
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return
+		}
+		seenPath[abs] = true
+		out = append(out, packageDirEntry{name: name, path: abs})
+	}
+
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	if data, err := os.ReadFile(settingsPath); err == nil {
+		if len(data) <= maxManifestBytes {
+			var settings piAgentSettings
+			if unmarshalErr := json.Unmarshal(data, &settings); unmarshalErr != nil {
+				if warnings != nil {
+					*warnings = append(*warnings, HookWarning{
+						Event:   "discovery",
+						Message: fmt.Sprintf("%s: invalid settings.json: %v", settingsPath, unmarshalErr),
+					})
+				}
+			} else {
+				for _, raw := range settings.Packages {
+					spec := parseSettingsPackageSpec(raw)
+					if spec == "" {
+						continue
+					}
+					if pkgName, ok := parseNPMPackageSpec(spec); ok {
+						if err := validatePackageName(pkgName); err != nil {
+							continue
+						}
+						pkgDir, err := confinePackagePath(npmNodeModules, pkgName)
+						if err != nil {
+							continue
+						}
+						addDir(pkgName, pkgDir)
+						continue
+					}
+					if localPath, ok := resolveSettingsLocalPackagePath(spec, home, agentDir); ok {
+						addDir(filepath.Base(localPath), localPath)
+					}
+				}
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) && warnings != nil {
+		*warnings = append(*warnings, HookWarning{
+			Event:   "discovery",
+			Message: fmt.Sprintf("%s: %v", settingsPath, err),
+		})
+	}
+
+	// Fallback scan of ~/.pi/agent/npm/node_modules/ for Pi packages that declare
+	// pi.extensions in package.json (ignoring non-Pi transitive npm dependencies).
+	for _, pkgDir := range listPackageDirs(npmNodeModules, nil) {
+		if hasDeclaredPiExtensions(pkgDir.path) {
+			addDir(pkgDir.name, pkgDir.path)
+		}
+	}
+	return out
+}
+
+func parseSettingsPackageSpec(raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		return strings.TrimSpace(obj.Source)
+	}
+	return ""
+}
+
+func parseNPMPackageSpec(spec string) (string, bool) {
+	if !strings.HasPrefix(spec, "npm:") {
+		return "", false
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(spec, "npm:"))
+	if name == "" {
+		return "", false
+	}
+	if strings.HasPrefix(name, "@") {
+		slash := strings.IndexByte(name, '/')
+		if slash < 0 {
+			return "", false
+		}
+		if at := strings.IndexByte(name[slash+1:], '@'); at >= 0 {
+			name = name[:slash+1+at]
+		}
+	} else if at := strings.IndexByte(name, '@'); at >= 0 {
+		name = name[:at]
+	}
+	return strings.TrimSpace(name), name != ""
+}
+
+func resolveSettingsLocalPackagePath(spec, home, agentDir string) (string, bool) {
+	lower := strings.ToLower(spec)
+	if strings.HasPrefix(lower, "git:") || strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ssh://") {
+		return "", false
+	}
+	path := spec
+	if strings.HasPrefix(lower, "file://") {
+		path = strings.TrimPrefix(path, "file://")
+	}
+	if strings.HasPrefix(path, "~/") {
+		path = filepath.Join(home, path[2:])
+	} else if !filepath.IsAbs(path) {
+		path = filepath.Join(agentDir, path)
+	}
+	return path, path != ""
+}
+
+func hasDeclaredPiExtensions(dir string) bool {
+	manifestPath := filepath.Join(dir, "package.json")
+	info, err := os.Stat(manifestPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxManifestBytes {
+		return false
+	}
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return false
+	}
+	var manifest packageManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return false
+	}
+	return len(manifest.Pi.Extensions) > 0
+}
+
 func discoverPackageExtensions(pkgDir, source string) ([]DiscoveredExtension, []HookWarning) {
 	var found []DiscoveredExtension
 	var warnings []HookWarning
@@ -537,6 +708,11 @@ func (m *Manager) discoverSkills() []SkillInfo {
 			for _, skill := range discoverPackageSkills(pkgDir.path, "package") {
 				addSkill(skill)
 			}
+		}
+	}
+	for _, pkgDir := range discoverAgentNPMPackages(home, nil) {
+		for _, skill := range discoverPackageSkills(pkgDir.path, "package") {
+			addSkill(skill)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

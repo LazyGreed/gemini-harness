@@ -313,9 +313,23 @@ func (m *Manager) ListPackages() ([]PackageInfo, error) {
 	}
 
 	if home, err := m.userHome(); err == nil && home != "" {
+		seenGlobal := map[string]bool{}
 		globalRoot := filepath.Join(home, ".pi", "agent", "packages")
 		for _, dir := range listPackageDirs(globalRoot, nil) {
+			seenGlobal[dir.name] = true
 			out = append(out, inspectPackageDir(dir.name, dir.path, PackageScopeGlobal, true, nil))
+		}
+		for _, dir := range discoverAgentNPMPackages(home, nil) {
+			if seenGlobal[dir.name] {
+				continue
+			}
+			seenGlobal[dir.name] = true
+			meta := &PackageManifestEntry{
+				Name:   dir.name,
+				Source: "npm:" + dir.name,
+				Kind:   PackageKindNPM,
+			}
+			out = append(out, inspectPackageDir(dir.name, dir.path, PackageScopeGlobal, true, meta))
 		}
 	}
 
