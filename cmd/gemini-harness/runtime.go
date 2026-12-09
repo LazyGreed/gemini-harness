@@ -172,11 +172,6 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 		app.workflow.SetGUIEvidenceValidator(app.desktop.ValidateTaskEvidence)
 	}
 	ops := pruneDisabledOperations(harnessCatalog(cfg.DefaultTimeoutSec, cfg.ExecutionMode), cfg)
-	for _, op := range ops {
-		if op.Name == "job_start" {
-			op.Arguments["allow_gpu"] = defaulted("allow_gpu", cfg.AllowGPU).argument
-		}
-	}
 	if !cfg.DisableDesktop {
 		cua, err := desktopCatalog(desktop.Names())
 		if err != nil {
@@ -600,8 +595,8 @@ func (app *application) callGitOps(ctx context.Context, name string, args map[st
 			return nil, hookErr
 		}
 		return repo.Commit(ctx, gitops.CommitOptions{
-			Message: stringValue(args["message"]), Paths: paths, Amend: boolValue(args["amend"]),
-			AllowEmpty: boolValue(args["allow_empty"]), NoVerify: boolValue(args["no_verify"]),
+			Message: stringValue(args["message"]), Paths: paths, IncludeUntracked: boolValue(args["include_untracked"]),
+			Amend: boolValue(args["amend"]), AllowEmpty: boolValue(args["allow_empty"]), NoVerify: boolValue(args["no_verify"]),
 		})
 	case "fetch":
 		return repo.Fetch(ctx, gitops.FetchOptions{
@@ -679,7 +674,28 @@ func (app *application) callPiExt(ctx context.Context, name string, args map[str
 		var value any
 		var err error
 		if action == "call_tool" {
+			hookTool := target
+			if !strings.HasPrefix(hookTool, "pi:") {
+				hookTool = "pi:" + hookTool
+			}
+			if decision, hookErr := app.piext.InterceptToolCall(ctx, hookTool, callArgs); hookErr == nil {
+				if decision.Block {
+					reason := strings.TrimSpace(decision.Reason)
+					if reason == "" {
+						reason = "blocked by pi extension"
+					}
+					return nil, fmt.Errorf("pi_extensions: %s blocked: %s", hookTool, reason)
+				}
+				if decision.Args != nil {
+					callArgs = decision.Args
+				}
+			}
 			value, err = app.piext.CallTool(ctx, target, callArgs)
+			if err == nil {
+				if decision, hookErr := app.piext.ProcessToolResult(ctx, hookTool, value); hookErr == nil && decision.Modified {
+					value = decision.Result
+				}
+			}
 		} else {
 			value, err = app.piext.CallCommand(ctx, target, callArgs)
 		}
@@ -1019,18 +1035,59 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 	}
 	if full {
 		result["public_url"] = cfg.PublicURL
-		result["gpu"], _ = app.callJobs(ctx, "gpu_status", nil)
-		result["desktop"], _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
+		var (
+			gpuRes     any
+			desktopRes any
+			lspSnap    any
+			ptySnap    any
+			cdpSnap    any
+			wg         sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			gpuCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			defer cancel()
+			gpuRes, _ = app.callJobs(gpuCtx, "gpu_status", nil)
+		}()
+		go func() {
+			defer wg.Done()
+			desktopRes, _ = app.callDesktop(ctx, "desktop_manage", map[string]any{"action": "status"})
+		}()
 		if app.lsp != nil {
-			result["lsp_servers"] = app.lsp.Snapshot()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lspSnap = app.lsp.Snapshot()
+			}()
 		}
 		if app.pty != nil {
-			result["pty_sessions"] = app.pty.Snapshot()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ptySnap = app.pty.Snapshot()
+			}()
 		}
 		if app.cdp != nil {
-			cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-			result["cdp"] = app.cdp.Snapshot(cdpCtx)
-			cancel()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cdpCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+				defer cancel()
+				cdpSnap = app.cdp.Snapshot(cdpCtx)
+			}()
+		}
+		wg.Wait()
+		result["gpu"] = gpuRes
+		result["desktop"] = desktopRes
+		if app.lsp != nil {
+			result["lsp_servers"] = lspSnap
+		}
+		if app.pty != nil {
+			result["pty_sessions"] = ptySnap
+		}
+		if app.cdp != nil {
+			result["cdp"] = cdpSnap
 		}
 	} else {
 		lspRunning := 0
@@ -1120,6 +1177,9 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 		if repo, err := gitops.New(repoRoot); err == nil {
 			gitSummary := map[string]any{"repo_path": repoPath}
 			if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
+				if st.Entries == nil {
+					st.Entries = []gitops.StatusEntry{}
+				}
 				gitSummary["status"] = st
 			}
 			if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil {
@@ -1157,6 +1217,9 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 				entry["name"] = pname
 			}
 			if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
+				if st.Entries == nil {
+					st.Entries = []gitops.StatusEntry{}
+				}
 				entry["status"] = st
 			}
 			if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil && len(diff.Files) > 0 {
@@ -1178,10 +1241,26 @@ func (app *application) callSessionHandoff(ctx context.Context, _ string, args m
 	}
 	if app.piext != nil {
 		st := app.piext.Status()
-		handoff["pi_extensions"] = map[string]any{
-			"extensions": st.Extensions,
-			"tools":      st.Tools,
-			"commands":   st.Commands,
+		pi := map[string]any{}
+		if len(st.Extensions) > 0 {
+			pi["extensions"] = st.Extensions
+		}
+		if len(st.Tools) > 0 {
+			pi["tools"] = st.Tools
+		}
+		if len(st.Commands) > 0 {
+			pi["commands"] = st.Commands
+		}
+		if len(st.Skills) > 0 {
+			names := make([]string, 0, len(st.Skills))
+			for _, sk := range st.Skills {
+				names = append(names, sk.Name)
+			}
+			pi["skill_count"] = len(names)
+			pi["skill_names"] = names
+		}
+		if len(pi) > 0 {
+			handoff["pi_extensions"] = pi
 		}
 	}
 	if app.lsp != nil {

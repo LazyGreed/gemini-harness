@@ -351,3 +351,26 @@ func TestCDPClosedGuardAndDialWSLoopback(t *testing.T) {
 		t.Fatalf("dialWS canceled ctx = %v, want context.Canceled", err)
 	}
 }
+
+func TestCloseProjectEmptyProjectIDFallsBackToCloseBrowser(t *testing.T) {
+	client, err := New(t.TempDir(), "http://127.0.0.1:9222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	res, err := client.Call(context.Background(), "browser_cdp", map[string]any{"action": "close_project"})
+	if err != nil {
+		t.Fatalf("close_project with empty project_id failed: %v", err)
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T: %#v", res, res)
+	}
+	if m["ok"] != true {
+		t.Fatalf("expected ok=true, got %#v", m)
+	}
+	if m["closed"] != true {
+		t.Fatalf("expected closed=true, got %#v", m)
+	}
+}

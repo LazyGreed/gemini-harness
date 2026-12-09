@@ -823,6 +823,9 @@ func (m *Manager) ProcessToolResultWithArgs(ctx context.Context, tool string, ar
 			"toolName": tool,
 			"result":   decision.Result,
 		}
+		if contentBlocks := toolResultContentBlocks(decision.Result); contentBlocks != nil {
+			payload["content"] = contentBlocks
+		}
 		if args != nil {
 			payload["args"] = cloneMap(args)
 			payload["input"] = cloneMap(args)
@@ -848,7 +851,7 @@ func (m *Manager) ProcessToolResultWithArgs(ctx context.Context, tool string, ar
 			continue
 		}
 		if hook.HasResult {
-			decision.Result = hook.Result
+			decision.Result = applyToolResultReplacement(decision.Result, hook.Result, hook.FromContent)
 			decision.Modified = true
 		}
 	}
@@ -942,4 +945,31 @@ func cloneMap(in map[string]any) map[string]any {
 		out[key] = value
 	}
 	return out
+}
+
+func toolResultContentBlocks(result any) []map[string]any {
+	switch v := result.(type) {
+	case string:
+		return []map[string]any{{"type": "text", "text": v}}
+	case map[string]any:
+		if text, ok := v["content"].(string); ok {
+			return []map[string]any{{"type": "text", "text": text}}
+		}
+	}
+	return nil
+}
+
+func applyToolResultReplacement(current, replacement any, fromContent bool) any {
+	if fromContent {
+		if text, ok := replacement.(string); ok {
+			if origMap, isMap := current.(map[string]any); isMap {
+				if _, hasContent := origMap["content"].(string); hasContent {
+					cloned := cloneMap(origMap)
+					cloned["content"] = text
+					return cloned
+				}
+			}
+		}
+	}
+	return replacement
 }

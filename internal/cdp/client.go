@@ -618,7 +618,7 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		return c.launchBrowser(ctx)
 	case "close_project":
 		if projectID == "" {
-			return nil, errors.New("project_id is required for close_project")
+			return c.closeBrowser()
 		}
 		return c.closeProject(ctx, projectID)
 	case "close":

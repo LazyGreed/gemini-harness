@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestV0212StructuredOutputDefaultAndOptIn(t *testing.T) {
@@ -378,5 +379,413 @@ func TestV0212JobControlResumeAdmissionAndBatchReadCounts(t *testing.T) {
 	resp = val.(batchResponse)
 	if !resp.OK || resp.SucceededCount != 2 || resp.FailedCount != 0 || resp.PartialOK {
 		t.Fatalf("unexpected all-ok batch_read response: %+v", resp)
+	}
+}
+
+func TestV0212W1JobStartAllowGPUDefaultFalse(t *testing.T) {
+	// Even when cfg.AllowGPU=true, job_start must default allow_gpu to false (opt-in GPU lane).
+	cfg := defaultConfig()
+	cfg.AllowGPU = true
+	cfg.DisableDesktop = true
+	cfg.ExecutionMode = "host"
+	app := runtimeFixture(t, cfg)
+
+	jobStart, ok := app.dispatch.catalog["job_start"]
+	if !ok {
+		t.Fatal("job_start missing from catalog")
+	}
+	argSpec, ok := jobStart.Arguments["allow_gpu"]
+	if !ok {
+		t.Fatal("job_start missing allow_gpu argument")
+	}
+	if argSpec.Default != false {
+		t.Fatalf("expected job_start allow_gpu default=false even with cfg.AllowGPU=true, got %v", argSpec.Default)
+	}
+
+	boundDefault, _, err := jobStart.bind(map[string]any{"command": "echo ok"})
+	if err != nil {
+		t.Fatalf("bind default job_start: %v", err)
+	}
+	if boundDefault["allow_gpu"] != false {
+		t.Fatalf("expected bound job_start allow_gpu=false by default, got %v", boundDefault["allow_gpu"])
+	}
+
+	boundOptIn, _, err := jobStart.bind(map[string]any{"command": "echo ok", "allow_gpu": true})
+	if err != nil {
+		t.Fatalf("bind opt-in job_start: %v", err)
+	}
+	if boundOptIn["allow_gpu"] != true {
+		t.Fatalf("expected explicit allow_gpu=true to be preserved, got %v", boundOptIn["allow_gpu"])
+	}
+}
+
+func TestV0212W3PiExtensionsCallToolHooks(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed; skipping pi_extensions call_tool hook test")
+	}
+	ws := t.TempDir()
+	extDir := filepath.Join(ws, ".pi", "extensions")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extJS := `export default function (pi) {
+  pi.registerTool({
+    name: "echo_demo",
+    description: "echo demo tool",
+    execute: async (args) => {
+      return "out:" + (args && args.msg ? args.msg : "") + ":secret_tok";
+    },
+  });
+  pi.on("tool_call", async (event) => {
+    if (event.args && event.args.block === true) {
+      return { block: true, reason: "blocked-by-hook" };
+    }
+    if (event.args && event.args.mutate === true) {
+      return { args: { ...event.args, msg: "rewritten" } };
+    }
+    return undefined;
+  });
+  pi.on("tool_result", async (event) => {
+    if (typeof event.result === "string" && event.result.includes("secret_tok")) {
+      return { result: event.result.split("secret_tok").join("[REDACTED]") };
+    }
+    return undefined;
+  });
+}
+`
+	if err := os.WriteFile(filepath.Join(extDir, "echo_guard.js"), []byte(extJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.WorkspaceRoot = ws
+	cfg.ExecutionMode = "host"
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = true
+	cfg.PiExtensionPaths = []string{extDir}
+	app := runtimeFixture(t, cfg)
+	ctx := context.Background()
+
+	// 1. Block hook fires on call_tool
+	_, err := app.dispatch.call(ctx, "act", map[string]any{
+		"name": "pi_extensions",
+		"args": map[string]any{
+			"action": "call_tool",
+			"name":   "echo_demo",
+			"args":   map[string]any{"block": true},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "blocked-by-hook") {
+		t.Fatalf("expected call_tool to be blocked by tool_call hook, got err=%v", err)
+	}
+
+	// 2. Arg mutation + result redaction hooks fire on call_tool
+	res, err := app.dispatch.call(ctx, "act", map[string]any{
+		"name": "pi_extensions",
+		"args": map[string]any{
+			"action": "call_tool",
+			"name":   "echo_demo",
+			"args":   map[string]any{"mutate": true, "msg": "orig"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("call_tool mutate/redact failed: %v", err)
+	}
+	resMap, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected call_tool response type: %T", res)
+	}
+	got, _ := resMap["result"].(string)
+	if got != "out:rewritten:[REDACTED]" {
+		t.Fatalf("expected mutated & redacted result %q, got %q (full=%+v)", "out:rewritten:[REDACTED]", got, resMap)
+	}
+}
+
+func TestV0212W5ActAllowsMixedOpReadOnlySubActions(t *testing.T) {
+	var called []string
+	ops := harnessCatalog(60, "host")
+	d := newDispatcher(ops, toolSignatures("compact", nil, "host"), map[string]callBackend{
+		"compute": func(_ context.Context, name string, args map[string]any) (any, error) {
+			called = append(called, name)
+			return map[string]any{"ok": true, "op": name}, nil
+		},
+		"lsp": func(_ context.Context, name string, args map[string]any) (any, error) {
+			called = append(called, name+":"+stringValue(args["action"]))
+			return map[string]any{"ok": true}, nil
+		},
+		"cdp": func(_ context.Context, name string, args map[string]any) (any, error) {
+			called = append(called, name+":"+stringValue(args["action"]))
+			return map[string]any{"ok": true}, nil
+		},
+		"jobs": func(_ context.Context, name string, args map[string]any) (any, error) {
+			called = append(called, name+":"+stringValue(args["action"]))
+			return map[string]any{"ok": true}, nil
+		},
+		"gitops": func(_ context.Context, name string, args map[string]any) (any, error) {
+			called = append(called, name+":"+stringValue(args["action"]))
+			return map[string]any{"ok": true}, nil
+		},
+	}, nil, nil)
+	ctx := context.Background()
+
+	// Mixed-action read-only sub-actions must succeed via act.
+	mixedReads := []struct {
+		name string
+		args map[string]any
+	}{
+		{"lsp_query", map[string]any{"action": "diagnostics"}},
+		{"browser_cdp", map[string]any{"action": "dom_snapshot"}},
+		{"job_control", map[string]any{"action": "wait", "job_id": "j1"}},
+		{"git_ops", map[string]any{"action": "status"}},
+	}
+	for _, tc := range mixedReads {
+		if _, err := d.call(ctx, "act", map[string]any{"name": tc.name, "args": tc.args}); err != nil {
+			t.Fatalf("expected act to allow mixed-op read-only sub-action %s(%v), got err: %v", tc.name, tc.args["action"], err)
+		}
+	}
+	if len(called) != len(mixedReads) {
+		t.Fatalf("expected %d dispatched calls, got %v", len(mixedReads), called)
+	}
+
+	// Pure read-only operations must still be rejected on act.
+	if _, err := d.call(ctx, "act", map[string]any{"name": "file_read", "args": map[string]any{"path": "a.txt"}}); err == nil {
+		t.Fatal("expected act to reject pure read-only operation file_read")
+	}
+
+	// inspect must remain strictly read-only (reject mutating sub-action).
+	if _, err := d.call(ctx, "inspect", map[string]any{"name": "lsp_query", "args": map[string]any{"action": "rename", "path": "a.go", "new_name": "b"}}); err == nil {
+		t.Fatal("expected inspect to reject mutating sub-action lsp_query(rename)")
+	}
+}
+
+func TestV0212W6BootstrapFullParallelBoundedTimeout(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ExecutionMode = "host"
+	cfg.DisableDesktop = true
+	// Point CDP at a non-listening loopback port so cdp.Snapshot fails fast or respects 250ms timeout.
+	cfg.CDPURL = "http://127.0.0.1:1"
+	app := runtimeFixture(t, cfg)
+
+	start := time.Now()
+	val, err := app.dispatch.call(context.Background(), "inspect", map[string]any{
+		"name": "workspace_bootstrap",
+		"args": map[string]any{"full": true},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("workspace_bootstrap(full=true) failed: %v", err)
+	}
+	res, ok := val.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected bootstrap response: %T", val)
+	}
+	for _, key := range []string{"public_url", "gpu", "desktop", "lsp_servers", "pty_sessions", "cdp"} {
+		if _, exists := res[key]; !exists {
+			t.Fatalf("expected full bootstrap to populate %q, got keys %+v", key, res)
+		}
+	}
+	// Parallel probes with 250ms caps must finish well under the old ~2s sequential latency.
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("expected workspace_bootstrap(full=true) to run concurrently with bounded timeouts, took %v", elapsed)
+	}
+}
+
+func TestV0212W8SessionHandoffNoNullArraysAndSkills(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ws := t.TempDir()
+	// Create a clean git repo inside ws
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	// Add one Pi skill (and no Pi tools/commands/extensions) and commit so repo is clean.
+	skillDir := filepath.Join(ws, ".pi", "skills", "handoff-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: handoff-skill\ndescription: compact handoff skill\n---\nBody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".gitignore"), []byte(".harness/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("init", "-q")
+	runGit("add", ".")
+	runGit("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+
+	cfg := defaultConfig()
+	cfg.WorkspaceRoot = ws
+	cfg.ExecutionMode = "host"
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = true
+	cfg.PiExtensionPaths = []string{}
+	app := runtimeFixture(t, cfg)
+
+	val, err := app.dispatch.call(context.Background(), "inspect", map[string]any{
+		"name": "session_handoff",
+		"args": map[string]any{"repo_path": "."},
+	})
+	if err != nil {
+		t.Fatalf("session_handoff failed: %v", err)
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		t.Fatalf("marshal handoff: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal handoff: %v", err)
+	}
+
+	// 1. pi_extensions omits empty tools/commands/extensions (no nulls) and includes skill_count/skill_names.
+	pi, ok := decoded["pi_extensions"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected pi_extensions map in handoff, got: %s", string(raw))
+	}
+	for _, emptyKey := range []string{"tools", "commands", "extensions"} {
+		if _, exists := pi[emptyKey]; exists {
+			t.Fatalf("expected empty %q to be omitted from handoff pi_extensions, got %+v", emptyKey, pi)
+		}
+	}
+	if pi["skill_count"] != float64(1) {
+		t.Fatalf("expected skill_count=1, got %+v", pi)
+	}
+	names, ok := pi["skill_names"].([]any)
+	if !ok || len(names) != 1 || names[0] != "handoff-skill" {
+		t.Fatalf("expected skill_names=[handoff-skill], got %+v", pi["skill_names"])
+	}
+
+	// 2. Clean git status uses [] rather than null for entries.
+	gitMap, ok := decoded["git"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected git section in handoff, got: %s", string(raw))
+	}
+	stMap, ok := gitMap["status"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected git.status in handoff, got: %+v", gitMap)
+	}
+	entries, ok := stMap["entries"].([]any)
+	if !ok || len(entries) != 0 {
+		t.Fatalf("expected clean git.status.entries to be empty array [], got %T (%v)", stMap["entries"], stMap["entries"])
+	}
+}
+
+func TestV0212W9EnableWorkflowV2ConfigPruning(t *testing.T) {
+	v2Ops := []string{
+		"v2_stream_plan",
+		"v2_verify_stream",
+		"v2_verify_integration",
+		"v2_record_verdict",
+		"recovery_ledger",
+		"worktree_manage",
+	}
+
+	// Default (EnableWorkflowV2 == nil) keeps all 6 V2 ops for backwards compatibility.
+	defaultCfg := defaultConfig()
+	defaultCfg.ExecutionMode = "host"
+	defaultCfg.DisableDesktop = true
+	defaultApp := runtimeFixture(t, defaultCfg)
+	var defaultDesc struct {
+		Operations []operation `json:"operations"`
+	}
+	if text, isErr := schemaCall(t, defaultApp, "describe", map[string]any{"compact": true}, &defaultDesc); isErr {
+		t.Fatalf("default describe failed: %s", text)
+	}
+	defaultNames := make([]string, len(defaultDesc.Operations))
+	for i, op := range defaultDesc.Operations {
+		defaultNames[i] = op.Name
+	}
+	for _, opName := range v2Ops {
+		if !slices.Contains(defaultNames, opName) {
+			t.Fatalf("expected default catalog to include %q, got %v", opName, defaultNames)
+		}
+	}
+
+	// enable_workflow_v2 = false prunes all 6 V2 ops from describe and dispatch.
+	disabled := false
+	prunedCfg := defaultConfig()
+	prunedCfg.ExecutionMode = "host"
+	prunedCfg.DisableDesktop = true
+	prunedCfg.EnableWorkflowV2 = &disabled
+	prunedApp := runtimeFixture(t, prunedCfg)
+	var prunedDesc struct {
+		Operations []operation `json:"operations"`
+	}
+	if text, isErr := schemaCall(t, prunedApp, "describe", map[string]any{"compact": true}, &prunedDesc); isErr {
+		t.Fatalf("pruned describe failed: %s", text)
+	}
+	prunedNames := make([]string, len(prunedDesc.Operations))
+	for i, op := range prunedDesc.Operations {
+		prunedNames[i] = op.Name
+	}
+	for _, opName := range v2Ops {
+		if slices.Contains(prunedNames, opName) {
+			t.Fatalf("expected enable_workflow_v2=false to prune %q from describe", opName)
+		}
+		if _, err := prunedApp.dispatch.prepare(opName, nil); err == nil {
+			t.Fatalf("expected enable_workflow_v2=false to reject dispatch of %q", opName)
+		}
+	}
+}
+
+func TestV0212W2GitOpsCommitIncludeUntracked(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ExecutionMode = "host"
+	cfg.DisableDesktop = true
+	app := runtimeFixture(t, cfg)
+	repoDir := filepath.Join(app.currentConfig().WorkspaceRoot, "w2repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir w2repo: %v", err)
+	}
+
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("init\n"), 0o644); err != nil {
+		t.Fatalf("write tracked.txt: %v", err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-m", "initial")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "untracked.txt"), []byte("hello untracked\n"), 0o644); err != nil {
+		t.Fatalf("write untracked.txt: %v", err)
+	}
+
+	var res map[string]any
+	if text, isErr := schemaCall(t, app, "act", map[string]any{
+		"name": "git_ops",
+		"args": map[string]any{
+			"action":            "commit",
+			"repo_path":         "w2repo",
+			"message":           "commit with untracked",
+			"include_untracked": true,
+		},
+	}, &res); isErr {
+		t.Fatalf("git_ops commit with include_untracked=true failed: %s", text)
+	}
+	if strings.TrimSpace(stringValue(res["commit"])) == "" {
+		t.Fatalf("expected non-empty commit SHA, got %+v", res)
+	}
+
+	files := runGit("show", "--name-only", "--pretty=format:", "HEAD")
+	if !strings.Contains(files, "untracked.txt") {
+		t.Fatalf("expected untracked.txt to be committed in HEAD, got files: %q", files)
+	}
+	if status := runGit("status", "--porcelain"); status != "" {
+		t.Fatalf("expected clean working tree after commit, got: %q", status)
 	}
 }

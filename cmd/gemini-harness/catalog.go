@@ -189,7 +189,7 @@ func harnessCatalog(defaultTimeout int, executionMode ...string) []operation {
 		signature("compute", "shell_exec", shellExecDesc, false,
 			r("command"), d("cwd", "."), s("project_id"), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("memory_max"), s("credential_profile").described(profileDescription)),
 		signature("jobs", "job_start", jobStartDesc, false,
-			r("command"), d("cwd", "."), s("name"), s("dedupe_key"), d("allow_gpu", true), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id")),
+			r("command"), d("cwd", "."), s("name"), s("dedupe_key"), d("allow_gpu", false), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id")),
 		actions(signature("jobs", "job_control", "Stop, kill, wait for a background job, or resume job admission.", false,
 			s("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill resume_admission"),
 		signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")),
@@ -230,7 +230,7 @@ func harnessCatalog(defaultTimeout int, executionMode ...string) []operation {
 			d("branch_action", "list").choices("", "list", "create", "delete"), s("name"), s("start"), s("message"), d("amend", false), d("allow_empty", false), d("no_verify", false),
 			s("remote"), csvArray("refspecs", 0), d("set_upstream", false), d("prune", false), d("tags", false), d("rebase", false),
 			d("tag_action", "list").choices("", "list", "create", "delete"),
-			d("stash_action", "list").choices("", "list", "push", "pop", "apply", "drop"), d("include_untracked", false), s("stash_ref")),
+			d("stash_action", "list").choices("", "list", "push", "pop", "apply", "drop"), d("include_untracked", false).described("Include untracked files for commit or stash."), s("stash_ref")),
 			"status diff log", "branch commit fetch pull push tag stash"),
 		actions(signature("cdp", "browser_cdp", "Inspect and control a local Chrome/Chromium browser via persistent Chrome DevTools Protocol (CDP) sessions with per-project isolation, responsive resize, console/network capture, and auto-launching headless Chrome.", false,
 			d("action", "targets"), s("project_id"), s("target_id"), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false)),
@@ -248,6 +248,15 @@ func harnessCatalog(defaultTimeout int, executionMode ...string) []operation {
 	}
 }
 
+func isWorkflowV2Operation(name string) bool {
+	switch name {
+	case "v2_stream_plan", "v2_verify_stream", "v2_verify_integration", "v2_record_verdict", "recovery_ledger", "worktree_manage":
+		return true
+	default:
+		return false
+	}
+}
+
 func pruneDisabledOperations(ops []operation, cfg config) []operation {
 	filtered := make([]operation, 0, len(ops))
 	for _, op := range ops {
@@ -255,6 +264,9 @@ func pruneDisabledOperations(ops []operation, cfg config) []operation {
 			continue
 		}
 		if !cfg.EnablePiExtensions && op.backend == "piext" {
+			continue
+		}
+		if !cfg.workflowV2Enabled() && isWorkflowV2Operation(op.Name) {
 			continue
 		}
 		filtered = append(filtered, op)

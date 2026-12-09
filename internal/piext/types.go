@@ -158,15 +158,16 @@ type HookResults struct {
 }
 
 type hookDecision struct {
-	Block     bool           `json:"block"`
-	Reason    string         `json:"reason,omitempty"`
-	Args      map[string]any `json:"args,omitempty"`
-	HasArgs   bool           `json:"has_args"`
-	Result    any            `json:"result,omitempty"`
-	HasResult bool           `json:"has_result"`
-	Redacted  bool           `json:"redacted"`
-	Value     any            `json:"value,omitempty"`
-	Warnings  []HookWarning  `json:"warnings,omitempty"`
+	Block       bool           `json:"block"`
+	Reason      string         `json:"reason,omitempty"`
+	Args        map[string]any `json:"args,omitempty"`
+	HasArgs     bool           `json:"has_args"`
+	Result      any            `json:"result,omitempty"`
+	HasResult   bool           `json:"has_result"`
+	FromContent bool           `json:"from_content,omitempty"`
+	Redacted    bool           `json:"redacted"`
+	Value       any            `json:"value,omitempty"`
+	Warnings    []HookWarning  `json:"warnings,omitempty"`
 }
 
 type rpcResponse struct {

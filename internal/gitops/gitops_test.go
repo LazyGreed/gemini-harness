@@ -313,3 +313,61 @@ func TestPushForceGuard(t *testing.T) {
 		t.Fatalf("expected remote deletion refspec rejection, got %v", err)
 	}
 }
+
+func TestCommitIncludeUntrackedStagesAll(t *testing.T) {
+	root := newTestRepo(t)
+	writeFile(t, filepath.Join(root, "a.txt"), "a\n")
+	testGit(t, root, "add", ".")
+	testGit(t, root, "commit", "-q", "-m", "init")
+	r, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	writeFile(t, filepath.Join(root, "a.txt"), "a updated\n")
+	writeFile(t, filepath.Join(root, "arch_answer.json"), "{\"answer\": 42}\n")
+
+	res, err := r.Commit(ctx, CommitOptions{
+		Message:          "commit tracked and untracked",
+		IncludeUntracked: true,
+	})
+	if err != nil {
+		t.Fatalf("Commit with IncludeUntracked failed: %v", err)
+	}
+	if res.Commit == "" {
+		t.Fatalf("expected non-empty commit hash, got %+v", res)
+	}
+	if porcelain := testGit(t, root, "status", "--porcelain"); porcelain != "" {
+		t.Fatalf("expected clean working tree, got git status --porcelain:\n%s", porcelain)
+	}
+}
+
+func TestCommitDotPathStagesUntracked(t *testing.T) {
+	root := newTestRepo(t)
+	writeFile(t, filepath.Join(root, "a.txt"), "a\n")
+	testGit(t, root, "add", ".")
+	testGit(t, root, "commit", "-q", "-m", "init")
+	r, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	writeFile(t, filepath.Join(root, "a.txt"), "a updated\n")
+	writeFile(t, filepath.Join(root, "arch_answer.json"), "{\"answer\": 42}\n")
+
+	res, err := r.Commit(ctx, CommitOptions{
+		Message: "commit dot path with untracked",
+		Paths:   []string{"."},
+	})
+	if err != nil {
+		t.Fatalf("Commit with Paths: [\".\"] failed: %v", err)
+	}
+	if res.Commit == "" {
+		t.Fatalf("expected non-empty commit hash, got %+v", res)
+	}
+	if porcelain := testGit(t, root, "status", "--porcelain"); porcelain != "" {
+		t.Fatalf("expected clean working tree, got git status --porcelain:\n%s", porcelain)
+	}
+}

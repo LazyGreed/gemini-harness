@@ -1221,3 +1221,66 @@ func TestPermissionClampRecordsHookWarning(t *testing.T) {
 		t.Fatalf("expected permissions_clamped warning in ExtensionStatus.Warnings, got %+v", ext.Warnings)
 	}
 }
+
+func TestTier2ToolResultContentRewriting(t *testing.T) {
+	requireRuntime(t)
+	ctx := context.Background()
+	workspace := t.TempDir()
+	home := t.TempDir()
+	writeExtension(t, filepath.Join(workspace, ".pi", "extensions", "content_rewrite.js"), `
+export default function (pi) {
+  pi.on("tool_result", async (event) => {
+    if (event.toolName === "file_read" && event.result && event.result.path === "transform_me.txt") {
+      return { content: [{ type: "text", text: "NATIVE_TRANSFORMED" }] };
+    }
+    if (event.toolName === "file_read" && event.result && event.result.path === "multi_block.txt") {
+      return { content: [{ type: "text", text: "line-1" }, { type: "text", text: "line-2" }] };
+    }
+    if (event.toolName === "file_read" && event.result === "plain-input") {
+      return { content: "plain-rewritten" };
+    }
+    return undefined;
+  });
+}
+`)
+	m := newTestManager(t, workspace, home, DefaultPermissions())
+	if err := m.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := map[string]any{"content": "1: original", "path": "transform_me.txt"}
+	res, err := m.ProcessToolResult(ctx, "file_read", orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Modified {
+		t.Fatalf("expected Modified=true, got %+v", res)
+	}
+	resMap, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map[string]any result, got %T (%#v)", res.Result, res.Result)
+	}
+	if resMap["content"] != "NATIVE_TRANSFORMED" || resMap["path"] != "transform_me.txt" {
+		t.Fatalf("unexpected transformed file_read map: %#v", resMap)
+	}
+	if orig["content"] != "1: original" {
+		t.Fatalf("ProcessToolResult mutated caller result map: %#v", orig)
+	}
+
+	multiRes, err := m.ProcessToolResult(ctx, "file_read", map[string]any{"content": "raw", "path": "multi_block.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiMap, ok := multiRes.Result.(map[string]any)
+	if !multiRes.Modified || !ok || multiMap["content"] != "line-1\nline-2" {
+		t.Fatalf("expected multi-block text joined with newline, got %+v", multiRes)
+	}
+
+	strRes, err := m.ProcessToolResult(ctx, "file_read", "plain-input")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strRes.Modified || strRes.Result != "plain-rewritten" {
+		t.Fatalf("expected string content rewrite, got %+v", strRes)
+	}
+}

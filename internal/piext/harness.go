@@ -374,6 +374,24 @@ async function invokeCommand(payload) {
   return await command.handler();
 }
 
+function extractContentText(content) {
+  if (typeof content === 'string') return { ok: true, text: content };
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const block of content) {
+      if (typeof block === 'string') {
+        parts.push(block);
+      } else if (block && typeof block === 'object' && typeof block.text === 'string' && (!block.type || block.type === 'text')) {
+        parts.push(block.text);
+      }
+    }
+    if (parts.length > 0 || content.length === 0) {
+      return { ok: true, text: parts.join('\n') };
+    }
+  }
+  return { ok: false, text: '' };
+}
+
 function applyHookReturn(decision, value) {
   if (value === undefined || value === null) return;
   decision.value = value;
@@ -397,6 +415,12 @@ function applyHookReturn(decision, value) {
   if (Object.prototype.hasOwnProperty.call(value, 'result')) {
     decision.result = value.result;
     decision.has_result = true;
+    decision.from_content = false;
+  } else if (Object.prototype.hasOwnProperty.call(value, 'content') && value.content !== undefined && value.content !== null) {
+    const extracted = extractContentText(value.content);
+    decision.result = extracted.ok ? extracted.text : value.content;
+    decision.has_result = true;
+    decision.from_content = true;
   }
   if (value.redact === true || value.action === 'redact') decision.redacted = true;
 }
@@ -405,7 +429,7 @@ async function invokeHook(payload) {
   const event = String(payload.event || '');
   const list = hooks.get(event) || [];
   const decision = {
-    block: false, reason: '', has_args: false, has_result: false, redacted: false,
+    block: false, reason: '', has_args: false, has_result: false, from_content: false, redacted: false,
     args: undefined, result: undefined, value: undefined, warnings: [],
   };
   for (const handler of list) {

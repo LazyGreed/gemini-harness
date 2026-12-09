@@ -50,7 +50,11 @@ await new Promise((resolve) => setTimeout(resolve, 10000));
 	}
 	for _, test := range tests {
 		t.Run(test.language, func(t *testing.T) {
-			if _, err := exec.LookPath(test.tool); err != nil {
+			if test.language == "js" {
+				if _, err := resolveJSRuntime(exec.LookPath); err != nil {
+					t.Skipf("js runtime unavailable: %v", err)
+				}
+			} else if _, err := exec.LookPath(test.tool); err != nil {
 				t.Skipf("%s unavailable: %v", test.tool, err)
 			}
 			root := t.TempDir()

@@ -158,7 +158,10 @@ func (d *dispatcher) call(ctx context.Context, tool string, raw map[string]any) 
 		if err != nil {
 			return nil, err
 		}
-		if (tool == "inspect") != call.readOnly {
+		if tool == "inspect" && !call.readOnly {
+			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.op.Name, routeFor(call.readOnly))
+		}
+		if tool == "act" && call.readOnly && len(call.op.Actions) == 0 {
 			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.op.Name, routeFor(call.readOnly))
 		}
 		if tool == "act" && d.idempotency != nil {

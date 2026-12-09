@@ -43,7 +43,7 @@ type ToolSpec struct {
 // (preserving audit logging, emergency stop latch, and workspace confinement).
 type InvokeFunc func(ctx context.Context, name string, args map[string]any) (any, error)
 
-// Runner executes Pi-style Codemode scripts (JavaScript via Node or Python via python3)
+// Runner executes Pi-style Codemode scripts (JavaScript via Bun/Node or Python via python3)
 // with a loopback RPC bridge exposing all harness tools on `tools.<name>(args)`.
 type Runner struct {
 	root     string
@@ -86,9 +86,12 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	maxCalls := argutil.Int(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls)
 	maxOut := argutil.Int(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput)
 
-	if lang == "js" || lang == "javascript" || lang == "node" {
-		if _, err := exec.LookPath("node"); err != nil {
-			return nil, errors.New("node is required for JavaScript codemode (or set language='python')")
+	var jsRuntime string
+	if lang == "js" || lang == "javascript" || lang == "node" || lang == "bun" {
+		var err error
+		jsRuntime, err = resolveJSRuntime(exec.LookPath)
+		if err != nil {
+			return nil, err
 		}
 		lang = "js"
 	} else if lang == "py" || lang == "python" || lang == "python3" {
@@ -179,7 +182,7 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 
 	var cmd *exec.Cmd
 	if lang == "js" {
-		cmd = exec.CommandContext(runCtx, "node", "-e", jsHarness)
+		cmd = exec.CommandContext(runCtx, jsRuntime, "-e", jsHarness)
 	} else {
 		cmd = exec.CommandContext(runCtx, "python3", "-c", pyHarness)
 	}
@@ -232,6 +235,21 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		"stderr":       errStr,
 		"truncated":    truncated,
 	}, nil
+}
+
+// resolveJSRuntime prefers bun over node when installed on PATH, falling back
+// to node when bun is absent.
+func resolveJSRuntime(lookPath func(string) (string, error)) (string, error) {
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if _, err := lookPath("bun"); err == nil {
+		return "bun", nil
+	}
+	if _, err := lookPath("node"); err == nil {
+		return "node", nil
+	}
+	return "", errors.New("bun or node is required for JavaScript codemode (or set language='python')")
 }
 
 // killProcessGroup terminates the interpreter and every child it spawned in

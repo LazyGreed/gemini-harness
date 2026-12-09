@@ -325,3 +325,75 @@ func TestJobQueueFullBackpressureError(t *testing.T) {
 		}
 	}
 }
+
+func TestJobStartAllowGPUDefaultParallelVsSerialized(t *testing.T) {
+	t.Run("omitted allow_gpu defaults false and runs concurrently", func(t *testing.T) {
+		root := t.TempDir()
+		m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
+
+		j1View := call(t, m, "job_start", map[string]any{"command": "sleep 30"})
+		j1 := j1View["id"].(string)
+		if j1View["allow_gpu"] != false {
+			t.Fatalf("expected omitted allow_gpu to default false on job 1: %+v", j1View)
+		}
+		if _, blocked := j1View["blocked_by"]; blocked {
+			t.Fatalf("unexpected blocked_by on first CPU job: %+v", j1View)
+		}
+		waitFor(t, m, j1, running)
+
+		j2View := call(t, m, "job_start", map[string]any{"command": "sleep 30"})
+		j2 := j2View["id"].(string)
+		if j2View["allow_gpu"] != false {
+			t.Fatalf("expected omitted allow_gpu to default false on job 2: %+v", j2View)
+		}
+		if _, blocked := j2View["blocked_by"]; blocked {
+			t.Fatalf("second CPU job should run in parallel without blocked_by: %+v", j2View)
+		}
+		waitFor(t, m, j2, running)
+
+		for _, id := range []string{j1, j2} {
+			inspected := call(t, m, "job_inspect", map[string]any{"job_id": id})
+			if inspected["status"] != running {
+				t.Fatalf("expected job %s running concurrently, got %+v", id, inspected)
+			}
+			if _, blocked := inspected["blocked_by"]; blocked {
+				t.Fatalf("expected no blocked_by on concurrent CPU job %s: %+v", id, inspected)
+			}
+		}
+
+		call(t, m, "job_stop", map[string]any{"job_id": j1})
+		call(t, m, "job_stop", map[string]any{"job_id": j2})
+	})
+
+	t.Run("allow_gpu true serializes with blocked_by on second job", func(t *testing.T) {
+		root := t.TempDir()
+		m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
+
+		gpu1View := call(t, m, "job_start", map[string]any{"command": "sleep 30", "allow_gpu": true})
+		gpu1 := gpu1View["id"].(string)
+		if gpu1View["allow_gpu"] != true {
+			t.Fatalf("expected allow_gpu=true on gpu1: %+v", gpu1View)
+		}
+		if _, blocked := gpu1View["blocked_by"]; blocked {
+			t.Fatalf("unexpected blocked_by on first GPU job: %+v", gpu1View)
+		}
+		waitFor(t, m, gpu1, running)
+
+		gpu2View := call(t, m, "job_start", map[string]any{"command": "sleep 30", "allow_gpu": true})
+		gpu2 := gpu2View["id"].(string)
+		if gpu2View["allow_gpu"] != true {
+			t.Fatalf("expected allow_gpu=true on gpu2: %+v", gpu2View)
+		}
+		if gpu2View["status"] != queued || gpu2View["blocked_by"] != gpu1 {
+			t.Fatalf("expected second GPU job queued and blocked_by %s, got: %+v", gpu1, gpu2View)
+		}
+
+		inspected := call(t, m, "job_inspect", map[string]any{"job_id": gpu2})
+		if inspected["status"] != queued || inspected["blocked_by"] != gpu1 {
+			t.Fatalf("expected job_inspect blocked_by=%s on second GPU job, got: %+v", gpu1, inspected)
+		}
+
+		call(t, m, "job_stop", map[string]any{"job_id": gpu2})
+		call(t, m, "job_stop", map[string]any{"job_id": gpu1})
+	})
+}

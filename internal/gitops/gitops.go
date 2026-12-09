@@ -501,11 +501,13 @@ func (r *Repo) validateBranch(ctx context.Context, name string) error {
 // CommitOptions describes a safe commit.
 type CommitOptions struct {
 	Message string
-	// Paths commits only the named paths. With no paths, only the index is committed.
-	Paths      []string
-	Amend      bool
-	AllowEmpty bool
-	NoVerify   bool
+	// Paths commits only the named paths. With no paths, only the index is committed
+	// unless IncludeUntracked is true.
+	Paths            []string
+	IncludeUntracked bool
+	Amend            bool
+	AllowEmpty       bool
+	NoVerify         bool
 }
 
 // CommitResult describes the created commit.
@@ -536,7 +538,20 @@ func (r *Repo) Commit(ctx context.Context, opts CommitOptions) (CommitResult, er
 		if published {
 			return CommitResult{}, ErrAmendPublished
 		}
-	} else if len(specs) == 0 && !opts.AllowEmpty {
+	}
+
+	if len(specs) > 0 {
+		addArgs := append([]string{"add", "--"}, specs...)
+		if _, err := r.exec(ctx, addArgs...); err != nil {
+			return CommitResult{}, err
+		}
+	} else if opts.IncludeUntracked {
+		if _, err := r.exec(ctx, "add", "-A"); err != nil {
+			return CommitResult{}, err
+		}
+	}
+
+	if !opts.Amend && len(specs) == 0 && !opts.AllowEmpty {
 		res, err := r.exec(ctx, "diff", "--cached", "--quiet", "--ignore-submodules=none", "--")
 		if err == nil {
 			_ = res
