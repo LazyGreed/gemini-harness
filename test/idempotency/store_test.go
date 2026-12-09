@@ -1,9 +1,10 @@
-package idempotency
+package idempotency_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,28 +12,31 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/idempotency"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestDefaultsAndKey(t *testing.T) {
-	s := New(0, 0)
-	if s.maxEntries != DefaultMaxEntries || s.ttl != DefaultTTL {
-		t.Fatalf("unexpected defaults: maxEntries=%d ttl=%v", s.maxEntries, s.ttl)
+	s := idempotency.New(0, 0)
+	if s.MaxEntries() != idempotency.DefaultMaxEntries || s.TTL() != idempotency.DefaultTTL {
+		t.Fatalf("unexpected defaults: maxEntries=%d ttl=%v", s.MaxEntries(), s.TTL())
 	}
-	if got := Key("alice", "job_start", ""); got != "" {
+	if got := idempotency.Key("alice", "job_start", ""); got != "" {
 		t.Fatalf("expected empty key for empty idempotencyKey, got %q", got)
 	}
-	k1 := Key("alice", "job_start", "k1")
-	k2 := Key("bob", "job_start", "k1")
-	k3 := Key("alice", "file_write", "k1")
-	k4 := Key("alice\x00job_start", "k1", "x")
-	k5 := Key("alice", "job_start\x00k1", "x")
+	k1 := idempotency.Key("alice", "job_start", "k1")
+	k2 := idempotency.Key("bob", "job_start", "k1")
+	k3 := idempotency.Key("alice", "file_write", "k1")
+	k4 := idempotency.Key("alice\x00job_start", "k1", "x")
+	k5 := idempotency.Key("alice", "job_start\x00k1", "x")
 	if k1 == k2 || k1 == k3 || k4 == k5 {
 		t.Fatalf("key collision detected: %q %q %q %q %q", k1, k2, k3, k4, k5)
 	}
 }
 
 func TestEmptyKeyBypassesCache(t *testing.T) {
-	s := New(16, time.Minute)
+	s := idempotency.New(16, time.Minute)
 	var runs atomic.Int32
 	for i := 0; i < 3; i++ {
 		res, replayed, err := s.Execute(context.Background(), "", func() (any, error) {
@@ -48,8 +52,8 @@ func TestEmptyKeyBypassesCache(t *testing.T) {
 }
 
 func TestReplayCachesSuccess(t *testing.T) {
-	s := New(16, time.Minute)
-	key := Key("alice", "file_write", "req-1")
+	s := idempotency.New(16, time.Minute)
+	key := idempotency.Key("alice", "file_write", "req-1")
 	var runs atomic.Int32
 
 	res1, rep1, err1 := s.Execute(context.Background(), key, func() (any, error) {
@@ -76,8 +80,8 @@ func TestReplayCachesSuccess(t *testing.T) {
 }
 
 func TestInFlightCoalescingAndContextCancel(t *testing.T) {
-	s := New(16, time.Minute)
-	key := Key("alice", "job_start", "inflight-1")
+	s := idempotency.New(16, time.Minute)
+	key := idempotency.Key("alice", "job_start", "inflight-1")
 
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -105,8 +109,10 @@ func TestInFlightCoalescingAndContextCancel(t *testing.T) {
 
 	// One waiter cancels its context before leader finishes.
 	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelEntered := make(chan struct{})
 	cancelDone := make(chan error, 1)
 	go func() {
+		close(cancelEntered)
 		_, rep, err := s.Execute(cancelCtx, key, func() (any, error) {
 			runs.Add(1)
 			return "should-not-run", nil
@@ -117,6 +123,7 @@ func TestInFlightCoalescingAndContextCancel(t *testing.T) {
 		}
 		cancelDone <- err
 	}()
+	<-cancelEntered
 
 	// Remaining waiters wait for leader completion.
 	for i := 1; i < waiters; i++ {
@@ -131,9 +138,8 @@ func TestInFlightCoalescingAndContextCancel(t *testing.T) {
 		}()
 	}
 
-	time.Sleep(25 * time.Millisecond)
 	cancel()
-	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+	if err := testutil.WaitForChan(t, cancelDone, 2*time.Second, "canceled waiter"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled for canceled waiter, got %v", err)
 	}
 
@@ -154,8 +160,8 @@ func TestInFlightCoalescingAndContextCancel(t *testing.T) {
 }
 
 func TestErrorsAreNotCached(t *testing.T) {
-	s := New(16, time.Minute)
-	key := Key("alice", "file_write", "err-1")
+	s := idempotency.New(16, time.Minute)
+	key := idempotency.Key("alice", "file_write", "err-1")
 	wantErr := errors.New("transient failure")
 	var runs atomic.Int32
 
@@ -183,21 +189,20 @@ func TestErrorsAreNotCached(t *testing.T) {
 }
 
 func TestTTLExpiry(t *testing.T) {
-	s := New(16, 10*time.Second)
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
-	s.now = func() time.Time {
+	s := idempotency.New(16, 10*time.Second).WithClock(func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
-	}
+	})
 	advance := func(d time.Duration) {
 		clockMu.Lock()
 		now = now.Add(d)
 		clockMu.Unlock()
 	}
 
-	key := Key("alice", "file_edit", "ttl-1")
+	key := idempotency.Key("alice", "file_edit", "ttl-1")
 	var runs atomic.Int32
 
 	res1, rep1, err1 := s.Execute(context.Background(), key, func() (any, error) {
@@ -228,10 +233,10 @@ func TestTTLExpiry(t *testing.T) {
 }
 
 func TestLRUEviction(t *testing.T) {
-	s := New(3, time.Minute)
+	s := idempotency.New(3, time.Minute)
 	run := func(id, val string) (any, bool) {
 		t.Helper()
-		res, rep, err := s.Execute(context.Background(), Key("alice", "act", id), func() (any, error) {
+		res, rep, err := s.Execute(context.Background(), idempotency.Key("alice", "act", id), func() (any, error) {
 			return val, nil
 		})
 		if err != nil {
@@ -273,24 +278,24 @@ func TestLRUEviction(t *testing.T) {
 func TestPersistentWALReplayExpiryAndCompaction(t *testing.T) {
 	walPath := filepath.Join(t.TempDir(), "sub", "idempotency.jsonl")
 
-	s1, err := NewPersistent(walPath, 3, 10*time.Second)
+	s1, err := idempotency.NewPersistent(walPath, 3, 10*time.Second)
 	if err != nil {
 		t.Fatalf("NewPersistent(s1): %v", err)
 	}
 
 	// Insert an entry that will expire before replay, and one that stays valid.
-	expiredKey := Key("alice", "file_write", "expired-1")
-	liveKey := Key("alice", "file_write", "live-1")
+	expiredKey := idempotency.Key("alice", "file_write", "expired-1")
+	liveKey := idempotency.Key("alice", "file_write", "live-1")
 
 	now := time.Now().UTC()
-	s1.now = func() time.Time { return now.Add(-20 * time.Second) }
+	s1.WithClock(func() time.Time { return now.Add(-20 * time.Second) })
 	if _, rep, err := s1.Execute(context.Background(), expiredKey, func() (any, error) {
 		return map[string]any{"v": "old"}, nil
 	}); err != nil || rep {
 		t.Fatalf("expiredKey insert failed: rep=%v err=%v", rep, err)
 	}
 
-	s1.now = func() time.Time { return now }
+	s1.WithClock(func() time.Time { return now })
 	if _, rep, err := s1.Execute(context.Background(), liveKey, func() (any, error) {
 		return map[string]any{"v": "fresh"}, nil
 	}); err != nil || rep {
@@ -307,7 +312,7 @@ func TestPersistentWALReplayExpiryAndCompaction(t *testing.T) {
 	}
 
 	// Create a new Store from the same WAL file.
-	s2, err := NewPersistent(walPath, 3, 10*time.Second)
+	s2, err := idempotency.NewPersistent(walPath, 3, 10*time.Second)
 	if err != nil {
 		t.Fatalf("NewPersistent(s2): %v", err)
 	}
@@ -337,7 +342,7 @@ func TestPersistentWALReplayExpiryAndCompaction(t *testing.T) {
 
 	// Verify WAL compaction when writes exceed 2 * maxEntries (maxEntries=3 -> compact on 7th line).
 	for i := 0; i < 10; i++ {
-		k := Key("alice", "file_write", fmt.Sprintf("compact-%d", i))
+		k := idempotency.Key("alice", "file_write", fmt.Sprintf("compact-%d", i))
 		if _, _, err := s2.Execute(context.Background(), k, func() (any, error) {
 			return fmt.Sprintf("val-%d", i), nil
 		}); err != nil {
@@ -345,12 +350,9 @@ func TestPersistentWALReplayExpiryAndCompaction(t *testing.T) {
 		}
 	}
 
-	raw, err := os.ReadFile(walPath)
-	if err != nil {
-		t.Fatalf("read compacted wal: %v", err)
-	}
+	raw := testutil.ReadFile(t, walPath)
 	lines := 0
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 		if strings.TrimSpace(line) != "" {
 			lines++
 		}
@@ -368,12 +370,12 @@ func TestPersistentWALReplayExpiryAndCompaction(t *testing.T) {
 }
 
 func TestRequestHashDeterminism(t *testing.T) {
-	h1 := RequestHash("file_write", map[string]any{
+	h1 := idempotency.RequestHash("file_write", map[string]any{
 		"path":    "a.txt",
 		"content": "hello",
 		"nested":  map[string]any{"z": 1, "a": 2},
 	})
-	h2 := RequestHash("file_write", map[string]any{
+	h2 := idempotency.RequestHash("file_write", map[string]any{
 		"nested":  map[string]any{"a": 2, "z": 1},
 		"content": "hello",
 		"path":    "a.txt",
@@ -384,11 +386,11 @@ func TestRequestHashDeterminism(t *testing.T) {
 	if h1 != h2 {
 		t.Fatalf("expected deterministic hash regardless of map order: %s != %s", h1, h2)
 	}
-	hDiffArgs := RequestHash("file_write", map[string]any{
+	hDiffArgs := idempotency.RequestHash("file_write", map[string]any{
 		"path":    "a.txt",
 		"content": "world",
 	})
-	hDiffName := RequestHash("file_edit", map[string]any{
+	hDiffName := idempotency.RequestHash("file_edit", map[string]any{
 		"path":    "a.txt",
 		"content": "hello",
 		"nested":  map[string]any{"a": 2, "z": 1},
@@ -396,13 +398,31 @@ func TestRequestHashDeterminism(t *testing.T) {
 	if h1 == hDiffArgs || h1 == hDiffName {
 		t.Fatalf("expected distinct hashes for different args/name: %s %s %s", h1, hDiffArgs, hDiffName)
 	}
+
+	// Non-JSON-marshalable values (NaN, non-string map keys) must still hash deterministically.
+	nonJSONA := map[any]any{
+		"nan": math.NaN(),
+		1:     "one",
+		2:     "two",
+	}
+	nonJSONB := map[any]any{
+		2:     "two",
+		"nan": math.NaN(),
+		1:     "one",
+	}
+	first := idempotency.RequestHash("custom", nonJSONA)
+	for i := 0; i < 20; i++ {
+		if got := idempotency.RequestHash("custom", nonJSONB); got != first {
+			t.Fatalf("non-JSON RequestHash is non-deterministic on iteration %d: %s != %s", i, got, first)
+		}
+	}
 }
 
 func TestExecuteWithHashReplayAndConflictInMemory(t *testing.T) {
-	s := New(16, time.Minute)
-	key := Key("alice", "file_write", "hash-req-1")
-	hashA := RequestHash("file_write", map[string]any{"path": "a.txt", "content": "v1"})
-	hashB := RequestHash("file_write", map[string]any{"path": "a.txt", "content": "v2"})
+	s := idempotency.New(16, time.Minute)
+	key := idempotency.Key("alice", "file_write", "hash-req-1")
+	hashA := idempotency.RequestHash("file_write", map[string]any{"path": "a.txt", "content": "v1"})
+	hashB := idempotency.RequestHash("file_write", map[string]any{"path": "a.txt", "content": "v2"})
 
 	var runs atomic.Int32
 	res1, rep1, err1 := s.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
@@ -430,7 +450,7 @@ func TestExecuteWithHashReplayAndConflictInMemory(t *testing.T) {
 		runs.Add(1)
 		return map[string]any{"written": "conflict"}, nil
 	})
-	if !errors.Is(err3, ErrConflict) || rep3 || res3 != nil {
+	if !errors.Is(err3, idempotency.ErrConflict) || rep3 || res3 != nil {
 		t.Fatalf("different hash should return ErrConflict: res=%v rep=%v err=%v", res3, rep3, err3)
 	}
 
@@ -449,10 +469,10 @@ func TestExecuteWithHashReplayAndConflictInMemory(t *testing.T) {
 }
 
 func TestExecuteWithHashInFlightConflict(t *testing.T) {
-	s := New(16, time.Minute)
-	key := Key("alice", "job_start", "inflight-hash-1")
-	hashA := RequestHash("job_start", map[string]any{"cmd": "make test"})
-	hashB := RequestHash("job_start", map[string]any{"cmd": "rm -rf /tmp/x"})
+	s := idempotency.New(16, time.Minute)
+	key := idempotency.Key("alice", "job_start", "inflight-hash-1")
+	hashA := idempotency.RequestHash("job_start", map[string]any{"cmd": "make test"})
+	hashB := idempotency.RequestHash("job_start", map[string]any{"cmd": "rm -rf /tmp/x"})
 
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -480,13 +500,15 @@ func TestExecuteWithHashInFlightConflict(t *testing.T) {
 		runs.Add(1)
 		return "should-not-run", nil
 	})
-	if !errors.Is(err, ErrConflict) || rep || res != nil {
+	if !errors.Is(err, idempotency.ErrConflict) || rep || res != nil {
 		t.Fatalf("in-flight conflict expected ErrConflict, got res=%v rep=%v err=%v", res, rep, err)
 	}
 
 	// Concurrent call with the same hash coalesces and replays once leader completes.
+	waiterStarted := make(chan struct{})
 	waiterDone := make(chan error, 1)
 	go func() {
+		close(waiterStarted)
 		wRes, wRep, wErr := s.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
 			runs.Add(1)
 			return "dup", nil
@@ -498,13 +520,13 @@ func TestExecuteWithHashInFlightConflict(t *testing.T) {
 		waiterDone <- nil
 	}()
 
-	time.Sleep(15 * time.Millisecond)
+	<-waiterStarted
 	close(release)
 
-	if err := <-leaderDone; err != nil {
+	if err := testutil.WaitForChan(t, leaderDone, 2*time.Second, "leader"); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-waiterDone; err != nil {
+	if err := testutil.WaitForChan(t, waiterDone, 2*time.Second, "waiter"); err != nil {
 		t.Fatal(err)
 	}
 	if runs.Load() != 1 {
@@ -514,14 +536,14 @@ func TestExecuteWithHashInFlightConflict(t *testing.T) {
 
 func TestExecuteWithHashWALReloadAndCompaction(t *testing.T) {
 	walPath := filepath.Join(t.TempDir(), "idempotency.jsonl")
-	s1, err := NewPersistent(walPath, 4, time.Minute)
+	s1, err := idempotency.NewPersistent(walPath, 4, time.Minute)
 	if err != nil {
 		t.Fatalf("NewPersistent(s1): %v", err)
 	}
 
-	key := Key("alice", "file_write", "wal-hash-1")
-	hashA := RequestHash("file_write", map[string]any{"path": "x.go", "body": "a"})
-	hashB := RequestHash("file_write", map[string]any{"path": "x.go", "body": "b"})
+	key := idempotency.Key("alice", "file_write", "wal-hash-1")
+	hashA := idempotency.RequestHash("file_write", map[string]any{"path": "x.go", "body": "a"})
+	hashB := idempotency.RequestHash("file_write", map[string]any{"path": "x.go", "body": "b"})
 
 	if _, rep, err := s1.ExecuteWithHash(context.Background(), key, hashA, func() (any, error) {
 		return map[string]any{"ok": true}, nil
@@ -530,7 +552,7 @@ func TestExecuteWithHashWALReloadAndCompaction(t *testing.T) {
 	}
 
 	// Reload from WAL and verify same hash replays while different hash returns ErrConflict.
-	s2, err := NewPersistent(walPath, 4, time.Minute)
+	s2, err := idempotency.NewPersistent(walPath, 4, time.Minute)
 	if err != nil {
 		t.Fatalf("NewPersistent(s2): %v", err)
 	}
@@ -548,14 +570,14 @@ func TestExecuteWithHashWALReloadAndCompaction(t *testing.T) {
 		runs.Add(1)
 		return nil, nil
 	})
-	if !errors.Is(err, ErrConflict) || rep || res != nil {
+	if !errors.Is(err, idempotency.ErrConflict) || rep || res != nil {
 		t.Fatalf("WAL reload different hash should return ErrConflict: res=%v rep=%v err=%v", res, rep, err)
 	}
 
 	// Trigger WAL compaction (> 2*maxEntries = 8 lines) while keeping key hot in LRU, then reload again.
 	for i := 0; i < 9; i++ {
-		k := Key("alice", "file_write", fmt.Sprintf("pad-%d", i))
-		h := RequestHash("file_write", map[string]any{"i": i})
+		k := idempotency.Key("alice", "file_write", fmt.Sprintf("pad-%d", i))
+		h := idempotency.RequestHash("file_write", map[string]any{"i": i})
 		if _, _, err := s2.ExecuteWithHash(context.Background(), k, h, func() (any, error) {
 			return i, nil
 		}); err != nil {
@@ -570,7 +592,7 @@ func TestExecuteWithHashWALReloadAndCompaction(t *testing.T) {
 		}
 	}
 
-	s3, err := NewPersistent(walPath, 4, time.Minute)
+	s3, err := idempotency.NewPersistent(walPath, 4, time.Minute)
 	if err != nil {
 		t.Fatalf("NewPersistent(s3): %v", err)
 	}
@@ -578,10 +600,44 @@ func TestExecuteWithHashWALReloadAndCompaction(t *testing.T) {
 		runs.Add(1)
 		return nil, nil
 	})
-	if !errors.Is(err, ErrConflict) || rep || res != nil {
+	if !errors.Is(err, idempotency.ErrConflict) || rep || res != nil {
 		t.Fatalf("post-compaction reload different hash should return ErrConflict: res=%v rep=%v err=%v", res, rep, err)
 	}
 	if runs.Load() != 0 {
 		t.Fatalf("expected 0 executions after WAL reload, got %d", runs.Load())
+	}
+}
+
+func TestPersistDiskErrorsAreLogged(t *testing.T) {
+	dir := t.TempDir()
+	walPath := filepath.Join(dir, "wal.jsonl")
+	s, err := idempotency.NewPersistent(walPath, 4, time.Minute)
+	if err != nil {
+		t.Fatalf("NewPersistent: %v", err)
+	}
+
+	var mu sync.Mutex
+	var logs []string
+	s.WithLogger(func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	})
+
+	// Remove WAL parent directory so persistLocked fails on write.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Execute(context.Background(), idempotency.Key("a", "b", "c"), func() (any, error) {
+		return "ok", nil
+	}); err != nil {
+		t.Fatalf("Execute returned unexpected error: %v", err)
+	}
+
+	mu.Lock()
+	logged := strings.Join(logs, "\n")
+	mu.Unlock()
+	if !strings.Contains(logged, "persist WAL failed") {
+		t.Fatalf("expected persist error to be logged, got: %q", logged)
 	}
 }

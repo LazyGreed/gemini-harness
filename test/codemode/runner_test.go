@@ -1,15 +1,18 @@
-package codemode
+package codemode_test
 
 import (
 	"context"
 	"os/exec"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/LazyGreed/gemini-harness/internal/codemode"
 )
 
 func TestCodemodeJSAndPythonOrchestration(t *testing.T) {
 	root := t.TempDir()
-	runner := New(
+	runner := codemode.New(
 		root,
 		func(_ context.Context, name string, args map[string]any) (any, error) {
 			if name == "echo" {
@@ -17,8 +20,8 @@ func TestCodemodeJSAndPythonOrchestration(t *testing.T) {
 			}
 			return map[string]any{"tool": name}, nil
 		},
-		func() []ToolSpec {
-			return []ToolSpec{
+		func() []codemode.ToolSpec {
+			return []codemode.ToolSpec{
 				{Name: "echo", Description: "Echo a message", ReadOnly: true},
 				{Name: "file_read", Description: "Read a file", ReadOnly: true},
 			}
@@ -28,7 +31,7 @@ func TestCodemodeJSAndPythonOrchestration(t *testing.T) {
 		},
 	)
 
-	if _, err := resolveJSRuntime(exec.LookPath); err == nil {
+	if _, err := codemode.ResolveJSRuntime(exec.LookPath); err == nil {
 		res, err := runner.Call(context.Background(), "codemode", map[string]any{
 			"language": "js",
 			"code": `
@@ -82,7 +85,7 @@ text(f"{len(found)}:{r1['echoed']}")
 func TestCodemodeHostModeAndStdinAndPyHelpers(t *testing.T) {
 	root := t.TempDir()
 	var swarmCalls []map[string]any
-	runner := New(
+	runner := codemode.New(
 		root,
 		func(_ context.Context, name string, args map[string]any) (any, error) {
 			if name == "swarm_manage" {
@@ -96,7 +99,7 @@ func TestCodemodeHostModeAndStdinAndPyHelpers(t *testing.T) {
 			}
 			return map[string]any{"ok": true}, nil
 		},
-		func() []ToolSpec { return []ToolSpec{{Name: "swarm_manage", Description: "Swarm"}} },
+		func() []codemode.ToolSpec { return []codemode.ToolSpec{{Name: "swarm_manage", Description: "Swarm"}} },
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
 
@@ -147,7 +150,7 @@ text({"a": a["output"], "p": p["count"], "pipe_len": len(pipe), "pipe2": pipe[1]
 		}
 	}
 
-	if _, err := resolveJSRuntime(exec.LookPath); err == nil {
+	if _, err := codemode.ResolveJSRuntime(exec.LookPath); err == nil {
 		jsComment := strings.Repeat("// padding-line-for-stdin-test\n", 5000)
 		res, err := runner.Call(context.Background(), "codemode", map[string]any{
 			"language": "js",
@@ -164,7 +167,7 @@ text({"a": a["output"], "p": p["count"], "pipe_len": len(pipe), "pipe2": pipe[1]
 
 func TestResolveJSRuntimePreferenceAndFallback(t *testing.T) {
 	// Prefers bun when both bun and node are installed.
-	rt, err := resolveJSRuntime(func(name string) (string, error) {
+	rt, err := codemode.ResolveJSRuntime(func(name string) (string, error) {
 		if name == "bun" || name == "node" {
 			return "/usr/bin/" + name, nil
 		}
@@ -175,7 +178,7 @@ func TestResolveJSRuntimePreferenceAndFallback(t *testing.T) {
 	}
 
 	// Falls back to node when bun is absent.
-	rt, err = resolveJSRuntime(func(name string) (string, error) {
+	rt, err = codemode.ResolveJSRuntime(func(name string) (string, error) {
 		if name == "node" {
 			return "/usr/bin/node", nil
 		}
@@ -186,17 +189,17 @@ func TestResolveJSRuntimePreferenceAndFallback(t *testing.T) {
 	}
 
 	// Errors cleanly when neither is installed.
-	if _, err := resolveJSRuntime(func(string) (string, error) { return "", exec.ErrNotFound }); err == nil {
+	if _, err := codemode.ResolveJSRuntime(func(string) (string, error) { return "", exec.ErrNotFound }); err == nil {
 		t.Fatal("expected error when neither bun nor node is installed")
 	}
 }
 
 func TestCodemodeJSHelpers(t *testing.T) {
-	if _, err := resolveJSRuntime(exec.LookPath); err != nil {
+	if _, err := codemode.ResolveJSRuntime(exec.LookPath); err != nil {
 		t.Skipf("no JS runtime available: %v", err)
 	}
 	root := t.TempDir()
-	runner := New(
+	runner := codemode.New(
 		root,
 		func(_ context.Context, name string, args map[string]any) (any, error) {
 			if name == "swarm_manage" {
@@ -209,7 +212,7 @@ func TestCodemodeJSHelpers(t *testing.T) {
 			}
 			return map[string]any{"ok": true}, nil
 		},
-		func() []ToolSpec { return []ToolSpec{{Name: "swarm_manage", Description: "Swarm"}} },
+		func() []codemode.ToolSpec { return []codemode.ToolSpec{{Name: "swarm_manage", Description: "Swarm"}} },
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
 
@@ -232,5 +235,38 @@ text({ a: a.output, p: p.count, pipe_len: pipe.length, pipe2: pipe[1].output, al
 	out := m["output"].(string)
 	if m["ok"] != true || !strings.Contains(out, "out:step0") || !strings.Contains(out, "Previous step output:") || !strings.Contains(out, `"p": 2`) {
 		t.Fatalf("unexpected js helper result: %v", m)
+	}
+}
+
+func TestCodemodeUTF8SafeTruncation(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable")
+	}
+	root := t.TempDir()
+	runner := codemode.New(
+		root,
+		func(context.Context, string, map[string]any) (any, error) { return nil, nil },
+		func() []codemode.ToolSpec { return nil },
+		func(name string) (any, error) { return map[string]any{"name": name}, nil },
+	)
+
+	res, err := runner.Call(context.Background(), "codemode", map[string]any{
+		"language":         "python",
+		"max_output_chars": 512,
+		"code":             `text("a" + "😀" * 200)`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := res.(map[string]any)
+	out := m["output"].(string)
+	if m["truncated"] != true {
+		t.Fatalf("expected truncated=true, got %+v", m)
+	}
+	if !utf8.ValidString(out) {
+		t.Fatalf("truncated output is not valid UTF-8: %q", out)
+	}
+	if !strings.HasSuffix(out, "\n...[truncated]") {
+		t.Fatalf("expected truncation marker, got %q", out)
 	}
 }

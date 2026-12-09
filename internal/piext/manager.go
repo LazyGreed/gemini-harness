@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -111,6 +113,11 @@ func New(cfg Config) (*Manager, error) {
 		cfg.DefaultPermissions = &defaults
 	}
 
+	restartBackoff := cfg.RestartBackoff
+	if restartBackoff <= 0 {
+		restartBackoff = defaultRestartBackoff
+	}
+
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		cfg:                  cfg,
@@ -125,7 +132,7 @@ func New(cfg Config) (*Manager, error) {
 		commands:             map[string]*sidecar{},
 		maxRestartsPerWindow: defaultMaxRestartsWindow,
 		restartWindow:        defaultRestartWindow,
-		restartBaseBackoff:   defaultRestartBackoff,
+		restartBaseBackoff:   restartBackoff,
 	}
 	if cfg.ExecutionMode == ExecutionSandbox {
 		m.bwrapPath = cfg.BwrapPath
@@ -148,7 +155,7 @@ func New(cfg Config) (*Manager, error) {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/rpc", m.handleRPC)
+	mux.HandleFunc("/rpc", m.HandleRPC)
 	m.httpServer = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -182,10 +189,10 @@ func New(cfg Config) (*Manager, error) {
 func (m *Manager) writeHarness() error {
 	hostPath := filepath.Join(m.runtimeDir, hostScriptName)
 	shimPath := filepath.Join(m.runtimeDir, shimScriptName)
-	if err := os.WriteFile(hostPath, []byte(jsHostHarness), 0o600); err != nil {
+	if err := safefs.WriteFileAtomic(hostPath, []byte(jsHostHarness), 0o600); err != nil {
 		return fmt.Errorf("piext: write host harness: %w", err)
 	}
-	if err := os.WriteFile(shimPath, []byte(jsAPIShim), 0o600); err != nil {
+	if err := safefs.WriteFileAtomic(shimPath, []byte(jsAPIShim), 0o600); err != nil {
 		return fmt.Errorf("piext: write api shim: %w", err)
 	}
 	return nil
@@ -238,14 +245,14 @@ func (m *Manager) Reload(ctx context.Context) error {
 			Name:        ext.Name,
 			Path:        ext.Path,
 			Source:      ext.Source,
-			Status:      statusLoaded,
+			Status:      StatusLoaded,
 			Permissions: perms,
 			Warnings:    append([]HookWarning(nil), permWarnings...),
 			LoadedAt:    time.Now(),
 		}
 		side, startErr := m.startSidecar(ctx, ext, perms, i)
 		if startErr != nil {
-			status.Status = statusError
+			status.Status = StatusError
 			status.Error = startErr.Error()
 			discoveryWarnings = append(discoveryWarnings, HookWarning{
 				Extension: ext.Name,
@@ -261,6 +268,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 		status.Hooks = side.hooks
 		status.Warnings = append(status.Warnings, side.warnings...)
 		status.PID = side.cmd.Process.Pid
+		status.SocketPath = side.socketPath
 		newSides[ext.Name] = side
 		statuses = append(statuses, status)
 	}
@@ -563,7 +571,7 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 		errMsg := fmt.Sprintf("sidecar crashed and exceeded max restarts (%d per %s)", maxRestarts, window)
 		for i := range m.extensions {
 			if m.extensions[i].Name == name {
-				m.extensions[i].Status = statusError
+				m.extensions[i].Status = StatusError
 				m.extensions[i].Error = errMsg
 				m.extensions[i].Restarts = tracker.total
 				ts := now
@@ -605,7 +613,7 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 			tracker.lastCrash = now
 			for i := range m.extensions {
 				if m.extensions[i].Name == name {
-					m.extensions[i].Status = statusError
+					m.extensions[i].Status = StatusError
 					m.extensions[i].Error = startErr.Error()
 					m.extensions[i].Restarts = tracker.total
 					ts := now
@@ -651,9 +659,10 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 	tracker.lastCrash = now
 	for i := range m.extensions {
 		if m.extensions[i].Name == name {
-			m.extensions[i].Status = statusLoaded
+			m.extensions[i].Status = StatusLoaded
 			m.extensions[i].Error = ""
 			m.extensions[i].PID = newSide.cmd.Process.Pid
+			m.extensions[i].SocketPath = newSide.socketPath
 			m.extensions[i].LoadedAt = time.Now()
 			m.extensions[i].Restarts = tracker.total
 			if !tracker.lastCrash.IsZero() {

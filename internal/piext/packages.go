@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -28,17 +30,19 @@ const (
 	PackageScopeGlobal = "global"
 
 	packageManifestFilename = ".manifest.json"
-	defaultPackageOpTimeout = 2 * time.Minute
+	// DefaultPackageOpTimeout is the default timeout applied to git/npm package operations.
+	DefaultPackageOpTimeout = 2 * time.Minute
 )
 
-func withDefaultPackageTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+// WithDefaultPackageTimeout applies DefaultPackageOpTimeout when ctx has no deadline.
+func WithDefaultPackageTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if _, ok := ctx.Deadline(); ok {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, defaultPackageOpTimeout)
+	return context.WithTimeout(ctx, DefaultPackageOpTimeout)
 }
 
 // PackageManifestEntry tracks an installed workspace package in .pi/packages/.manifest.json.
@@ -50,8 +54,45 @@ type PackageManifestEntry struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-type packageManifestFile struct {
+// PackageManifestFile represents the on-disk .pi/packages/.manifest.json document.
+type PackageManifestFile struct {
 	Packages []PackageManifestEntry `json:"packages"`
+}
+
+// PackageInstaller provides package source detection, naming, and staging operations.
+type PackageInstaller struct {
+	WorkspaceRoot string
+	HomeDir       string
+}
+
+// PackageInstaller returns a PackageInstaller configured for the manager's workspace and home directory.
+func (m *Manager) PackageInstaller() PackageInstaller {
+	return PackageInstaller{
+		WorkspaceRoot: m.cfg.WorkspaceRoot,
+		HomeDir:       m.cfg.HomeDir,
+	}
+}
+
+// DetectSource classifies a package source string into local, git, or npm.
+func (p PackageInstaller) DetectSource(source string) (kind string, normalized string, err error) {
+	m := &Manager{cfg: Config{WorkspaceRoot: p.WorkspaceRoot, HomeDir: p.HomeDir}}
+	return m.detectPackageSource(source)
+}
+
+// InferName derives a package name from its kind and normalized source.
+func (PackageInstaller) InferName(kind, source string) string {
+	return inferPackageName(kind, source)
+}
+
+// InstallGit clones repoURL into a staging directory and swaps it into destDir.
+func (PackageInstaller) InstallGit(ctx context.Context, repoURL, destDir, packagesRoot string) error {
+	return installGit(ctx, repoURL, destDir, packagesRoot)
+}
+
+// SwapStagingDir atomically swaps stagingDir into destDir using a backup directory so
+// an existing package is restored if the rename fails.
+func (PackageInstaller) SwapStagingDir(stagingDir, destDir string) error {
+	return swapStagingDir(stagingDir, destDir)
 }
 
 // PackageInfo describes an installed Pi package along with its manifest metadata
@@ -627,7 +668,7 @@ func installLocal(srcPath, destDir, packagesRoot string) error {
 }
 
 func stageGit(ctx context.Context, repoURL, packagesRoot string) (string, error) {
-	ctx, cancel := withDefaultPackageTimeout(ctx)
+	ctx, cancel := WithDefaultPackageTimeout(ctx)
 	defer cancel()
 	if strings.HasPrefix(repoURL, "-") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(repoURL)), "ext::") {
 		return "", fmt.Errorf("piext: invalid git url %q", repoURL)
@@ -662,7 +703,7 @@ func installGit(ctx context.Context, repoURL, destDir, packagesRoot string) erro
 }
 
 func updateGit(ctx context.Context, destDir string) error {
-	ctx, cancel := withDefaultPackageTimeout(ctx)
+	ctx, cancel := WithDefaultPackageTimeout(ctx)
 	defer cancel()
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
@@ -677,7 +718,7 @@ func updateGit(ctx context.Context, destDir string) error {
 }
 
 func stageNPM(ctx context.Context, pkgSpec, packagesRoot string) (string, error) {
-	ctx, cancel := withDefaultPackageTimeout(ctx)
+	ctx, cancel := WithDefaultPackageTimeout(ctx)
 	defer cancel()
 	pkgSpec = strings.TrimSpace(pkgSpec)
 	if pkgSpec == "" || strings.HasPrefix(pkgSpec, "-") || strings.ContainsAny(pkgSpec, " \t\r\n") {
@@ -755,14 +796,37 @@ func promoteNPMPackage(pkgDir, stagingDir string) error {
 }
 
 func swapStagingDir(stagingDir, destDir string) error {
-	if err := os.MkdirAll(filepath.Dir(destDir), 0o755); err != nil {
+	parent := filepath.Dir(destDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return fmt.Errorf("piext: create package parent directory: %w", err)
 	}
-	if err := os.RemoveAll(destDir); err != nil {
-		return fmt.Errorf("piext: clear existing package directory: %w", err)
+	var backupDir string
+	if _, err := os.Lstat(destDir); err == nil {
+		tmpBackup, err := os.MkdirTemp(parent, ".backup-*")
+		if err != nil {
+			return fmt.Errorf("piext: create package backup path: %w", err)
+		}
+		if err := os.Remove(tmpBackup); err != nil {
+			return fmt.Errorf("piext: prepare package backup path: %w", err)
+		}
+		if err := os.Rename(destDir, tmpBackup); err != nil {
+			return fmt.Errorf("piext: backup existing package directory: %w", err)
+		}
+		backupDir = tmpBackup
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("piext: stat existing package directory: %w", err)
 	}
+
 	if err := os.Rename(stagingDir, destDir); err != nil {
+		if backupDir != "" {
+			if restoreErr := os.Rename(backupDir, destDir); restoreErr != nil {
+				return fmt.Errorf("piext: move staged package into place: %w (rollback failed: %v)", err, restoreErr)
+			}
+		}
 		return fmt.Errorf("piext: move staged package into place: %w", err)
+	}
+	if backupDir != "" {
+		_ = os.RemoveAll(backupDir)
 	}
 	return nil
 }
@@ -772,6 +836,11 @@ func copyDirConfined(srcRoot, dstRoot string) error {
 	if err != nil {
 		return err
 	}
+	visited := map[string]bool{canonicalSrc: true}
+	return copyDirConfinedVisited(srcRoot, dstRoot, canonicalSrc, visited)
+}
+
+func copyDirConfinedVisited(srcRoot, dstRoot, confinementRoot string, visited map[string]bool) error {
 	if err := os.MkdirAll(dstRoot, 0o755); err != nil {
 		return err
 	}
@@ -792,7 +861,7 @@ func copyDirConfined(srcRoot, dstRoot string) error {
 			if err != nil {
 				return fmt.Errorf("broken symlink %s: %w", rel, err)
 			}
-			if !withinRoot(canonicalSrc, resolved) {
+			if !withinRoot(confinementRoot, resolved) {
 				return fmt.Errorf("symlink %s escapes package source directory", rel)
 			}
 			info, err := os.Stat(resolved)
@@ -800,7 +869,13 @@ func copyDirConfined(srcRoot, dstRoot string) error {
 				return err
 			}
 			if info.IsDir() {
-				return copyDirConfined(resolved, target)
+				parentCanonical, pErr := filepath.EvalSymlinks(filepath.Dir(path))
+				if visited[resolved] || (pErr == nil && withinRoot(resolved, parentCanonical)) {
+					return fmt.Errorf("symlink cycle detected at %s", rel)
+				}
+				visited[resolved] = true
+				defer delete(visited, resolved)
+				return copyDirConfinedVisited(resolved, target, confinementRoot, visited)
 			}
 			return copyRegularFile(resolved, target, info.Mode().Perm())
 		}
@@ -839,26 +914,26 @@ func copyRegularFile(src, dst string, perm os.FileMode) error {
 	return out.Close()
 }
 
-func readPackageManifest(root string) (packageManifestFile, error) {
+func readPackageManifest(root string) (PackageManifestFile, error) {
 	path := filepath.Join(root, packageManifestFilename)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return packageManifestFile{}, nil
+		return PackageManifestFile{}, nil
 	}
 	if err != nil {
-		return packageManifestFile{}, fmt.Errorf("piext: read package manifest: %w", err)
+		return PackageManifestFile{}, fmt.Errorf("piext: read package manifest: %w", err)
 	}
-	var manifest packageManifestFile
+	var manifest PackageManifestFile
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return manifest, nil
 	}
 	if err := json.Unmarshal(data, &manifest); err != nil {
-		return packageManifestFile{}, fmt.Errorf("piext: parse package manifest: %w", err)
+		return PackageManifestFile{}, fmt.Errorf("piext: parse package manifest: %w", err)
 	}
 	return manifest, nil
 }
 
-func writePackageManifest(root string, manifest packageManifestFile) error {
+func writePackageManifest(root string, manifest PackageManifestFile) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return fmt.Errorf("piext: create packages root: %w", err)
 	}
@@ -870,22 +945,7 @@ func writePackageManifest(root string, manifest packageManifestFile) error {
 		return fmt.Errorf("piext: marshal package manifest: %w", err)
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(root, ".manifest-*.tmp")
-	if err != nil {
-		return fmt.Errorf("piext: create temp manifest: %w", err)
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("piext: write temp manifest: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("piext: close temp manifest: %w", err)
-	}
-	if err := os.Rename(tmpPath, filepath.Join(root, packageManifestFilename)); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := safefs.WriteFileAtomic(filepath.Join(root, packageManifestFilename), data, 0o600); err != nil {
 		return fmt.Errorf("piext: commit package manifest: %w", err)
 	}
 	return nil

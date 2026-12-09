@@ -15,8 +15,13 @@ const (
 	// ExecutionSandbox confines extension sidecars with Bubblewrap.
 	ExecutionSandbox = "sandbox"
 
-	statusLoaded = "loaded"
-	statusError  = "error"
+	// StatusLoaded indicates an extension sidecar is running and healthy.
+	StatusLoaded = "loaded"
+	// StatusError indicates an extension failed to load or exceeded its restart budget.
+	StatusError = "error"
+
+	// TokenHeader is the HTTP header carrying the per-sidecar bearer token.
+	TokenHeader = "X-Piext-Token"
 )
 
 // ErrTier3 reports a deliberately unsupported Pi surface. Extensions remain
@@ -62,6 +67,7 @@ type Config struct {
 	BwrapPath          string
 	DefaultTimeout     time.Duration
 	StartTimeout       time.Duration
+	RestartBackoff     time.Duration
 	MaxToolCalls       int
 	DefaultPermissions *Permissions
 	// PermissionOverrides maps an extension name or entry path to an explicit
@@ -117,6 +123,7 @@ type ExtensionStatus struct {
 	Hooks       []string      `json:"hooks,omitempty"`
 	Warnings    []HookWarning `json:"warnings,omitempty"`
 	PID         int           `json:"pid,omitempty"`
+	SocketPath  string        `json:"-"`
 	LoadedAt    time.Time     `json:"loaded_at,omitempty"`
 	Restarts    int           `json:"restarts,omitempty"`
 	LastCrash   *time.Time    `json:"last_crash,omitempty"`
@@ -155,6 +162,15 @@ type ToolResultDecision struct {
 type HookResults struct {
 	Results  []any         `json:"results"`
 	Warnings []HookWarning `json:"warnings,omitempty"`
+}
+
+// DiscoveredExtension describes an extension entry point found during discovery.
+type DiscoveredExtension struct {
+	Name        string
+	Path        string
+	Source      string
+	PackageName string
+	Permissions *Permissions
 }
 
 type hookDecision struct {

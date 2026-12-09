@@ -19,6 +19,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -27,13 +30,28 @@ const (
 	maxExecOutput  = 1 << 20
 	maxLogLines    = 400
 	readyPrefix    = "PIEXT_READY "
-	tokenHeader    = "X-Piext-Token"
 	hostScriptName = "host.cjs"
 	shimScriptName = "shim.mjs"
 )
 
+// Sandbox encapsulates Bubblewrap and environment isolation helpers for sidecars.
+type Sandbox struct {
+	WorkspaceRoot string
+	RuntimeDir    string
+	ExecutionMode string
+}
+
+// Sandbox returns the Manager's sandbox isolation helper.
+func (m *Manager) Sandbox() Sandbox {
+	return Sandbox{
+		WorkspaceRoot: m.cfg.WorkspaceRoot,
+		RuntimeDir:    m.runtimeDir,
+		ExecutionMode: m.cfg.ExecutionMode,
+	}
+}
+
 type sidecar struct {
-	ext        discoveredExtension
+	ext        DiscoveredExtension
 	perms      Permissions
 	cmd        *exec.Cmd
 	client     *http.Client
@@ -94,7 +112,7 @@ func (l *logRing) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
-func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, perms Permissions, index int) (*sidecar, error) {
+func (m *Manager) startSidecar(ctx context.Context, ext DiscoveredExtension, perms Permissions, index int) (*sidecar, error) {
 	runtime, err := m.runtimeCommand()
 	if err != nil {
 		return nil, err
@@ -264,9 +282,23 @@ func (m *Manager) identityForToken(token string) (string, bool) {
 	return name, matched == 1
 }
 
-// sidecarEnv builds a minimal allowlisted environment so extension sidecars
+// RegisterRPCToken binds a bearer token to an extension identity and permission set.
+func (m *Manager) RegisterRPCToken(token, extName string, perms Permissions) {
+	m.mu.Lock()
+	if m.tokens == nil {
+		m.tokens = map[string]string{}
+	}
+	if m.livePerm == nil {
+		m.livePerm = map[string]Permissions{}
+	}
+	m.tokens[token] = extName
+	m.livePerm[extName] = perms
+	m.mu.Unlock()
+}
+
+// SidecarEnv builds a minimal allowlisted environment so extension sidecars
 // never inherit harness API keys or other host secrets.
-func (m *Manager) sidecarEnv(ext discoveredExtension, token, hostSocket, rpcURL, rpcSocket string) []string {
+func (m *Manager) SidecarEnv(ext DiscoveredExtension, token, hostSocket, rpcURL, rpcSocket string) []string {
 	env := make([]string, 0, 6+9)
 	for _, key := range []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"} {
 		if value, ok := os.LookupEnv(key); ok {
@@ -282,15 +314,15 @@ func (m *Manager) sidecarEnv(ext discoveredExtension, token, hostSocket, rpcURL,
 		"PIEXT_HOST_SOCKET="+hostSocket,
 		"PIEXT_WORKSPACE="+m.cfg.WorkspaceRoot,
 		"PIEXT_RUNTIME_DIR="+m.runtimeDir,
-		"PIEXT_PERMISSIONS="+permissionsJSON(m.resolvePermissions(ext)),
+		"PIEXT_PERMISSIONS="+permissionsJSON(m.ResolvePermissions(ext)),
 	)
 }
 
-func (m *Manager) sidecarCommand(runtime string, ext discoveredExtension, token, hostSocket, rpcURL, rpcSocket string) (*exec.Cmd, error) {
+func (m *Manager) sidecarCommand(runtime string, ext DiscoveredExtension, token, hostSocket, rpcURL, rpcSocket string) (*exec.Cmd, error) {
 	hostPath := filepath.Join(m.runtimeDir, hostScriptName)
-	env := m.sidecarEnv(ext, token, hostSocket, rpcURL, rpcSocket)
+	env := m.SidecarEnv(ext, token, hostSocket, rpcURL, rpcSocket)
 	if m.cfg.ExecutionMode == ExecutionSandbox {
-		args := m.bwrapArgs(m.cfg.WorkspaceRoot, ext.Path, m.runtimeDir, m.resolvePermissions(ext).Network)
+		args := m.Sandbox().BwrapArgs(m.cfg.WorkspaceRoot, ext.Path, m.runtimeDir, m.ResolvePermissions(ext).Network)
 		args = append(args, runtime, hostPath)
 		cmd := exec.Command(m.bwrapPath, args...)
 		cmd.Dir = m.cfg.WorkspaceRoot
@@ -344,7 +376,7 @@ func (s *sidecar) call(ctx context.Context, action string, payload map[string]an
 		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(tokenHeader, s.token)
+	req.Header.Set(TokenHeader, s.token)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("extension rpc %s: %w", action, err)
@@ -489,14 +521,14 @@ func unixTransport(path string) *http.Transport {
 	}
 }
 
-// handleRPC serves extension -> harness requests. The same handler is exposed on
+// HandleRPC serves extension -> harness requests. The same handler is exposed on
 // loopback in host mode and on a private Unix socket in sandbox mode.
-func (m *Manager) handleRPC(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) HandleRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	extName, ok := m.identityForToken(r.Header.Get(tokenHeader))
+	extName, ok := m.identityForToken(r.Header.Get(TokenHeader))
 	if !ok {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -524,14 +556,14 @@ func (m *Manager) handleRPC(w http.ResponseWriter, r *http.Request) {
 		}
 		writeRPC(w, true, result, "")
 	case "fs_read", "fs_write", "fs_list":
-		result, err := m.runFS(ctx, extName, perms, body.Action, body.Args)
+		result, err := m.RunFS(ctx, extName, perms, body.Action, body.Args)
 		if err != nil {
 			writeRPC(w, false, nil, err.Error())
 			return
 		}
 		writeRPC(w, true, result, "")
 	case "notify", "log":
-		message := stringArg(body.Args, "message", "")
+		message := argutil.Str(body.Args, "message", "")
 		if message != "" {
 			m.logf("[piext:%s] %s", extName, message)
 		}
@@ -552,38 +584,6 @@ func writeRPC(w http.ResponseWriter, ok bool, result any, errMsg string) {
 	})
 }
 
-func stringArg(args map[string]any, key, fallback string) string {
-	if args == nil {
-		return fallback
-	}
-	if value, ok := args[key].(string); ok {
-		return value
-	}
-	return fallback
-}
-
-func intArg(args map[string]any, key string, fallback, lo, hi int) int {
-	if args == nil {
-		return fallback
-	}
-	value := fallback
-	switch n := args[key].(type) {
-	case int:
-		value = n
-	case int64:
-		value = int(n)
-	case float64:
-		value = int(n)
-	}
-	if value < lo {
-		return lo
-	}
-	if value > hi {
-		return hi
-	}
-	return value
-}
-
 func (m *Manager) runtimeCommand() (string, error) {
 	if m.cfg.NodePath != "" {
 		return m.cfg.NodePath, nil
@@ -600,17 +600,18 @@ func (m *Manager) runtimeCommand() (string, error) {
 	return "", errors.New("a Node.js or Bun runtime is required for Pi extension hosts")
 }
 
-// bwrapArgs confines the sidecar to the workspace and a read-only root. The
+// BwrapArgs confines the sidecar to the workspace and a read-only root. The
 // runtime directory is writable so authenticated RPC sockets remain usable.
-func (m *Manager) bwrapArgs(workspace, entryPath, runtimeDir string, network bool) []string {
-	root := m.cfg.WorkspaceRoot
+func (s Sandbox) BwrapArgs(workspace, entryPath, runtimeDir string, network bool) []string {
+	root := s.WorkspaceRoot
 	if root == "" {
 		root = workspace
 	}
-	return m.bwrapArgsForCWD(root, workspace, entryPath, runtimeDir, network)
+	return s.BwrapArgsForCWD(root, workspace, entryPath, runtimeDir, network)
 }
 
-func (m *Manager) bwrapArgsForCWD(workspaceRoot, chdir, entryPath, runtimeDir string, network bool) []string {
+// BwrapArgsForCWD builds Bubblewrap arguments with an explicit working directory.
+func (s Sandbox) BwrapArgsForCWD(workspaceRoot, chdir, entryPath, runtimeDir string, network bool) []string {
 	if workspaceRoot == "" {
 		workspaceRoot = chdir
 	}
@@ -667,9 +668,9 @@ func (m *Manager) bwrapArgsForCWD(workspaceRoot, chdir, entryPath, runtimeDir st
 	return args
 }
 
-// execSandboxEnv returns a minimal allowlisted environment for sandboxed
+// ExecSandboxEnv returns a minimal allowlisted environment for sandboxed
 // extension exec calls so host secrets in os.Environ() are never leaked.
-func execSandboxEnv() []string {
+func ExecSandboxEnv() []string {
 	allow := []string{"PATH", "HOME", "TERM", "LANG", "LC_ALL", "TZ", "TMPDIR"}
 	env := make([]string, 0, len(allow))
 	hasPath := false
@@ -691,12 +692,12 @@ func (m *Manager) runExec(ctx context.Context, perms Permissions, args map[strin
 	if !perms.Exec {
 		return nil, errors.New("extension lacks exec permission")
 	}
-	cwd := stringArg(args, "cwd", ".")
-	resolved, err := m.resolvePath("", cwd, false)
+	cwd := argutil.Str(args, "cwd", ".")
+	resolved, err := m.ResolvePath("", cwd, false)
 	if err != nil {
 		return nil, err
 	}
-	timeout := intArg(args, "timeout_sec", 30, 1, 300)
+	timeout := argutil.Int(args, "timeout_sec", 30, 1, 300)
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
@@ -709,8 +710,8 @@ func (m *Manager) runExec(ctx context.Context, perms Permissions, args map[strin
 		if m.bwrapPath == "" {
 			return nil, errors.New("Bubblewrap is required for sandboxed extension exec")
 		}
-		sandboxEnv := execSandboxEnv()
-		wrapped := m.bwrapArgsForCWD(m.cfg.WorkspaceRoot, resolved, "", "", perms.Network)
+		sandboxEnv := ExecSandboxEnv()
+		wrapped := m.Sandbox().BwrapArgsForCWD(m.cfg.WorkspaceRoot, resolved, "", "", perms.Network)
 		// Strip trailing "--" to inject --clearenv and explicit allowlisted --setenv flags.
 		if len(wrapped) > 0 && wrapped[len(wrapped)-1] == "--" {
 			wrapped = wrapped[:len(wrapped)-1]
@@ -730,10 +731,11 @@ func (m *Manager) runExec(ctx context.Context, perms Permissions, args map[strin
 		cmd.Env = os.Environ()
 	}
 	cmd.Dir = resolved
-	cmd.Stdin = strings.NewReader(stringArg(args, "stdin", ""))
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &limitedWriter{builder: &stdout, limit: maxExecOutput}
-	cmd.Stderr = &limitedWriter{builder: &stderr, limit: maxExecOutput}
+	cmd.Stdin = strings.NewReader(argutil.Str(args, "stdin", ""))
+	stdout := safefs.NewLimitedBuffer(maxExecOutput)
+	stderr := safefs.NewLimitedBuffer(maxExecOutput)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr := cmd.Run()
 	code := 0
 	if runErr != nil {
@@ -748,8 +750,8 @@ func (m *Manager) runExec(ctx context.Context, perms Permissions, args map[strin
 	}
 	return map[string]any{
 		"code":   code,
-		"stdout": stdout.String(),
-		"stderr": stderr.String(),
+		"stdout": stdout.StringUTF8(),
+		"stderr": stderr.StringUTF8(),
 	}, nil
 }
 
@@ -760,7 +762,7 @@ func execArgv(args map[string]any) ([]string, error) {
 		if command == "" {
 			return nil, errors.New("exec command is required")
 		}
-		extra := stringSliceArg(args, "args")
+		extra := argutil.StrSlice(args, "args")
 		if len(extra) == 0 {
 			return []string{"/bin/sh", "-c", command}, nil
 		}
@@ -777,94 +779,41 @@ func execArgv(args map[string]any) ([]string, error) {
 		if len(argv) == 0 {
 			return nil, errors.New("exec command is required")
 		}
-		return append(argv, stringSliceArg(args, "args")...), nil
+		return append(argv, argutil.StrSlice(args, "args")...), nil
 	case []string:
 		if len(command) == 0 {
 			return nil, errors.New("exec command is required")
 		}
-		return append(command, stringSliceArg(args, "args")...), nil
+		return append(command, argutil.StrSlice(args, "args")...), nil
 	default:
 		return nil, errors.New("exec command must be a string or string array")
 	}
 }
 
-func stringSliceArg(args map[string]any, key string) []string {
-	switch value := args[key].(type) {
-	case []string:
-		return value
-	case []any:
-		out := make([]string, 0, len(value))
-		for _, item := range value {
-			if s, ok := item.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-type limitedWriter struct {
-	builder *strings.Builder
-	limit   int
-}
-
-func (w *limitedWriter) Write(p []byte) (int, error) {
-	remaining := w.limit - w.builder.Len()
-	if remaining > 0 {
-		if len(p) > remaining {
-			_, _ = w.builder.Write(p[:remaining])
-		} else {
-			_, _ = w.builder.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (m *Manager) runFS(ctx context.Context, extName string, perms Permissions, action string, args map[string]any) (any, error) {
+// RunFS executes a confined filesystem RPC action (fs_read, fs_write, fs_list) for an extension.
+func (m *Manager) RunFS(ctx context.Context, extName string, perms Permissions, action string, args map[string]any) (any, error) {
 	if !perms.FS {
 		return nil, errors.New("extension lacks fs permission")
 	}
 	_ = ctx
-	path := stringArg(args, "path", "")
+	path := argutil.Str(args, "path", "")
 	switch action {
 	case "fs_read":
-		resolved, err := m.resolvePath(extName, path, false)
+		resolved, err := m.ResolvePath(extName, path, false)
 		if err != nil {
 			return nil, err
 		}
-		// Open without following a final symlink and stat the same descriptor
-		// so a path swap between check and read cannot escape the workspace.
-		file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		data, err := safefs.ReadFileNoFollow(resolved, maxRPCBody)
 		if err != nil {
 			return nil, err
-		}
-		defer file.Close()
-		info, err := file.Stat()
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, errors.New("fs_read requires a regular file")
-		}
-		if info.Size() > maxRPCBody {
-			return nil, errors.New("file exceeds fs_read limit")
-		}
-		data, err := io.ReadAll(io.LimitReader(file, maxRPCBody+1))
-		if err != nil {
-			return nil, err
-		}
-		if len(data) > maxRPCBody {
-			return nil, errors.New("file exceeds fs_read limit")
 		}
 		return map[string]any{"path": resolved, "content": string(data), "size": len(data)}, nil
 	case "fs_write":
-		resolved, err := m.resolvePath(extName, path, true)
+		resolved, err := m.ResolvePath(extName, path, true)
 		if err != nil {
 			return nil, err
 		}
-		content := stringArg(args, "content", "")
+		content := argutil.Str(args, "content", "")
 		if len(content) > maxRPCBody {
 			return nil, errors.New("content exceeds fs_write limit")
 		}
@@ -884,7 +833,7 @@ func (m *Manager) runFS(ctx context.Context, extName string, perms Permissions, 
 		}
 		return map[string]any{"path": resolved, "size": len(content)}, nil
 	case "fs_list":
-		resolved, err := m.resolvePath(extName, path, false)
+		resolved, err := m.ResolvePath(extName, path, false)
 		if err != nil {
 			return nil, err
 		}
@@ -932,78 +881,27 @@ func entrySize(entry os.DirEntry) int64 {
 	return info.Size()
 }
 
-// resolvePath confines extension filesystem access to the workspace and the
+// ResolvePath confines extension filesystem access to the workspace and the
 // extension's own directory. Relative paths resolve against the workspace.
-func (m *Manager) resolvePath(extName, raw string, forWrite bool) (string, error) {
+func (m *Manager) ResolvePath(extName, raw string, forWrite bool) (string, error) {
+	_ = forWrite
 	if strings.TrimSpace(raw) == "" {
 		raw = "."
 	}
-	path := raw
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(m.cfg.WorkspaceRoot, path)
+	if resolved, err := safefs.ResolveConfined(m.cfg.WorkspaceRoot, raw); err == nil {
+		return resolved, nil
+	} else if errors.Is(err, safefs.ErrProtectedPath) {
+		return "", errors.New("path is inside a protected harness directory")
 	}
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	if forWrite {
-		ancestor := filepath.Dir(absolute)
-		var resolvedAncestor string
-		for {
-			resolved, err := filepath.EvalSymlinks(ancestor)
-			if err == nil {
-				resolvedAncestor = resolved
-				break
-			}
-			parent := filepath.Dir(ancestor)
-			if parent == ancestor {
-				return "", fmt.Errorf("cannot resolve path: %s", raw)
-			}
-			ancestor = parent
-		}
-		// Preserve the full unresolved tail when re-anchoring onto the deepest existing ancestor.
-		rel, err := filepath.Rel(ancestor, absolute)
-		if err != nil {
-			return "", err
-		}
-		absolute = filepath.Join(resolvedAncestor, rel)
-	} else {
-		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
-			absolute = resolved
-		}
-		if resolved, err := filepath.EvalSymlinks(filepath.Dir(absolute)); err == nil {
-			absolute = filepath.Join(resolved, filepath.Base(absolute))
-		}
-	}
-	roots := []string{m.cfg.WorkspaceRoot}
-	if extName != "" {
+	if extName != "" && filepath.IsAbs(strings.TrimSpace(raw)) {
 		m.mu.RLock()
 		s, ok := m.sides[extName]
 		m.mu.RUnlock()
 		if ok {
-			roots = append(roots, filepath.Dir(s.ext.Path))
-		}
-	}
-	for _, root := range roots {
-		if withinRoot(root, absolute) {
-			rel, err := filepath.Rel(m.cfg.WorkspaceRoot, absolute)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return absolute, nil
+			if resolved, err := safefs.ResolveConfined(filepath.Dir(s.ext.Path), raw); err == nil {
+				return resolved, nil
 			}
-			if protectedWorkspacePath(rel) {
-				return "", errors.New("path is inside a protected harness directory")
-			}
-			return absolute, nil
 		}
 	}
 	return "", fmt.Errorf("path escapes permitted roots: %s", raw)
-}
-
-func protectedWorkspacePath(rel string) bool {
-	for part := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
-		if part == ".harness" || part == ".git" {
-			return true
-		}
-	}
-	return false
 }

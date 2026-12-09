@@ -4,6 +4,7 @@ package idempotency
 
 import (
 	"bufio"
+	"bytes"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -11,11 +12,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -43,6 +51,8 @@ func Key(principal, toolName, idempotencyKey string) string {
 
 // RequestHash deterministically serializes (name, args) using canonical JSON
 // (encoding/json sorts map keys) and returns its hex-encoded SHA-256 digest.
+// When args cannot be marshaled to JSON (e.g. NaN/Inf floats or non-string map keys),
+// a deterministic canonical reflection serializer is used.
 func RequestHash(name string, args any) string {
 	payload := struct {
 		Name string `json:"name"`
@@ -53,10 +63,123 @@ func RequestHash(name string, args any) string {
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		raw = []byte(fmt.Sprintf("%s\x00%#v", name, args))
+		var buf bytes.Buffer
+		buf.WriteString(strconv.Itoa(len(name)))
+		buf.WriteByte(':')
+		buf.WriteString(name)
+		buf.WriteByte('\x00')
+		writeCanonicalValue(&buf, reflect.ValueOf(args), 0)
+		raw = buf.Bytes()
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func writeCanonicalValue(buf *bytes.Buffer, v reflect.Value, depth int) {
+	if !v.IsValid() {
+		buf.WriteString("nil")
+		return
+	}
+	if depth > 32 {
+		buf.WriteString("<depth>")
+		return
+	}
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if v.IsNil() {
+			buf.WriteString("nil")
+			return
+		}
+		writeCanonicalValue(buf, v.Elem(), depth+1)
+	case reflect.Bool:
+		buf.WriteString(strconv.FormatBool(v.Bool()))
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		buf.WriteString(strconv.FormatInt(v.Int(), 10))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		buf.WriteString(strconv.FormatUint(v.Uint(), 10))
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		switch {
+		case math.IsNaN(f):
+			buf.WriteString("NaN")
+		case math.IsInf(f, 1):
+			buf.WriteString("+Inf")
+		case math.IsInf(f, -1):
+			buf.WriteString("-Inf")
+		default:
+			buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+		}
+	case reflect.Complex64, reflect.Complex128:
+		c := v.Complex()
+		buf.WriteByte('(')
+		writeCanonicalValue(buf, reflect.ValueOf(real(c)), depth+1)
+		buf.WriteByte(',')
+		writeCanonicalValue(buf, reflect.ValueOf(imag(c)), depth+1)
+		buf.WriteByte(')')
+	case reflect.String:
+		buf.WriteString(strconv.Quote(v.String()))
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && v.IsNil() {
+			buf.WriteString("nil")
+			return
+		}
+		buf.WriteByte('[')
+		for i := 0; i < v.Len(); i++ {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonicalValue(buf, v.Index(i), depth+1)
+		}
+		buf.WriteByte(']')
+	case reflect.Map:
+		if v.IsNil() {
+			buf.WriteString("nil")
+			return
+		}
+		type kv struct {
+			key string
+			val reflect.Value
+		}
+		items := make([]kv, 0, v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			var kb bytes.Buffer
+			writeCanonicalValue(&kb, iter.Key(), depth+1)
+			items = append(items, kv{key: kb.String(), val: iter.Value()})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].key < items[j].key })
+		buf.WriteByte('{')
+		for i, item := range items {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			buf.WriteString(item.key)
+			buf.WriteByte(':')
+			writeCanonicalValue(buf, item.val, depth+1)
+		}
+		buf.WriteByte('}')
+	case reflect.Struct:
+		t := v.Type()
+		buf.WriteString(t.Name())
+		buf.WriteByte('{')
+		first := true
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			if !first {
+				buf.WriteByte(',')
+			}
+			first = false
+			buf.WriteString(f.Name)
+			buf.WriteByte(':')
+			writeCanonicalValue(buf, v.Field(i), depth+1)
+		}
+		buf.WriteByte('}')
+	default:
+		buf.WriteString(v.Type().String())
+	}
 }
 
 type cacheEntry struct {
@@ -86,6 +209,7 @@ type Store struct {
 	maxEntries int
 	ttl        time.Duration
 	now        func() time.Time
+	logf       func(format string, args ...any)
 
 	walPath  string
 	walLines int
@@ -109,6 +233,7 @@ func New(maxEntries int, ttl time.Duration) *Store {
 		maxEntries: maxEntries,
 		ttl:        ttl,
 		now:        time.Now,
+		logf:       log.Printf,
 		entries:    make(map[string]*list.Element),
 		lru:        list.New(),
 		inflight:   make(map[string]*inflightCall),
@@ -136,6 +261,60 @@ func NewPersistent(walPath string, maxEntries int, ttl time.Duration) (*Store, e
 	return s, nil
 }
 
+// WithClock overrides the clock function used for TTL expiration and WAL timestamps.
+func (s *Store) WithClock(now func() time.Time) *Store {
+	if s == nil || now == nil {
+		return s
+	}
+	s.mu.Lock()
+	s.now = now
+	s.mu.Unlock()
+	return s
+}
+
+// WithLogger overrides the logger used to surface WAL replay/persist/compact errors.
+func (s *Store) WithLogger(logf func(format string, args ...any)) *Store {
+	if s == nil || logf == nil {
+		return s
+	}
+	s.mu.Lock()
+	s.logf = logf
+	s.mu.Unlock()
+	return s
+}
+
+// MaxEntries returns the configured maximum cache capacity.
+func (s *Store) MaxEntries() int {
+	if s == nil {
+		return 0
+	}
+	return s.maxEntries
+}
+
+// TTL returns the configured cache entry time-to-live.
+func (s *Store) TTL() time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.ttl
+}
+
+// InflightCount returns the number of keys currently executing in flight.
+func (s *Store) InflightCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.inflight)
+}
+
+func (s *Store) logError(format string, args ...any) {
+	if s.logf != nil {
+		s.logf(format, args...)
+	}
+}
+
 func (s *Store) replayWAL() error {
 	f, err := os.Open(s.walPath)
 	if err != nil {
@@ -160,7 +339,12 @@ func (s *Store) replayWAL() error {
 		}
 		lines++
 		var rec walRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Key == "" {
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			s.logError("idempotency: skipping corrupt WAL line %d: %v", lines, err)
+			continue
+		}
+		if rec.Key == "" {
+			s.logError("idempotency: skipping WAL line %d with empty key", lines)
 			continue
 		}
 		if !now.Before(rec.ExpiresAt) {
@@ -173,7 +357,9 @@ func (s *Store) replayWAL() error {
 	}
 	s.walLines = lines
 	if s.walLines > 2*s.maxEntries {
-		_ = s.compactLocked(now)
+		if err := s.compactLocked(now); err != nil {
+			return fmt.Errorf("compact idempotency wal: %w", err)
+		}
 	}
 	return nil
 }
@@ -269,7 +455,9 @@ func (s *Store) ExecuteWithHash(ctx context.Context, key, reqHash string, fn fun
 		expiresAt := now.Add(s.ttl)
 		s.putAtLocked(key, res, reqHash, expiresAt)
 		if s.walPath != "" {
-			s.persistLocked(key, res, reqHash, expiresAt, now)
+			if err := s.persistLocked(key, res, reqHash, expiresAt, now); err != nil {
+				s.logError("idempotency: persist WAL failed (%s): %v", s.walPath, err)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -279,10 +467,6 @@ func (s *Store) ExecuteWithHash(ctx context.Context, key, reqHash string, fn fun
 	finished = true
 	close(call.done)
 	return res, false, fnErr
-}
-
-func (s *Store) putLocked(key string, res any, reqHash string, now time.Time) {
-	s.putAtLocked(key, res, reqHash, now.Add(s.ttl))
 }
 
 func (s *Store) putAtLocked(key string, res any, reqHash string, expiresAt time.Time) {
@@ -312,7 +496,7 @@ func (s *Store) putAtLocked(key string, res any, reqHash string, expiresAt time.
 	s.entries[key] = elem
 }
 
-func (s *Store) persistLocked(key string, res any, reqHash string, expiresAt, now time.Time) {
+func (s *Store) persistLocked(key string, res any, reqHash string, expiresAt, now time.Time) error {
 	raw, err := json.Marshal(walRecord{
 		Key:         key,
 		Result:      res,
@@ -320,44 +504,29 @@ func (s *Store) persistLocked(key string, res any, reqHash string, expiresAt, no
 		ExpiresAt:   expiresAt,
 	})
 	if err != nil {
-		return
+		return fmt.Errorf("marshal wal record: %w", err)
 	}
 	f, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return
+		return fmt.Errorf("open wal for append: %w", err)
 	}
 	_, writeErr := f.Write(append(raw, '\n'))
-	_ = f.Close()
-	if writeErr != nil {
-		return
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return fmt.Errorf("write wal record: %w", err)
 	}
 	s.walLines++
 	if s.walLines > 2*s.maxEntries {
-		_ = s.compactLocked(now)
+		if err := s.compactLocked(now); err != nil {
+			return fmt.Errorf("compact wal: %w", err)
+		}
 	}
+	return nil
 }
 
 func (s *Store) compactLocked(now time.Time) error {
-	dir := filepath.Dir(s.walPath)
-	if dir == "" {
-		dir = "."
-	}
-	tmp, err := os.CreateTemp(dir, ".idempotency-wal-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-
+	var buf bytes.Buffer
 	written := 0
 	for elem := s.lru.Back(); elem != nil; {
 		prev := elem.Prev()
@@ -374,22 +543,17 @@ func (s *Store) compactLocked(now time.Time) error {
 			RequestHash: entry.requestHash,
 			ExpiresAt:   entry.expiresAt,
 		})
-		if err == nil {
-			if _, err := tmp.Write(append(raw, '\n')); err != nil {
-				_ = tmp.Close()
-				return err
-			}
-			written++
+		if err != nil {
+			return fmt.Errorf("marshal wal entry %q: %w", entry.key, err)
 		}
+		buf.Write(raw)
+		buf.WriteByte('\n')
+		written++
 		elem = prev
 	}
-	if err := tmp.Close(); err != nil {
+	if err := safefs.WriteFileAtomic(s.walPath, buf.Bytes(), 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, s.walPath); err != nil {
-		return err
-	}
-	cleanupTmp = false
 	s.walLines = written
 	return nil
 }

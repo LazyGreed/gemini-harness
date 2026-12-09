@@ -1,20 +1,22 @@
-package checkpoint
+package checkpoint_test
 
 import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/checkpoint"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestCheckpointCreateRestoreDelete(t *testing.T) {
 	root := t.TempDir()
 	f := filepath.Join(root, "app.txt")
-	if err := os.WriteFile(f, []byte("original-v1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, f, "original-v1\n")
 
-	m, err := New(root)
+	m, err := checkpoint.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,21 +35,18 @@ func TestCheckpointCreateRestoreDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp := res.(map[string]any)["checkpoint"].(Manifest)
+	cp := res.(map[string]any)["checkpoint"].(checkpoint.Manifest)
 	if cp.ID == "" || len(cp.Files) != 1 {
 		t.Fatalf("unexpected checkpoint: %+v", cp)
 	}
 
 	// Mutate file, then restore.
-	if err := os.WriteFile(f, []byte("broken-v2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, f, "broken-v2\n")
 	if _, err := m.Call(context.Background(), "checkpoint_manage", map[string]any{"action": "restore", "checkpoint_id": cp.ID}); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := os.ReadFile(f)
-	if string(got) != "original-v1\n" {
-		t.Fatalf("expected restored original content, got %q", string(got))
+	if got := testutil.ReadFile(t, f); got != "original-v1\n" {
+		t.Fatalf("expected restored original content, got %q", got)
 	}
 
 	// Delete checkpoint.
@@ -64,16 +63,9 @@ func TestCheckpointBlocksSymlinkEscapesAndProtectedTargets(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
 	outsideFile := filepath.Join(outside, "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("outside-secret\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	gitConfig := filepath.Join(root, ".git", "config")
-	if err := os.WriteFile(gitConfig, []byte("git-orig\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, outsideFile, "outside-secret\n")
+	testutil.WriteFileMode(t, filepath.Join(root, ".git", "config"), []byte("git-orig\n"), 0o600)
+
 	if err := os.Symlink(outsideFile, filepath.Join(root, "escape.txt")); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +73,7 @@ func TestCheckpointBlocksSymlinkEscapesAndProtectedTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, err := New(root)
+	m, err := checkpoint.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,14 +88,12 @@ func TestCheckpointBlocksSymlinkEscapesAndProtectedTargets(t *testing.T) {
 
 	// Create a valid checkpoint, then replace the target file with a symlink before restore.
 	normal := filepath.Join(root, "safe.txt")
-	if err := os.WriteFile(normal, []byte("v1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFile(t, normal, "v1\n")
 	res, err := m.Call(context.Background(), "checkpoint_manage", map[string]any{"action": "create", "paths": []any{"safe.txt"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp := res.(map[string]any)["checkpoint"].(Manifest)
+	cp := res.(map[string]any)["checkpoint"].(checkpoint.Manifest)
 
 	if err := os.Remove(normal); err != nil {
 		t.Fatal(err)
@@ -114,8 +104,57 @@ func TestCheckpointBlocksSymlinkEscapesAndProtectedTargets(t *testing.T) {
 	if _, err := m.Call(context.Background(), "checkpoint_manage", map[string]any{"action": "restore", "checkpoint_id": cp.ID}); err == nil {
 		t.Fatal("expected restore over symlink to fail")
 	}
-	gotOutside, err := os.ReadFile(outsideFile)
-	if err != nil || string(gotOutside) != "outside-secret\n" {
-		t.Fatalf("outside file was modified via symlink restore: %q %v", string(gotOutside), err)
+	if gotOutside := testutil.ReadFile(t, outsideFile); gotOutside != "outside-secret\n" {
+		t.Fatalf("outside file was modified via symlink restore: %q", gotOutside)
+	}
+}
+
+func TestCheckpointListSurfacesCorruptManifestAndRestoreRollsBack(t *testing.T) {
+	root := t.TempDir()
+	fileA := filepath.Join(root, "a.txt")
+	fileB := filepath.Join(root, "b.txt")
+	testutil.WriteFile(t, fileA, "cp-a\n")
+	testutil.WriteFile(t, fileB, "cp-b\n")
+
+	m, err := checkpoint.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := m.Call(context.Background(), "checkpoint_manage", map[string]any{
+		"action": "create",
+		"paths":  []string{"a.txt", "b.txt"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := res.(map[string]any)["checkpoint"].(checkpoint.Manifest)
+
+	// Mutate both files, then delete b.txt's blob so restore fails mid-way after restoring a.txt.
+	testutil.WriteFile(t, fileA, "current-a\n")
+	testutil.WriteFile(t, fileB, "current-b\n")
+	blobB := filepath.Join(root, ".harness", "private", "checkpoints", cp.ID, cp.Files[1].Blob)
+	if err := os.Remove(blobB); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := m.Call(context.Background(), "checkpoint_manage", map[string]any{
+		"action":        "restore",
+		"checkpoint_id": cp.ID,
+	}); err == nil {
+		t.Fatal("expected restore to fail when second blob is missing")
+	}
+	if gotA := testutil.ReadFile(t, fileA); gotA != "current-a\n" {
+		t.Fatalf("expected partial restore rollback on a.txt, got %q", gotA)
+	}
+	if gotB := testutil.ReadFile(t, fileB); gotB != "current-b\n" {
+		t.Fatalf("expected b.txt unchanged, got %q", gotB)
+	}
+
+	// Corrupt manifest.json and verify List() surfaces the parse error.
+	manifestPath := filepath.Join(root, ".harness", "private", "checkpoints", cp.ID, "manifest.json")
+	testutil.WriteFile(t, manifestPath, "{not-valid-json")
+	if _, err := m.List(); err == nil || !strings.Contains(err.Error(), "corrupt checkpoint") {
+		t.Fatalf("expected List() to surface corrupt manifest error, got %v", err)
 	}
 }

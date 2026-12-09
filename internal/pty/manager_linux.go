@@ -27,10 +27,11 @@ import (
 
 const (
 	defaultMaxSessions = 8
-	maxExitedSessions  = 16
-	defaultBufBytes    = 256 << 10
-	defaultReadBytes   = 16 << 10
-	maxReadBytes       = 64 << 10
+	// MaxExitedSessions is the maximum number of exited PTY sessions retained for inspection.
+	MaxExitedSessions = 16
+	defaultBufBytes   = 256 << 10
+	defaultReadBytes  = 16 << 10
+	maxReadBytes      = 64 << 10
 )
 
 var ansiPattern = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
@@ -61,17 +62,18 @@ type session struct {
 	rows      int
 	createdAt time.Time
 
-	mu        sync.Mutex
-	buf       []byte
-	dropped   int64
-	total     int64
-	running   bool
-	exitCode  *int
-	exitedAt  time.Time
-	closed    bool
-	killTimer *time.Timer
-	readDone  chan struct{}
-	notify    chan struct{}
+	mu           sync.Mutex
+	buf          []byte
+	dropped      int64
+	total        int64
+	running      bool
+	exitCode     *int
+	exitedAt     time.Time
+	closed       bool
+	masterClosed bool
+	killTimer    *time.Timer
+	readDone     chan struct{}
+	notify       chan struct{}
 }
 
 // Manager manages interactive Linux PTY sessions confined to a workspace root (or host paths in host mode).
@@ -205,7 +207,9 @@ func (m *Manager) Close() error {
 	return nil
 }
 
-func (m *Manager) resolveCWD(raw string) (string, string, error) {
+// ResolveCWD resolves a working directory relative to the workspace (or host in host mode),
+// ensuring it is an existing directory and does not enter protected .harness/.git/.wt paths.
+func (m *Manager) ResolveCWD(raw string) (string, string, error) {
 	m.mu.Lock()
 	isHost := m.hostMode != nil && m.hostMode()
 	m.mu.Unlock()
@@ -260,7 +264,7 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 			command = "/bin/sh"
 		}
 	}
-	cwdFull, cwdRel, err := m.resolveCWD(argutil.Str(args, "cwd", "."))
+	cwdFull, cwdRel, err := m.ResolveCWD(argutil.Str(args, "cwd", "."))
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +337,7 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 	m.mu.Unlock()
 
 	go s.readLoop()
-	go s.waitLoop(m.pruneExited)
+	go s.waitLoop(m.PruneExited)
 
 	return map[string]any{"ok": true, "session": s.info()}, nil
 }
@@ -460,7 +464,8 @@ func (m *Manager) get(id string) (*session, error) {
 	return s, nil
 }
 
-func (m *Manager) pruneExited() {
+// PruneExited evicts oldest exited sessions beyond MaxExitedSessions.
+func (m *Manager) PruneExited() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var exited []*session
@@ -469,7 +474,7 @@ func (m *Manager) pruneExited() {
 			exited = append(exited, s)
 		}
 	}
-	if len(exited) <= maxExitedSessions {
+	if len(exited) <= MaxExitedSessions {
 		return
 	}
 	sort.Slice(exited, func(i, j int) bool {
@@ -482,7 +487,7 @@ func (m *Manager) pruneExited() {
 		}
 		return exited[i].id < exited[j].id
 	})
-	excess := len(exited) - maxExitedSessions
+	excess := len(exited) - MaxExitedSessions
 	for i := 0; i < excess; i++ {
 		delete(m.sessions, exited[i].id)
 	}
@@ -524,7 +529,6 @@ func (s *session) waitLoop(onExit func()) {
 	s.running = false
 	s.exitCode = &code
 	s.exitedAt = time.Now().UTC()
-	master := s.master
 	ch := s.notify
 	s.notify = make(chan struct{})
 	s.mu.Unlock()
@@ -535,9 +539,7 @@ func (s *session) waitLoop(onExit func()) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if master != nil {
-		_ = master.Close()
-	}
+	s.closeMaster()
 	if onExit != nil {
 		onExit()
 	}
@@ -682,40 +684,76 @@ func (s *session) readFrom(cursor int64, maxBytes int) ([]byte, int64, bool, Ses
 	return out, next, dropped, s.infoLocked()
 }
 
-func (s *session) writeInput(data []byte) (int, error) {
+func (s *session) closeMaster() {
 	s.mu.Lock()
-	closed := s.closed || !s.running
 	master := s.master
+	if master == nil || s.masterClosed {
+		s.mu.Unlock()
+		return
+	}
+	s.masterClosed = true
 	s.mu.Unlock()
-	if closed {
+	_ = master.Close()
+}
+
+func (s *session) writeMaster(data []byte) (int, error) {
+	s.mu.Lock()
+	if s.closed || !s.running || s.master == nil || s.masterClosed {
+		s.mu.Unlock()
 		return 0, errors.New("pty session is not running")
 	}
-	return master.Write(data)
+	raw, err := s.master.SyscallConn()
+	s.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	written := 0
+	var writeErr error
+	ctrlErr := raw.Write(func(fd uintptr) bool {
+		for written < len(data) {
+			n, err := unix.Write(int(fd), data[written:])
+			if n > 0 {
+				written += n
+			}
+			if err != nil {
+				if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+					return false
+				}
+				writeErr = err
+				return true
+			}
+		}
+		return true
+	})
+	if ctrlErr != nil && writeErr == nil {
+		return written, ctrlErr
+	}
+	return written, writeErr
+}
+
+func (s *session) writeInput(data []byte) (int, error) {
+	return s.writeMaster(data)
 }
 
 func (s *session) sendSignal(sig string) error {
-	s.mu.Lock()
-	running := s.running
-	master := s.master
-	pid := 0
-	if s.cmd != nil && s.cmd.Process != nil {
-		pid = s.cmd.Process.Pid
-	}
-	s.mu.Unlock()
-	if !running || pid <= 0 {
-		return errors.New("pty session is not running")
-	}
 	switch sig {
 	case "SIGINT", "INT", "CTRL-C":
-		_, err := master.Write([]byte{0x03})
+		_, err := s.writeMaster([]byte{0x03})
 		return err
 	case "EOF", "CTRL-D":
-		_, err := master.Write([]byte{0x04})
+		_, err := s.writeMaster([]byte{0x04})
 		return err
-	case "SIGTERM", "TERM":
-		return syscall.Kill(-pid, syscall.SIGTERM)
-	case "SIGKILL", "KILL":
-		return syscall.Kill(-pid, syscall.SIGKILL)
+	case "SIGTERM", "TERM", "SIGKILL", "KILL":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || !s.running || s.cmd == nil || s.cmd.Process == nil || s.cmd.Process.Pid <= 0 {
+			return errors.New("pty session is not running")
+		}
+		target := syscall.SIGTERM
+		if sig == "SIGKILL" || sig == "KILL" {
+			target = syscall.SIGKILL
+		}
+		return syscall.Kill(-s.cmd.Process.Pid, target)
 	default:
 		return fmt.Errorf("unsupported signal %q (use SIGINT, SIGTERM, SIGKILL, EOF)", sig)
 	}
@@ -724,7 +762,7 @@ func (s *session) sendSignal(sig string) error {
 func (s *session) resize(cols, rows int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.running || s.master == nil {
+	if s.closed || !s.running || s.master == nil || s.masterClosed {
 		return errors.New("pty session is closed")
 	}
 	raw, err := s.master.SyscallConn()
@@ -757,7 +795,6 @@ func (s *session) terminate() {
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
-	master := s.master
 	if running && pid > 0 {
 		s.killTimer = time.AfterFunc(300*time.Millisecond, func() {
 			s.mu.Lock()
@@ -772,9 +809,7 @@ func (s *session) terminate() {
 	if running && pid > 0 {
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 	}
-	if master != nil {
-		_ = master.Close()
-	}
+	s.closeMaster()
 }
 
 func (s *session) exitTime() time.Time {

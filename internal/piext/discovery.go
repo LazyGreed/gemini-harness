@@ -28,14 +28,6 @@ type piManifest struct {
 	Permissions *Permissions `json:"permissions"`
 }
 
-type discoveredExtension struct {
-	Name        string
-	Path        string
-	Source      string
-	PackageName string
-	Permissions *Permissions
-}
-
 type extensionFile struct {
 	name        string
 	path        string
@@ -54,7 +46,7 @@ func (m *Manager) userHome() (string, error) {
 // discover scans global, project, configured, and package-manifest locations.
 // Invalid entries become warnings rather than fatal errors so one broken
 // extension cannot hide the rest.
-func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
+func (m *Manager) discover() ([]DiscoveredExtension, []HookWarning, error) {
 	home, err := m.userHome()
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve home directory: %w", err)
@@ -62,7 +54,7 @@ func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
 	var warnings []HookWarning
 	candidates := []extensionFile{}
 
-	addExt := func(ext discoveredExtension) {
+	addExt := func(ext DiscoveredExtension) {
 		candidates = append(candidates, extensionFile{
 			name:        ext.Name,
 			path:        ext.Path,
@@ -72,7 +64,7 @@ func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
 		})
 	}
 	addFile := func(path, source string) {
-		addExt(discoveredExtension{Path: path, Source: source})
+		addExt(DiscoveredExtension{Path: path, Source: source})
 	}
 	scanDir := func(dir, source string) {
 		if dir == "" {
@@ -118,7 +110,7 @@ func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
 	// Deduplicate by canonical entry path while preserving order.
 	seen := map[string]bool{}
 	used := map[string]int{}
-	out := []discoveredExtension{}
+	out := []DiscoveredExtension{}
 	for _, candidate := range candidates {
 		absolute, err := filepath.Abs(candidate.path)
 		if err != nil {
@@ -144,7 +136,7 @@ func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
 		} else {
 			used[name] = 1
 		}
-		out = append(out, discoveredExtension{
+		out = append(out, DiscoveredExtension{
 			Name:        name,
 			Path:        absolute,
 			Source:      candidate.source,
@@ -167,7 +159,7 @@ func (m *Manager) discover() ([]discoveredExtension, []HookWarning, error) {
 
 // scanPackageOrFiles handles a directory that may be a Pi package (manifest) or
 // a plain extension directory.
-func scanPackageOrFiles(dir, source string, addExt func(discoveredExtension), warnings *[]HookWarning) {
+func scanPackageOrFiles(dir, source string, addExt func(DiscoveredExtension), warnings *[]HookWarning) {
 	manifestPath := filepath.Join(dir, "package.json")
 	if info, err := os.Stat(manifestPath); err == nil && info.Mode().IsRegular() {
 		found, err := readManifest(dir, source)
@@ -206,12 +198,12 @@ func scanPackageOrFiles(dir, source string, addExt func(discoveredExtension), wa
 			continue
 		}
 		if isExtensionFile(entry.Name()) {
-			addExt(discoveredExtension{Path: filepath.Join(dir, entry.Name()), Source: source})
+			addExt(DiscoveredExtension{Path: filepath.Join(dir, entry.Name()), Source: source})
 		}
 	}
 }
 
-func readManifest(dir, source string) ([]discoveredExtension, error) {
+func readManifest(dir, source string) ([]DiscoveredExtension, error) {
 	manifestPath := filepath.Join(dir, "package.json")
 	info, err := os.Stat(manifestPath)
 	if err != nil {
@@ -236,13 +228,13 @@ func readManifest(dir, source string) ([]discoveredExtension, error) {
 	if name == "" {
 		name = sanitizeName(filepath.Base(dir))
 	}
-	out := []discoveredExtension{}
+	out := []DiscoveredExtension{}
 	for _, entry := range entries {
 		resolved, err := resolvePackageEntry(dir, entry)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, discoveredExtension{
+		out = append(out, DiscoveredExtension{
 			Name:        name,
 			Path:        resolved,
 			Source:      source,
@@ -353,12 +345,14 @@ func withinRoot(root, path string) bool {
 	return rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (m *Manager) resolvePermissions(ext discoveredExtension) Permissions {
+// ResolvePermissions computes effective permissions for an extension by
+// intersecting manifest requests with defaults and applying explicit overrides.
+func (m *Manager) ResolvePermissions(ext DiscoveredExtension) Permissions {
 	perms, _ := m.resolvePermissionsWithWarnings(ext)
 	return perms
 }
 
-func (m *Manager) resolvePermissionsWithWarnings(ext discoveredExtension) (Permissions, []HookWarning) {
+func (m *Manager) resolvePermissionsWithWarnings(ext DiscoveredExtension) (Permissions, []HookWarning) {
 	perms := DefaultPermissions()
 	if m.cfg.DefaultPermissions != nil {
 		perms = *m.cfg.DefaultPermissions
@@ -454,10 +448,10 @@ func listPackageDirs(root string, warnings *[]HookWarning) []packageDirEntry {
 	return out
 }
 
-func discoverPackageExtensions(pkgDir, source string) ([]discoveredExtension, []HookWarning) {
-	var found []discoveredExtension
+func discoverPackageExtensions(pkgDir, source string) ([]DiscoveredExtension, []HookWarning) {
+	var found []DiscoveredExtension
 	var warnings []HookWarning
-	scanPackageOrFiles(pkgDir, source, func(ext discoveredExtension) {
+	scanPackageOrFiles(pkgDir, source, func(ext DiscoveredExtension) {
 		found = append(found, ext)
 	}, &warnings)
 	return found, warnings
@@ -467,7 +461,7 @@ func discoverPackageSkills(pkgDir, scope string) []SkillInfo {
 	var out []SkillInfo
 	rootSkill := filepath.Join(pkgDir, "SKILL.md")
 	if info, err := os.Stat(rootSkill); err == nil && info.Mode().IsRegular() {
-		name, description := skillFrontmatter(rootSkill)
+		name, description := SkillFrontmatter(rootSkill)
 		if name == "" {
 			name = filepath.Base(pkgDir)
 		}
@@ -484,7 +478,7 @@ func discoverPackageSkills(pkgDir, scope string) []SkillInfo {
 			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			name, description := skillFrontmatter(path)
+			name, description := SkillFrontmatter(path)
 			if name == "" {
 				name = entry.Name()
 			}
@@ -526,7 +520,7 @@ func (m *Manager) discoverSkills() []SkillInfo {
 				continue
 			}
 			path := filepath.Join(root.dir, entry.Name(), "SKILL.md")
-			name, description := skillFrontmatter(path)
+			name, description := SkillFrontmatter(path)
 			if name == "" {
 				name = entry.Name()
 			}
@@ -554,7 +548,8 @@ func (m *Manager) discoverSkills() []SkillInfo {
 	return out
 }
 
-func skillFrontmatter(path string) (string, string) {
+// SkillFrontmatter reads a SKILL.md file and parses its YAML frontmatter name and description.
+func SkillFrontmatter(path string) (string, string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", ""

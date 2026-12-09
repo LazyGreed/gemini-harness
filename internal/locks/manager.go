@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -22,6 +26,8 @@ const (
 	minTTLSec     = 1
 	maxTTLSec     = 86400
 	maxLeases     = 128
+	maxHolderLen  = 128
+	maxNoteLen    = 256
 )
 
 var validResource = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,63}$`)
@@ -45,15 +51,17 @@ type Manager struct {
 	storeFile string
 	leases    map[string]Lease
 	now       func() time.Time
+	logf      func(format string, args ...any)
 	jobActive func(jobID string) bool
 }
 
 // New initializes a persistent advisory lock manager under <workspaceRoot>/.harness/private/locks.
 func New(workspaceRoot string) (*Manager, error) {
-	return newWithClock(workspaceRoot, nil)
+	return NewWithClock(workspaceRoot, nil)
 }
 
-func newWithClock(workspaceRoot string, now func() time.Time) (*Manager, error) {
+// NewWithClock initializes a persistent advisory lock manager with an optional clock function.
+func NewWithClock(workspaceRoot string, now func() time.Time) (*Manager, error) {
 	if strings.TrimSpace(workspaceRoot) == "" {
 		return nil, errors.New("workspace root is required")
 	}
@@ -72,11 +80,30 @@ func newWithClock(workspaceRoot string, now func() time.Time) (*Manager, error) 
 		storeFile: filepath.Join(dir, "leases.json"),
 		leases:    make(map[string]Lease),
 		now:       now,
+		logf:      log.Printf,
 	}
 	if err := m.load(); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// StorePath returns the path to the persisted leases JSON file.
+func (m *Manager) StorePath() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.storeFile
+}
+
+// WithLogger overrides the logger used to report persistence errors in non-error-returning paths.
+func (m *Manager) WithLogger(logf func(format string, args ...any)) *Manager {
+	if m == nil || logf == nil {
+		return m
+	}
+	m.mu.Lock()
+	m.logf = logf
+	m.mu.Unlock()
+	return m
 }
 
 // SetJobActiveChecker registers an optional liveness callback so leases bound
@@ -91,8 +118,10 @@ func (m *Manager) SetJobActiveChecker(fn func(jobID string) bool) {
 func (m *Manager) ActiveLeases() []Lease {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pruneLocked() {
-		_ = m.saveLocked()
+	if err := m.pruneAndSaveLocked(); err != nil {
+		if m.logf != nil {
+			m.logf("locks: %v", err)
+		}
 	}
 	return m.sortedLocked("")
 }
@@ -105,7 +134,7 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	if name != "resource_lock" {
 		return nil, fmt.Errorf("unknown lock tool %q", name)
 	}
-	action := strings.ToLower(strings.TrimSpace(strArg(args, "action", "status")))
+	action := strings.ToLower(strings.TrimSpace(argutil.Str(args, "action", "status")))
 	if action == "" {
 		action = "status"
 	}
@@ -126,7 +155,7 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 }
 
 func (m *Manager) status(args map[string]any) (any, error) {
-	rawRes := strings.TrimSpace(strArg(args, "resource", ""))
+	rawRes := strings.TrimSpace(argutil.Str(args, "resource", ""))
 	if rawRes == "" {
 		return m.list(args)
 	}
@@ -136,8 +165,8 @@ func (m *Manager) status(args map[string]any) (any, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pruneLocked() {
-		_ = m.saveLocked()
+	if err := m.pruneAndSaveLocked(); err != nil {
+		return nil, err
 	}
 	lease, locked := m.leases[res]
 	out := map[string]any{
@@ -152,11 +181,11 @@ func (m *Manager) status(args map[string]any) (any, error) {
 }
 
 func (m *Manager) list(args map[string]any) (any, error) {
-	projectID := strings.TrimSpace(strArg(args, "project_id", ""))
+	projectID := strings.TrimSpace(argutil.Str(args, "project_id", ""))
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pruneLocked() {
-		_ = m.saveLocked()
+	if err := m.pruneAndSaveLocked(); err != nil {
+		return nil, err
 	}
 	now := m.now()
 	leases := m.sortedLocked(projectID)
@@ -176,42 +205,44 @@ func (m *Manager) list(args map[string]any) (any, error) {
 }
 
 func (m *Manager) acquire(args map[string]any) (any, error) {
-	res, err := normalizeResource(strArg(args, "resource", ""))
+	res, err := normalizeResource(argutil.Str(args, "resource", ""))
 	if err != nil {
 		return nil, err
 	}
-	holder := strings.TrimSpace(strArg(args, "holder", ""))
-	if holder == "" {
-		holder = "default"
+	holder, err := normalizeHolder(args)
+	if err != nil {
+		return nil, err
 	}
-	if len(holder) > 128 {
-		return nil, errors.New("holder exceeds 128 bytes")
-	}
-	ownerJobID := strings.TrimSpace(strArg(args, "owner_job_id", ""))
+	ownerJobID := strings.TrimSpace(argutil.Str(args, "owner_job_id", ""))
 	if len(ownerJobID) > 64 {
 		return nil, errors.New("owner_job_id exceeds 64 bytes")
 	}
-	projectID := strings.TrimSpace(strArg(args, "project_id", ""))
+	projectID := strings.TrimSpace(argutil.Str(args, "project_id", ""))
 	if len(projectID) > 128 {
 		return nil, errors.New("project_id exceeds 128 bytes")
 	}
-	note := strings.TrimSpace(strArg(args, "note", ""))
-	if len(note) > 256 {
-		return nil, errors.New("note exceeds 256 bytes")
-	}
-	ttl, err := intArg(args, "ttl_sec", defaultTTLSec, minTTLSec, maxTTLSec)
+	note, err := parseNote(args)
 	if err != nil {
 		return nil, err
 	}
-	force := boolArg(args, "force")
+	ttl, err := argutil.ParseInt(args, "ttl_sec", defaultTTLSec, minTTLSec, maxTTLSec)
+	if err != nil {
+		return nil, err
+	}
+	force := argutil.Bool(args, "force", false)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pruneLocked()
+	pruned := m.pruneLocked()
 
 	now := m.now()
 	existing, exists := m.leases[res]
 	if exists && existing.Holder != holder && !force {
+		if pruned {
+			if err := m.saveLocked(); err != nil {
+				return nil, fmt.Errorf("persist pruned leases: %w", err)
+			}
+		}
 		return map[string]any{
 			"ok":       false,
 			"acquired": false,
@@ -222,6 +253,11 @@ func (m *Manager) acquire(args map[string]any) (any, error) {
 		}, nil
 	}
 	if !exists && len(m.leases) >= maxLeases {
+		if pruned {
+			if err := m.saveLocked(); err != nil {
+				return nil, fmt.Errorf("persist pruned leases: %w", err)
+			}
+		}
 		return nil, fmt.Errorf("maximum active resource locks (%d) reached", maxLeases)
 	}
 
@@ -265,24 +301,28 @@ func (m *Manager) acquire(args map[string]any) (any, error) {
 }
 
 func (m *Manager) renew(args map[string]any) (any, error) {
-	res, err := normalizeResource(strArg(args, "resource", ""))
+	res, err := normalizeResource(argutil.Str(args, "resource", ""))
 	if err != nil {
 		return nil, err
 	}
-	holder := strings.TrimSpace(strArg(args, "holder", ""))
-	if holder == "" {
-		holder = "default"
-	}
-	ttl, err := intArg(args, "ttl_sec", defaultTTLSec, minTTLSec, maxTTLSec)
+	holder, err := normalizeHolder(args)
 	if err != nil {
 		return nil, err
 	}
-	force := boolArg(args, "force")
+	note, err := parseNote(args)
+	if err != nil {
+		return nil, err
+	}
+	ttl, err := argutil.ParseInt(args, "ttl_sec", defaultTTLSec, minTTLSec, maxTTLSec)
+	if err != nil {
+		return nil, err
+	}
+	force := argutil.Bool(args, "force", false)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pruneLocked() {
-		_ = m.saveLocked()
+	if err := m.pruneAndSaveLocked(); err != nil {
+		return nil, err
 	}
 	existing, exists := m.leases[res]
 	if !exists {
@@ -308,7 +348,7 @@ func (m *Manager) renew(args map[string]any) (any, error) {
 	existing.TTLSec = ttl
 	existing.UpdatedAt = now
 	existing.ExpiresAt = now.Add(time.Duration(ttl) * time.Second)
-	if note := strings.TrimSpace(strArg(args, "note", "")); note != "" && len(note) <= 256 {
+	if note != "" {
 		existing.Note = note
 	}
 	m.leases[res] = existing
@@ -324,24 +364,23 @@ func (m *Manager) renew(args map[string]any) (any, error) {
 }
 
 func (m *Manager) release(args map[string]any) (any, error) {
-	res, err := normalizeResource(strArg(args, "resource", ""))
+	res, err := normalizeResource(argutil.Str(args, "resource", ""))
 	if err != nil {
 		return nil, err
 	}
-	holder := strings.TrimSpace(strArg(args, "holder", ""))
-	if holder == "" {
-		holder = "default"
+	holder, err := normalizeHolder(args)
+	if err != nil {
+		return nil, err
 	}
-	force := boolArg(args, "force")
+	force := argutil.Bool(args, "force", false)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	pruned := m.pruneLocked()
+	if err := m.pruneAndSaveLocked(); err != nil {
+		return nil, err
+	}
 	existing, exists := m.leases[res]
 	if !exists {
-		if pruned {
-			_ = m.saveLocked()
-		}
 		return map[string]any{
 			"ok":       true,
 			"released": false,
@@ -370,6 +409,16 @@ func (m *Manager) release(args map[string]any) (any, error) {
 		"resource": res,
 		"previous": leaseView(existing, now),
 	}, nil
+}
+
+func (m *Manager) pruneAndSaveLocked() error {
+	if !m.pruneLocked() {
+		return nil
+	}
+	if err := m.saveLocked(); err != nil {
+		return fmt.Errorf("persist pruned leases: %w", err)
+	}
+	return nil
 }
 
 func (m *Manager) pruneLocked() bool {
@@ -421,10 +470,7 @@ func (m *Manager) load() error {
 			m.leases[l.Resource] = l
 		}
 	}
-	if m.pruneLocked() {
-		_ = m.saveLocked()
-	}
-	return nil
+	return m.pruneAndSaveLocked()
 }
 
 func (m *Manager) saveLocked() error {
@@ -433,28 +479,7 @@ func (m *Manager) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(m.storeFile), "leases-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, m.storeFile)
+	return safefs.WriteFileAtomic(m.storeFile, data, 0o600)
 }
 
 func normalizeResource(raw string) (string, error) {
@@ -466,6 +491,25 @@ func normalizeResource(raw string) (string, error) {
 		return "", fmt.Errorf("invalid resource name %q (use 1-64 chars: a-z, 0-9, ., _, :, /, -)", raw)
 	}
 	return r, nil
+}
+
+func normalizeHolder(args map[string]any) (string, error) {
+	holder := strings.TrimSpace(argutil.Str(args, "holder", ""))
+	if holder == "" {
+		return "default", nil
+	}
+	if len(holder) > maxHolderLen {
+		return "", fmt.Errorf("holder exceeds %d bytes", maxHolderLen)
+	}
+	return holder, nil
+}
+
+func parseNote(args map[string]any) (string, error) {
+	note := strings.TrimSpace(argutil.Str(args, "note", ""))
+	if len(note) > maxNoteLen {
+		return "", fmt.Errorf("note exceeds %d bytes", maxNoteLen)
+	}
+	return note, nil
 }
 
 func remainingSec(l Lease, now time.Time) int {
@@ -495,46 +539,4 @@ func leaseView(l Lease, now time.Time) map[string]any {
 		v["note"] = l.Note
 	}
 	return v
-}
-
-func strArg(args map[string]any, key, def string) string {
-	if args == nil {
-		return def
-	}
-	if v, ok := args[key].(string); ok {
-		return v
-	}
-	return def
-}
-
-func boolArg(args map[string]any, key string) bool {
-	if args == nil {
-		return false
-	}
-	v, _ := args[key].(bool)
-	return v
-}
-
-func intArg(args map[string]any, key string, def, minVal, maxVal int) (int, error) {
-	if args == nil || args[key] == nil {
-		return def, nil
-	}
-	var val int
-	switch n := args[key].(type) {
-	case int:
-		val = n
-	case int64:
-		val = int(n)
-	case float64:
-		if n != float64(int(n)) {
-			return 0, fmt.Errorf("%s must be an integer", key)
-		}
-		val = int(n)
-	default:
-		return 0, fmt.Errorf("%s must be an integer", key)
-	}
-	if val < minVal || val > maxVal {
-		return 0, fmt.Errorf("%s must be between %d and %d", key, minVal, maxVal)
-	}
-	return val, nil
 }

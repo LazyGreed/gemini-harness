@@ -1,7 +1,6 @@
 package codemode
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -30,6 +30,14 @@ const (
 	maxAllowedCalls   = 256
 	defaultMaxOutput  = 16000
 	maxAllowedOutput  = 64000
+
+	rpcTokenHeader     = "X-Codemode-Token"
+	rpcURLEnv          = "CODEMODE_RPC_URL"
+	rpcTokenEnv        = "CODEMODE_RPC_TOKEN"
+	swarmToolName      = "swarm_manage"
+	swarmActionSpawn   = "spawn"
+	swarmActionSwarm   = "swarm"
+	pipelinePrevHeader = `\n\nPrevious step output:\n`
 )
 
 // ToolSpec describes a callable harness operation exposed inside Codemode scripts.
@@ -54,6 +62,24 @@ type Runner struct {
 	hostMode func() bool
 }
 
+type callOptions struct {
+	code       string
+	lang       string
+	runtime    string
+	evalFlag   string
+	harness    string
+	timeoutSec int
+	maxCalls   int
+	maxOut     int
+}
+
+type rpcRequest struct {
+	Action string         `json:"action"`
+	Name   string         `json:"name"`
+	Query  string         `json:"query"`
+	Args   map[string]any `json:"args"`
+}
+
 // SetHostMode registers a dynamic check for execution_mode == "host".
 func (r *Runner) SetHostMode(fn func() bool) {
 	r.mu.Lock()
@@ -71,175 +97,215 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	if name != "codemode" {
 		return nil, fmt.Errorf("unknown codemode tool %q", name)
 	}
+	if err := r.requireHostMode(); err != nil {
+		return nil, err
+	}
+	opts, err := parseCallOptions(args)
+	if err != nil {
+		return nil, err
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(opts.timeoutSec)*time.Second)
+	defer cancel()
+
+	token, err := newRPCToken()
+	if err != nil {
+		return nil, err
+	}
+	var callsUsed atomic.Int32
+	rpcURL, shutdownBridge, err := r.startRPCBridge(runCtx, token, opts.maxCalls, &callsUsed)
+	if err != nil {
+		return nil, err
+	}
+	defer shutdownBridge()
+
+	started := time.Now()
+	cmd := r.buildCommand(runCtx, opts, rpcURL, token)
+	stdout := safefs.NewLimitedBuffer(opts.maxOut)
+	stderr := safefs.NewLimitedBuffer(opts.maxOut)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	runErr := cmd.Run()
+	exitCode := exitCodeFromErr(runErr)
+	outStr, outTrunc := formatOutput(stdout, opts.maxOut)
+	errStr, errTrunc := formatOutput(stderr, opts.maxOut)
+
+	return map[string]any{
+		"ok":           exitCode == 0 && runErr == nil,
+		"language":     opts.lang,
+		"exit_code":    exitCode,
+		"tool_calls":   int(callsUsed.Load()),
+		"duration_sec": time.Since(started).Seconds(),
+		"output":       outStr,
+		"stderr":       errStr,
+		"truncated":    outTrunc || errTrunc,
+	}, nil
+}
+
+func (r *Runner) requireHostMode() error {
 	r.mu.RLock()
 	hostMode := r.hostMode
 	r.mu.RUnlock()
 	if hostMode != nil && !hostMode() {
-		return nil, errors.New(`codemode executes host node/python3 directly and requires execution_mode = "host"`)
+		return errors.New(`codemode executes host node/python3 directly and requires execution_mode = "host"`)
 	}
+	return nil
+}
+
+func parseCallOptions(args map[string]any) (callOptions, error) {
 	code := argutil.Str(args, "code", "")
 	if strings.TrimSpace(code) == "" {
-		return nil, errors.New("code is required for codemode")
+		return callOptions{}, errors.New("code is required for codemode")
 	}
-	lang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "js")))
-	timeoutSec := argutil.Int(args, "timeout_sec", defaultTimeoutSec, 1, maxTimeoutSec)
-	maxCalls := argutil.Int(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls)
-	maxOut := argutil.Int(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput)
-
-	var jsRuntime string
-	if lang == "js" || lang == "javascript" || lang == "node" || lang == "bun" {
-		var err error
-		jsRuntime, err = resolveJSRuntime(exec.LookPath)
+	rawLang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "js")))
+	opts := callOptions{
+		code:       code,
+		timeoutSec: argutil.Int(args, "timeout_sec", defaultTimeoutSec, 1, maxTimeoutSec),
+		maxCalls:   argutil.Int(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls),
+		maxOut:     argutil.Int(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput),
+	}
+	switch rawLang {
+	case "js", "javascript", "node", "bun":
+		rt, err := ResolveJSRuntime(exec.LookPath)
 		if err != nil {
-			return nil, err
+			return callOptions{}, err
 		}
-		lang = "js"
-	} else if lang == "py" || lang == "python" || lang == "python3" {
+		opts.lang = "js"
+		opts.runtime = rt
+		opts.evalFlag = "-e"
+		opts.harness = renderHarness(jsHarnessTemplate)
+	case "py", "python", "python3":
 		if _, err := exec.LookPath("python3"); err != nil {
-			return nil, errors.New("python3 is required for Python codemode")
+			return callOptions{}, errors.New("python3 is required for Python codemode")
 		}
-		lang = "python"
-	} else {
-		return nil, fmt.Errorf("unsupported codemode language %q (use js or python)", lang)
+		opts.lang = "python"
+		opts.runtime = "python3"
+		opts.evalFlag = "-c"
+		opts.harness = renderHarness(pyHarnessTemplate)
+	default:
+		return callOptions{}, fmt.Errorf("unsupported codemode language %q (use js or python)", rawLang)
 	}
+	return opts, nil
+}
 
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
-
-	// Spin up an ephemeral loopback RPC bridge with a per-invocation secret token.
+func newRPCToken() (string, error) {
 	var tokBytes [24]byte
-	_, _ = rand.Read(tokBytes[:])
-	token := hex.EncodeToString(tokBytes[:])
+	if _, err := rand.Read(tokBytes[:]); err != nil {
+		return "", fmt.Errorf("generate codemode rpc token: %w", err)
+	}
+	return hex.EncodeToString(tokBytes[:]), nil
+}
 
-	var callsUsed atomic.Int32
+func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls int, callsUsed *atomic.Int32) (string, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("start codemode rpc bridge: %w", err)
+		return "", nil, fmt.Errorf("start codemode rpc bridge: %w", err)
 	}
-	defer ln.Close()
-
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", func(w http.ResponseWriter, req *http.Request) {
-		if req.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(req.Header.Get("X-Codemode-Token")), []byte(token)) != 1 {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		var body struct {
-			Action string         `json:"action"`
-			Name   string         `json:"name"`
-			Query  string         `json:"query"`
-			Args   map[string]any `json:"args"`
-		}
-		if err := json.NewDecoder(io.LimitReader(req.Body, 4<<20)).Decode(&body); err != nil {
+		r.handleRPC(runCtx, w, req, token, maxCalls, callsUsed)
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+
+	shutdown := func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	}
+	return "http://" + ln.Addr().String() + "/rpc", shutdown, nil
+}
+
+func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *http.Request, token string, maxCalls int, callsUsed *atomic.Int32) {
+	if req.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(req.Header.Get(rpcTokenHeader)), []byte(token)) != 1 {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var body rpcRequest
+	if err := json.NewDecoder(io.LimitReader(req.Body, 4<<20)).Decode(&body); err != nil {
+		writeRPC(w, false, nil, err.Error())
+		return
+	}
+	switch body.Action {
+	case "list":
+		writeRPC(w, true, r.list(), "")
+	case "search":
+		writeRPC(w, true, r.searchTools(body.Query), "")
+	case "describe":
+		res, err := r.desc(body.Name)
+		if err != nil {
 			writeRPC(w, false, nil, err.Error())
 			return
 		}
-		switch body.Action {
-		case "list":
-			writeRPC(w, true, r.list(), "")
-		case "search":
-			q := strings.ToLower(strings.TrimSpace(body.Query))
-			var matches []ToolSpec
-			for _, t := range r.list() {
-				if q == "" || strings.Contains(strings.ToLower(t.Name), q) || strings.Contains(strings.ToLower(t.Description), q) {
-					matches = append(matches, t)
-				}
-			}
-			writeRPC(w, true, matches, "")
-		case "describe":
-			res, err := r.desc(body.Name)
-			if err != nil {
-				writeRPC(w, false, nil, err.Error())
-				return
-			}
-			writeRPC(w, true, res, "")
-		case "call":
-			if body.Name == "codemode" {
-				writeRPC(w, false, nil, "nested codemode calls are forbidden")
-				return
-			}
-			if int(callsUsed.Add(1)) > maxCalls {
-				writeRPC(w, false, nil, fmt.Sprintf("codemode max_tool_calls (%d) exceeded", maxCalls))
-				return
-			}
-			res, err := r.invoke(runCtx, body.Name, body.Args)
-			if err != nil {
-				writeRPC(w, false, nil, err.Error())
-				return
-			}
-			writeRPC(w, true, res, "")
-		default:
-			writeRPC(w, false, nil, "unknown rpc action")
+		writeRPC(w, true, res, "")
+	case "call":
+		if body.Name == "codemode" {
+			writeRPC(w, false, nil, "nested codemode calls are forbidden")
+			return
 		}
-	})
-
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
-	defer srv.Close()
-
-	rpcURL := "http://" + ln.Addr().String() + "/rpc"
-	started := time.Now()
-
-	var cmd *exec.Cmd
-	if lang == "js" {
-		cmd = exec.CommandContext(runCtx, jsRuntime, "-e", jsHarness)
-	} else {
-		cmd = exec.CommandContext(runCtx, "python3", "-c", pyHarness)
+		if int(callsUsed.Add(1)) > maxCalls {
+			writeRPC(w, false, nil, fmt.Sprintf("codemode max_tool_calls (%d) exceeded", maxCalls))
+			return
+		}
+		res, err := r.invoke(runCtx, body.Name, body.Args)
+		if err != nil {
+			writeRPC(w, false, nil, err.Error())
+			return
+		}
+		writeRPC(w, true, res, "")
+	default:
+		writeRPC(w, false, nil, "unknown rpc action")
 	}
+}
+
+func (r *Runner) searchTools(query string) []ToolSpec {
+	q := strings.ToLower(strings.TrimSpace(query))
+	var matches []ToolSpec
+	for _, t := range r.list() {
+		if q == "" || strings.Contains(strings.ToLower(t.Name), q) || strings.Contains(strings.ToLower(t.Description), q) {
+			matches = append(matches, t)
+		}
+	}
+	return matches
+}
+
+func (r *Runner) buildCommand(runCtx context.Context, opts callOptions, rpcURL, token string) *exec.Cmd {
+	cmd := exec.CommandContext(runCtx, opts.runtime, opts.evalFlag, opts.harness)
 	cmd.Dir = r.root
-	cmd.Stdin = strings.NewReader(code)
+	cmd.Stdin = strings.NewReader(opts.code)
 	cmd.Env = append(os.Environ(),
-		"CODEMODE_RPC_URL="+rpcURL,
-		"CODEMODE_RPC_TOKEN="+token,
+		rpcURLEnv+"="+rpcURL,
+		rpcTokenEnv+"="+token,
 	)
 	// Put the interpreter and any user-spawned children in a dedicated process
 	// group so a cancelled turn or dropped HTTP connection cannot orphan them.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	cmd.WaitDelay = 500 * time.Millisecond
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-
-	exitCode := 0
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = 1
-		}
-	}
-
-	outStr := stdout.String()
-	errStr := stderr.String()
-	truncated := false
-	if len(outStr) > maxOut {
-		outStr = outStr[:maxOut] + "\n...[truncated]"
-		truncated = true
-	}
-	if len(errStr) > maxOut {
-		errStr = errStr[:maxOut] + "\n...[truncated]"
-		truncated = true
-	}
-
-	return map[string]any{
-		"ok":           exitCode == 0 && runErr == nil,
-		"language":     lang,
-		"exit_code":    exitCode,
-		"tool_calls":   int(callsUsed.Load()),
-		"duration_sec": time.Since(started).Seconds(),
-		"output":       outStr,
-		"stderr":       errStr,
-		"truncated":    truncated,
-	}, nil
+	return cmd
 }
 
-// resolveJSRuntime prefers bun over node when installed on PATH, falling back
+func exitCodeFromErr(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return 1
+}
+
+func formatOutput(buf *safefs.LimitedBuffer, maxOut int) (string, bool) {
+	if !buf.Truncated() {
+		return buf.String(), false
+	}
+	return safefs.TruncateUTF8(buf.StringUTF8(), maxOut) + "\n...[truncated]", true
+}
+
+// ResolveJSRuntime prefers bun over node when installed on PATH, falling back
 // to node when bun is absent.
-func resolveJSRuntime(lookPath func(string) (string, error)) (string, error) {
+func ResolveJSRuntime(lookPath func(string) (string, error)) (string, error) {
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
@@ -277,16 +343,30 @@ func writeRPC(w http.ResponseWriter, ok bool, result any, errMsg string) {
 	})
 }
 
-const jsHarness = `
+var harnessReplacer = strings.NewReplacer(
+	"__RPC_URL_ENV__", rpcURLEnv,
+	"__RPC_TOKEN_ENV__", rpcTokenEnv,
+	"__RPC_TOKEN_HEADER__", rpcTokenHeader,
+	"__SWARM_TOOL__", swarmToolName,
+	"__SWARM_SPAWN__", swarmActionSpawn,
+	"__SWARM_PARALLEL__", swarmActionSwarm,
+	"__PIPELINE_PREV_HEADER__", pipelinePrevHeader,
+)
+
+func renderHarness(tmpl string) string {
+	return harnessReplacer.Replace(tmpl)
+}
+
+const jsHarnessTemplate = `
 const fs = require("fs");
-const RPC_URL = process.env.CODEMODE_RPC_URL;
-const RPC_TOKEN = process.env.CODEMODE_RPC_TOKEN;
+const RPC_URL = process.env.__RPC_URL_ENV__;
+const RPC_TOKEN = process.env.__RPC_TOKEN_ENV__;
 const USER_CODE = fs.readFileSync(0, "utf8");
 
 async function rpc(payload) {
   const res = await fetch(RPC_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Codemode-Token": RPC_TOKEN },
+    headers: { "Content-Type": "application/json", "__RPC_TOKEN_HEADER__": RPC_TOKEN },
     body: JSON.stringify(payload),
   });
   const data = await res.json();
@@ -296,8 +376,7 @@ async function rpc(payload) {
 
 const outputs = [];
 function text(val) {
-  if (typeof val === "string") outputs.push(val);
-  else outputs.push(JSON.stringify(val, null, 2));
+  outputs.push(typeof val === "string" ? val : JSON.stringify(val, null, 2));
 }
 
 const tools = new Proxy({}, {
@@ -309,17 +388,16 @@ const tools = new Proxy({}, {
 
 async function searchTools(query = "") { return rpc({ action: "search", query }); }
 async function describeTool(name) { return rpc({ action: "describe", name }); }
-async function agent(spec) {
-  return tools.swarm_manage({ action: "spawn", wait: true, ...(spec || {}) });
+async function swarmCall(action, payload) {
+  return tools.__SWARM_TOOL__({ action, wait: true, ...(payload || {}) });
 }
-async function parallel(specs, group_id = "") {
-  return tools.swarm_manage({ action: "swarm", wait: true, group_id, agents: specs || [] });
-}
+async function agent(spec) { return swarmCall("__SWARM_SPAWN__", spec); }
+async function parallel(specs, group_id = "") { return swarmCall("__SWARM_PARALLEL__", { group_id, agents: specs || [] }); }
 async function pipeline(steps) {
   const results = [];
   let prev = "";
   for (const step of (steps || [])) {
-    const prompt = typeof step.prompt === "function" ? step.prompt(prev, results) : (prev ? step.prompt + "\n\nPrevious step output:\n" + prev : step.prompt);
+    const prompt = typeof step.prompt === "function" ? step.prompt(prev, results) : (prev ? step.prompt + "__PIPELINE_PREV_HEADER__" + prev : step.prompt);
     const res = await agent({ ...step, prompt });
     results.push(res);
     prev = res && res.output ? res.output : "";
@@ -340,18 +418,18 @@ async function pipeline(steps) {
 });
 `
 
-const pyHarness = `
+const pyHarnessTemplate = `
 import json, os, sys, urllib.request
 
-RPC_URL = os.environ["CODEMODE_RPC_URL"]
-RPC_TOKEN = os.environ["CODEMODE_RPC_TOKEN"]
+RPC_URL = os.environ["__RPC_URL_ENV__"]
+RPC_TOKEN = os.environ["__RPC_TOKEN_ENV__"]
 USER_CODE = sys.stdin.read()
 
 def _rpc(payload):
     req = urllib.request.Request(
         RPC_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Codemode-Token": RPC_TOKEN},
+        headers={"Content-Type": "application/json", "__RPC_TOKEN_HEADER__": RPC_TOKEN},
         method="POST",
     )
     with urllib.request.urlopen(req) as resp:
@@ -362,10 +440,7 @@ def _rpc(payload):
 
 _outputs = []
 def text(val):
-    if isinstance(val, str):
-        _outputs.append(val)
-    else:
-        _outputs.append(json.dumps(val, indent=2, default=str))
+    _outputs.append(val if isinstance(val, str) else json.dumps(val, indent=2, default=str))
 
 class _Tools:
     def __getattr__(self, name):
@@ -378,15 +453,19 @@ class _Tools:
 tools = _Tools()
 def search_tools(query=""): return _rpc({"action": "search", "query": query})
 def describe_tool(name): return _rpc({"action": "describe", "name": name})
+def _swarm_call(action, payload=None):
+    merged = {"action": action, "wait": True}
+    if isinstance(payload, dict):
+        merged.update(payload)
+    return tools.__SWARM_TOOL__(merged)
+
 def agent(spec=None, **kwargs):
     merged = dict(spec) if isinstance(spec, dict) else {}
     merged.update(kwargs)
-    payload = {"action": "spawn", "wait": True}
-    payload.update(merged)
-    return tools.swarm_manage(payload)
+    return _swarm_call("__SWARM_SPAWN__", merged)
 
 def parallel(specs, group_id=""):
-    return tools.swarm_manage({"action": "swarm", "wait": True, "group_id": group_id, "agents": list(specs or [])})
+    return _swarm_call("__SWARM_PARALLEL__", {"group_id": group_id, "agents": list(specs or [])})
 
 def pipeline(steps):
     results = []
@@ -394,10 +473,7 @@ def pipeline(steps):
     for step in (steps or []):
         step_copy = dict(step)
         p = step_copy.get("prompt", "")
-        if callable(p):
-            prompt = p(prev, results)
-        else:
-            prompt = f"{p}\n\nPrevious step output:\n{prev}" if prev else p
+        prompt = p(prev, results) if callable(p) else (f"{p}__PIPELINE_PREV_HEADER__{prev}" if prev else p)
         step_copy["prompt"] = prompt
         res = agent(step_copy)
         results.append(res)

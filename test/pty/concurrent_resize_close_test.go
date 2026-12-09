@@ -1,17 +1,19 @@
 //go:build linux
 
-package pty
+package pty_test
 
 import (
 	"context"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/pty"
 )
 
 func TestPTYConcurrentResizeAndCloseSafe(t *testing.T) {
 	root := t.TempDir()
-	m, err := New(root)
+	m, err := pty.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +27,7 @@ func TestPTYConcurrentResizeAndCloseSafe(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	info := openRes.(map[string]any)["session"].(SessionInfo)
+	info := openRes.(map[string]any)["session"].(pty.SessionInfo)
 
 	var wg sync.WaitGroup
 	wg.Add(2)

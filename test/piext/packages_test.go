@@ -1,4 +1,4 @@
-package piext
+package piext_test
 
 import (
 	"context"
@@ -9,33 +9,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/piext"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
-
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func runGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=Test",
-		"GIT_AUTHOR_EMAIL=test@example.com",
-		"GIT_COMMITTER_NAME=Test",
-		"GIT_COMMITTER_EMAIL=test@example.com",
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
-	}
-}
 
 func TestPackageInstallListUpdateRemoveAndHotReload(t *testing.T) {
 	requireRuntime(t)
@@ -45,13 +22,13 @@ func TestPackageInstallListUpdateRemoveAndHotReload(t *testing.T) {
 
 	// Create a local source package with an extension + command + skill.
 	srcDir := filepath.Join(t.TempDir(), "demo-src")
-	writeFile(t, filepath.Join(srcDir, "package.json"), `{
+	testutil.WriteFile(t, filepath.Join(srcDir, "package.json"), `{
   "name": "demo-pkg",
   "pi": {
     "extensions": ["index.js"]
   }
 }`)
-	writeFile(t, filepath.Join(srcDir, "index.js"), `
+	testutil.WriteFile(t, filepath.Join(srcDir, "index.js"), `
 module.exports = {
   activate(pi) {
     pi.registerTool({
@@ -68,7 +45,7 @@ module.exports = {
   },
 };
 `)
-	writeFile(t, filepath.Join(srcDir, "skills", "demo-skill", "SKILL.md"), `---
+	testutil.WriteFile(t, filepath.Join(srcDir, "skills", "demo-skill", "SKILL.md"), `---
 name: demo-skill
 description: Demo bundled skill
 ---
@@ -77,11 +54,11 @@ description: Demo bundled skill
 
 	// Also create a read-only global package under ~/.pi/agent/packages/.
 	globalPkg := filepath.Join(home, ".pi", "agent", "packages", "global-pkg")
-	writeFile(t, filepath.Join(globalPkg, "package.json"), `{
+	testutil.WriteFile(t, filepath.Join(globalPkg, "package.json"), `{
   "name": "global-pkg",
   "pi": { "extensions": ["ext.js"] }
 }`)
-	writeFile(t, filepath.Join(globalPkg, "ext.js"), `
+	testutil.WriteFile(t, filepath.Join(globalPkg, "ext.js"), `
 module.exports = {
   activate(pi) {
     pi.registerTool({
@@ -91,20 +68,20 @@ module.exports = {
   },
 };
 `)
-	writeFile(t, filepath.Join(globalPkg, "SKILL.md"), `---
+	testutil.WriteFile(t, filepath.Join(globalPkg, "SKILL.md"), `---
 name: global-skill
 description: Global package skill
 ---
 `)
 
-	m := newTestManager(t, workspace, home, DefaultPermissions())
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
 
 	// 1. Install local package -> hot-reloads immediately.
 	installed, err := m.InstallPackage(ctx, srcDir, "demo-pkg")
 	if err != nil {
 		t.Fatalf("InstallPackage failed: %v", err)
 	}
-	if installed.Name != "demo-pkg" || installed.Kind != PackageKindLocal || installed.Scope != PackageScopeWorkspace || installed.ReadOnly {
+	if installed.Name != "demo-pkg" || installed.Kind != piext.PackageKindLocal || installed.Scope != piext.PackageScopeWorkspace || installed.ReadOnly {
 		t.Fatalf("unexpected installed PackageInfo: %+v", installed)
 	}
 	if installed.ExtensionCount != 1 || installed.SkillCount != 1 {
@@ -119,11 +96,11 @@ description: Global package skill
 	if err != nil {
 		t.Fatalf("read .manifest.json: %v", err)
 	}
-	var mf packageManifestFile
+	var mf piext.PackageManifestFile
 	if err := json.Unmarshal(manifestBytes, &mf); err != nil {
 		t.Fatalf("parse .manifest.json: %v", err)
 	}
-	if len(mf.Packages) != 1 || mf.Packages[0].Name != "demo-pkg" || mf.Packages[0].Kind != PackageKindLocal {
+	if len(mf.Packages) != 1 || mf.Packages[0].Name != "demo-pkg" || mf.Packages[0].Kind != piext.PackageKindLocal {
 		t.Fatalf("unexpected manifest contents: %+v", mf)
 	}
 
@@ -162,16 +139,18 @@ description: Global package skill
 	if len(listed) != 2 {
 		t.Fatalf("expected 2 packages (workspace + global), got %+v", listed)
 	}
-	if listed[0].Name != "demo-pkg" || listed[0].Scope != PackageScopeWorkspace || listed[0].ReadOnly {
+	if listed[0].Name != "demo-pkg" || listed[0].Scope != piext.PackageScopeWorkspace || listed[0].ReadOnly {
 		t.Fatalf("expected workspace demo-pkg first, got %+v", listed[0])
 	}
-	if listed[1].Name != "global-pkg" || listed[1].Scope != PackageScopeGlobal || !listed[1].ReadOnly || listed[1].ExtensionCount != 1 || listed[1].SkillCount != 1 {
+	if listed[1].Name != "global-pkg" || listed[1].Scope != piext.PackageScopeGlobal || !listed[1].ReadOnly || listed[1].ExtensionCount != 1 || listed[1].SkillCount != 1 {
 		t.Fatalf("expected read-only global-pkg second, got %+v", listed[1])
 	}
 
 	// 3. Update local source and call UpdatePackage -> hot-reloads v2.
-	time.Sleep(5 * time.Millisecond)
-	writeFile(t, filepath.Join(srcDir, "index.js"), `
+	testutil.WaitUntil(t, time.Second, "clock tick past InstalledAt", func() bool {
+		return time.Now().UTC().After(installed.InstalledAt)
+	})
+	testutil.WriteFile(t, filepath.Join(srcDir, "index.js"), `
 module.exports = {
   activate(pi) {
     pi.registerTool({
@@ -233,7 +212,7 @@ func TestPackageScopedNameInstallAndRemove(t *testing.T) {
 	home := t.TempDir()
 
 	srcDir := filepath.Join(t.TempDir(), "scoped-src")
-	writeFile(t, filepath.Join(srcDir, "index.js"), `
+	testutil.WriteFile(t, filepath.Join(srcDir, "index.js"), `
 module.exports = {
   activate(pi) {
     pi.registerTool({
@@ -244,7 +223,7 @@ module.exports = {
 };
 `)
 
-	m := newTestManager(t, workspace, home, DefaultPermissions())
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
 	info, err := m.InstallPackage(ctx, srcDir, "@acme/helper")
 	if err != nil {
 		t.Fatalf("InstallPackage scoped failed: %v", err)
@@ -272,13 +251,13 @@ func TestPackagePathTraversalAndNameValidation(t *testing.T) {
 	home := t.TempDir()
 
 	srcDir := filepath.Join(t.TempDir(), "valid-src")
-	writeFile(t, filepath.Join(srcDir, "index.js"), `module.exports = { activate() {} };`)
+	testutil.WriteFile(t, filepath.Join(srcDir, "index.js"), `module.exports = { activate() {} };`)
 
 	// Canary file outside .pi/packages/ that must never be touched.
 	canary := filepath.Join(workspace, ".pi", "canary.txt")
-	writeFile(t, canary, "keep-me")
+	testutil.WriteFile(t, canary, "keep-me")
 
-	m := newTestManager(t, workspace, home, DefaultPermissions())
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
 
 	badNames := []string{
 		"..",
@@ -307,8 +286,8 @@ func TestPackagePathTraversalAndNameValidation(t *testing.T) {
 		}
 	}
 
-	if data, err := os.ReadFile(canary); err != nil || string(data) != "keep-me" {
-		t.Fatalf("canary file was modified or removed: data=%q err=%v", string(data), err)
+	if data := testutil.ReadFile(t, canary); data != "keep-me" {
+		t.Fatalf("canary file was modified or removed: data=%q", data)
 	}
 }
 
@@ -321,20 +300,20 @@ func TestPackageGitInstallAndUpdate(t *testing.T) {
 	workspace := t.TempDir()
 	home := t.TempDir()
 
-	// Create a bare git repository with a .git suffix so detectPackageSource treats it as git.
+	// Create a bare git repository with a .git suffix so DetectSource treats it as git.
 	bareRepo := filepath.Join(t.TempDir(), "git-ext.git")
 	if err := os.MkdirAll(bareRepo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, bareRepo, "init", "--bare")
+	testutil.Git(t, bareRepo, "init", "--bare")
 
 	workRepo := filepath.Join(t.TempDir(), "work")
-	runGit(t, filepath.Dir(workRepo), "clone", bareRepo, workRepo)
-	writeFile(t, filepath.Join(workRepo, "package.json"), `{
+	testutil.Git(t, filepath.Dir(workRepo), "clone", bareRepo, workRepo)
+	testutil.WriteFile(t, filepath.Join(workRepo, "package.json"), `{
   "name": "git-ext",
   "pi": { "extensions": ["index.js"] }
 }`)
-	writeFile(t, filepath.Join(workRepo, "index.js"), `
+	testutil.WriteFile(t, filepath.Join(workRepo, "index.js"), `
 module.exports = {
   activate(pi) {
     pi.registerTool({
@@ -344,18 +323,17 @@ module.exports = {
   },
 };
 `)
-	runGit(t, workRepo, "add", ".")
-	runGit(t, workRepo, "commit", "-m", "v1")
-	runGit(t, workRepo, "push", "origin", "HEAD")
+	testutil.CommitAll(t, workRepo, "v1")
+	testutil.Git(t, workRepo, "push", "origin", "HEAD")
 
-	m := newTestManager(t, workspace, home, DefaultPermissions())
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
 
 	// Install with empty name -> inferred as "git-ext".
 	info, err := m.InstallPackage(ctx, bareRepo, "")
 	if err != nil {
 		t.Fatalf("InstallPackage git failed: %v", err)
 	}
-	if info.Name != "git-ext" || info.Kind != PackageKindGit {
+	if info.Name != "git-ext" || info.Kind != piext.PackageKindGit {
 		t.Fatalf("unexpected git PackageInfo: %+v", info)
 	}
 	out, err := m.CallTool(ctx, "git_ver", nil)
@@ -364,7 +342,7 @@ module.exports = {
 	}
 
 	// Push v2 commit and update via git pull --ff-only.
-	writeFile(t, filepath.Join(workRepo, "index.js"), `
+	testutil.WriteFile(t, filepath.Join(workRepo, "index.js"), `
 module.exports = {
   activate(pi) {
     pi.registerTool({
@@ -374,9 +352,8 @@ module.exports = {
   },
 };
 `)
-	runGit(t, workRepo, "add", ".")
-	runGit(t, workRepo, "commit", "-m", "v2")
-	runGit(t, workRepo, "push", "origin", "HEAD")
+	testutil.CommitAll(t, workRepo, "v2")
+	testutil.Git(t, workRepo, "push", "origin", "HEAD")
 
 	if _, err := m.UpdatePackage(ctx, "git-ext"); err != nil {
 		t.Fatalf("UpdatePackage git failed: %v", err)
@@ -394,43 +371,45 @@ func TestDetectPackageSourceAndInferName(t *testing.T) {
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m := newTestManager(t, workspace, home, DefaultPermissions())
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
+	installer := m.PackageInstaller()
 
 	cases := []struct {
 		source   string
 		wantKind string
 		wantName string
 	}{
-		{localDir, PackageKindLocal, "local-ext"},
-		{"./local-ext", PackageKindLocal, "local-ext"},
-		{"https://github.com/acme/pi-foo.git", PackageKindGit, "pi-foo"},
-		{"git@github.com:acme/pi-bar.git", PackageKindGit, "pi-bar"},
-		{"ssh://git@github.com/acme/pi-baz", PackageKindGit, "pi-baz"},
-		{"npm:pi-ext-hello@1.2.3", PackageKindNPM, "pi-ext-hello"},
-		{"npm:@acme/pi-ext@2.0.0", PackageKindNPM, "@acme/pi-ext"},
-		{"@acme/pi-bare", PackageKindNPM, "@acme/pi-bare"},
-		{"pi-bare-pkg", PackageKindNPM, "pi-bare-pkg"},
+		{localDir, piext.PackageKindLocal, "local-ext"},
+		{"./local-ext", piext.PackageKindLocal, "local-ext"},
+		{"https://github.com/acme/pi-foo.git", piext.PackageKindGit, "pi-foo"},
+		{"git@github.com:acme/pi-bar.git", piext.PackageKindGit, "pi-bar"},
+		{"ssh://git@github.com/acme/pi-baz", piext.PackageKindGit, "pi-baz"},
+		{"npm:pi-ext-hello@1.2.3", piext.PackageKindNPM, "pi-ext-hello"},
+		{"npm:@acme/pi-ext@2.0.0", piext.PackageKindNPM, "@acme/pi-ext"},
+		{"@acme/pi-bare", piext.PackageKindNPM, "@acme/pi-bare"},
+		{"pi-bare-pkg", piext.PackageKindNPM, "pi-bare-pkg"},
 	}
 
 	for _, tc := range cases {
-		kind, norm, err := m.detectPackageSource(tc.source)
+		kind, norm, err := installer.DetectSource(tc.source)
 		if err != nil {
-			t.Errorf("detectPackageSource(%q) unexpected error: %v", tc.source, err)
+			t.Errorf("DetectSource(%q) unexpected error: %v", tc.source, err)
 			continue
 		}
 		if kind != tc.wantKind {
-			t.Errorf("detectPackageSource(%q) kind = %q, want %q", tc.source, kind, tc.wantKind)
+			t.Errorf("DetectSource(%q) kind = %q, want %q", tc.source, kind, tc.wantKind)
 		}
-		gotName := inferPackageName(kind, norm)
+		gotName := installer.InferName(kind, norm)
 		if gotName != tc.wantName {
-			t.Errorf("inferPackageName(%q, %q) = %q, want %q", kind, norm, gotName, tc.wantName)
+			t.Errorf("InferName(%q, %q) = %q, want %q", kind, norm, gotName, tc.wantName)
 		}
 	}
 }
 
 func TestInstallGitRejectsExtProtocol(t *testing.T) {
 	root := t.TempDir()
-	err := installGit(context.Background(), "ext::sh -c touch% /tmp/pwned.git", filepath.Join(root, "pkg"), root)
+	var installer piext.PackageInstaller
+	err := installer.InstallGit(context.Background(), "ext::sh -c touch% /tmp/pwned.git", filepath.Join(root, "pkg"), root)
 	if err == nil || !strings.Contains(err.Error(), "invalid git url") {
 		t.Fatalf("expected ext:: git url rejection, got: %v", err)
 	}
@@ -441,15 +420,15 @@ func TestPackageInstallUsesPackageJSONName(t *testing.T) {
 	ctx := context.Background()
 	workspace := t.TempDir()
 	home := t.TempDir()
-	m := newTestManager(t, workspace, home, DefaultPermissions())
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
 
 	// 1. Local directory whose basename differs from package.json "name".
 	localSrc := filepath.Join(t.TempDir(), "random-folder-123")
-	writeFile(t, filepath.Join(localSrc, "package.json"), `{
+	testutil.WriteFile(t, filepath.Join(localSrc, "package.json"), `{
   "name": "canonical-pkg",
   "pi": { "extensions": ["index.js"] }
 }`)
-	writeFile(t, filepath.Join(localSrc, "index.js"), `
+	testutil.WriteFile(t, filepath.Join(localSrc, "index.js"), `
 module.exports = {
   activate(pi) {
     pi.registerTool({ name: "canon_tool", async execute() { return "ok"; } });
@@ -466,11 +445,11 @@ module.exports = {
 
 	// 2. Scoped package.json "name".
 	scopedSrc := filepath.Join(t.TempDir(), "scoped-folder-456")
-	writeFile(t, filepath.Join(scopedSrc, "package.json"), `{
+	testutil.WriteFile(t, filepath.Join(scopedSrc, "package.json"), `{
   "name": "@acme/pkg-json-ext",
   "pi": { "extensions": ["index.js"] }
 }`)
-	writeFile(t, filepath.Join(scopedSrc, "index.js"), `module.exports = { activate() {} };`)
+	testutil.WriteFile(t, filepath.Join(scopedSrc, "index.js"), `module.exports = { activate() {} };`)
 	scopedInfo, err := m.InstallPackage(ctx, scopedSrc, "")
 	if err != nil {
 		t.Fatalf("InstallPackage scoped package.json name failed: %v", err)
@@ -481,11 +460,11 @@ module.exports = {
 
 	// 3. Invalid package.json "name" (path traversal) safely falls back to directory basename.
 	unsafeSrc := filepath.Join(t.TempDir(), "safe-fallback-dir")
-	writeFile(t, filepath.Join(unsafeSrc, "package.json"), `{
+	testutil.WriteFile(t, filepath.Join(unsafeSrc, "package.json"), `{
   "name": "../escape",
   "pi": { "extensions": ["index.js"] }
 }`)
-	writeFile(t, filepath.Join(unsafeSrc, "index.js"), `module.exports = { activate() {} };`)
+	testutil.WriteFile(t, filepath.Join(unsafeSrc, "index.js"), `module.exports = { activate() {} };`)
 	fallbackInfo, err := m.InstallPackage(ctx, unsafeSrc, "")
 	if err != nil {
 		t.Fatalf("InstallPackage with unsafe package.json name failed: %v", err)
@@ -500,17 +479,16 @@ module.exports = {
 		if err := os.MkdirAll(bareRepo, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		runGit(t, bareRepo, "init", "--bare")
+		testutil.Git(t, bareRepo, "init", "--bare")
 		workRepo := filepath.Join(t.TempDir(), "work-pkg-name")
-		runGit(t, filepath.Dir(workRepo), "clone", bareRepo, workRepo)
-		writeFile(t, filepath.Join(workRepo, "package.json"), `{
+		testutil.Git(t, filepath.Dir(workRepo), "clone", bareRepo, workRepo)
+		testutil.WriteFile(t, filepath.Join(workRepo, "package.json"), `{
   "name": "git-pkg-json-name",
   "pi": { "extensions": ["index.js"] }
 }`)
-		writeFile(t, filepath.Join(workRepo, "index.js"), `module.exports = { activate() {} };`)
-		runGit(t, workRepo, "add", ".")
-		runGit(t, workRepo, "commit", "-m", "init")
-		runGit(t, workRepo, "push", "origin", "HEAD")
+		testutil.WriteFile(t, filepath.Join(workRepo, "index.js"), `module.exports = { activate() {} };`)
+		testutil.CommitAll(t, workRepo, "init")
+		testutil.Git(t, workRepo, "push", "origin", "HEAD")
 
 		gitInfo, err := m.InstallPackage(ctx, bareRepo, "")
 		if err != nil {
@@ -519,5 +497,35 @@ module.exports = {
 		if gitInfo.Name != "git-pkg-json-name" {
 			t.Fatalf("expected git package.json name %q, got %q", "git-pkg-json-name", gitInfo.Name)
 		}
+	}
+}
+
+func TestPackageSymlinkCycleRejectedAndSwapPreservesExistingOnFailure(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	home := t.TempDir()
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
+
+	// 1. Symlink cycle inside local package directory must be rejected cleanly.
+	cycleSrc := filepath.Join(t.TempDir(), "cycle-pkg")
+	testutil.WriteFile(t, filepath.Join(cycleSrc, "sub", "index.js"), `module.exports = { activate() {} };`)
+	if err := os.Symlink(cycleSrc, filepath.Join(cycleSrc, "sub", "loop")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.InstallPackage(ctx, cycleSrc, "cycle-pkg"); err == nil || !strings.Contains(err.Error(), "symlink cycle") {
+		t.Fatalf("expected symlink cycle error, got %v", err)
+	}
+
+	// 2. SwapStagingDir must restore existing destDir if rename of stagingDir fails.
+	destDir := filepath.Join(t.TempDir(), "existing-pkg")
+	marker := filepath.Join(destDir, "keep.txt")
+	testutil.WriteFile(t, marker, "intact-v1")
+	var installer piext.PackageInstaller
+	missingStaging := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := installer.SwapStagingDir(missingStaging, destDir); err == nil {
+		t.Fatal("expected SwapStagingDir to fail when stagingDir is missing")
+	}
+	if got := testutil.ReadFile(t, marker); got != "intact-v1" {
+		t.Fatalf("existing package was lost after failed swap: got %q", got)
 	}
 }

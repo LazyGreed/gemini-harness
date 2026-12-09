@@ -1,6 +1,6 @@
 //go:build linux
 
-package pty
+package pty_test
 
 import (
 	"context"
@@ -8,9 +8,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/pty"
 )
 
-func openTestSession(t *testing.T, m *Manager, command string) SessionInfo {
+func openTestSession(t *testing.T, m *pty.Manager, command string) pty.SessionInfo {
 	t.Helper()
 	res, err := m.Call(context.Background(), "pty_session", map[string]any{
 		"action":  "open",
@@ -22,11 +24,11 @@ func openTestSession(t *testing.T, m *Manager, command string) SessionInfo {
 		}
 		t.Fatal(err)
 	}
-	return res.(map[string]any)["session"].(SessionInfo)
+	return res.(map[string]any)["session"].(pty.SessionInfo)
 }
 
 func TestPTYIdempotentReattach(t *testing.T) {
-	m, err := New(t.TempDir())
+	m, err := pty.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +40,7 @@ func TestPTYIdempotentReattach(t *testing.T) {
 		t.Fatal(err)
 	}
 	attachment := first.(map[string]any)
-	reattached := attachment["session"].(SessionInfo)
+	reattached := attachment["session"].(pty.SessionInfo)
 	if attachment["reattached"] != true || reattached.ID != info.ID || reattached.PID != info.PID || !reattached.Running {
 		t.Fatalf("unexpected reattach result: %+v", attachment)
 	}
@@ -50,7 +52,7 @@ func TestPTYIdempotentReattach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reopened := second.(map[string]any)["session"].(SessionInfo)
+	reopened := second.(map[string]any)["session"].(pty.SessionInfo)
 	if reopened.ID != info.ID || reopened.PID != info.PID {
 		t.Fatalf("open with session_id created a new session: %+v", reopened)
 	}
@@ -60,7 +62,7 @@ func TestPTYIdempotentReattach(t *testing.T) {
 }
 
 func TestPTYOpenRejectsCanceledContext(t *testing.T) {
-	m, err := New(t.TempDir())
+	m, err := pty.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +79,7 @@ func TestPTYOpenRejectsCanceledContext(t *testing.T) {
 }
 
 func TestPTYReadReturnsOnContextCancel(t *testing.T) {
-	m, err := New(t.TempDir())
+	m, err := pty.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,10 +87,9 @@ func TestPTYReadReturnsOnContextCancel(t *testing.T) {
 
 	info := openTestSession(t, m, "/bin/cat")
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-	}()
+	timer := time.AfterFunc(30*time.Millisecond, cancel)
+	defer timer.Stop()
+
 	started := time.Now()
 	if _, err := m.Call(ctx, "pty_session", map[string]any{
 		"action": "read", "session_id": info.ID, "wait_ms": 5000,
