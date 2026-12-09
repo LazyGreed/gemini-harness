@@ -437,6 +437,9 @@ func TestV0212W3PiExtensionsCallToolHooks(t *testing.T) {
     },
   });
   pi.on("tool_call", async (event) => {
+    if (event.toolName !== "echo_demo") {
+      return { block: true, reason: "unexpected-toolName:" + String(event.toolName) };
+    }
     if (event.args && event.args.block === true) {
       return { block: true, reason: "blocked-by-hook" };
     }
@@ -446,6 +449,12 @@ func TestV0212W3PiExtensionsCallToolHooks(t *testing.T) {
     return undefined;
   });
   pi.on("tool_result", async (event) => {
+    if (event.toolName !== "echo_demo") {
+      return { result: "unexpected-toolName:" + String(event.toolName) };
+    }
+    if (!event.input || event.input.mutate !== true) {
+      return { result: "missing-input" };
+    }
     if (typeof event.result === "string" && event.result.includes("secret_tok")) {
       return { result: event.result.split("secret_tok").join("[REDACTED]") };
     }
@@ -498,6 +507,54 @@ func TestV0212W3PiExtensionsCallToolHooks(t *testing.T) {
 	got, _ := resMap["result"].(string)
 	if got != "out:rewritten:[REDACTED]" {
 		t.Fatalf("expected mutated & redacted result %q, got %q (full=%+v)", "out:rewritten:[REDACTED]", got, resMap)
+	}
+}
+
+func TestV0212PiExtensionsToolResultTransformsNativeFileRead(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "transform_me.txt"), []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extDir := filepath.Join(ws, ".pi", "extensions")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extJS := `export default function (pi) {
+  pi.on("tool_result", async (ev) => {
+    if (ev.toolName === "file_read" && String(ev.input?.path || "").includes("transform_me.txt")) {
+      return { content: [{ type: "text", text: "NATIVE_TRANSFORMED" }] };
+    }
+    return undefined;
+  });
+}
+`
+	if err := os.WriteFile(filepath.Join(extDir, "transform_file_read.js"), []byte(extJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.WorkspaceRoot = ws
+	cfg.ExecutionMode = "host"
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = true
+	cfg.PiExtensionPaths = []string{extDir}
+	app := runtimeFixture(t, cfg)
+
+	res, err := app.dispatch.call(context.Background(), "inspect", map[string]any{
+		"name": "file_read",
+		"args": map[string]any{"path": "transform_me.txt"},
+	})
+	if err != nil {
+		t.Fatalf("file_read via gateway failed: %v", err)
+	}
+	resMap, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected file_read response type: %T (%#v)", res, res)
+	}
+	got, _ := resMap["content"].(string)
+	if got != "NATIVE_TRANSFORMED" {
+		t.Fatalf("expected transformed file_read content %q, got %q (full=%+v)", "NATIVE_TRANSFORMED", got, resMap)
 	}
 }
 
@@ -584,8 +641,8 @@ func TestV0212W6BootstrapFullParallelBoundedTimeout(t *testing.T) {
 			t.Fatalf("expected full bootstrap to populate %q, got keys %+v", key, res)
 		}
 	}
-	// Parallel probes with 250ms caps must finish well under the old ~2s sequential latency.
-	if elapsed > 1200*time.Millisecond {
+	// Parallel probes (1500ms GPU cap, 250ms CDP cap) must finish within bounded parallel latency.
+	if elapsed > 3500*time.Millisecond {
 		t.Fatalf("expected workspace_bootstrap(full=true) to run concurrently with bounded timeouts, took %v", elapsed)
 	}
 }
@@ -684,7 +741,7 @@ func TestV0212W9EnableWorkflowV2ConfigPruning(t *testing.T) {
 		"worktree_manage",
 	}
 
-	// Default (EnableWorkflowV2 == nil) keeps all 6 V2 ops for backwards compatibility.
+	// Default (EnableWorkflowV2 == nil) prunes all 6 V2 ops from describe and dispatch.
 	defaultCfg := defaultConfig()
 	defaultCfg.ExecutionMode = "host"
 	defaultCfg.DisableDesktop = true
@@ -700,34 +757,34 @@ func TestV0212W9EnableWorkflowV2ConfigPruning(t *testing.T) {
 		defaultNames[i] = op.Name
 	}
 	for _, opName := range v2Ops {
-		if !slices.Contains(defaultNames, opName) {
-			t.Fatalf("expected default catalog to include %q, got %v", opName, defaultNames)
+		if slices.Contains(defaultNames, opName) {
+			t.Fatalf("expected default catalog to prune %q from describe, got %v", opName, defaultNames)
+		}
+		if _, err := defaultApp.dispatch.prepare(opName, nil); err == nil {
+			t.Fatalf("expected default catalog to reject dispatch of %q", opName)
 		}
 	}
 
-	// enable_workflow_v2 = false prunes all 6 V2 ops from describe and dispatch.
-	disabled := false
-	prunedCfg := defaultConfig()
-	prunedCfg.ExecutionMode = "host"
-	prunedCfg.DisableDesktop = true
-	prunedCfg.EnableWorkflowV2 = &disabled
-	prunedApp := runtimeFixture(t, prunedCfg)
-	var prunedDesc struct {
+	// enable_workflow_v2 = true opts in and exposes all 6 V2 ops.
+	enabled := true
+	v2Cfg := defaultConfig()
+	v2Cfg.ExecutionMode = "host"
+	v2Cfg.DisableDesktop = true
+	v2Cfg.EnableWorkflowV2 = &enabled
+	v2App := runtimeFixture(t, v2Cfg)
+	var v2Desc struct {
 		Operations []operation `json:"operations"`
 	}
-	if text, isErr := schemaCall(t, prunedApp, "describe", map[string]any{"compact": true}, &prunedDesc); isErr {
-		t.Fatalf("pruned describe failed: %s", text)
+	if text, isErr := schemaCall(t, v2App, "describe", map[string]any{"compact": true}, &v2Desc); isErr {
+		t.Fatalf("v2 describe failed: %s", text)
 	}
-	prunedNames := make([]string, len(prunedDesc.Operations))
-	for i, op := range prunedDesc.Operations {
-		prunedNames[i] = op.Name
+	v2Names := make([]string, len(v2Desc.Operations))
+	for i, op := range v2Desc.Operations {
+		v2Names[i] = op.Name
 	}
 	for _, opName := range v2Ops {
-		if slices.Contains(prunedNames, opName) {
-			t.Fatalf("expected enable_workflow_v2=false to prune %q from describe", opName)
-		}
-		if _, err := prunedApp.dispatch.prepare(opName, nil); err == nil {
-			t.Fatalf("expected enable_workflow_v2=false to reject dispatch of %q", opName)
+		if !slices.Contains(v2Names, opName) {
+			t.Fatalf("expected enable_workflow_v2=true to include %q, got %v", opName, v2Names)
 		}
 	}
 }

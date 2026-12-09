@@ -247,8 +247,8 @@ func newApplication(cfg config, noDesktop bool) (_ *application, err error) {
 			}
 			return decision.Args, nil
 		}
-		app.dispatch.afterTool = func(ctx context.Context, tool string, result any) (any, error) {
-			decision, err := app.piext.ProcessToolResult(ctx, tool, result)
+		app.dispatch.afterTool = func(ctx context.Context, tool string, args map[string]any, result any) (any, error) {
+			decision, err := app.piext.ProcessToolResultWithArgs(ctx, tool, args, result)
 			if err != nil || !decision.Modified {
 				return result, nil
 			}
@@ -674,17 +674,13 @@ func (app *application) callPiExt(ctx context.Context, name string, args map[str
 		var value any
 		var err error
 		if action == "call_tool" {
-			hookTool := target
-			if !strings.HasPrefix(hookTool, "pi:") {
-				hookTool = "pi:" + hookTool
-			}
-			if decision, hookErr := app.piext.InterceptToolCall(ctx, hookTool, callArgs); hookErr == nil {
+			if decision, hookErr := app.piext.InterceptToolCall(ctx, target, callArgs); hookErr == nil {
 				if decision.Block {
 					reason := strings.TrimSpace(decision.Reason)
 					if reason == "" {
 						reason = "blocked by pi extension"
 					}
-					return nil, fmt.Errorf("pi_extensions: %s blocked: %s", hookTool, reason)
+					return nil, fmt.Errorf("pi_extensions: %s blocked: %s", target, reason)
 				}
 				if decision.Args != nil {
 					callArgs = decision.Args
@@ -692,7 +688,7 @@ func (app *application) callPiExt(ctx context.Context, name string, args map[str
 			}
 			value, err = app.piext.CallTool(ctx, target, callArgs)
 			if err == nil {
-				if decision, hookErr := app.piext.ProcessToolResult(ctx, hookTool, value); hookErr == nil && decision.Modified {
+				if decision, hookErr := app.piext.ProcessToolResultWithArgs(ctx, target, callArgs, value); hookErr == nil && decision.Modified {
 					value = decision.Result
 				}
 			}
@@ -1046,7 +1042,7 @@ func (app *application) callWorkflow(ctx context.Context, name string, args map[
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			gpuCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			gpuCtx, cancel := context.WithTimeout(ctx, 3000*time.Millisecond)
 			defer cancel()
 			gpuRes, _ = app.callJobs(gpuCtx, "gpu_status", nil)
 		}()

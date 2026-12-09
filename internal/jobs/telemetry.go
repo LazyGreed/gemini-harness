@@ -198,7 +198,7 @@ func (m *Manager) queryGPU(ctx context.Context) ([]map[string]any, error) {
 		return nil, errors.New("GPU telemetry is disabled by configuration")
 	}
 	m.gpuMu.Lock()
-	if !m.gpuCacheAt.IsZero() && time.Since(m.gpuCacheAt) < time.Second && m.gpuCacheErr == nil {
+	if !m.gpuCacheAt.IsZero() && time.Since(m.gpuCacheAt) < 5*time.Second && m.gpuCacheErr == nil {
 		cached := m.gpuCacheData
 		m.gpuMu.Unlock()
 		return cached, nil

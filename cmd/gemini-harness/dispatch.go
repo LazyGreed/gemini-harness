@@ -40,7 +40,7 @@ type dispatcher struct {
 	idempotency   *idempotency.Store
 	projectRouter func(context.Context, string, map[string]any) (map[string]any, error)
 	beforeTool    func(context.Context, string, map[string]any) (map[string]any, error)
-	afterTool     func(context.Context, string, any) (any, error)
+	afterTool     func(context.Context, string, map[string]any, any) (any, error)
 	describeExtra func() map[string]any
 	piextLookup   func(toolName string) (operation, bool)
 }
@@ -416,7 +416,7 @@ func (d *dispatcher) execute(ctx context.Context, call preparedCall, audit bool)
 		return res, err
 	}
 	if call.op.backend != "piext" && d.afterTool != nil {
-		modified, hookErr := d.afterTool(ctx, call.op.Name, res)
+		modified, hookErr := d.afterTool(ctx, call.op.Name, callArgs, res)
 		if hookErr == nil && modified != nil {
 			res = modified
 		}

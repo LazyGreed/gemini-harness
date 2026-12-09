@@ -235,7 +235,7 @@ func (cfg config) socketPath() string {
 }
 
 func (cfg config) workflowV2Enabled() bool {
-	return cfg.EnableWorkflowV2 == nil || *cfg.EnableWorkflowV2
+	return cfg.EnableWorkflowV2 != nil && *cfg.EnableWorkflowV2
 }
 
 func (cfg config) appStateDir() string {

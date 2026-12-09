@@ -80,8 +80,10 @@ func schemaCall(t *testing.T, app *application, name string, args map[string]any
 
 func TestRuntimeSchemaDiscovery(t *testing.T) {
 	compact := runtimeFixture(t, defaultConfig())
+	enabled := true
 	legacyConfig := defaultConfig()
 	legacyConfig.ToolMode = "legacy"
+	legacyConfig.EnableWorkflowV2 = &enabled
 	legacy := runtimeFixture(t, legacyConfig)
 	antigravityConfig := defaultConfig()
 	antigravityConfig.ToolMode = "antigravity"
@@ -476,8 +478,10 @@ func TestRuntimeDesktopCompatibility(t *testing.T) {
 func TestRuntimeWorkflowNativeAndPackedArguments(t *testing.T) {
 	for _, mode := range []string{"compact", "legacy"} {
 		t.Run(mode, func(t *testing.T) {
+			enabled := true
 			cfg := defaultConfig()
 			cfg.ToolMode = mode
+			cfg.EnableWorkflowV2 = &enabled
 			app := runtimeFixture(t, cfg)
 			call := func(name string, args map[string]any, out any) (string, bool) {
 				t.Helper()

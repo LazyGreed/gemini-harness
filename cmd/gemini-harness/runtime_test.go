@@ -657,7 +657,10 @@ func TestRuntimeDoctorRejectsBadRegistryResponse(t *testing.T) {
 }
 
 func TestRuntimeV2TaskArgument(t *testing.T) {
-	app := runtimeFixture(t, defaultConfig())
+	enabled := true
+	cfg := defaultConfig()
+	cfg.EnableWorkflowV2 = &enabled
+	app := runtimeFixture(t, cfg)
 	for name, args := range map[string]map[string]any{
 		"v2_verify_stream":      {"stream_id": "app", "worktree_path": ".wt/task/app", "base_ref": "base", "write_globs_csv": "cmd/**", "check_commands_json": `["true"]`},
 		"v2_verify_integration": {"integration_ref": "integration", "check_commands_json": `["true"]`},
@@ -745,6 +748,8 @@ func TestRuntimeWorktreeAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			enabled := true
+			cfg.EnableWorkflowV2 = &enabled
 			app := runtimeFixture(t, cfg)
 			ctx := context.Background()
 			if _, err := app.dispatch.call(ctx, "act", map[string]any{"name": "task_manage", "args_json": `{"action":"create","task_id":"fixture","title":"Nested checkout","root_path":"project"}`}); err != nil {
@@ -866,6 +871,8 @@ printf "GET / HTTP/1.0\r\n\r\n" >&3
 			if err != nil || cfg.AllowNetwork != allowed {
 				t.Fatalf("load allow_network=%t: %v, %v", allowed, cfg.AllowNetwork, err)
 			}
+			enabled := true
+			cfg.EnableWorkflowV2 = &enabled
 			app = runtimeFixture(t, cfg)
 			if streamArgs == nil {
 				call(t, "act", "task_manage", map[string]any{"action": "create", "task_id": task, "title": "Networking fixture"})
