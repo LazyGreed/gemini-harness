@@ -40,7 +40,7 @@ flowchart TB
 
 ```bash
 sudo groupadd --system gemini-harness-hub
-sudo /home/k/.local/bin/gemini-harness install-system \
+sudo gemini-harness install-system \
   --listen 127.0.0.1:8765 \
   --public-url https://mcp.yourdomain.com \
   --allow-users alice,bob

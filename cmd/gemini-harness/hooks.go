@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,8 @@ func (app *application) hasBlockingOnEditHooks() bool {
 	return false
 }
 
+const maxEditBackupBytes = 16 << 20
+
 func snapshotEditBackups(workspaceRoot string, paths []string, hostMode bool) []fileBackup {
 	seen := make(map[string]bool, len(paths))
 	backups := make([]fileBackup, 0, len(paths))
@@ -80,15 +83,26 @@ func snapshotEditBackups(workspaceRoot string, paths []string, hostMode bool) []
 			continue
 		}
 		seen[abs] = true
-		info, err := os.Stat(abs)
+		info, err := os.Lstat(abs)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				backups = append(backups, fileBackup{rel: p, abs: abs, existed: false})
 			}
 			continue
 		}
-		raw, err := os.ReadFile(abs)
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > maxEditBackupBytes {
+			continue
+		}
+		f, err := os.Open(abs)
 		if err != nil {
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxEditBackupBytes+1))
+		_ = f.Close()
+		if err != nil || len(raw) > maxEditBackupBytes {
 			continue
 		}
 		backups = append(backups, fileBackup{

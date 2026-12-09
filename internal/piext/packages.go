@@ -28,7 +28,18 @@ const (
 	PackageScopeGlobal = "global"
 
 	packageManifestFilename = ".manifest.json"
+	defaultPackageOpTimeout = 2 * time.Minute
 )
+
+func withDefaultPackageTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultPackageOpTimeout)
+}
 
 // PackageManifestEntry tracks an installed workspace package in .pi/packages/.manifest.json.
 type PackageManifestEntry struct {
@@ -545,6 +556,8 @@ func installLocal(srcPath, destDir, packagesRoot string) error {
 }
 
 func installGit(ctx context.Context, repoURL, destDir, packagesRoot string) error {
+	ctx, cancel := withDefaultPackageTimeout(ctx)
+	defer cancel()
 	if strings.HasPrefix(repoURL, "-") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(repoURL)), "ext::") {
 		return fmt.Errorf("piext: invalid git url %q", repoURL)
 	}
@@ -569,6 +582,8 @@ func installGit(ctx context.Context, repoURL, destDir, packagesRoot string) erro
 }
 
 func updateGit(ctx context.Context, destDir string) error {
+	ctx, cancel := withDefaultPackageTimeout(ctx)
+	defer cancel()
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
 		return fmt.Errorf("piext: git binary not found: %w", err)
@@ -582,6 +597,8 @@ func updateGit(ctx context.Context, destDir string) error {
 }
 
 func installNPM(ctx context.Context, pkgSpec, destDir, packagesRoot string) error {
+	ctx, cancel := withDefaultPackageTimeout(ctx)
+	defer cancel()
 	pkgSpec = strings.TrimSpace(pkgSpec)
 	if pkgSpec == "" || strings.HasPrefix(pkgSpec, "-") || strings.ContainsAny(pkgSpec, " \t\r\n") {
 		return fmt.Errorf("piext: invalid npm package spec %q", pkgSpec)

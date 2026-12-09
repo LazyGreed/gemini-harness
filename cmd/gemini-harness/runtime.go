@@ -415,9 +415,9 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 		return res, nil
 	}
 	if m, ok := res.(map[string]any); ok {
-		paths := editedPathsForDiagnostics(name, forwardArgs, m)
-		if len(paths) > 0 {
-			if hookRes, hookErr := app.runOnEditHooks(ctx, paths); hookErr != nil {
+		hookPaths := editedPaths(name, forwardArgs, m, 0)
+		if len(hookPaths) > 0 {
+			if hookRes, hookErr := app.runOnEditHooks(ctx, hookPaths); hookErr != nil {
 				if len(backups) > 0 {
 					if rbErr := restoreEditBackups(backups); rbErr != nil {
 						return nil, fmt.Errorf("%w (rollback failed: %v)", hookErr, rbErr)
@@ -428,11 +428,12 @@ func (app *application) callCompute(ctx context.Context, name string, args map[s
 				m["hooks"] = hookRes
 			}
 		}
-		if wantDiag && app.lsp != nil && len(paths) > 0 {
+		diagPaths := editedPathsForDiagnostics(name, forwardArgs, m)
+		if wantDiag && app.lsp != nil && len(diagPaths) > 0 {
 			diagCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
-			diags := make([]any, 0, len(paths))
-			for _, p := range paths {
+			diags := make([]any, 0, len(diagPaths))
+			for _, p := range diagPaths {
 				fd, diagErr := app.lsp.DiagnosticsForFile(diagCtx, p)
 				if diagErr != nil {
 					diags = append(diags, map[string]any{"path": p, "error": diagErr.Error()})
@@ -476,6 +477,10 @@ func preEditPathsForOp(name string, args map[string]any) []string {
 }
 
 func editedPathsForDiagnostics(name string, args, res map[string]any) []string {
+	return editedPaths(name, args, res, 5)
+}
+
+func editedPaths(name string, args, res map[string]any, limit int) []string {
 	switch name {
 	case "file_write", "file_edit":
 		if p := strings.TrimSpace(stringValue(args["path"])); p != "" {
@@ -485,14 +490,18 @@ func editedPathsForDiagnostics(name string, args, res map[string]any) []string {
 		rawFiles, ok := res["files"].([]any)
 		if !ok {
 			if typed, ok2 := res["files"].([]map[string]any); ok2 {
-				out := make([]string, 0, min(len(typed), 5))
+				capHint := len(typed)
+				if limit > 0 && capHint > limit {
+					capHint = limit
+				}
+				out := make([]string, 0, capHint)
 				for _, f := range typed {
 					if boolValue(f["deleted"]) {
 						continue
 					}
 					if p := strings.TrimSpace(stringValue(f["path"])); p != "" {
 						out = append(out, p)
-						if len(out) >= 5 {
+						if limit > 0 && len(out) >= limit {
 							break
 						}
 					}
@@ -501,7 +510,11 @@ func editedPathsForDiagnostics(name string, args, res map[string]any) []string {
 			}
 			return nil
 		}
-		out := make([]string, 0, min(len(rawFiles), 5))
+		capHint := len(rawFiles)
+		if limit > 0 && capHint > limit {
+			capHint = limit
+		}
+		out := make([]string, 0, capHint)
 		for _, item := range rawFiles {
 			f, ok := item.(map[string]any)
 			if !ok || boolValue(f["deleted"]) {
@@ -509,7 +522,7 @@ func editedPathsForDiagnostics(name string, args, res map[string]any) []string {
 			}
 			if p := strings.TrimSpace(stringValue(f["path"])); p != "" {
 				out = append(out, p)
-				if len(out) >= 5 {
+				if limit > 0 && len(out) >= limit {
 					break
 				}
 			}
@@ -1221,11 +1234,17 @@ func (app *application) updatePolicy(executionMode string, allowNetwork, allowGP
 	if executionMode == "" {
 		executionMode = "sandbox"
 	}
+	trimmedCDPURL := strings.TrimSpace(cdpURL)
+	if trimmedCDPURL != "" {
+		if err := cdp.ValidateLoopbackURL(trimmedCDPURL); err != nil {
+			return err
+		}
+	}
 	if err := app.compute.SetPolicy(executionMode, allowNetwork, allowGPU, allowGit); err != nil {
 		return err
 	}
-	if app.cdp != nil && strings.TrimSpace(cdpURL) != "" {
-		if err := app.cdp.SetURL(cdpURL); err != nil {
+	if app.cdp != nil && trimmedCDPURL != "" {
+		if err := app.cdp.SetURL(trimmedCDPURL); err != nil {
 			return err
 		}
 	}
@@ -1234,8 +1253,8 @@ func (app *application) updatePolicy(executionMode string, allowNetwork, allowGP
 	app.cfg.AllowNetwork = allowNetwork
 	app.cfg.AllowGPU = allowGPU
 	app.cfg.AllowGit = allowGit
-	if strings.TrimSpace(cdpURL) != "" {
-		app.cfg.CDPURL = strings.TrimRight(strings.TrimSpace(cdpURL), "/")
+	if trimmedCDPURL != "" {
+		app.cfg.CDPURL = strings.TrimRight(trimmedCDPURL, "/")
 	}
 	cfgSnapshot := app.cfg
 	cfgPath := app.configPath

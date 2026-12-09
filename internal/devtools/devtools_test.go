@@ -95,3 +95,55 @@ func TestWebFetchLoopbackHTMLAndBlocksMetadata(t *testing.T) {
 		t.Fatal("expected metadata IP to be blocked")
 	}
 }
+
+func TestSSRFHostAndDialControlHardening(t *testing.T) {
+	blockedHosts := []string{
+		"169.254.169.254",
+		"::ffff:169.254.169.254",
+		"0.0.0.0",
+		"::",
+		"::ffff:0.0.0.0",
+		"100.64.0.1",
+		"100.100.100.200",
+		"::ffff:100.64.0.1",
+		"fd00:ec2::254",
+		"fe80::1",
+		"metadata.google.internal",
+		"metadata.google.internal.",
+	}
+	for _, host := range blockedHosts {
+		if err := checkFetchHost(host); err == nil {
+			t.Errorf("expected checkFetchHost(%q) to be blocked", host)
+		}
+	}
+
+	allowedHosts := []string{
+		"127.0.0.1",
+		"::1",
+		"localhost",
+	}
+	for _, host := range allowedHosts {
+		if err := checkFetchHost(host); err != nil {
+			t.Errorf("expected checkFetchHost(%q) to be allowed, got: %v", host, err)
+		}
+	}
+
+	// Verify Dialer.Control blocks DNS-rebinding targets right before connect().
+	for _, addr := range []string{
+		"169.254.169.254:80",
+		"[::ffff:169.254.169.254]:80",
+		"100.64.0.1:80",
+		"100.100.100.200:80",
+		"0.0.0.0:80",
+		"[fd00:ec2::254]:80",
+	} {
+		if err := safeDialControl("tcp", addr, nil); err == nil {
+			t.Errorf("expected safeDialControl(%q) to be blocked", addr)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080"} {
+		if err := safeDialControl("tcp", addr, nil); err != nil {
+			t.Errorf("expected safeDialControl(%q) to be allowed, got: %v", addr, err)
+		}
+	}
+}

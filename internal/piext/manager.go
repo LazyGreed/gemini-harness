@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,6 +50,7 @@ type Manager struct {
 	reloads    int
 	lastReload time.Time
 	closed     bool
+	sidecarSeq atomic.Uint64
 }
 
 // New creates a Manager and starts the authenticated harness-side RPC endpoint.

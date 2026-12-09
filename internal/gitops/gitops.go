@@ -632,7 +632,7 @@ func (r *Repo) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 		if spec == "" {
 			continue
 		}
-		if strings.HasPrefix(spec, "+") || strings.HasPrefix(spec, "-") || strings.ContainsAny(spec, "\r\n\x00") {
+		if strings.HasPrefix(spec, "+") || strings.HasPrefix(spec, "-") || strings.HasPrefix(spec, ":") || strings.ContainsAny(spec, "\r\n\x00") {
 			return PushResult{}, ErrForcePush
 		}
 		refspecs = append(refspecs, spec)

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
@@ -64,8 +65,14 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 		if target == "/dev/null" {
 			target = fp.OldPath
 		}
-		var rel, abs string
+		var rel, abs, literalAbs string
 		if e.isHostMode() && e.isOutsideWorkspace(target) {
+			literalAbs = filepath.Clean(target)
+			if strings.HasPrefix(literalAbs, "~/") {
+				if home, err := os.UserHomeDir(); err == nil && home != "" {
+					literalAbs = filepath.Join(home, literalAbs[2:])
+				}
+			}
 			resolved, err := e.resolveHostPath(target)
 			if err != nil {
 				return nil, fmt.Errorf("patch path %q: %w", target, err)
@@ -77,11 +84,7 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 			if err != nil {
 				return nil, fmt.Errorf("patch path %q: %w", target, err)
 			}
-			for _, part := range strings.Split(rel, string(filepath.Separator)) {
-				if part == ".harness" || part == ".git" {
-					return nil, fmt.Errorf("patch cannot modify protected path %q", rel)
-				}
-			}
+			literalAbs = filepath.Join(e.cfg.Root, rel)
 			if !e.isHostMode() {
 				resolved, err := hostpath.Resolve(e.cfg.Root, rel, false)
 				if err != nil {
@@ -96,14 +99,41 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 				abs = resolved
 			}
 		}
+		// Enforce protected-path rules canonically after symlink resolution.
+		if !e.isHostMode() {
+			canonRel, err := filepath.Rel(e.cfg.Root, abs)
+			if err != nil || !filepath.IsLocal(canonRel) || protected(canonRel) {
+				return nil, fmt.Errorf("patch cannot modify protected path %q", target)
+			}
+		} else {
+			for _, part := range strings.Split(filepath.Clean(abs), string(filepath.Separator)) {
+				if part == ".harness" || part == ".git" {
+					return nil, fmt.Errorf("patch cannot modify protected path %q", target)
+				}
+			}
+		}
+		// Reject symlink targets even when the link points inside the workspace.
+		if literalAbs != "" {
+			if linfo, lerr := os.Lstat(literalAbs); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("patch target %q cannot be a symlink", target)
+			}
+		}
+		if _, err := inspectPatchTarget(abs, true); err != nil {
+			return nil, fmt.Errorf("patch target %q: %w", target, err)
+		}
+
 		if fp.NewPath == "/dev/null" {
 			pw := pendingWrite{rel: rel, abs: abs, deleted: true, hunks: len(fp.Hunks)}
-			if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
-				if data, err := os.ReadFile(abs); err == nil {
-					pw.origExisted = true
-					pw.origContent = data
-					pw.origMode = info.Mode().Perm()
+			if info, err := inspectPatchTarget(abs, true); err != nil {
+				return nil, fmt.Errorf("delete %s: %w", rel, err)
+			} else if info != nil {
+				data, err := readPatchFile(abs)
+				if err != nil {
+					return nil, fmt.Errorf("read %s: %w", rel, err)
 				}
+				pw.origExisted = true
+				pw.origContent = data
+				pw.origMode = info.Mode().Perm()
 			}
 			pending = append(pending, pw)
 			continue
@@ -115,12 +145,12 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 		origExisted := false
 		created := fp.OldPath == "/dev/null"
 		if !created {
-			info, err := os.Stat(abs)
+			info, err := inspectPatchTarget(abs, false)
 			if err != nil {
 				return nil, fmt.Errorf("read %s: %w", rel, err)
 			}
 			mode = info.Mode().Perm()
-			data, err := os.ReadFile(abs)
+			data, err := readPatchFile(abs)
 			if err != nil {
 				return nil, fmt.Errorf("read %s: %w", rel, err)
 			}
@@ -128,16 +158,23 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 			origContent = data
 			origMode = mode
 			origExisted = true
-		} else if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
-			if data, err := os.ReadFile(abs); err == nil {
-				origContent = data
-				origMode = info.Mode().Perm()
-				origExisted = true
+		} else if info, err := inspectPatchTarget(abs, true); err != nil {
+			return nil, fmt.Errorf("read %s: %w", rel, err)
+		} else if info != nil {
+			data, err := readPatchFile(abs)
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", rel, err)
 			}
+			origContent = data
+			origMode = info.Mode().Perm()
+			origExisted = true
 		}
 		updated, err := applyHunks(orig, fp.Hunks)
 		if err != nil {
 			return nil, fmt.Errorf("patch %s: %w", rel, err)
+		}
+		if len(updated) > maxFileSize {
+			return nil, fmt.Errorf("patch %s: resulting file exceeds %d bytes", rel, maxFileSize)
 		}
 		pending = append(pending, pendingWrite{
 			rel:         rel,
@@ -222,6 +259,11 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 		committed := make([]pendingWrite, 0, len(pending))
 		for i := range pending {
 			pw := &pending[i]
+			if _, err := inspectPatchTarget(pw.abs, true); err != nil {
+				cleanupTemps()
+				rollback(committed)
+				return nil, fmt.Errorf("commit %s: %w", pw.rel, err)
+			}
 			if pw.deleted {
 				if err := os.Remove(pw.abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 					cleanupTemps()
@@ -250,6 +292,51 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 		})
 	}
 	return map[string]any{"ok": true, "dry_run": dryRun, "files": results, "count": len(results)}, nil
+}
+
+// inspectPatchTarget verifies via Lstat that an existing patch target is a
+// singly-linked regular file within maxFileSize (never a symlink, hardlink,
+// directory, FIFO, or oversized file).
+func inspectPatchTarget(abs string, allowNotExist bool) (os.FileInfo, error) {
+	info, err := os.Lstat(abs)
+	if err != nil {
+		if allowNotExist && errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("target cannot be a symlink")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("target must be a regular file")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		return nil, errors.New("target cannot be a hardlinked file")
+	}
+	if info.Size() > maxFileSize {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxFileSize)
+	}
+	return info, nil
+}
+
+func readPatchFile(abs string) ([]byte, error) {
+	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("target must be a regular file")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		return nil, errors.New("target cannot be a hardlinked file")
+	}
+	return readBounded(f, maxFileSize)
 }
 
 func parseUnifiedDiff(raw string) ([]filePatch, error) {

@@ -267,3 +267,59 @@ func TestApplyPatchRejectsContextOutsideFuzzWindow(t *testing.T) {
 		t.Fatal("expected context outside fuzz window to fail")
 	}
 }
+
+func TestApplyPatchRejectsSymlinksHardlinksProtectedAndOversized(t *testing.T) {
+	root := t.TempDir()
+	e, err := New(Config{Root: root, ExecutionMode: "sandbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	// 1. Direct symlink inside workspace must be rejected.
+	realFile := filepath.Join(root, "real.txt")
+	writeFixture(t, realFile, "hello\n")
+	if err := os.Symlink(realFile, filepath.Join(root, "sym.txt")); err != nil {
+		t.Fatal(err)
+	}
+	symDiff := "--- a/sym.txt\n+++ b/sym.txt\n@@ -1 +1 @@\n-hello\n+pwned\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": symDiff}); err == nil {
+		t.Fatal("expected symlink patch target to fail")
+	}
+
+	// 2. Hardlinked file (Nlink > 1) must be rejected.
+	hardOrig := filepath.Join(root, "hard-orig.txt")
+	hardLink := filepath.Join(root, "hard-link.txt")
+	writeFixture(t, hardOrig, "hello\n")
+	if err := os.Link(hardOrig, hardLink); err != nil {
+		t.Fatal(err)
+	}
+	hardDiff := "--- a/hard-link.txt\n+++ b/hard-link.txt\n@@ -1 +1 @@\n-hello\n+changed\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": hardDiff}); err == nil {
+		t.Fatal("expected hardlinked patch target to fail")
+	}
+	hardDel := "--- a/hard-link.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-hello\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": hardDel}); err == nil {
+		t.Fatal("expected hardlinked delete target to fail")
+	}
+
+	// 3. Symlink into .git or .wt must be rejected canonically.
+	writeFixture(t, filepath.Join(root, ".git", "config"), "orig\n")
+	if err := os.Symlink(filepath.Join(root, ".git"), filepath.Join(root, "git-link")); err != nil {
+		t.Fatal(err)
+	}
+	gitDiff := "--- a/git-link/config\n+++ b/git-link/config\n@@ -1 +1 @@\n-orig\n+hacked\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": gitDiff}); err == nil {
+		t.Fatal("expected symlink into .git to fail")
+	}
+
+	// 4. Oversized file (> maxFileSize) must be rejected.
+	bigPath := filepath.Join(root, "big.txt")
+	if err := os.WriteFile(bigPath, make([]byte, maxFileSize+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bigDiff := "--- a/big.txt\n+++ b/big.txt\n@@ -1 +1 @@\n-a\n+b\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": bigDiff}); err == nil {
+		t.Fatal("expected oversized patch target to fail")
+	}
+}

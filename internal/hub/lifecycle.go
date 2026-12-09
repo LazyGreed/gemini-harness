@@ -28,7 +28,8 @@ func systemdStopUser(ctx context.Context, username string) error {
 	return nil
 }
 
-// ReloadConfig atomically reloads allow_users, tokens, and timeouts from disk.
+// ReloadConfig atomically reloads allow_users, tokens, and timeouts from disk,
+// reloads OAuth state, and purges in-memory OAuth tokens/codes for revoked users.
 func (s *Server) ReloadConfig(path string) error {
 	next, err := LoadConfig(path)
 	if err != nil {
@@ -50,7 +51,15 @@ func (s *Server) ReloadConfig(path string) error {
 	s.cfg.WakeTimeoutSec = next.WakeTimeoutSec
 	s.allowed = allowed
 	s.tokens = bindings
+	for u := range s.proxies {
+		if !allowed[u] {
+			delete(s.proxies, u)
+		}
+	}
 	s.mu.Unlock()
+
+	s.loadOAuthState()
+	s.purgeDisallowedOAuthState(allowed)
 	return nil
 }
 

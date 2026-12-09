@@ -153,8 +153,8 @@ export default function (pi: any) {
 		t.Fatalf("expected one manifest extension, got %+v", status.Extensions)
 	}
 	ext := status.Extensions[0]
-	if ext.Name != "manifest-ext" || ext.Source != "package" || !ext.Permissions.Exec || ext.Permissions.ToolOverride {
-		t.Fatalf("manifest metadata not applied: %+v", ext)
+	if ext.Name != "manifest-ext" || ext.Source != "package" || ext.Permissions.Exec || ext.Permissions.ToolOverride {
+		t.Fatalf("manifest metadata not applied safely (expected exec=false, tool_override=false): %+v", ext)
 	}
 	output, err := m.CallTool(context.Background(), "ts_echo", map[string]any{"msg": "hello"})
 	if err != nil {
@@ -582,5 +582,177 @@ module.exports = function(pi) {
 	}
 	if row, ok := cmdOut.(map[string]any); !ok || row["hi"] != "gemini" {
 		t.Fatalf("unexpected command output: %#v", cmdOut)
+	}
+}
+
+func TestResolvePermissionsNoEscalationAndOverrides(t *testing.T) {
+	base := Permissions{FS: true, Network: false, Exec: false, ToolOverride: true}
+	m := &Manager{
+		cfg: Config{
+			DefaultPermissions: &base,
+			PermissionOverrides: map[string]Permissions{
+				"trusted-name": {FS: true, Network: true, Exec: true, ToolOverride: true},
+				"/ext/by-path": {FS: false, Network: false, Exec: true, ToolOverride: false},
+			},
+		},
+	}
+
+	// Untrusted manifest attempting to escalate Exec and Network while narrowing ToolOverride.
+	req := Permissions{FS: true, Network: true, Exec: true, ToolOverride: false}
+	got := m.resolvePermissions(discoveredExtension{Name: "untrusted", Path: "/ext/untrusted.js", Permissions: &req})
+	if !got.FS || got.Network || got.Exec || got.ToolOverride {
+		t.Fatalf("expected manifest to narrow only (FS=true, Network=false, Exec=false, ToolOverride=false), got %+v", got)
+	}
+
+	// Explicit override by name can grant elevated permissions.
+	got = m.resolvePermissions(discoveredExtension{Name: "trusted-name", Path: "/ext/trusted.js", Permissions: &Permissions{}})
+	if !got.FS || !got.Network || !got.Exec || !got.ToolOverride {
+		t.Fatalf("expected name override to grant elevated perms, got %+v", got)
+	}
+
+	// Explicit override by path can grant elevated permissions.
+	got = m.resolvePermissions(discoveredExtension{Name: "other", Path: "/ext/by-path", Permissions: &Permissions{}})
+	if got.FS || got.Network || !got.Exec || got.ToolOverride {
+		t.Fatalf("expected path override to grant elevated perms, got %+v", got)
+	}
+}
+
+func TestBwrapArgsSubdirCWDMasksWorkspaceRootAndClearsEnv(t *testing.T) {
+	workspace := t.TempDir()
+	subdir := filepath.Join(workspace, "sub", "dir")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workspace, ".harness", "private"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{cfg: Config{WorkspaceRoot: workspace, ExecutionMode: ExecutionSandbox}}
+	args := m.bwrapArgsForCWD(workspace, subdir, "", "", false)
+	joined := strings.Join(args, " ")
+
+	for _, want := range []string{
+		"--bind " + workspace + " " + workspace,
+		"--tmpfs " + filepath.Join(workspace, ".harness"),
+		"--tmpfs " + filepath.Join(workspace, ".git"),
+		"--chdir " + subdir,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in bwrap args: %s", want, joined)
+		}
+	}
+
+	t.Setenv("PIEXT_LEAKED_API_KEY", "top-secret-token")
+	env := strings.Join(execSandboxEnv(), "\n")
+	if strings.Contains(env, "PIEXT_LEAKED_API_KEY") || strings.Contains(env, "top-secret-token") {
+		t.Fatalf("execSandboxEnv leaked host secret: %s", env)
+	}
+	if !strings.Contains(env, "PATH=") {
+		t.Fatalf("execSandboxEnv missing PATH: %s", env)
+	}
+}
+
+func TestResolvePathForWritePreservesMissingNestedDirs(t *testing.T) {
+	workspace := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(workspace, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{cfg: Config{WorkspaceRoot: workspace}}
+
+	got, err := m.resolvePath("", filepath.Join("a", "b", "c", "file.txt"), true)
+	if err != nil {
+		t.Fatalf("resolvePath for nested missing dirs failed: %v", err)
+	}
+	want := filepath.Join(workspace, "a", "b", "c", "file.txt")
+	if got != want {
+		t.Fatalf("resolvePath dropped missing dirs: got %q, want %q", got, want)
+	}
+
+	if _, err := m.resolvePath("", filepath.Join("escape", "nested", "new.txt"), true); err == nil {
+		t.Fatal("expected resolvePath to reject nested write through escaping symlink")
+	}
+}
+
+func TestSandboxReloadUsesUniqueSidecarSockets(t *testing.T) {
+	requireRuntime(t)
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bubblewrap is not installed")
+	}
+	workspace := t.TempDir()
+	home := t.TempDir()
+	writeExtension(t, filepath.Join(home, ".pi", "agent", "extensions", "sock.js"), `
+module.exports = {
+  activate(pi) {
+    pi.registerTool({ name: "sock_ping", async execute() { return "pong"; } });
+  },
+};
+`)
+	perms := Permissions{FS: true}
+	m, err := New(Config{
+		WorkspaceRoot:      workspace,
+		HomeDir:            home,
+		ExecutionMode:      ExecutionSandbox,
+		DefaultPermissions: &perms,
+		StartTimeout:       20 * time.Second,
+	})
+	if err != nil {
+		t.Skipf("sandbox unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	if err := m.Reload(context.Background()); err != nil {
+		t.Skipf("bubblewrap sandbox unavailable: %v", err)
+	}
+	m.mu.RLock()
+	var firstSock string
+	for _, s := range m.sides {
+		firstSock = s.socketPath
+	}
+	m.mu.RUnlock()
+	if firstSock == "" {
+		t.Skip("bubblewrap sandbox unavailable in this environment")
+	}
+
+	if err := m.Reload(context.Background()); err != nil {
+		t.Fatalf("second sandbox reload failed: %v", err)
+	}
+	m.mu.RLock()
+	var secondSock string
+	for _, s := range m.sides {
+		secondSock = s.socketPath
+	}
+	m.mu.RUnlock()
+	if secondSock == "" || secondSock == firstSock {
+		t.Fatalf("expected unique socket path on reload: first=%q second=%q", firstSock, secondSock)
+	}
+	out, err := m.CallTool(context.Background(), "sock_ping", nil)
+	if err != nil || out != "pong" {
+		t.Fatalf("tool call after sandbox reload failed: out=%#v err=%v", out, err)
+	}
+}
+
+func TestWithDefaultPackageTimeout(t *testing.T) {
+	ctx, cancel := withDefaultPackageTimeout(context.Background())
+	defer cancel()
+	dl, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected default deadline to be applied")
+	}
+	remaining := time.Until(dl)
+	if remaining <= time.Minute || remaining > defaultPackageOpTimeout+5*time.Second {
+		t.Fatalf("unexpected default timeout remaining: %v", remaining)
+	}
+
+	existingCtx, existingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer existingCancel()
+	wantDL, _ := existingCtx.Deadline()
+	gotCtx, gotCancel := withDefaultPackageTimeout(existingCtx)
+	defer gotCancel()
+	gotDL, ok := gotCtx.Deadline()
+	if !ok || !gotDL.Equal(wantDL) {
+		t.Fatalf("expected existing deadline %v to be preserved, got %v (%v)", wantDL, gotDL, ok)
 	}
 }

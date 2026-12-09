@@ -146,8 +146,12 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 		return MonitorResult{}, fmt.Errorf("monitor: unsupported kind %q (valid: http, tcp, file, log, pid)", kind)
 	}
 
+	httpTransport := newSafeHTTPTransport(3 * time.Second)
+	defer httpTransport.CloseIdleConnections()
+
 	httpClient := &http.Client{
-		Timeout: 3 * time.Second,
+		Timeout:   3 * time.Second,
+		Transport: httpTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -209,7 +213,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 			cancel()
 
 		case "tcp":
-			d := net.Dialer{Timeout: 1 * time.Second}
+			d := newSafeDialer(1 * time.Second)
 			conn, err := d.DialContext(ctx, "tcp", target)
 			if err == nil {
 				_ = conn.Close()

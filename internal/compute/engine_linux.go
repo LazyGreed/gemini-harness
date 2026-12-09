@@ -66,9 +66,11 @@ type Engine struct {
 	memory          uint64
 	tmpSize         uint64
 	tmpHost         *os.File
-	hostEnv         []string
-	socketFilter    *os.File
-	scoped          bool
+	hostEnv             []string
+	socketFilter        *os.File
+	socketFilterOffline *os.File
+	socketFilterOnline  *os.File
+	scoped              bool
 	worktreeDirs    map[string]os.FileInfo
 	metadataMu      sync.RWMutex
 	startupMetadata map[string]bool
@@ -104,6 +106,13 @@ func (e *Engine) SetPolicy(executionMode string, allowNetwork, allowGPU, allowGi
 	e.cfg.AllowNetwork = allowNetwork
 	e.cfg.AllowGPU = allowGPU
 	e.cfg.AllowGit = allowGit
+	if e.bwrap != "" {
+		if allowNetwork {
+			e.socketFilter = e.socketFilterOnline
+		} else {
+			e.socketFilter = e.socketFilterOffline
+		}
+	}
 	e.mu.Unlock()
 	return nil
 }
@@ -248,13 +257,27 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 		return nil, fmt.Errorf("prepare workspace: %w", err)
 	}
 	if e.bwrap != "" {
-		e.socketFilter, err = newSocketFilter(cfg.AllowNetwork)
+		e.socketFilterOffline, err = newSocketFilter(false)
 		if err != nil {
 			root.Close()
 			if tmpHost != nil {
 				tmpHost.Close()
 			}
-			return nil, fmt.Errorf("prepare socket isolation: %w", err)
+			return nil, fmt.Errorf("prepare offline socket isolation: %w", err)
+		}
+		e.socketFilterOnline, err = newSocketFilter(true)
+		if err != nil {
+			e.socketFilterOffline.Close()
+			root.Close()
+			if tmpHost != nil {
+				tmpHost.Close()
+			}
+			return nil, fmt.Errorf("prepare online socket isolation: %w", err)
+		}
+		if cfg.AllowNetwork {
+			e.socketFilter = e.socketFilterOnline
+		} else {
+			e.socketFilter = e.socketFilterOffline
 		}
 		e.systemd = e.probeSystemd()
 	}
@@ -269,8 +292,11 @@ func (e *Engine) Close() error {
 		if e.tmpHost != nil {
 			e.closeErr = errors.Join(e.closeErr, e.tmpHost.Close())
 		}
-		if e.socketFilter != nil {
-			e.closeErr = errors.Join(e.closeErr, e.socketFilter.Close())
+		if e.socketFilterOffline != nil {
+			e.closeErr = errors.Join(e.closeErr, e.socketFilterOffline.Close())
+		}
+		if e.socketFilterOnline != nil {
+			e.closeErr = errors.Join(e.closeErr, e.socketFilterOnline.Close())
 		}
 	})
 	return e.closeErr

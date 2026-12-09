@@ -191,7 +191,12 @@ func (op operation) outputSchema() json.RawMessage {
 			})
 		}
 		full := operationSchema("input_schema", "arguments")
-		variants = []schemaFields{listed(operationSchema("arguments", "input_schema")), listed(full), full}
+		compact := outputObject(schemaFields{
+			"name":        schemaFields{"type": "string"},
+			"description": schemaFields{"type": "string"},
+			"read_only":   schemaFields{"type": "boolean"},
+		})
+		variants = []schemaFields{listed(operationSchema("arguments", "input_schema")), listed(full), full, listed(compact)}
 	case "batch", "batch_read":
 		item := schemaFields{
 			"type": "object", "required": []string{"name", "ok"}, "additionalProperties": false,
@@ -207,7 +212,7 @@ func (op operation) outputSchema() json.RawMessage {
 	case "code_run":
 		fields := schemaFields{
 			"exit_code": schemaFields{"type": "integer"}, "duration_sec": schemaFields{"type": "number"},
-			"spill_path": schemaFields{"type": "null"},
+			"spill_path": schemaFields{"type": []string{"string", "null"}},
 		}
 		for _, name := range []string{"cwd", "stdout", "stderr"} {
 			fields[name] = schemaFields{"type": "string"}
@@ -215,7 +220,12 @@ func (op operation) outputSchema() json.RawMessage {
 		for _, name := range []string{"ok", "timed_out", "canceled", "truncated", "read_only", "allow_network", "allow_gpu", "used_systemd_scope"} {
 			fields[name] = schemaFields{"type": "boolean"}
 		}
-		variants = []schemaFields{outputObject(fields)}
+		variants = []schemaFields{{
+			"type":                 "object",
+			"properties":           fields,
+			"required":             []string{"allow_gpu", "allow_network", "cwd", "duration_sec", "exit_code", "ok", "stdout"},
+			"additionalProperties": false,
+		}}
 	}
 	if len(variants) != 0 {
 		root["anyOf"] = append(variants, outputObject(schemaFields{

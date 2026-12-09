@@ -132,3 +132,127 @@ func TestAdvisoryLockAutoReleaseOnDeadJob(t *testing.T) {
 		t.Fatalf("expected lease auto-pruned when owner job ended")
 	}
 }
+
+func TestEmptyHolderCannotBypassRenewOrRelease(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Acquire with explicit holder.
+	if _, err := m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "acquire",
+		"resource": "gpu",
+		"holder":   "agent-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty holder must NOT bypass ownership on renew or release without force.
+	res, err := m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "renew",
+		"resource": "gpu",
+		"ttl_sec":  900,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := res.(map[string]any); m["ok"] != false || m["conflict"] != true {
+		t.Fatalf("expected conflict on empty-holder renew, got %+v", m)
+	}
+
+	res, err = m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "release",
+		"resource": "gpu",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := res.(map[string]any); m["ok"] != false || m["conflict"] != true {
+		t.Fatalf("expected conflict on empty-holder release, got %+v", m)
+	}
+
+	// Default holder acquire can still renew and release with empty holder.
+	if _, err := m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "acquire",
+		"resource": "build",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err = m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "renew",
+		"resource": "build",
+	})
+	if err != nil || res.(map[string]any)["ok"] != true {
+		t.Fatalf("default holder renew failed: %+v %v", res, err)
+	}
+	res, err = m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "release",
+		"resource": "build",
+	})
+	if err != nil || res.(map[string]any)["released"] != true {
+		t.Fatalf("default holder release failed: %+v %v", res, err)
+	}
+}
+
+func TestSaveLockedErrorRollsBackInMemoryLeases(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	if _, err := m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "acquire",
+		"resource": "gpu",
+		"holder":   "agent-a",
+		"ttl_sec":  300,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point storeFile to a non-existent directory path so saveLocked fails.
+	origStore := m.storeFile
+	m.storeFile = root + "/no-such-dir/leases.json"
+
+	// Failed acquire must roll back new lease.
+	if _, err := m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "acquire",
+		"resource": "git",
+		"holder":   "agent-b",
+	}); err == nil {
+		t.Fatal("expected acquire save error")
+	}
+	if len(m.ActiveLeases()) != 1 || m.ActiveLeases()[0].Resource != "gpu" {
+		t.Fatalf("acquire rollback failed, leases=%+v", m.ActiveLeases())
+	}
+
+	// Failed renew must roll back TTL.
+	if _, err := m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "renew",
+		"resource": "gpu",
+		"holder":   "agent-a",
+		"ttl_sec":  900,
+	}); err == nil {
+		t.Fatal("expected renew save error")
+	}
+	if got := m.ActiveLeases()[0].TTLSec; got != 300 {
+		t.Fatalf("renew rollback failed, TTLSec=%d want 300", got)
+	}
+
+	// Failed release must roll back deletion.
+	if _, err := m.Call(ctx, "resource_lock", map[string]any{
+		"action":   "release",
+		"resource": "gpu",
+		"holder":   "agent-a",
+	}); err == nil {
+		t.Fatal("expected release save error")
+	}
+	if len(m.ActiveLeases()) != 1 || m.ActiveLeases()[0].Resource != "gpu" {
+		t.Fatalf("release rollback failed, leases=%+v", m.ActiveLeases())
+	}
+	m.storeFile = origStore
+}

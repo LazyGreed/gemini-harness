@@ -325,3 +325,29 @@ func handleHardeningWS(br *bufio.Reader, conn io.Writer, dropOnEval bool, pongRe
 		_, _ = conn.Write(frame)
 	}
 }
+
+func TestCDPClosedGuardAndDialWSLoopback(t *testing.T) {
+	client, err := New(t.TempDir(), "http://127.0.0.1:9222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.launchBrowser(context.Background()); err != errSessionClosed {
+		t.Fatalf("launchBrowser after Close = %v, want %v", err, errSessionClosed)
+	}
+
+	if _, err := dialWS(context.Background(), "ws://example.com:9222/devtools/page/1"); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("expected non-loopback ws rejection, got %v", err)
+	}
+	if _, err := dialWS(context.Background(), "http://127.0.0.1:9222/devtools/page/1"); err == nil {
+		t.Fatal("expected non-ws scheme rejection")
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := dialWS(canceledCtx, "ws://127.0.0.1:9222/devtools/page/1"); err != context.Canceled {
+		t.Fatalf("dialWS canceled ctx = %v, want context.Canceled", err)
+	}
+}

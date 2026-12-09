@@ -26,7 +26,8 @@ const (
 	csrfTokenTTL      = 15 * time.Minute
 	rateLimitWindow   = 5 * time.Minute
 	rateLimitMaxHits  = 25
-	csrfCookieName    = "ghub_csrf"
+	csrfCookieName          = "ghub_csrf"
+	dashboardCSRFCookieName = "ghub_dash_csrf"
 )
 
 func (s *Server) checkRateLimit(r *http.Request, bucket string) bool {
@@ -100,6 +101,51 @@ func (s *Server) verifyCSRFToken(r *http.Request, formTok string) bool {
 	return ok && time.Now().Before(exp)
 }
 
+func (s *Server) issueDashboardCSRFToken(w http.ResponseWriter) string {
+	tok := randomSecret(24)
+	key := "dash:" + tok
+	s.oauthMu.Lock()
+	if s.csrfTokens == nil {
+		s.csrfTokens = make(map[string]time.Time)
+	}
+	now := time.Now()
+	for k, exp := range s.csrfTokens {
+		if now.After(exp) {
+			delete(s.csrfTokens, k)
+		}
+	}
+	s.csrfTokens[key] = now.Add(csrfTokenTTL)
+	s.oauthMu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name:     dashboardCSRFCookieName,
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(csrfTokenTTL.Seconds()),
+	})
+	return tok
+}
+
+func (s *Server) verifyDashboardCSRFToken(r *http.Request, formTok string) bool {
+	formTok = strings.TrimSpace(formTok)
+	if formTok == "" {
+		return false
+	}
+	cookie, err := r.Cookie(dashboardCSRFCookieName)
+	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(formTok)) != 1 {
+		return false
+	}
+	key := "dash:" + formTok
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	exp, ok := s.csrfTokens[key]
+	if ok {
+		delete(s.csrfTokens, key)
+	}
+	return ok && time.Now().Before(exp)
+}
+
 type oauthClient struct {
 	ID           string   `json:"client_id"`
 	Secret       string   `json:"client_secret,omitempty"`
@@ -160,9 +206,33 @@ func (s *Server) loadOAuthState() {
 	}
 	if loaded.Clients != nil {
 		s.oauth.Clients = loaded.Clients
+	} else {
+		s.oauth.Clients = make(map[string]oauthClient)
 	}
 	if loaded.Tokens != nil {
 		s.oauth.Tokens = loaded.Tokens
+	} else {
+		s.oauth.Tokens = make(map[string]oauthTokenRecord)
+	}
+}
+
+func (s *Server) purgeDisallowedOAuthState(allowed map[string]bool) {
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	changed := false
+	for k, rec := range s.oauth.Tokens {
+		if !allowed[rec.Username] {
+			delete(s.oauth.Tokens, k)
+			changed = true
+		}
+	}
+	for code, rec := range s.codes {
+		if !allowed[rec.Username] {
+			delete(s.codes, code)
+		}
+	}
+	if changed {
+		s.saveOAuthStateLocked()
 	}
 }
 
@@ -198,16 +268,90 @@ func (s *Server) resolveOAuthToken(raw string) (string, bool) {
 	return rec.Username, true
 }
 
+func isTrustedGoogleUserContentHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	const suffix = ".googleusercontent.com"
+	return strings.HasSuffix(host, suffix) && len(host) > len(suffix) && !strings.HasPrefix(host, ".") && !strings.Contains(host, "..")
+}
+
+func isTrustedGoogleCallbackURI(rawURI string) bool {
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "gemini.google.com" || isTrustedGoogleUserContentHost(host)
+}
+
+func isTrustedRedirectURI(rawURI string) bool {
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "127.0.0.1" || host == "localhost" {
+		return scheme == "http" || scheme == "https"
+	}
+	return scheme == "https" && (host == "gemini.google.com" || isTrustedGoogleUserContentHost(host))
+}
+
+func (s *Server) allowedCORSOrigin(origin string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return false
+	}
+	normOrigin := scheme + "://" + strings.ToLower(u.Host)
+
+	if pubRaw := strings.TrimSpace(s.cfg.PublicURL); pubRaw != "" {
+		if pubU, err := url.Parse(pubRaw); err == nil && pubU.Scheme != "" && pubU.Host != "" {
+			pubOrigin := strings.ToLower(pubU.Scheme) + "://" + strings.ToLower(pubU.Host)
+			if normOrigin == pubOrigin {
+				return true
+			}
+		}
+	}
+
+	if scheme == "https" && u.Port() == "" {
+		host := strings.ToLower(u.Hostname())
+		if host == "gemini.google.com" || host == "aistudio.google.com" || isTrustedGoogleUserContentHost(host) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 	pub := strings.TrimRight(s.cfg.PublicURL, "/")
-	if origin := r.Header.Get("Origin"); origin != "" {
+	origin := r.Header.Get("Origin")
+	originAllowed := false
+	if origin != "" {
 		w.Header().Add("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
+		originAllowed = s.allowedCORSOrigin(origin)
+		if originAllowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
+		} else if r.Method == http.MethodOptions {
+			http.Error(w, "Origin not allowed", http.StatusForbidden)
+			return true
+		}
 	}
 	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
+		if originAllowed {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	}
@@ -282,8 +426,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, rawURI := range req.RedirectURIs {
-		u, err := url.Parse(rawURI)
-		if err != nil || (u.Scheme != "https" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1") {
+		if !isTrustedRedirectURI(rawURI) {
 			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri"})
 			return
 		}
@@ -323,13 +466,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) validClientRedirect(clientID, redirectURI string) bool {
+	if !isTrustedRedirectURI(redirectURI) {
+		return false
+	}
 	s.oauthMu.Lock()
 	c, ok := s.oauth.Clients[clientID]
 	s.oauthMu.Unlock()
 	if !ok {
 		// Allow static Google OAuth callbacks even without prior /register.
-		u, err := url.Parse(redirectURI)
-		return err == nil && u.Scheme == "https" && strings.HasSuffix(u.Hostname(), ".googleusercontent.com")
+		return isTrustedGoogleCallbackURI(redirectURI)
 	}
 	for _, allowed := range c.RedirectURIs {
 		if allowed == redirectURI {
@@ -367,6 +512,8 @@ func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI,
 	csrfTok := s.issueCSRFToken(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'")
 	var options strings.Builder
 	s.mu.Lock()
 	allowUsers := append([]string(nil), s.cfg.AllowUsers...)
@@ -375,6 +522,20 @@ func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI,
 		eu := html.EscapeString(u)
 		options.WriteString(`<option value="` + eu + `">` + eu + `</option>`)
 	}
+	s.oauthMu.Lock()
+	clientName := ""
+	if c, ok := s.oauth.Clients[clientID]; ok {
+		clientName = strings.TrimSpace(c.Name)
+	}
+	s.oauthMu.Unlock()
+	clientDisplay := `<code>` + html.EscapeString(clientID) + `</code>`
+	if clientName != "" && clientName != clientID {
+		clientDisplay = html.EscapeString(clientName) + ` (<code>` + html.EscapeString(clientID) + `</code>)`
+	}
+	redirectHost := redirectURI
+	if u, err := url.Parse(redirectURI); err == nil && u.Host != "" {
+		redirectHost = u.Host
+	}
 	errHTML := ""
 	if errMsg != "" {
 		errHTML = `<p style="color:#c0392b;font-weight:600">` + html.EscapeString(errMsg) + `</p>`
@@ -382,8 +543,10 @@ func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI,
 	fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Gemini Harness Hub — Authorize</title>
 <style>body{font-family:system-ui,sans-serif;max-width:420px;margin:48px auto;padding:0 16px;color:#111}
 label{display:block;margin:12px 0 4px;font-weight:600}select,input{width:100%%;padding:8px;box-sizing:border-box}
+.meta{background:#f4f6f8;border:1px solid #d0d7de;border-radius:6px;padding:10px 12px;margin:12px 0;font-size:14px}
 button{margin-top:16px;width:100%%;padding:10px;background:#1d5c42;color:#fff;border:0;border-radius:6px;font-weight:600;cursor:pointer}</style>
-</head><body><h2>Gemini Harness Hub</h2><p>Authorize MCP access to your isolated <code>/home/&lt;user&gt;/gemini-workspace</code>.</p>%s
+</head><body><h2>Gemini Harness Hub</h2><p>Authorize MCP access to your isolated <code>/home/&lt;user&gt;/gemini-workspace</code>.</p>
+<div class="meta"><div><strong>Client:</strong> %s</div><div><strong>Redirect Host:</strong> <code>%s</code></div></div>%s
 <form method="POST" action="/oauth/consent">
 <input type="hidden" name="csrf_token" value="%s">
 <input type="hidden" name="client_id" value="%s">
@@ -393,6 +556,8 @@ button{margin-top:16px;width:100%%;padding:10px;background:#1d5c42;color:#fff;bo
 <label for="username">Linux User</label><select id="username" name="username">%s</select>
 <label for="token">User Access Secret</label><input id="token" name="token" type="password" required autocomplete="current-password">
 <button type="submit">Approve Access</button></form></body></html>`,
+		clientDisplay,
+		html.EscapeString(redirectHost),
 		errHTML,
 		html.EscapeString(csrfTok),
 		html.EscapeString(clientID),
@@ -469,6 +634,14 @@ func (s *Server) handleConsent(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 
+func (s *Server) verifyClientSecretLocked(clientID, providedSecret string) bool {
+	c, ok := s.oauth.Clients[clientID]
+	if !ok || c.Secret == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(providedSecret), []byte(c.Secret)) == 1
+}
+
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -480,14 +653,28 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	grantType := strings.TrimSpace(r.FormValue("grant_type"))
 	clientID := strings.TrimSpace(r.FormValue("client_id"))
-	if clientID == "" {
-		if basicID, _, ok := r.BasicAuth(); ok {
+	clientSecret := strings.TrimSpace(r.FormValue("client_secret"))
+	if basicID, basicSecret, ok := r.BasicAuth(); ok {
+		basicID = strings.TrimSpace(basicID)
+		basicSecret = strings.TrimSpace(basicSecret)
+		if clientID != "" && basicID != "" && clientID != basicID {
+			writeJSONResp(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+			return
+		}
+		if clientID == "" {
 			clientID = basicID
+		}
+		if clientSecret == "" {
+			clientSecret = basicSecret
 		}
 	}
 
 	switch grantType {
 	case "authorization_code":
+		if clientID == "" {
+			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+			return
+		}
 		code := strings.TrimSpace(r.FormValue("code"))
 		redirectURI := strings.TrimSpace(r.FormValue("redirect_uri"))
 		verifier := strings.TrimSpace(r.FormValue("code_verifier"))
@@ -497,15 +684,24 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		if ok {
 			delete(s.codes, code)
 		}
+		secretOK := ok && s.verifyClientSecretLocked(rec.ClientID, clientSecret)
 		s.oauthMu.Unlock()
 
-		if !ok || time.Now().After(rec.ExpiresAt) || rec.RedirectURI != redirectURI || (clientID != "" && rec.ClientID != clientID) {
+		if !ok || time.Now().After(rec.ExpiresAt) || rec.RedirectURI != redirectURI || rec.ClientID != clientID {
 			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			return
+		}
+		if !secretOK {
+			writeJSONResp(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 			return
 		}
 		sum := sha256.Sum256([]byte(verifier))
 		computed := base64.RawURLEncoding.EncodeToString(sum[:])
 		if subtle.ConstantTimeCompare([]byte(computed), []byte(rec.CodeChallenge)) != 1 {
+			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			return
+		}
+		if err := s.authorizeUser(rec.Username); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
@@ -517,13 +713,25 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 
 		s.oauthMu.Lock()
 		rec, ok := s.oauth.Tokens[h]
-		if ok {
-			delete(s.oauth.Tokens, h)
-			s.saveOAuthStateLocked()
+		if !ok || rec.Kind != "refresh" || time.Now().After(rec.ExpiresAt) {
+			if ok && time.Now().After(rec.ExpiresAt) {
+				delete(s.oauth.Tokens, h)
+				s.saveOAuthStateLocked()
+			}
+			s.oauthMu.Unlock()
+			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			return
 		}
+		if (clientID != "" && rec.ClientID != clientID) || !s.verifyClientSecretLocked(rec.ClientID, clientSecret) {
+			s.oauthMu.Unlock()
+			writeJSONResp(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+			return
+		}
+		delete(s.oauth.Tokens, h)
+		s.saveOAuthStateLocked()
 		s.oauthMu.Unlock()
 
-		if !ok || rec.Kind != "refresh" || time.Now().After(rec.ExpiresAt) {
+		if err := s.authorizeUser(rec.Username); err != nil {
 			writeJSONResp(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}

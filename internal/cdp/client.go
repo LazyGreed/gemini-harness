@@ -84,6 +84,7 @@ type Client struct {
 	projectTargets  map[string]string // project_id -> targetId
 	managedCmd      *exec.Cmd
 	managedDir      string
+	closed          bool
 	lastUsed        time.Time
 	idleTimeout     time.Duration
 	reaperStop      chan struct{}
@@ -120,7 +121,7 @@ func (c *Client) touch() {
 
 func (c *Client) startReaper() {
 	c.mu.Lock()
-	if c.reaperStop != nil || c.managedCmd == nil || c.idleTimeout <= 0 {
+	if c.closed || c.reaperStop != nil || c.managedCmd == nil || c.idleTimeout <= 0 {
 		c.mu.Unlock()
 		return
 	}
@@ -228,8 +229,18 @@ func New(workspaceRoot, cdpURL string) (*Client, error) {
 
 // Close closes all persistent target WebSocket sessions and stops any managed browser.
 func (c *Client) Close() error {
-	c.stopReaper()
+	return c.closeInternal(true)
+}
+
+func (c *Client) closeInternal(markClosed bool) error {
 	c.mu.Lock()
+	if markClosed {
+		c.closed = true
+	}
+	stop := c.reaperStop
+	done := c.reaperDone
+	c.reaperStop = nil
+	c.reaperDone = nil
 	sessions := c.sessions
 	c.sessions = make(map[string]*targetSession)
 	browserSess := c.browserSess
@@ -241,6 +252,10 @@ func (c *Client) Close() error {
 	c.managedCmd = nil
 	c.managedDir = ""
 	c.mu.Unlock()
+	if stop != nil {
+		close(stop)
+		<-done
+	}
 	for _, s := range sessions {
 		s.close()
 	}
@@ -289,6 +304,11 @@ func (c *Client) URL() string {
 	return c.cdpURL
 }
 
+// ValidateLoopbackURL verifies that raw is a valid loopback http(s) URL.
+func ValidateLoopbackURL(raw string) error {
+	return validateLoopbackURL(raw)
+}
+
 func validateLoopbackURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
@@ -301,6 +321,22 @@ func validateLoopbackURL(raw string) error {
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
 		return fmt.Errorf("cdp_url host %q must be loopback", host)
+	}
+	return nil
+}
+
+func validateLoopbackWSURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") {
+		return errors.New("cdp websocket URL must be a valid ws(s) URL")
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("cdp websocket host %q must be loopback", host)
 	}
 	return nil
 }
@@ -669,6 +705,12 @@ func (c *Client) ensureConnected(ctx context.Context) error {
 func (c *Client) launchBrowser(ctx context.Context) (any, error) {
 	c.launchMu.Lock()
 	defer c.launchMu.Unlock()
+	c.mu.RLock()
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed {
+		return nil, errSessionClosed
+	}
 	if snap := c.Snapshot(ctx); snap.Connected {
 		return map[string]any{
 			"ok":              true,
@@ -712,6 +754,11 @@ func (c *Client) launchBrowser(ctx context.Context) (any, error) {
 		return nil, fmt.Errorf("cdp: launch %s: %w", bin, err)
 	}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		stopManagedBrowser(cmd, userDataDir)
+		return nil, errSessionClosed
+	}
 	oldCmd, oldDir := c.managedCmd, c.managedDir
 	c.managedCmd = cmd
 	c.managedDir = userDataDir
@@ -725,7 +772,7 @@ func (c *Client) launchBrowser(ctx context.Context) (any, error) {
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
-			_ = c.Close()
+			_ = c.closeInternal(false)
 			return nil, ctx.Err()
 		}
 		if snap := c.Snapshot(ctx); snap.Connected {
@@ -741,7 +788,7 @@ func (c *Client) launchBrowser(ctx context.Context) (any, error) {
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	_ = c.Close()
+	_ = c.closeInternal(false)
 	return nil, fmt.Errorf("cdp: browser did not become ready on %s within 8s", base)
 }
 
@@ -749,7 +796,7 @@ func (c *Client) closeBrowser() (any, error) {
 	c.mu.Lock()
 	hadManaged := c.managedCmd != nil
 	c.mu.Unlock()
-	_ = c.Close()
+	_ = c.closeInternal(false)
 	return map[string]any{"ok": true, "closed": true, "stopped_managed": hadManaged}, nil
 }
 
@@ -1421,17 +1468,30 @@ type wsConn struct {
 }
 
 func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := validateLoopbackWSURL(wsURL); err != nil {
+		return nil, err
+	}
 	u, err := url.Parse(wsURL)
 	if err != nil {
 		return nil, err
 	}
 	host := u.Host
-	if !strings.Contains(host, ":") {
-		host += ":80"
+	if u.Port() == "" {
+		port := "80"
+		if u.Scheme == "wss" {
+			port = "443"
+		}
+		host = net.JoinHostPort(u.Hostname(), port)
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", host)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	// Abort the handshake promptly when the caller is cancelled or the turn is
@@ -1448,11 +1508,21 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", path, u.Host, key)
 	if _, err := io.WriteString(conn, req); err != nil {
 		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	br := bufio.NewReader(conn)
 	status, err := br.ReadString('\n')
-	if err != nil || !strings.Contains(status, "101") {
+	if err != nil {
+		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("websocket handshake failed: %w", err)
+	}
+	if !strings.Contains(status, "101") {
 		conn.Close()
 		return nil, fmt.Errorf("websocket handshake failed: %s", strings.TrimSpace(status))
 	}
@@ -1460,11 +1530,19 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 		line, err := br.ReadString('\n')
 		if err != nil {
 			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		if strings.TrimSpace(line) == "" {
 			break
 		}
+	}
+	stop()
+	if err := ctx.Err(); err != nil {
+		conn.Close()
+		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &wsConn{conn: conn, br: br}, nil

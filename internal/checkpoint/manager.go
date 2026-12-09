@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 // Entry describes one backed-up file in a workspace checkpoint.
@@ -136,15 +140,22 @@ func (m *Manager) create(label string, paths []string) (any, error) {
 			_ = os.RemoveAll(cpDir)
 			return nil, fmt.Errorf("path %q: %w", rawPath, err)
 		}
-		info, err := os.Stat(abs)
-		if err != nil || !info.Mode().IsRegular() {
+		f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			_ = os.RemoveAll(cpDir)
+			return nil, fmt.Errorf("path %q must be an existing regular file: %w", rel, err)
+		}
+		info, statErr := f.Stat()
+		if statErr != nil || !info.Mode().IsRegular() {
+			_ = f.Close()
 			_ = os.RemoveAll(cpDir)
 			return nil, fmt.Errorf("path %q must be an existing regular file", rel)
 		}
-		data, err := os.ReadFile(abs)
-		if err != nil {
+		data, readErr := io.ReadAll(f)
+		_ = f.Close()
+		if readErr != nil {
 			_ = os.RemoveAll(cpDir)
-			return nil, err
+			return nil, readErr
 		}
 		sum := sha256.Sum256(data)
 		blobName := fmt.Sprintf("f_%03d.blob", i)
@@ -200,12 +211,37 @@ func (m *Manager) restore(id string) (any, error) {
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 			return nil, err
 		}
+		// Re-verify canonical target and Lstat after MkdirAll so no symlink was introduced.
+		abs, rel, err = m.resolveFile(rel)
+		if err != nil {
+			return nil, err
+		}
+		if linfo, lerr := os.Lstat(abs); lerr == nil {
+			if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+				return nil, fmt.Errorf("cannot restore over non-regular or symlink path %q", rel)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, lerr
+		}
 		mode := os.FileMode(f.Mode)
 		if mode == 0 {
 			mode = 0o644
 		}
-		if err := os.WriteFile(abs, blob, mode); err != nil {
+		outFile, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+		if err != nil {
 			return nil, err
+		}
+		_, wErr := outFile.Write(blob)
+		chErr := outFile.Chmod(mode)
+		cErr := outFile.Close()
+		if wErr != nil {
+			return nil, wErr
+		}
+		if chErr != nil {
+			return nil, chErr
+		}
+		if cErr != nil {
+			return nil, cErr
 		}
 		restored = append(restored, rel)
 	}
@@ -244,7 +280,25 @@ func (m *Manager) resolveFile(raw string) (string, string, error) {
 			return "", "", errors.New("cannot checkpoint protected path")
 		}
 	}
-	return filepath.Join(m.root, cleaned), cleaned, nil
+	// Reject direct symlink targets before resolving symlinks.
+	literalAbs := filepath.Join(m.root, cleaned)
+	if linfo, err := os.Lstat(literalAbs); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return "", "", errors.New("cannot checkpoint or restore symlink")
+	}
+	canonical, err := hostpath.Resolve(m.root, cleaned, false)
+	if err != nil {
+		return "", "", err
+	}
+	canonRel, err := filepath.Rel(m.root, canonical)
+	if err != nil || canonRel == ".." || strings.HasPrefix(canonRel, ".."+string(filepath.Separator)) {
+		return "", "", errors.New("path escapes workspace")
+	}
+	for _, part := range strings.Split(canonRel, string(filepath.Separator)) {
+		if part == ".harness" || part == ".git" {
+			return "", "", errors.New("cannot checkpoint protected path")
+		}
+	}
+	return canonical, canonRel, nil
 }
 
 func validateID(id string) error {

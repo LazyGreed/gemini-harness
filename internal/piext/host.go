@@ -102,7 +102,8 @@ func (m *Manager) startSidecar(ctx context.Context, ext discoveredExtension, per
 	rpcURL := m.tcpURL
 	rpcSocket := ""
 	if m.cfg.ExecutionMode == ExecutionSandbox {
-		hostSocket = filepath.Join(m.runtimeDir, fmt.Sprintf("host-%d.sock", index))
+		seq := m.sidecarSeq.Add(1)
+		hostSocket = filepath.Join(m.runtimeDir, fmt.Sprintf("host-%d-%d.sock", seq, index))
 		socketPath = hostSocket
 		rpcSocket = m.unixPath
 		rpcURL = ""
@@ -540,6 +541,20 @@ func (m *Manager) runtimeCommand() (string, error) {
 // bwrapArgs confines the sidecar to the workspace and a read-only root. The
 // runtime directory is writable so authenticated RPC sockets remain usable.
 func (m *Manager) bwrapArgs(workspace, entryPath, runtimeDir string, network bool) []string {
+	root := m.cfg.WorkspaceRoot
+	if root == "" {
+		root = workspace
+	}
+	return m.bwrapArgsForCWD(root, workspace, entryPath, runtimeDir, network)
+}
+
+func (m *Manager) bwrapArgsForCWD(workspaceRoot, chdir, entryPath, runtimeDir string, network bool) []string {
+	if workspaceRoot == "" {
+		workspaceRoot = chdir
+	}
+	if chdir == "" {
+		chdir = workspaceRoot
+	}
 	args := []string{
 		"--die-with-parent",
 		"--unshare-pid",
@@ -556,28 +571,58 @@ func (m *Manager) bwrapArgs(workspace, entryPath, runtimeDir string, network boo
 	)
 	// A private /tmp avoids leaking host scratch files, but must not mask a
 	// workspace or runtime directory that already lives under /tmp.
-	if !withinRoot("/tmp", workspace) && (runtimeDir == "" || !withinRoot("/tmp", runtimeDir)) {
+	if !withinRoot("/tmp", workspaceRoot) && !withinRoot("/tmp", chdir) && (runtimeDir == "" || !withinRoot("/tmp", runtimeDir)) {
 		args = append(args, "--tmpfs", "/tmp")
 	}
 	// Bind after the /tmp tmpfs so a workspace or runtime directory living
 	// under /tmp is not hidden by a later mount.
-	args = append(args, "--bind", workspace, workspace)
+	args = append(args, "--bind", workspaceRoot, workspaceRoot)
+	if chdir != workspaceRoot && !withinRoot(workspaceRoot, chdir) {
+		args = append(args, "--bind", chdir, chdir)
+	}
 	if runtimeDir != "" {
 		args = append(args, "--bind", runtimeDir, runtimeDir)
 	}
-	// Mask harness state and Git metadata after the workspace bind so
-	// untrusted extension code cannot read credentials or manipulate history.
-	for _, hidden := range []string{".harness", ".git"} {
-		masked := filepath.Join(workspace, hidden)
-		if _, err := os.Stat(masked); err == nil {
-			args = append(args, "--tmpfs", masked)
+	// Mask harness state and Git metadata relative to workspaceRoot (and chdir
+	// if distinct) after the workspace bind so untrusted extension code cannot
+	// read credentials or manipulate history even when cwd is a subdirectory.
+	maskRoots := []string{workspaceRoot}
+	if chdir != workspaceRoot {
+		maskRoots = append(maskRoots, chdir)
+	}
+	for _, mr := range maskRoots {
+		for _, hidden := range []string{".harness", ".git"} {
+			masked := filepath.Join(mr, hidden)
+			if _, err := os.Stat(masked); err == nil {
+				args = append(args, "--tmpfs", masked)
+			}
 		}
 	}
 	args = append(args,
-		"--chdir", workspace,
+		"--chdir", chdir,
 		"--",
 	)
 	return args
+}
+
+// execSandboxEnv returns a minimal allowlisted environment for sandboxed
+// extension exec calls so host secrets in os.Environ() are never leaked.
+func execSandboxEnv() []string {
+	allow := []string{"PATH", "HOME", "TERM", "LANG", "LC_ALL", "TZ", "TMPDIR"}
+	env := make([]string, 0, len(allow))
+	hasPath := false
+	for _, key := range allow {
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
+			if key == "PATH" {
+				hasPath = true
+			}
+		}
+	}
+	if !hasPath {
+		env = append(env, "PATH=/usr/local/bin:/usr/bin:/bin")
+	}
+	return env
 }
 
 func (m *Manager) runExec(ctx context.Context, perms Permissions, args map[string]any) (any, error) {
@@ -602,14 +647,27 @@ func (m *Manager) runExec(ctx context.Context, perms Permissions, args map[strin
 		if m.bwrapPath == "" {
 			return nil, errors.New("Bubblewrap is required for sandboxed extension exec")
 		}
-		wrapped := m.bwrapArgs(resolved, "", "", perms.Network)
+		sandboxEnv := execSandboxEnv()
+		wrapped := m.bwrapArgsForCWD(m.cfg.WorkspaceRoot, resolved, "", "", perms.Network)
+		// Strip trailing "--" to inject --clearenv and explicit allowlisted --setenv flags.
+		if len(wrapped) > 0 && wrapped[len(wrapped)-1] == "--" {
+			wrapped = wrapped[:len(wrapped)-1]
+		}
+		wrapped = append(wrapped, "--clearenv")
+		for _, kv := range sandboxEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				wrapped = append(wrapped, "--setenv", k, v)
+			}
+		}
+		wrapped = append(wrapped, "--")
 		wrapped = append(wrapped, argv...)
 		cmd = exec.CommandContext(runCtx, m.bwrapPath, wrapped...)
+		cmd.Env = sandboxEnv
 	} else {
 		cmd = exec.CommandContext(runCtx, argv[0], argv[1:]...)
+		cmd.Env = os.Environ()
 	}
 	cmd.Dir = resolved
-	cmd.Env = os.Environ()
 	cmd.Stdin = strings.NewReader(stringArg(args, "stdin", ""))
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &limitedWriter{builder: &stdout, limit: maxExecOutput}
@@ -826,29 +884,27 @@ func (m *Manager) resolvePath(extName, raw string, forWrite bool) (string, error
 	if err != nil {
 		return "", err
 	}
-	checked := absolute
 	if forWrite {
-		checked = filepath.Dir(absolute)
+		ancestor := filepath.Dir(absolute)
+		var resolvedAncestor string
 		for {
-			resolved, err := filepath.EvalSymlinks(checked)
+			resolved, err := filepath.EvalSymlinks(ancestor)
 			if err == nil {
-				checked = resolved
+				resolvedAncestor = resolved
 				break
 			}
-			parent := filepath.Dir(checked)
-			if parent == checked {
+			parent := filepath.Dir(ancestor)
+			if parent == ancestor {
 				return "", fmt.Errorf("cannot resolve path: %s", raw)
 			}
-			checked = parent
+			ancestor = parent
 		}
-		if checked != filepath.Dir(absolute) {
-			// Re-anchor the unresolved tail on the resolved parent.
-			rel, err := filepath.Rel(filepath.Dir(absolute), absolute)
-			if err != nil {
-				return "", err
-			}
-			absolute = filepath.Join(checked, rel)
+		// Preserve the full unresolved tail when re-anchoring onto the deepest existing ancestor.
+		rel, err := filepath.Rel(ancestor, absolute)
+		if err != nil {
+			return "", err
 		}
+		absolute = filepath.Join(resolvedAncestor, rel)
 	} else {
 		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
 			absolute = resolved

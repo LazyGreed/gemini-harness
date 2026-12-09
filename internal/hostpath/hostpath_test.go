@@ -36,3 +36,33 @@ func TestResolveBlocksHarnessSymlinkForNewFiles(t *testing.T) {
 		t.Fatal("expected outside path blocked in sandbox mode")
 	}
 }
+
+func TestResolveBlocksGitAndSandboxWTSymlinks(t *testing.T) {
+	root := t.TempDir()
+	gitDir := filepath.Join(root, ".git")
+	wtDir := filepath.Join(root, ".wt", "stream1")
+	if err := os.MkdirAll(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(gitDir, filepath.Join(root, "git-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(wtDir, filepath.Join(root, "wt-alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	// .git symlink must be blocked in both sandbox and host modes.
+	if _, err := Resolve(root, "git-alias/config", false); err == nil {
+		t.Fatal("expected sandbox symlink into .git to be blocked")
+	}
+	if _, err := Resolve(root, "git-alias/config", true); err == nil {
+		t.Fatal("expected host symlink into .git to be blocked")
+	}
+	// .wt symlink must be blocked in sandbox mode.
+	if _, err := Resolve(root, "wt-alias/file.txt", false); err == nil {
+		t.Fatal("expected sandbox symlink into .wt to be blocked")
+	}
+}

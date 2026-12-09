@@ -46,10 +46,10 @@ require_aggregate_limits = false
 max_output_chars = 12000
 allow_gpu = true
 # Workspace networking for all compute commands. Includes host localhost and LAN.
-# Changes take effect on server restart.
+# Changes can be live-reloaded via SIGHUP or config_reload.
 allow_network = false
 # Expose .git metadata inside full-workspace compute sandboxes (shell_exec, code_run, jobs).
-# Scoped V2 workflow sandboxes always keep .git masked. Changes take effect on restart.
+# Scoped V2 workflow sandboxes always keep .git masked. Changes can be live-reloaded via SIGHUP or config_reload.
 allow_git = false
 
 # Disable Xvfb and Cua Driver when using host Chrome CDP (browser_cdp) exclusively.

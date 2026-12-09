@@ -20,7 +20,7 @@ flowchart TD
 
 - **`cmd/gemini-harness`** serves stateless Streamable HTTP at `POST /mcp` (default `127.0.0.1:8765`), negotiates MCP `2025-11-25`, dynamically prunes disabled subsystems (`cua_*`/`desktop_manage`, `pi_extensions`) from `describe`, enforces `idempotency_key` deduplication and explicit `project_id` routing, propagates MCP `notifications/cancelled` and HTTP disconnects into active process groups, and exposes `/healthz` (reporting `execution_mode`, `desktop_enabled`, `pi_extensions_enabled`, active PTYs, running LSPs, sandbox readiness, and uptime).
 - **`internal/gateway`** handles MCP initialization, discovery, resources, and OAuth 2.1 authorization-code grants with PKCE S256. Access tokens expire after 1 hour; refresh tokens rotate access tokens automatically.
-- **Control Center (`cmd/gemini-harness/dashboard.go`)** binds strictly to `127.0.0.1:8766`, streams live state over SSE (`GET /api/events`), serves external JS at `/app.js` under `script-src 'self'`, and exposes CSRF-protected POST endpoints for live policy updates, `config.toml` reload, PTY control, subagent fleet control, job logs, project refresh, and checkpoint rollback.
+- **Control Center (`cmd/gemini-harness/dashboard.go`)** binds strictly to `127.0.0.1:8766`, streams live state over SSE (`GET /api/events`), serves external JS at `/app.js` under `script-src 'self'`, and exposes CSRF-protected POST endpoints for live policy updates, `config.toml` reload, PTY control, job logs, project refresh, and checkpoint rollback.
 - **Live Reload (`SIGHUP`):** `serve` traps `SIGHUP` to reload mutable policy (`execution_mode`, `allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) live via `compute.Engine.SetPolicy` without restarting the daemon.
 
 | Catalog mode | Advertised tools |
@@ -45,7 +45,7 @@ flowchart TD
 - **`host` mode:** executes `shell_exec`, `code_run`, `test_run`, `job_start`, and declarative hooks directly on the host, and allows host paths outside the workspace (while still blocking `.harness`, system safety guards, and preserving process-group cancellation `Setpgid: true`, timeouts, emergency stop, and audit logging).
 - **Scoped V2 checks (`compute.NewScoped`):** always hard-locked to `sandbox` mode with `allow_gpu = false` and `allow_git = false`, regardless of workspace `execution_mode`.
 
-### Files, Patching, PTY, LSP, CDP, Codemode, & Swarm
+### Files, Patching, PTY, LSP, CDP, & Codemode
 
 - **File tools, `apply_patch`, `git_ops` & `symbol_search`:** in `sandbox` mode, strictly confined to workspace root via `internal/hostpath` (rejecting `.harness` and symlink escapes); in `host` mode, `hostpath.Resolve` permits host paths outside the workspace while still rejecting `.harness`, force-pushes, and amending published commits.
 - **`internal/piext`:** isolated Node/Bun sidecar host for Pi packages and TypeScript/JS extensions (loopback RPC in `host` mode, private Unix socket + Bubblewrap with `.harness`/`.git` masked in `sandbox` mode), authenticated by per-extension server-mapped bearer tokens with allowlisted environment variables and `O_NOFOLLOW` file confinement.
@@ -77,4 +77,4 @@ All paths are relative to the workspace root:
 | Desktop evidence & screenshots | `.harness/private/desktop-evidence/`, `.harness/evidence/screenshots/` |
 
 > [!WARNING]
-> Stopping the foreground server closes the gateway and tunnel, while detached jobs may continue running. Use **Emergency stop** on the dashboard to cancel active compute, PTYs, subagents, jobs, and desktop actions, and confirm terminal status for detached jobs by ID.
+> Stopping the foreground server closes the gateway and tunnel, while detached jobs may continue running. Use **Emergency stop** on the dashboard to cancel active compute, PTYs, jobs, and desktop actions, and confirm terminal status for detached jobs by ID.

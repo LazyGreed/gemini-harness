@@ -31,6 +31,14 @@ func (s *Server) DashboardHandler() http.Handler {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if !s.verifyDashboardCSRFToken(r, r.FormValue("csrf_token")) {
+			http.Error(w, "Forbidden: invalid CSRF token", http.StatusForbidden)
+			return
+		}
 		s.mu.Lock()
 		path := s.configPath
 		s.mu.Unlock()
@@ -49,9 +57,17 @@ func (s *Server) DashboardHandler() http.Handler {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if !s.verifyDashboardCSRFToken(r, r.FormValue("csrf_token")) {
+			http.Error(w, "Forbidden: invalid CSRF token", http.StatusForbidden)
+			return
+		}
 		user := strings.TrimSpace(r.FormValue("username"))
-		if !validLinuxUsername(user) || user == "root" {
-			http.Error(w, "invalid username", http.StatusBadRequest)
+		if err := s.authorizeUser(user); err != nil {
+			http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
 			return
 		}
 		if s.stopUser != nil {
@@ -65,6 +81,7 @@ func (s *Server) DashboardHandler() http.Handler {
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		snap := s.dashboardSnapshot()
+		csrfTok := html.EscapeString(s.issueDashboardCSRFToken(w))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		var rows strings.Builder
@@ -75,8 +92,8 @@ func (s *Server) DashboardHandler() http.Handler {
 			}
 			eu := html.EscapeString(u.Username)
 			rows.WriteString(fmt.Sprintf(
-				`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td><form method="POST" action="/action/stop" style="margin:0"><input type="hidden" name="username" value="%s"><button type="submit">Stop</button></form></td></tr>`,
-				eu, status, html.EscapeString(u.LastActive), u.OAuthGrants, eu,
+				`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td><form method="POST" action="/action/stop" style="margin:0"><input type="hidden" name="csrf_token" value="%s"><input type="hidden" name="username" value="%s"><button type="submit">Stop</button></form></td></tr>`,
+				eu, status, html.EscapeString(u.LastActive), u.OAuthGrants, csrfTok, eu,
 			))
 		}
 		fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Gemini Harness Hub — Admin</title>
@@ -86,17 +103,45 @@ button{background:#1d5c42;color:#fff;border:0;border-radius:4px;padding:6px 12px
 .bar{display:flex;gap:12px;align-items:center;margin-top:12px}</style></head><body>
 <h1>Gemini Harness Hub</h1>
 <p>Listen: <code>%s</code> · Socket Dir: <code>%s</code> · Idle Timeout: <code>%dm</code></p>
-<div class="bar"><form method="POST" action="/action/reload"><button type="submit">Reload hub.toml</button></form>
+<div class="bar"><form method="POST" action="/action/reload"><input type="hidden" name="csrf_token" value="%s"><button type="submit">Reload hub.toml</button></form>
 <a href="/api/status" style="color:#58a6ff">JSON Status</a></div>
 <table><thead><tr><th>User</th><th>Worker</th><th>Last Active</th><th>OAuth Grants</th><th>Action</th></tr></thead><tbody>%s</tbody></table>
 </body></html>`,
 			html.EscapeString(snap.Listen),
 			html.EscapeString(snap.SocketDir),
 			snap.IdleTimeoutMin,
+			csrfTok,
 			rows.String(),
 		)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'")
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "Forbidden: non-loopback Host header", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHost(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return false
+	}
+	host := h
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		host = parsedHost
+	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		host = h[1 : len(h)-1]
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type dashboardStatus struct {

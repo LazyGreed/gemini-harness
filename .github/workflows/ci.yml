@@ -44,7 +44,7 @@ jobs:
       - name: Build CLI commands
         run: go build ./cmd/...
 
-      - name: Run sandbox and gateway tests
+      - name: Run vet and race tests
         run: |
-          go test -count=1 ./internal/compute -run '^(TestDetachedCommand|TestManagedWorktreesStayMaskedAfterLaunch|TestSocketPolicy|TestBubblewrapIsolationAndReadOnly|TestCodeAndScopedEnvironment)$'
-          go test -count=1 ./internal/gateway -run '^(TestOAuthDiscoveryAndPersistentLinking|TestMCPHTTPChecksBeforeToolEffects)$'
+          go vet ./...
+          go test -race -count=1 ./...

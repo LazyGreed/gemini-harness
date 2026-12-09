@@ -322,6 +322,13 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = master.Close()
+		_ = cmd.Wait()
+		return nil, errors.New("pty manager is closed")
+	}
 	m.sessions[id] = s
 	m.mu.Unlock()
 
@@ -717,12 +724,22 @@ func (s *session) sendSignal(sig string) error {
 func (s *session) resize(cols, rows int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || !s.running || s.master == nil {
 		return errors.New("pty session is closed")
 	}
-	ws := &unix.Winsize{Col: uint16(cols), Row: uint16(rows)}
-	if err := unix.IoctlSetWinsize(int(s.master.Fd()), unix.TIOCSWINSZ, ws); err != nil {
+	raw, err := s.master.SyscallConn()
+	if err != nil {
 		return err
+	}
+	ws := &unix.Winsize{Col: uint16(cols), Row: uint16(rows)}
+	var ioctlErr error
+	if err := raw.Control(func(fd uintptr) {
+		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, ws)
+	}); err != nil {
+		return err
+	}
+	if ioctlErr != nil {
+		return ioctlErr
 	}
 	s.cols, s.rows = cols, rows
 	return nil

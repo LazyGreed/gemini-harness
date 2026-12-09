@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -72,8 +73,12 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 		maxChars = defaultMaxChars
 	}
 
+	transport := newSafeHTTPTransport(time.Duration(timeoutSec) * time.Second)
+	defer transport.CloseIdleConnections()
+
 	client := &http.Client{
-		Timeout: time.Duration(timeoutSec) * time.Second,
+		Timeout:   time.Duration(timeoutSec) * time.Second,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -117,16 +122,64 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 	}, nil
 }
 
+var (
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	awsIMDSv6   = netip.MustParseAddr("fd00:ec2::254")
+)
+
+func checkFetchAddr(addr netip.Addr) error {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return errors.New("web_fetch: invalid IP address")
+	}
+	// Preserve loopback (127.0.0.1, ::1) for local dev server tests.
+	if addr.IsLoopback() {
+		return nil
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
+		return fmt.Errorf("web_fetch: blocked link-local/unspecified IP %q", addr.String())
+	}
+	if cgnatPrefix.Contains(addr) {
+		return fmt.Errorf("web_fetch: blocked CGNAT/metadata IP %q", addr.String())
+	}
+	if addr == awsIMDSv6 {
+		return fmt.Errorf("web_fetch: blocked cloud metadata IP %q", addr.String())
+	}
+	return nil
+}
+
+func safeDialControl(_ string, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("web_fetch: invalid dialed IP %q", host)
+	}
+	return checkFetchAddr(addr)
+}
+
+func newSafeDialer(timeout time.Duration) *net.Dialer {
+	return &net.Dialer{
+		Timeout: timeout,
+		Control: safeDialControl,
+	}
+}
+
+func newSafeHTTPTransport(dialTimeout time.Duration) *http.Transport {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.DialContext = newSafeDialer(dialTimeout).DialContext
+	return base
+}
+
 func checkFetchHost(host string) error {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "metadata.google.internal" || h == "metadata" {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "metadata.google.internal" || h == "metadata" || h == "metadata.goog" || h == "instance-data" {
 		return fmt.Errorf("web_fetch: blocked metadata host %q", host)
 	}
 	if ip, err := netip.ParseAddr(h); err == nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return fmt.Errorf("web_fetch: blocked link-local/unspecified IP %q", host)
-		}
-		return nil
+		return checkFetchAddr(ip.Unmap())
 	}
 	if h == "localhost" {
 		return nil
@@ -137,9 +190,8 @@ func checkFetchHost(host string) error {
 	}
 	for _, rawIP := range ips {
 		if addr, ok := netip.AddrFromSlice(rawIP); ok {
-			addr = addr.Unmap()
-			if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
-				return fmt.Errorf("web_fetch: host %q resolves to blocked link-local address", host)
+			if err := checkFetchAddr(addr); err != nil {
+				return fmt.Errorf("web_fetch: host %q resolves to blocked address: %w", host, err)
 			}
 		}
 	}

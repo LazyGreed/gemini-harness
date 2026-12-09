@@ -309,4 +309,7 @@ func TestPushForceGuard(t *testing.T) {
 	if _, err := r.Push(ctx, PushOptions{Refspecs: []string{"+main:main"}}); !errors.Is(err, ErrForcePush) {
 		t.Fatalf("expected force refspec rejection, got %v", err)
 	}
+	if _, err := r.Push(ctx, PushOptions{Refspecs: []string{":main"}}); !errors.Is(err, ErrForcePush) {
+		t.Fatalf("expected remote deletion refspec rejection, got %v", err)
+	}
 }

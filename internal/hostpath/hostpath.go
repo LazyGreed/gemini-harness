@@ -2,6 +2,7 @@ package hostpath
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,13 +59,31 @@ func Resolve(workspaceRoot, raw string, allowHost bool) (string, error) {
 	if canonical == harnessDir || strings.HasPrefix(canonical, harnessDir+string(filepath.Separator)) {
 		return "", errors.New("path cannot access protected .harness directory")
 	}
+	if seg := hasProtectedSegment(canonical, false); seg == ".git" {
+		return "", errors.New("path cannot access protected .git directory")
+	}
 	if !allowHost {
 		rel, err := filepath.Rel(root, canonical)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return "", errors.New("path symlink escapes workspace root")
 		}
+		if seg := hasProtectedSegment(rel, true); seg != "" {
+			return "", fmt.Errorf("path cannot access protected %s directory", seg)
+		}
 	}
 	return canonical, nil
+}
+
+func hasProtectedSegment(p string, includeWT bool) string {
+	for _, part := range strings.Split(filepath.Clean(p), string(filepath.Separator)) {
+		if part == ".harness" || part == ".git" {
+			return part
+		}
+		if includeWT && part == ".wt" {
+			return part
+		}
+	}
+	return ""
 }
 
 func evalDeepestAncestor(p string) (string, error) {

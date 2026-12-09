@@ -236,7 +236,7 @@ func (s *Server) authorizeUser(username string) error {
 	allowed := s.allowed
 	minUID := s.cfg.MinUID
 	s.mu.Unlock()
-	if len(allowed) > 0 && !allowed[username] {
+	if len(allowed) == 0 || !allowed[username] {
 		return fmt.Errorf("user %q is not in allow_users", username)
 	}
 	uid, err := s.lookupUID(username)
@@ -352,8 +352,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveHealth(w http.ResponseWriter) {
+	s.mu.Lock()
+	allowUsers := append([]string(nil), s.cfg.AllowUsers...)
+	listen := s.cfg.Listen
+	sockDir := s.cfg.SocketDir
+	s.mu.Unlock()
 	active := []string{}
-	for _, u := range s.cfg.AllowUsers {
+	for _, u := range allowUsers {
 		if _, err := os.Stat(s.SocketPath(u)); err == nil {
 			active = append(active, u)
 		}
@@ -362,9 +367,9 @@ func (s *Server) serveHealth(w http.ResponseWriter) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":             true,
 		"mode":           "hub",
-		"listen":         s.cfg.Listen,
-		"socket_dir":     s.cfg.SocketDir,
-		"allow_users":    s.cfg.AllowUsers,
+		"listen":         listen,
+		"socket_dir":     sockDir,
+		"allow_users":    allowUsers,
 		"active_sockets": active,
 	})
 }

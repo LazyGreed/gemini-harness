@@ -242,8 +242,14 @@ func (m *Manager) acquire(args map[string]any) (any, error) {
 		UpdatedAt:  now,
 		ExpiresAt:  now.Add(time.Duration(ttl) * time.Second),
 	}
+	prev, hadPrev := m.leases[res]
 	m.leases[res] = lease
 	if err := m.saveLocked(); err != nil {
+		if hadPrev {
+			m.leases[res] = prev
+		} else {
+			delete(m.leases, res)
+		}
 		return nil, err
 	}
 	out := map[string]any{
@@ -264,6 +270,9 @@ func (m *Manager) renew(args map[string]any) (any, error) {
 		return nil, err
 	}
 	holder := strings.TrimSpace(strArg(args, "holder", ""))
+	if holder == "" {
+		holder = "default"
+	}
 	ttl, err := intArg(args, "ttl_sec", defaultTTLSec, minTTLSec, maxTTLSec)
 	if err != nil {
 		return nil, err
@@ -285,7 +294,7 @@ func (m *Manager) renew(args map[string]any) (any, error) {
 		}, nil
 	}
 	now := m.now()
-	if holder != "" && existing.Holder != holder && !force {
+	if existing.Holder != holder && !force {
 		return map[string]any{
 			"ok":       false,
 			"renewed":  false,
@@ -295,6 +304,7 @@ func (m *Manager) renew(args map[string]any) (any, error) {
 			"message":  fmt.Sprintf("resource %q is held by %q, not %q", res, existing.Holder, holder),
 		}, nil
 	}
+	prev := existing
 	existing.TTLSec = ttl
 	existing.UpdatedAt = now
 	existing.ExpiresAt = now.Add(time.Duration(ttl) * time.Second)
@@ -303,6 +313,7 @@ func (m *Manager) renew(args map[string]any) (any, error) {
 	}
 	m.leases[res] = existing
 	if err := m.saveLocked(); err != nil {
+		m.leases[res] = prev
 		return nil, err
 	}
 	return map[string]any{
@@ -318,6 +329,9 @@ func (m *Manager) release(args map[string]any) (any, error) {
 		return nil, err
 	}
 	holder := strings.TrimSpace(strArg(args, "holder", ""))
+	if holder == "" {
+		holder = "default"
+	}
 	force := boolArg(args, "force")
 
 	m.mu.Lock()
@@ -335,7 +349,7 @@ func (m *Manager) release(args map[string]any) (any, error) {
 		}, nil
 	}
 	now := m.now()
-	if holder != "" && existing.Holder != holder && !force {
+	if existing.Holder != holder && !force {
 		return map[string]any{
 			"ok":       false,
 			"released": false,
@@ -347,6 +361,7 @@ func (m *Manager) release(args map[string]any) (any, error) {
 	}
 	delete(m.leases, res)
 	if err := m.saveLocked(); err != nil {
+		m.leases[res] = existing
 		return nil, err
 	}
 	return map[string]any{

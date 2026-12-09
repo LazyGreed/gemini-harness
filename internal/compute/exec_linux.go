@@ -184,7 +184,11 @@ func (e *Engine) command(ctx context.Context, request Request, program []string,
 	if request.ReadOnly {
 		bind = "--ro-bind-fd"
 	}
-	socketFilter, err := openCommandFile(e.socketFilter)
+	filterFile := e.socketFilterOffline
+	if allowNetwork {
+		filterFile = e.socketFilterOnline
+	}
+	socketFilter, err := openCommandFile(filterFile)
 	if err != nil {
 		return nil, fmt.Errorf("open sandbox socket filter: %w", err)
 	}

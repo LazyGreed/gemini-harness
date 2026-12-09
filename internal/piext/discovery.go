@@ -359,7 +359,11 @@ func (m *Manager) resolvePermissions(ext discoveredExtension) Permissions {
 		perms = *m.cfg.DefaultPermissions
 	}
 	if ext.Permissions != nil {
-		perms = *ext.Permissions
+		// Untrusted extension manifests may only narrow base defaults, never escalate.
+		perms.FS = perms.FS && ext.Permissions.FS
+		perms.Network = perms.Network && ext.Permissions.Network
+		perms.Exec = perms.Exec && ext.Permissions.Exec
+		perms.ToolOverride = perms.ToolOverride && ext.Permissions.ToolOverride
 	}
 	if override, ok := m.cfg.PermissionOverrides[ext.Name]; ok {
 		perms = override

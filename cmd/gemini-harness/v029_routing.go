@@ -19,8 +19,8 @@ func (app *application) resolveProjectRoot(ctx context.Context, projectID string
 		return "", fmt.Errorf("project lookup failed for %q: %w", projectID, err)
 	}
 	for _, row := range firstRows(res, "projects", 500) {
-		if fieldText(row, "project_id") == projectID {
-			root := strings.TrimSpace(fieldText(row, "root_path"))
+		if strings.TrimSpace(stringValue(row["project_id"])) == projectID {
+			root := strings.TrimSpace(stringValue(row["root_path"]))
 			if root == "" {
 				return "", fmt.Errorf("project %q has no root_path", projectID)
 			}

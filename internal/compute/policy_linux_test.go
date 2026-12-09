@@ -373,3 +373,51 @@ func TestDetachedLauncher(t *testing.T) {
 	waitForFile(t, filepath.Join(root, "launched"))
 	os.Exit(0)
 }
+
+func TestSetPolicyTogglesSeccompNetworkFilter(t *testing.T) {
+	e := engine(t, func(cfg *Config) {
+		cfg.AllowNetwork = false
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	checkConnect := fmt.Sprintf(`python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1)
+try:
+    s.connect(("127.0.0.1", %d))
+    print("connected")
+except OSError as exc:
+    print("blocked:" + str(exc.errno))
+    sys.exit(1)
+'`, port)
+
+	// Initially offline: connection must fail.
+	r := call(t, e, "shell_exec", map[string]any{"command": checkConnect})
+	if r["exit_code"] == 0 {
+		t.Fatalf("expected offline sandbox to block TCP connect, got %v", r)
+	}
+
+	// Toggle allowNetwork=true live via SetPolicy: seccomp filter must allow AF_INET.
+	if err := e.SetPolicy("sandbox", true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	r = call(t, e, "shell_exec", map[string]any{"command": checkConnect})
+	if r["exit_code"] != 0 {
+		t.Fatalf("expected online sandbox after SetPolicy(allowNetwork=true) to connect, got %v", r)
+	}
+
+	// Toggle allowNetwork=false again: must block again.
+	if err := e.SetPolicy("sandbox", false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	r = call(t, e, "shell_exec", map[string]any{"command": checkConnect})
+	if r["exit_code"] == 0 {
+		t.Fatalf("expected offline sandbox after SetPolicy(allowNetwork=false) to block again, got %v", r)
+	}
+}
