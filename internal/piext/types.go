@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	// ExecutionHost runs extension sidecars directly on the host with the
-	// workspace as their working directory.
+	// ExecutionHost runs extension sidecars directly on the native Linux host
+	// with the workspace as their working directory.
 	ExecutionHost = "host"
-	// ExecutionSandbox confines extension sidecars with Bubblewrap.
+	// ExecutionSandbox is deprecated; Bubblewrap sandbox mode has been removed
+	// and ExecutionSandbox normalizes to native host execution.
 	ExecutionSandbox = "sandbox"
 
 	// StatusLoaded indicates an extension sidecar is running and healthy.
@@ -64,7 +65,6 @@ type Config struct {
 	ExecutionMode      string
 	NodePath           string
 	BunPath            string
-	BwrapPath          string
 	DefaultTimeout     time.Duration
 	StartTimeout       time.Duration
 	RestartBackoff     time.Duration

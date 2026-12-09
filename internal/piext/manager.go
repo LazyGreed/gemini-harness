@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
@@ -44,12 +43,9 @@ type Manager struct {
 	tokens     map[string]string
 	runtimeDir string
 	tcpURL     string
-	unixPath   string
-	bwrapPath  string
 
-	tcpListener  net.Listener
-	unixListener net.Listener
-	httpServer   *http.Server
+	tcpListener net.Listener
+	httpServer  *http.Server
 
 	pkgMu    sync.Mutex
 	reloadMu sync.Mutex
@@ -72,7 +68,6 @@ type Manager struct {
 	reloads    int
 	lastReload time.Time
 	closed     bool
-	sidecarSeq atomic.Uint64
 }
 
 // New creates a Manager and starts the authenticated harness-side RPC endpoint.
@@ -93,11 +88,11 @@ func New(cfg Config) (*Manager, error) {
 		return nil, errors.New("piext: workspace root must be a directory")
 	}
 	cfg.WorkspaceRoot = absolute
-	if cfg.ExecutionMode == "" {
-		cfg.ExecutionMode = ExecutionSandbox
-	}
-	if cfg.ExecutionMode != ExecutionSandbox && cfg.ExecutionMode != ExecutionHost {
-		return nil, errors.New("piext: execution_mode must be sandbox or host")
+	switch cfg.ExecutionMode {
+	case "", ExecutionHost, ExecutionSandbox:
+		cfg.ExecutionMode = ExecutionHost
+	default:
+		return nil, fmt.Errorf("piext: unsupported execution_mode %q", cfg.ExecutionMode)
 	}
 	if cfg.DefaultTimeout <= 0 {
 		cfg.DefaultTimeout = defaultCallTimeout
@@ -134,15 +129,6 @@ func New(cfg Config) (*Manager, error) {
 		restartWindow:        defaultRestartWindow,
 		restartBaseBackoff:   restartBackoff,
 	}
-	if cfg.ExecutionMode == ExecutionSandbox {
-		m.bwrapPath = cfg.BwrapPath
-		if m.bwrapPath == "" {
-			m.bwrapPath, _ = exec.LookPath("bwrap")
-		}
-		if m.bwrapPath == "" {
-			return nil, errors.New("piext: Bubblewrap (bwrap) is required for sandbox mode")
-		}
-	}
 
 	runtimeDir, err := os.MkdirTemp("", "piext-")
 	if err != nil {
@@ -166,22 +152,6 @@ func New(cfg Config) (*Manager, error) {
 	m.tcpListener = tcpListener
 	m.tcpURL = "http://" + tcpListener.Addr().String() + "/rpc"
 	go func() { _ = m.httpServer.Serve(tcpListener) }()
-
-	m.unixPath = filepath.Join(runtimeDir, "go.sock")
-	unixListener, err := net.Listen("unix", m.unixPath)
-	if err != nil {
-		_ = tcpListener.Close()
-		_ = os.RemoveAll(runtimeDir)
-		return nil, fmt.Errorf("piext: sandbox rpc listener: %w", err)
-	}
-	if err := os.Chmod(m.unixPath, 0o600); err != nil {
-		_ = unixListener.Close()
-		_ = tcpListener.Close()
-		_ = os.RemoveAll(runtimeDir)
-		return nil, err
-	}
-	m.unixListener = unixListener
-	go func() { _ = m.httpServer.Serve(unixListener) }()
 
 	return m, nil
 }
@@ -379,9 +349,6 @@ func (m *Manager) Close() error {
 	}
 	if m.tcpListener != nil {
 		_ = m.tcpListener.Close()
-	}
-	if m.unixListener != nil {
-		_ = m.unixListener.Close()
 	}
 	if m.httpServer != nil {
 		_ = m.httpServer.Close()

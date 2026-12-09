@@ -1,0 +1,559 @@
+package routing
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
+)
+
+const (
+	defaultSSHConnectTimeout = 10 * time.Second
+	defaultMaxExecOutput     = 1 << 20
+	maxMachineIDLength       = 64
+)
+
+var (
+	// ErrInvalidMachine indicates a malformed MachineID, transport, or MachineSpec.
+	ErrInvalidMachine = errors.New("routing: invalid machine specification")
+	// ErrMachineNotFound indicates the requested MachineID is not registered.
+	ErrMachineNotFound = errors.New("routing: machine not found")
+	// ErrMachineDisabled indicates the requested machine is registered but disabled.
+	ErrMachineDisabled = errors.New("routing: machine is disabled")
+)
+
+// MachineID uniquely identifies an execution target machine.
+type MachineID string
+
+// Validate checks that MachineID is non-empty and contains only safe identifier characters.
+func (id MachineID) Validate() error {
+	raw := string(id)
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("%w: machine id must be non-empty without surrounding whitespace", ErrInvalidMachine)
+	}
+	if len(raw) > maxMachineIDLength {
+		return fmt.Errorf("%w: machine id exceeds %d characters", ErrInvalidMachine, maxMachineIDLength)
+	}
+	if raw[0] == '-' || raw[0] == '.' {
+		return fmt.Errorf("%w: machine id must not start with %q", ErrInvalidMachine, raw[0])
+	}
+	for _, r := range raw {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return fmt.Errorf("%w: machine id contains invalid character %q", ErrInvalidMachine, r)
+		}
+	}
+	return nil
+}
+
+// MachineTransport identifies how commands are executed on a machine.
+type MachineTransport string
+
+const (
+	// TransportLocal executes commands natively on the local Linux host.
+	TransportLocal MachineTransport = "local"
+	// TransportSSH executes commands over non-interactive SSH.
+	TransportSSH MachineTransport = "ssh"
+)
+
+// Validate checks that MachineTransport is a supported transport value.
+func (t MachineTransport) Validate() error {
+	switch t {
+	case TransportLocal, TransportSSH:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported transport %q", ErrInvalidMachine, string(t))
+	}
+}
+
+// MachineSpec describes a registered execution machine.
+type MachineSpec struct {
+	ID            MachineID        `json:"id"`
+	Label         string           `json:"label,omitempty"`
+	Transport     MachineTransport `json:"transport"`
+	Host          string           `json:"host,omitempty"`
+	User          string           `json:"user,omitempty"`
+	Port          int              `json:"port,omitempty"`
+	WorkspaceRoot string           `json:"workspace_root,omitempty"`
+	Tags          []string         `json:"tags,omitempty"`
+	Enabled       bool             `json:"enabled"`
+}
+
+// Validate checks that MachineSpec fields are structurally valid and safe against option injection.
+func (s MachineSpec) Validate() error {
+	if err := s.ID.Validate(); err != nil {
+		return err
+	}
+	if err := s.Transport.Validate(); err != nil {
+		return err
+	}
+	if s.Port < 0 || s.Port > 65535 {
+		return fmt.Errorf("%w: port %d out of range", ErrInvalidMachine, s.Port)
+	}
+	if s.Transport == TransportSSH {
+		if err := validateSSHToken("host", s.Host, true); err != nil {
+			return err
+		}
+		if err := validateSSHToken("user", s.User, false); err != nil {
+			return err
+		}
+	}
+	if strings.ContainsRune(s.WorkspaceRoot, 0) {
+		return fmt.Errorf("%w: workspace_root contains NUL byte", ErrInvalidMachine)
+	}
+	return nil
+}
+
+func validateSSHToken(field, value string, required bool) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		if required {
+			return fmt.Errorf("%w: ssh %s is required", ErrInvalidMachine, field)
+		}
+		return nil
+	}
+	if trimmed != value {
+		return fmt.Errorf("%w: ssh %s must not have surrounding whitespace", ErrInvalidMachine, field)
+	}
+	if strings.HasPrefix(value, "-") {
+		return fmt.Errorf("%w: ssh %s must not start with '-'", ErrInvalidMachine, field)
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '@' {
+			return fmt.Errorf("%w: ssh %s contains invalid character %q", ErrInvalidMachine, field, r)
+		}
+	}
+	return nil
+}
+
+func cloneMachineSpec(s MachineSpec) MachineSpec {
+	cp := s
+	if len(s.Tags) > 0 {
+		cp.Tags = append([]string(nil), s.Tags...)
+	}
+	return cp
+}
+
+type persistedMachineRegistry struct {
+	Machines []MachineSpec `json:"machines"`
+}
+
+// MachineRegistry stores and resolves MachineSpec definitions with atomic JSON persistence.
+type MachineRegistry struct {
+	statePath string
+	mu        sync.RWMutex
+	machines  map[MachineID]MachineSpec
+}
+
+// NewMachineRegistry creates a MachineRegistry backed by statePath.
+// Existing state is loaded if statePath already exists.
+func NewMachineRegistry(statePath string) (*MachineRegistry, error) {
+	trimmed := strings.TrimSpace(statePath)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return nil, fmt.Errorf("%w: state path is required", ErrInvalidMachine)
+	}
+	cleaned := filepath.Clean(trimmed)
+	reg := &MachineRegistry{
+		statePath: cleaned,
+		machines:  map[MachineID]MachineSpec{},
+	}
+	data, err := os.ReadFile(cleaned)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return reg, nil
+		}
+		return nil, fmt.Errorf("routing: read machine registry: %w", err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return reg, nil
+	}
+	var persisted persistedMachineRegistry
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		return nil, fmt.Errorf("routing: decode machine registry: %w", err)
+	}
+	for _, spec := range persisted.Machines {
+		if err := spec.Validate(); err != nil {
+			return nil, fmt.Errorf("routing: persisted machine %q: %w", spec.ID, err)
+		}
+		reg.machines[spec.ID] = cloneMachineSpec(spec)
+	}
+	return reg, nil
+}
+
+// Register validates and persists a MachineSpec (inserting or updating by ID).
+func (r *MachineRegistry) Register(spec MachineSpec) error {
+	if err := spec.Validate(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	prev, existed := r.machines[spec.ID]
+	r.machines[spec.ID] = cloneMachineSpec(spec)
+	if err := r.saveLocked(); err != nil {
+		if existed {
+			r.machines[spec.ID] = prev
+		} else {
+			delete(r.machines, spec.ID)
+		}
+		return err
+	}
+	return nil
+}
+
+// Unregister removes a registered machine by ID and persists the updated registry.
+func (r *MachineRegistry) Unregister(id MachineID) error {
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	prev, ok := r.machines[id]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrMachineNotFound, id)
+	}
+	delete(r.machines, id)
+	if err := r.saveLocked(); err != nil {
+		r.machines[id] = prev
+		return err
+	}
+	return nil
+}
+
+// List returns all registered machines sorted by MachineID.
+func (r *MachineRegistry) List() []MachineSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.listLocked()
+}
+
+// Resolve looks up an enabled machine by ID.
+func (r *MachineRegistry) Resolve(id MachineID) (MachineSpec, error) {
+	if err := id.Validate(); err != nil {
+		return MachineSpec{}, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	spec, ok := r.machines[id]
+	if !ok {
+		return MachineSpec{}, fmt.Errorf("%w: %q", ErrMachineNotFound, id)
+	}
+	if !spec.Enabled {
+		return MachineSpec{}, fmt.Errorf("%w: %q", ErrMachineDisabled, id)
+	}
+	return cloneMachineSpec(spec), nil
+}
+
+// ResolveByTag returns all enabled machines carrying the given tag, sorted by MachineID.
+func (r *MachineRegistry) ResolveByTag(tag string) []MachineSpec {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var out []MachineSpec
+	for _, spec := range r.listLocked() {
+		if !spec.Enabled {
+			continue
+		}
+		for _, candidate := range spec.Tags {
+			if candidate == tag {
+				out = append(out, spec)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (r *MachineRegistry) listLocked() []MachineSpec {
+	out := make([]MachineSpec, 0, len(r.machines))
+	for _, spec := range r.machines {
+		out = append(out, cloneMachineSpec(spec))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (r *MachineRegistry) saveLocked() error {
+	dir := filepath.Dir(r.statePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("routing: create registry directory: %w", err)
+	}
+	payload := persistedMachineRegistry{Machines: r.listLocked()}
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return fmt.Errorf("routing: encode machine registry: %w", err)
+	}
+	data = append(data, '\n')
+	if err := safefs.WriteFileAtomic(r.statePath, data, 0o600); err != nil {
+		return fmt.Errorf("routing: persist machine registry: %w", err)
+	}
+	return nil
+}
+
+// ExecRequest specifies a command execution routed to a registered machine.
+type ExecRequest struct {
+	MachineID MachineID
+	Command   string
+	Args      []string
+	WorkDir   string
+	Env       []string
+	Stdin     string
+	Timeout   time.Duration
+}
+
+// ExecResult records the outcome of a routed command execution.
+type ExecResult struct {
+	MachineID MachineID        `json:"machine_id"`
+	Transport MachineTransport `json:"transport"`
+	ExitCode  int              `json:"exit_code"`
+	Stdout    string           `json:"stdout"`
+	Stderr    string           `json:"stderr"`
+	Duration  time.Duration    `json:"duration"`
+}
+
+// MachineExecutorOption configures a MachineExecutor.
+type MachineExecutorOption func(*MachineExecutor)
+
+// WithSSHBinary overrides the ssh executable path used for TransportSSH.
+func WithSSHBinary(path string) MachineExecutorOption {
+	return func(e *MachineExecutor) {
+		if strings.TrimSpace(path) != "" {
+			e.sshBinary = strings.TrimSpace(path)
+		}
+	}
+}
+
+// WithConnectTimeout configures the SSH ConnectTimeout duration.
+func WithConnectTimeout(d time.Duration) MachineExecutorOption {
+	return func(e *MachineExecutor) {
+		if d > 0 {
+			e.connectTimeout = d
+		}
+	}
+}
+
+// WithMaxOutputBytes caps stdout and stderr capture sizes.
+func WithMaxOutputBytes(n int) MachineExecutorOption {
+	return func(e *MachineExecutor) {
+		if n > 0 {
+			e.maxOutputBytes = n
+		}
+	}
+}
+
+// MachineExecutor executes commands on local or remote SSH machines registered
+// in a MachineRegistry.
+type MachineExecutor struct {
+	registry       *MachineRegistry
+	sshBinary      string
+	connectTimeout time.Duration
+	maxOutputBytes int
+}
+
+// NewMachineExecutor creates a MachineExecutor backed by registry.
+func NewMachineExecutor(registry *MachineRegistry, opts ...MachineExecutorOption) *MachineExecutor {
+	e := &MachineExecutor{
+		registry:       registry,
+		sshBinary:      "ssh",
+		connectTimeout: defaultSSHConnectTimeout,
+		maxOutputBytes: defaultMaxExecOutput,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
+	return e
+}
+
+// Execute resolves req.MachineID and runs req.Command on that machine.
+func (e *MachineExecutor) Execute(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	if e == nil || e.registry == nil {
+		return ExecResult{}, fmt.Errorf("%w: machine registry is required", ErrInvalidMachine)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		return ExecResult{}, fmt.Errorf("%w: command is required", ErrInvalidMachine)
+	}
+	spec, err := e.registry.Resolve(req.MachineID)
+	if err != nil {
+		return ExecResult{}, err
+	}
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if req.Timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
+
+	start := time.Now()
+	var cmd *exec.Cmd
+	switch spec.Transport {
+	case TransportLocal:
+		cmd, err = e.buildLocalCommand(runCtx, spec, req)
+	case TransportSSH:
+		cmd, err = e.buildSSHCommand(runCtx, spec, req)
+	default:
+		return ExecResult{}, fmt.Errorf("%w: unsupported transport %q", ErrInvalidMachine, spec.Transport)
+	}
+	if err != nil {
+		return ExecResult{}, err
+	}
+
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	if req.Stdin != "" {
+		cmd.Stdin = strings.NewReader(req.Stdin)
+	}
+
+	stdout := safefs.NewLimitedBuffer(e.maxOutputBytes)
+	stderr := safefs.NewLimitedBuffer(e.maxOutputBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	runErr := cmd.Run()
+	elapsed := time.Since(start)
+	res := ExecResult{
+		MachineID: spec.ID,
+		Transport: spec.Transport,
+		Stdout:    stdout.StringUTF8(),
+		Stderr:    stderr.StringUTF8(),
+		Duration:  elapsed,
+	}
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) && runCtx.Err() == nil {
+			res.ExitCode = exitErr.ExitCode()
+			return res, nil
+		}
+		if runCtx.Err() != nil {
+			return res, fmt.Errorf("routing: execute on %q: %w", spec.ID, runCtx.Err())
+		}
+		return res, fmt.Errorf("routing: execute on %q: %w", spec.ID, runErr)
+	}
+	return res, nil
+}
+
+func (e *MachineExecutor) buildLocalCommand(ctx context.Context, spec MachineSpec, req ExecRequest) (*exec.Cmd, error) {
+	workDir := resolveWorkDir(spec.WorkspaceRoot, req.WorkDir)
+	cmd := exec.CommandContext(ctx, req.Command, req.Args...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	if len(req.Env) > 0 {
+		cmd.Env = append(os.Environ(), req.Env...)
+	}
+	return cmd, nil
+}
+
+func (e *MachineExecutor) buildSSHCommand(ctx context.Context, spec MachineSpec, req ExecRequest) (*exec.Cmd, error) {
+	args, err := BuildSSHArgs(spec, req, e.connectTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return exec.CommandContext(ctx, e.sshBinary, args...), nil
+}
+
+// BuildSSHArgs builds non-interactive SSH arguments enforcing BatchMode=yes,
+// ConnectTimeout, and safe shell-quoting of the remote command.
+func BuildSSHArgs(spec MachineSpec, req ExecRequest, connectTimeout time.Duration) ([]string, error) {
+	if err := spec.Validate(); err != nil {
+		return nil, err
+	}
+	if spec.Transport != TransportSSH {
+		return nil, fmt.Errorf("%w: machine %q transport is %q, not ssh", ErrInvalidMachine, spec.ID, spec.Transport)
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		return nil, fmt.Errorf("%w: command is required", ErrInvalidMachine)
+	}
+	timeoutSecs := int(connectTimeout / time.Second)
+	if timeoutSecs <= 0 {
+		timeoutSecs = int(defaultSSHConnectTimeout / time.Second)
+	}
+
+	args := []string{
+		"-o", "BatchMode=yes",
+		"-o", fmt.Sprintf("ConnectTimeout=%d", timeoutSecs),
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+		"-T",
+	}
+	if spec.Port > 0 {
+		args = append(args, "-p", strconv.Itoa(spec.Port))
+	}
+	target := spec.Host
+	if spec.User != "" {
+		target = spec.User + "@" + spec.Host
+	}
+	remoteCmd := buildRemoteShellCommand(spec.WorkspaceRoot, req)
+	args = append(args, "--", target, remoteCmd)
+	return args, nil
+}
+
+func resolveWorkDir(workspaceRoot, workDir string) string {
+	ws := strings.TrimSpace(workspaceRoot)
+	wd := strings.TrimSpace(workDir)
+	if wd == "" || wd == "." {
+		return ws
+	}
+	if filepath.IsAbs(wd) || ws == "" {
+		return wd
+	}
+	return filepath.Join(ws, wd)
+}
+
+func buildRemoteShellCommand(workspaceRoot string, req ExecRequest) string {
+	var parts []string
+	if wd := resolveWorkDir(workspaceRoot, req.WorkDir); wd != "" {
+		parts = append(parts, "cd "+shellQuote(wd))
+	}
+
+	var cmdParts []string
+	if len(req.Env) > 0 {
+		cmdParts = append(cmdParts, "env")
+		for _, kv := range req.Env {
+			cmdParts = append(cmdParts, shellQuote(kv))
+		}
+	}
+	cmdParts = append(cmdParts, shellQuote(req.Command))
+	for _, arg := range req.Args {
+		cmdParts = append(cmdParts, shellQuote(arg))
+	}
+	parts = append(parts, strings.Join(cmdParts, " "))
+	return strings.Join(parts, " && ")
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

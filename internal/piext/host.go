@@ -34,22 +34,6 @@ const (
 	shimScriptName = "shim.mjs"
 )
 
-// Sandbox encapsulates Bubblewrap and environment isolation helpers for sidecars.
-type Sandbox struct {
-	WorkspaceRoot string
-	RuntimeDir    string
-	ExecutionMode string
-}
-
-// Sandbox returns the Manager's sandbox isolation helper.
-func (m *Manager) Sandbox() Sandbox {
-	return Sandbox{
-		WorkspaceRoot: m.cfg.WorkspaceRoot,
-		RuntimeDir:    m.runtimeDir,
-		ExecutionMode: m.cfg.ExecutionMode,
-	}
-}
-
 type sidecar struct {
 	ext        DiscoveredExtension
 	perms      Permissions
@@ -113,41 +97,27 @@ func (l *logRing) String() string {
 }
 
 func (m *Manager) startSidecar(ctx context.Context, ext DiscoveredExtension, perms Permissions, index int) (*sidecar, error) {
+	_ = index
 	runtime, err := m.runtimeCommand()
 	if err != nil {
 		return nil, err
 	}
-	socketPath := ""
-	hostSocket := ""
 	rpcURL := m.tcpURL
-	rpcSocket := ""
-	if m.cfg.ExecutionMode == ExecutionSandbox {
-		seq := m.sidecarSeq.Add(1)
-		hostSocket = filepath.Join(m.runtimeDir, fmt.Sprintf("host-%d-%d.sock", seq, index))
-		socketPath = hostSocket
-		rpcSocket = m.unixPath
-		rpcURL = ""
-	}
 	token, err := newSidecarToken()
 	if err != nil {
 		return nil, err
 	}
 	s := &sidecar{
-		ext:        ext,
-		perms:      perms,
-		token:      token,
-		baseURL:    rpcURL,
-		socketPath: socketPath,
-		logs:       newLogRing(maxLogLines),
-		done:       make(chan struct{}),
-	}
-	if socketPath != "" {
-		s.client = &http.Client{Transport: unixTransport(socketPath), Timeout: 0}
-	} else {
-		s.client = &http.Client{Timeout: 0}
+		ext:     ext,
+		perms:   perms,
+		token:   token,
+		baseURL: rpcURL,
+		client:  &http.Client{Timeout: 0},
+		logs:    newLogRing(maxLogLines),
+		done:    make(chan struct{}),
 	}
 
-	command, err := m.sidecarCommand(runtime, ext, token, hostSocket, rpcURL, rpcSocket)
+	command, err := m.sidecarCommand(runtime, ext, token, rpcURL)
 	if err != nil {
 		return nil, err
 	}
@@ -232,12 +202,8 @@ ready:
 			Message:   warning.Message,
 		})
 	}
-	if ready.Port > 0 && socketPath == "" {
+	if ready.Port > 0 {
 		s.baseURL = fmt.Sprintf("http://127.0.0.1:%d/rpc", ready.Port)
-	}
-	if socketPath != "" {
-		s.socketPath = hostSocket
-		s.baseURL = ""
 	}
 	return s, nil
 }
@@ -318,20 +284,13 @@ func (m *Manager) SidecarEnv(ext DiscoveredExtension, token, hostSocket, rpcURL,
 	)
 }
 
-func (m *Manager) sidecarCommand(runtime string, ext DiscoveredExtension, token, hostSocket, rpcURL, rpcSocket string) (*exec.Cmd, error) {
+func (m *Manager) sidecarCommand(runtime string, ext DiscoveredExtension, token, rpcURL string) (*exec.Cmd, error) {
 	hostPath := filepath.Join(m.runtimeDir, hostScriptName)
-	env := m.SidecarEnv(ext, token, hostSocket, rpcURL, rpcSocket)
-	if m.cfg.ExecutionMode == ExecutionSandbox {
-		args := m.Sandbox().BwrapArgs(m.cfg.WorkspaceRoot, ext.Path, m.runtimeDir, m.ResolvePermissions(ext).Network)
-		args = append(args, runtime, hostPath)
-		cmd := exec.Command(m.bwrapPath, args...)
-		cmd.Dir = m.cfg.WorkspaceRoot
-		cmd.Env = env
-		return cmd, nil
-	}
+	env := m.SidecarEnv(ext, token, "", rpcURL, "")
 	cmd := exec.Command(runtime, hostPath)
 	cmd.Dir = m.cfg.WorkspaceRoot
 	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd, nil
 }
 
@@ -491,6 +450,7 @@ func (s *sidecar) shutdown() {
 		cancel()
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
+		pid := s.cmd.Process.Pid
 		done := false
 		select {
 		case <-s.done:
@@ -498,6 +458,15 @@ func (s *sidecar) shutdown() {
 		case <-time.After(750 * time.Millisecond):
 		}
 		if !done {
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			select {
+			case <-s.done:
+				done = true
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		if !done {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
 			_ = s.cmd.Process.Kill()
 			select {
 			case <-s.done:
@@ -505,24 +474,9 @@ func (s *sidecar) shutdown() {
 			}
 		}
 	}
-	if s.socketPath != "" {
-		_ = os.Remove(s.socketPath)
-	}
 }
 
-func unixTransport(path string) *http.Transport {
-	return &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, "unix", path)
-		},
-		MaxIdleConns:    4,
-		IdleConnTimeout: 30 * time.Second,
-	}
-}
-
-// HandleRPC serves extension -> harness requests. The same handler is exposed on
-// loopback in host mode and on a private Unix socket in sandbox mode.
+// HandleRPC serves extension -> harness requests on the authenticated loopback endpoint.
 func (m *Manager) HandleRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -600,77 +554,9 @@ func (m *Manager) runtimeCommand() (string, error) {
 	return "", errors.New("a Node.js or Bun runtime is required for Pi extension hosts")
 }
 
-// BwrapArgs confines the sidecar to the workspace and a read-only root. The
-// runtime directory is writable so authenticated RPC sockets remain usable.
-func (s Sandbox) BwrapArgs(workspace, entryPath, runtimeDir string, network bool) []string {
-	root := s.WorkspaceRoot
-	if root == "" {
-		root = workspace
-	}
-	return s.BwrapArgsForCWD(root, workspace, entryPath, runtimeDir, network)
-}
-
-// BwrapArgsForCWD builds Bubblewrap arguments with an explicit working directory.
-func (s Sandbox) BwrapArgsForCWD(workspaceRoot, chdir, entryPath, runtimeDir string, network bool) []string {
-	if workspaceRoot == "" {
-		workspaceRoot = chdir
-	}
-	if chdir == "" {
-		chdir = workspaceRoot
-	}
-	args := []string{
-		"--die-with-parent",
-		"--unshare-pid",
-		"--unshare-ipc",
-		"--unshare-uts",
-	}
-	if !network {
-		args = append(args, "--unshare-net")
-	}
-	args = append(args,
-		"--ro-bind", "/", "/",
-		"--proc", "/proc",
-		"--dev", "/dev",
-	)
-	// A private /tmp avoids leaking host scratch files, but must not mask a
-	// workspace or runtime directory that already lives under /tmp.
-	if !withinRoot("/tmp", workspaceRoot) && !withinRoot("/tmp", chdir) && (runtimeDir == "" || !withinRoot("/tmp", runtimeDir)) {
-		args = append(args, "--tmpfs", "/tmp")
-	}
-	// Bind after the /tmp tmpfs so a workspace or runtime directory living
-	// under /tmp is not hidden by a later mount.
-	args = append(args, "--bind", workspaceRoot, workspaceRoot)
-	if chdir != workspaceRoot && !withinRoot(workspaceRoot, chdir) {
-		args = append(args, "--bind", chdir, chdir)
-	}
-	if runtimeDir != "" {
-		args = append(args, "--bind", runtimeDir, runtimeDir)
-	}
-	// Mask harness state and Git metadata relative to workspaceRoot (and chdir
-	// if distinct) after the workspace bind so untrusted extension code cannot
-	// read credentials or manipulate history even when cwd is a subdirectory.
-	maskRoots := []string{workspaceRoot}
-	if chdir != workspaceRoot {
-		maskRoots = append(maskRoots, chdir)
-	}
-	for _, mr := range maskRoots {
-		for _, hidden := range []string{".harness", ".git"} {
-			masked := filepath.Join(mr, hidden)
-			if _, err := os.Stat(masked); err == nil {
-				args = append(args, "--tmpfs", masked)
-			}
-		}
-	}
-	args = append(args,
-		"--chdir", chdir,
-		"--",
-	)
-	return args
-}
-
-// ExecSandboxEnv returns a minimal allowlisted environment for sandboxed
-// extension exec calls so host secrets in os.Environ() are never leaked.
-func ExecSandboxEnv() []string {
+// ScopedExecEnv returns a minimal allowlisted environment for extension exec
+// calls so host secrets in os.Environ() are never leaked.
+func ScopedExecEnv() []string {
 	allow := []string{"PATH", "HOME", "TERM", "LANG", "LC_ALL", "TZ", "TMPDIR"}
 	env := make([]string, 0, len(allow))
 	hasPath := false
@@ -705,32 +591,17 @@ func (m *Manager) runExec(ctx context.Context, perms Permissions, args map[strin
 	if err != nil {
 		return nil, err
 	}
-	var cmd *exec.Cmd
-	if m.cfg.ExecutionMode == ExecutionSandbox {
-		if m.bwrapPath == "" {
-			return nil, errors.New("Bubblewrap is required for sandboxed extension exec")
-		}
-		sandboxEnv := ExecSandboxEnv()
-		wrapped := m.Sandbox().BwrapArgsForCWD(m.cfg.WorkspaceRoot, resolved, "", "", perms.Network)
-		// Strip trailing "--" to inject --clearenv and explicit allowlisted --setenv flags.
-		if len(wrapped) > 0 && wrapped[len(wrapped)-1] == "--" {
-			wrapped = wrapped[:len(wrapped)-1]
-		}
-		wrapped = append(wrapped, "--clearenv")
-		for _, kv := range sandboxEnv {
-			if k, v, ok := strings.Cut(kv, "="); ok {
-				wrapped = append(wrapped, "--setenv", k, v)
-			}
-		}
-		wrapped = append(wrapped, "--")
-		wrapped = append(wrapped, argv...)
-		cmd = exec.CommandContext(runCtx, m.bwrapPath, wrapped...)
-		cmd.Env = sandboxEnv
-	} else {
-		cmd = exec.CommandContext(runCtx, argv[0], argv[1:]...)
-		cmd.Env = os.Environ()
-	}
+	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Dir = resolved
+	cmd.Env = ScopedExecEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Stdin = strings.NewReader(argutil.Str(args, "stdin", ""))
 	stdout := safefs.NewLimitedBuffer(maxExecOutput)
 	stderr := safefs.NewLimitedBuffer(maxExecOutput)

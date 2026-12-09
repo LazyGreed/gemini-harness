@@ -438,56 +438,14 @@ func TestSidecarEnvAllowlist(t *testing.T) {
 	}
 }
 
-func TestBwrapArgsMasksHarnessState(t *testing.T) {
-	workspace := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(workspace, ".harness", "private"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sb := piext.Sandbox{ExecutionMode: piext.ExecutionSandbox}
-	args := sb.BwrapArgs(workspace, "", "", false)
-	joined := strings.Join(args, " ")
-	for _, hidden := range []string{".harness", ".git"} {
-		masked := filepath.Join(workspace, hidden)
-		if !strings.Contains(joined, "--tmpfs "+masked) {
-			t.Fatalf("missing tmpfs mask for %s in %s", masked, joined)
-		}
-	}
-	bindAt := strings.Index(joined, "--bind "+workspace+" "+workspace)
-	maskAt := strings.Index(joined, "--tmpfs "+filepath.Join(workspace, ".harness"))
-	if bindAt == -1 || maskAt == -1 || maskAt < bindAt {
-		t.Fatalf("harness mask must follow the workspace bind: %s", joined)
-	}
-}
-
-func TestBubblewrapArgsConfineWorkspaceAndNetwork(t *testing.T) {
-	sb := piext.Sandbox{ExecutionMode: piext.ExecutionSandbox}
-	args := sb.BwrapArgs("/workspace", "/workspace/ext.js", "/runtime", false)
-	joined := strings.Join(args, " ")
-	for _, required := range []string{"--die-with-parent", "--unshare-pid", "--unshare-net", "--ro-bind / /", "--bind /workspace /workspace"} {
-		if !strings.Contains(joined, required) {
-			t.Fatalf("missing %q in %s", required, joined)
-		}
-	}
-	networked := strings.Join(sb.BwrapArgs("/workspace", "/workspace/ext.js", "/runtime", true), " ")
-	if strings.Contains(networked, "--unshare-net") {
-		t.Fatalf("network-enabled sandbox should not unshare net: %s", networked)
-	}
-}
-
-func TestSandboxExtensionHost(t *testing.T) {
+func TestNativeExecutionNormalizesLegacySandboxMode(t *testing.T) {
 	requireRuntime(t)
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Skip("bubblewrap is not installed")
-	}
 	workspace := t.TempDir()
 	home := t.TempDir()
-	testutil.WriteFile(t, filepath.Join(home, ".pi", "agent", "extensions", "sandbox.js"), `
+	testutil.WriteFile(t, filepath.Join(home, ".pi", "agent", "extensions", "native.js"), `
 module.exports = {
   activate(pi) {
-    pi.registerTool({ name: "sandbox_ping", async execute() { return "sandbox-ok"; } });
+    pi.registerTool({ name: "native_ping", async execute() { return "native-ok"; } });
   },
 };
 `)
@@ -500,21 +458,25 @@ module.exports = {
 		StartTimeout:       20 * time.Second,
 	})
 	if err != nil {
-		t.Skipf("sandbox unavailable: %v", err)
+		t.Fatalf("piext.New failed: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
 	if err := m.Reload(context.Background()); err != nil {
-		t.Skipf("bubblewrap sandbox unavailable in this environment: %v", err)
+		t.Fatalf("Reload failed: %v", err)
 	}
-	if status := m.Status(); len(status.Extensions) != 1 || status.Extensions[0].Status != piext.StatusLoaded {
-		t.Skipf("bubblewrap sandbox unavailable in this environment: %+v", status.Extensions)
+	st := m.Status()
+	if st.ExecutionMode != piext.ExecutionHost {
+		t.Fatalf("expected ExecutionMode to normalize to %q, got %q", piext.ExecutionHost, st.ExecutionMode)
 	}
-	output, err := m.CallTool(context.Background(), "sandbox_ping", nil)
+	if len(st.Extensions) != 1 || st.Extensions[0].Status != piext.StatusLoaded {
+		t.Fatalf("expected native extension loaded, got %+v", st.Extensions)
+	}
+	output, err := m.CallTool(context.Background(), "native_ping", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if output != "sandbox-ok" {
-		t.Fatalf("unexpected sandbox tool output: %#v", output)
+	if output != "native-ok" {
+		t.Fatalf("unexpected native tool output: %#v", output)
 	}
 }
 
@@ -600,40 +562,14 @@ func TestResolvePermissionsNoEscalationAndOverrides(t *testing.T) {
 	}
 }
 
-func TestBwrapArgsSubdirCWDMasksWorkspaceRootAndClearsEnv(t *testing.T) {
-	workspace := t.TempDir()
-	subdir := filepath.Join(workspace, "sub", "dir")
-	if err := os.MkdirAll(subdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(workspace, ".harness", "private"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sb := piext.Sandbox{WorkspaceRoot: workspace, ExecutionMode: piext.ExecutionSandbox}
-	args := sb.BwrapArgsForCWD(workspace, subdir, "", "", false)
-	joined := strings.Join(args, " ")
-
-	for _, want := range []string{
-		"--bind " + workspace + " " + workspace,
-		"--tmpfs " + filepath.Join(workspace, ".harness"),
-		"--tmpfs " + filepath.Join(workspace, ".git"),
-		"--chdir " + subdir,
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("expected %q in bwrap args: %s", want, joined)
-		}
-	}
-
+func TestScopedExecEnvOmitsHostSecrets(t *testing.T) {
 	t.Setenv("PIEXT_LEAKED_API_KEY", "top-secret-token")
-	env := strings.Join(piext.ExecSandboxEnv(), "\n")
+	env := strings.Join(piext.ScopedExecEnv(), "\n")
 	if strings.Contains(env, "PIEXT_LEAKED_API_KEY") || strings.Contains(env, "top-secret-token") {
-		t.Fatalf("ExecSandboxEnv leaked host secret: %s", env)
+		t.Fatalf("ScopedExecEnv leaked host secret: %s", env)
 	}
 	if !strings.Contains(env, "PATH=") {
-		t.Fatalf("ExecSandboxEnv missing PATH: %s", env)
+		t.Fatalf("ScopedExecEnv missing PATH: %s", env)
 	}
 }
 
@@ -659,17 +595,14 @@ func TestResolvePathForWritePreservesMissingNestedDirs(t *testing.T) {
 	}
 }
 
-func TestSandboxReloadUsesUniqueSidecarSockets(t *testing.T) {
+func TestNativeReloadReplacesSidecarCleanly(t *testing.T) {
 	requireRuntime(t)
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Skip("bubblewrap is not installed")
-	}
 	workspace := t.TempDir()
 	home := t.TempDir()
-	testutil.WriteFile(t, filepath.Join(home, ".pi", "agent", "extensions", "sock.js"), `
+	testutil.WriteFile(t, filepath.Join(home, ".pi", "agent", "extensions", "reloader.js"), `
 module.exports = {
   activate(pi) {
-    pi.registerTool({ name: "sock_ping", async execute() { return "pong"; } });
+    pi.registerTool({ name: "reload_ping", async execute() { return "pong"; } });
   },
 };
 `)
@@ -677,34 +610,33 @@ module.exports = {
 	m, err := piext.New(piext.Config{
 		WorkspaceRoot:      workspace,
 		HomeDir:            home,
-		ExecutionMode:      piext.ExecutionSandbox,
 		DefaultPermissions: &perms,
 		StartTimeout:       20 * time.Second,
 	})
 	if err != nil {
-		t.Skipf("sandbox unavailable: %v", err)
+		t.Fatalf("piext.New failed: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
 
 	if err := m.Reload(context.Background()); err != nil {
-		t.Skipf("bubblewrap sandbox unavailable: %v", err)
+		t.Fatalf("first reload failed: %v", err)
 	}
 	st1 := m.Status()
-	if len(st1.Extensions) != 1 || st1.Extensions[0].SocketPath == "" {
-		t.Skip("bubblewrap sandbox unavailable in this environment")
+	if len(st1.Extensions) != 1 || st1.Extensions[0].PID == 0 {
+		t.Fatalf("expected loaded sidecar PID on first reload: %+v", st1.Extensions)
 	}
-	firstSock := st1.Extensions[0].SocketPath
+	firstPID := st1.Extensions[0].PID
 
 	if err := m.Reload(context.Background()); err != nil {
-		t.Fatalf("second sandbox reload failed: %v", err)
+		t.Fatalf("second reload failed: %v", err)
 	}
 	st2 := m.Status()
-	if len(st2.Extensions) != 1 || st2.Extensions[0].SocketPath == "" || st2.Extensions[0].SocketPath == firstSock {
-		t.Fatalf("expected unique socket path on reload: first=%q second=%+v", firstSock, st2.Extensions)
+	if len(st2.Extensions) != 1 || st2.Extensions[0].PID == 0 || st2.Extensions[0].PID == firstPID {
+		t.Fatalf("expected fresh sidecar PID on reload: first=%d second=%+v", firstPID, st2.Extensions)
 	}
-	out, err := m.CallTool(context.Background(), "sock_ping", nil)
+	out, err := m.CallTool(context.Background(), "reload_ping", nil)
 	if err != nil || out != "pong" {
-		t.Fatalf("tool call after sandbox reload failed: out=%#v err=%v", out, err)
+		t.Fatalf("tool call after reload failed: out=%#v err=%v", out, err)
 	}
 }
 
