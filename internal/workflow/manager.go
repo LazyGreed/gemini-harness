@@ -3,110 +3,28 @@ package workflow
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 )
 
-// Runner executes an explicit operator command inside the server's sandbox. It
-// must terminate the whole process tree on cancellation and return an error on
-// cancellation or nonzero exit. Bind the workspace read-only, hide private and
-// control-plane state, and give workers write access only to worktree files.
-// Keep shared Git metadata read-only and disable networking and credentials.
-// Read-only checks receive no writable checkout mount.
-type Runner func(ctx context.Context, worktree, command string, readOnly bool) (any, error)
-
-const (
-	stateVersion = 1
-	maxState     = 32 << 20
-	maxText      = 64 << 10
-	maxTasks     = 512
-	maxStreams   = 64
-	maxEvents    = 4096
-	maxWorkers   = 4
-	maxPending   = 128
-	// A terminal session can add a second copy of its bound ref (bounded by
-	// the request size), a result, and up to two bounded transition events.
-	maxStoredState = maxState + maxPending*(2*maxText+(32<<10))
-)
-
-var safeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$`)
-
-func validID(s string) bool { return safeID.MatchString(s) && !strings.Contains(s, "..") }
-
-type record = map[string]any
-
-type project struct {
-	ID          string `json:"project_id"`
-	Name        string `json:"name"`
-	Root        string `json:"root_path"`
-	Description string `json:"description,omitempty"`
-	RepoURL     string `json:"repo_url,omitempty"`
-}
-
-type task struct {
-	ID          string             `json:"task_id"`
-	SessionID   string             `json:"session_id"`
-	ProjectID   string             `json:"project_id,omitempty"`
-	Root        string             `json:"root_path"`
-	Title       string             `json:"title"`
-	Status      string             `json:"status"`
-	Goal        string             `json:"goal,omitempty"`
-	Metadata    record             `json:"metadata,omitempty"`
-	Checkpoints []record           `json:"checkpoints,omitempty"`
-	Streams     map[string]*stream `json:"streams"`
-}
-
-type event struct {
-	Cursor    uint64 `json:"cursor"`
-	TaskID    string `json:"task_id"`
-	StreamID  string `json:"stream_id"`
-	SessionID string `json:"session_id"`
-	Status    string `json:"status"`
-	Reason    string `json:"reason,omitempty"`
-	At        string `json:"at"`
-}
-
-type state struct {
-	Version  int                  `json:"version"`
-	Projects map[string]*project  `json:"projects"`
-	Tasks    map[string]*task     `json:"tasks"`
-	Sessions map[string]*session  `json:"sessions"`
-	Evidence map[string]*evidence `json:"evidence"`
-	Ledgers  map[string]*ledger   `json:"ledgers"`
-	Cursor   uint64               `json:"cursor"`
-	Events   []event              `json:"events"`
-}
-
+// Manager coordinates persisted workflow state, Git worktrees, stream plans,
+// mechanical verification, recovery ledgers, and workspace skills.
 type Manager struct {
-	root             string
-	files            *os.Root
-	dir              string
-	lock             *os.File
+	store            *stateStore
 	runner           Runner
-	legacy           []string
 	ctx              context.Context
 	cancel           context.CancelFunc
 	mu               sync.Mutex
 	wg               sync.WaitGroup
 	stopped          bool
 	closed           bool
-	failure          error
 	closeOnce        sync.Once
 	closeErr         error
-	state            state
-	committed        []byte
-	evidenceReserved int
 	importingProject bool
 	active           map[string]context.CancelFunc
 	checking         map[string]bool
@@ -119,42 +37,86 @@ type Manager struct {
 // New opens a single-writer local state store under the workspace. Legacy SQL
 // state is quarantined in place by the versioned namespace and never trusted as
 // Go workflow evidence.
-func New(root string, runner Runner) (*Manager, error) {
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return nil, err
+func New(root string, runner Runner, opts ...Option) (*Manager, error) {
+	cfg := managerConfig{
+		maxStateBytes:  MaxStateBytes,
+		maxStoredBytes: MaxStoredStateBytes,
 	}
-	abs, err = filepath.EvalSymlinks(abs)
-	if err != nil {
-		return nil, err
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
-	files, err := os.OpenRoot(abs)
+	store, err := newStateStore(root, cfg)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	const dir = ".harness/state/workflow-go-v1"
-	m := &Manager{root: abs, files: files, dir: dir, runner: runner, ctx: ctx, cancel: cancel,
-		active: map[string]context.CancelFunc{}, checking: map[string]bool{},
-		state: state{Version: stateVersion, Projects: map[string]*project{}, Tasks: map[string]*task{},
-			Sessions: map[string]*session{}, Evidence: map[string]*evidence{}, Ledgers: map[string]*ledger{}}}
-	if err := m.open(); err != nil {
+	m := &Manager{
+		store:    store,
+		runner:   runner,
+		ctx:      ctx,
+		cancel:   cancel,
+		active:   map[string]context.CancelFunc{},
+		checking: map[string]bool{},
+	}
+	if err := m.reconcileOnOpen(); err != nil {
 		cancel()
-		if m.lock != nil {
-			_ = m.lock.Close()
-		}
-		_ = files.Close()
+		_ = store.close()
 		return nil, err
 	}
 	m.mu.Lock()
-	m.dispatch()
-	err = m.failure
+	(taskService{m: m}).dispatch()
+	err = m.store.failure
 	m.mu.Unlock()
 	if err != nil {
 		_ = m.Close()
 		return nil, err
 	}
 	return m, nil
+}
+
+func (m *Manager) reconcileOnOpen() error {
+	ts := taskService{m: m}
+	changed := false
+	for _, s := range m.store.state.Sessions {
+		if s.Status == string(SessionRunning) || s.Status == string(SessionCancelling) {
+			ts.transition(s, string(SessionInterrupted), "previous manager exited before the runner reported a terminal result")
+			changed = true
+		}
+	}
+	if changed {
+		return m.persistTerminal()
+	}
+	return nil
+}
+
+// WorkspaceRoot returns the canonical workspace root directory.
+func (m *Manager) WorkspaceRoot() string {
+	return m.store.root
+}
+
+// StateDir returns the workspace-relative state directory path.
+func (m *Manager) StateDir() string {
+	return m.store.dir
+}
+
+// StateStats returns a snapshot of current persisted and reserved state byte counts.
+func (m *Manager) StateStats() StateStats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.store.stats()
+}
+
+// Project returns a copy of the registered project for id, if present in memory.
+func (m *Manager) Project(id string) (Project, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.store.state.Projects[id]
+	if p == nil {
+		return Project{}, false
+	}
+	return *p, true
 }
 
 // SetGUIEvidenceValidator installs the app's validator for GUI evidence references.
@@ -186,73 +148,27 @@ func (m *Manager) SetProjectMetadataEnroller(enroll func(ctx context.Context, sl
 	m.projectMetadataEnroller = enroll
 }
 
-func (m *Manager) open() error {
-	if err := m.makeDirs(m.dir); err != nil {
-		return err
-	}
-	lockName := filepath.Join(m.dir, "lock")
-	if err := m.noSymlinks(lockName); err != nil {
-		return err
-	}
-	// O_NOFOLLOW also pins the lock inode against last-component replacement.
-	file, err := m.files.OpenFile(lockName, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return err
-	}
-	m.lock = file
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("lock workflow state: %w", err)
-	}
-	for _, name := range []string{".harness/state/harness.sqlite3", ".harness/state/ledgers"} {
-		if _, err := m.files.Lstat(name); err == nil {
-			m.legacy = append(m.legacy, name)
-		}
-	}
-	body, err := m.readBound(filepath.Join(m.dir, "state.json"), maxStoredState)
-	if errors.Is(err, os.ErrNotExist) {
-		m.committed, err = json.Marshal(m.state)
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(body, &m.state); err != nil {
-		return fmt.Errorf("decode workflow state: %w", err)
-	}
-	if m.state.Version != stateVersion || m.state.Projects == nil || m.state.Tasks == nil || m.state.Sessions == nil || m.state.Evidence == nil || m.state.Ledgers == nil {
-		return errors.New("unsupported or incomplete Go workflow state")
-	}
-	m.committed = body
-	changed := false
-	for _, s := range m.state.Sessions {
-		if s.Status == "running" || s.Status == "cancelling" {
-			m.transition(s, "interrupted", "previous manager exited before the runner reported a terminal result")
-			changed = true
-		}
-	}
-	if changed {
-		return m.persistTerminal()
-	}
-	return nil
-}
-
+// Stop cancels active runners, verifications, and imports, records cancellation,
+// and waits for active goroutines to finish.
 func (m *Manager) Stop() {
 	m.cancel()
 	m.mu.Lock()
 	if !m.stopped {
 		m.stopped = true
+		ts := taskService{m: m}
 		changed := false
-		for _, s := range m.state.Sessions {
-			switch s.Status {
-			case "queued", "awaiting_handoff":
-				m.transition(s, "cancelled", "manager stopped")
+		for _, s := range m.store.state.Sessions {
+			switch SessionStatus(s.Status) {
+			case SessionQueued, SessionAwaitingHandoff:
+				ts.transition(s, string(SessionCancelled), "manager stopped")
 				changed = true
-			case "running":
-				m.transition(s, "cancelling", "manager stopped")
+			case SessionRunning:
+				ts.transition(s, string(SessionCancelling), "manager stopped")
 				changed = true
 			}
 		}
 		if changed {
+			// Any persistence error is recorded in m.store.failure and returned by Close.
 			_ = m.persistTerminal()
 		}
 	}
@@ -260,316 +176,75 @@ func (m *Manager) Stop() {
 	m.wg.Wait()
 }
 
+// Close stops active work and releases the workflow state lock and root handle.
 func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
 		m.Stop()
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.closed = true
-		m.closeErr = errors.Join(m.failure, m.lock.Close(), m.files.Close())
+		m.closeErr = m.store.close()
 	})
 	return m.closeErr
 }
 
-var (
-	errManagerStopped = errors.New("workflow manager stopped")
-	errStateCapacity  = errors.New("workflow state capacity exceeded")
-)
-
 func (m *Manager) persist() error {
-	return m.commitState(false)
+	return m.store.persist(m.cancel)
 }
 
 func (m *Manager) persistTerminal() error {
-	return m.commitState(true)
+	return m.store.persistTerminal(m.cancel)
 }
 
-func (m *Manager) commitState(terminal bool) error {
-	if m.failure != nil {
-		return m.failure
+func (m *Manager) pathBusy(path string) bool {
+	if m.checking[path] {
+		return true
 	}
-	body, err := m.encodeState(m.state, terminal)
-	if err != nil {
-		return m.rejectState(err)
-	}
-	return m.writeState(body)
-}
-
-func (m *Manager) encodeState(next state, terminal bool) ([]byte, error) {
-	body, err := json.Marshal(next)
-	if err != nil {
-		return nil, err
-	}
-	size := len(body) + m.evidenceReserved
-	if size > maxStoredState || !terminal && size > maxState && len(body) >= len(m.committed) {
-		return nil, errStateCapacity
-	}
-	return body, nil
-}
-
-func (m *Manager) writeState(body []byte) error {
-	if err := m.atomicWrite(filepath.Join(m.dir, "state.json"), body, maxStoredState); err != nil {
-		m.failure = fmt.Errorf("persist workflow state: %w", err)
-		m.cancel()
-		return m.failure
-	}
-	m.committed = body
-	return nil
-}
-
-func (m *Manager) rejectState(reason error) error {
-	// Decode into a fresh state so a rejected map insertion cannot survive.
-	var previous state
-	if err := json.Unmarshal(m.committed, &previous); err != nil {
-		m.failure = fmt.Errorf("restore committed workflow state: %w", err)
-		m.cancel()
-		return m.failure
-	}
-	m.state = previous
-	return reason
-}
-
-func uid() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
-func (m *Manager) atomicWrite(name string, body []byte, limit int) error {
-	if len(body) > limit {
-		return fmt.Errorf("%s exceeds %d bytes", name, limit)
-	}
-	if err := m.noSymlinks(name); err != nil {
-		return err
-	}
-	dir := filepath.Dir(name)
-	tmp := filepath.Join(dir, ".workflow-"+uid())
-	file, err := m.files.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer m.files.Remove(tmp)
-	_, writeErr := file.Write(body)
-	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
-		return err
-	}
-	if err := m.files.Rename(tmp, name); err != nil {
-		return err
-	}
-	d, err := m.files.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
-}
-
-func (m *Manager) relative(raw string) (string, error) {
-	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
-		return "", errors.New("invalid workspace path")
-	}
-	if filepath.IsAbs(raw) {
-		rel, err := filepath.Rel(m.root, raw)
-		if err != nil {
-			return "", err
-		}
-		raw = rel
-	}
-	clean := filepath.Clean(raw)
-	if !filepath.IsLocal(clean) {
-		return "", fmt.Errorf("path outside workspace: %q", raw)
-	}
-	return clean, nil
-}
-
-func (m *Manager) noSymlinks(name string) error {
-	if !filepath.IsLocal(name) {
-		return fmt.Errorf("invalid relative path: %q", name)
-	}
-	if name == "." {
-		return nil
-	}
-	var prefix string
-	for _, part := range strings.Split(name, string(filepath.Separator)) {
-		prefix = filepath.Join(prefix, part)
-		fi, err := m.files.Lstat(prefix)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink is disallowed: %s", prefix)
+	for _, s := range m.store.state.Sessions {
+		if s.Worktree == path && SessionStatus(s.Status).IsOpen() {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
-func (m *Manager) makeDirs(name string) error {
-	if err := m.noSymlinks(name); err != nil {
-		return err
-	}
-	return m.files.MkdirAll(name, 0700)
-}
-
-func (m *Manager) readBound(name string, limit int) ([]byte, error) {
-	if err := m.noSymlinks(name); err != nil {
-		return nil, err
-	}
-	f, err := m.files.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() || fi.Size() > int64(limit) {
-		return nil, fmt.Errorf("not a bounded regular file: %s", name)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
-	if len(b) > limit {
-		return nil, fmt.Errorf("file exceeds %d bytes: %s", limit, name)
-	}
-	return b, err
-}
-
-func (m *Manager) userDir(raw string, allowWorktree bool) (string, error) {
-	rel, err := m.relative(raw)
-	if err != nil {
-		return "", err
-	}
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		if part == ".git" || part == ".harness" || (!allowWorktree && part == ".wt") {
-			return "", fmt.Errorf("restricted workspace path: %q", raw)
+func (m *Manager) pathBound(path string) bool {
+	for _, t := range m.store.state.Tasks {
+		if TaskStatus(t.Status).IsClosed() {
+			continue
 		}
-	}
-	if err := m.noSymlinks(rel); err != nil {
-		return "", err
-	}
-	fi, err := m.files.Stat(rel)
-	if err != nil {
-		return "", err
-	}
-	if !fi.IsDir() {
-		return "", fmt.Errorf("not a directory: %q", raw)
-	}
-	return rel, nil
-}
-
-func str(args record, key string) string { v, _ := args[key].(string); return v }
-func flag(args record, key string) bool  { v, _ := args[key].(bool); return v }
-func integer(args record, key string, fallback, lo, hi int) (int, error) {
-	v := args[key]
-	if v == nil {
-		return fallback, nil
-	}
-	var n int64
-	switch x := v.(type) {
-	case int:
-		n = int64(x)
-	case int64:
-		n = x
-	case float64:
-		n = int64(x)
-		if float64(n) != x {
-			return 0, fmt.Errorf("%s must be an integer", key)
+		if integration, err := checkoutPath(m.taskRepo(t), t.ID, "integration", "", 0); err == nil && integration == path {
+			return true
 		}
-	case json.Number:
-		var err error
-		n, err = x.Int64()
-		if err != nil {
-			return 0, fmt.Errorf("%s must be an integer", key)
-		}
-	default:
-		return 0, fmt.Errorf("%s must be an integer", key)
-	}
-	if n < int64(lo) || n > int64(hi) {
-		return 0, fmt.Errorf("%s must be between %d and %d", key, lo, hi)
-	}
-	return int(n), nil
-}
-
-func action(args record, fallback string) string {
-	if s := strings.TrimSpace(str(args, "action")); s != "" {
-		return strings.ToLower(s)
-	}
-	return fallback
-}
-
-func listArg(args record, key string) ([]string, error) {
-	csvKey := key + "_csv"
-	value, native := args[key]
-	csvValue, legacy := args[csvKey]
-	if native && legacy {
-		return nil, fmt.Errorf("supply only one of %s and %s", key, csvKey)
-	}
-	var items []string
-	var err error
-	field := key
-	switch v := value.(type) {
-	case nil:
-		if legacy && csvValue != nil {
-			csv, ok := csvValue.(string)
-			if !ok {
-				return nil, fmt.Errorf("%s must be a string", csvKey)
-			}
-			if csv != "" {
-				if strings.Count(csv, ",") >= maxStreams {
-					return nil, fmt.Errorf("too many entries for %s", csvKey)
-				}
-				items = strings.Split(csv, ",")
-				field = csvKey
+		for _, s := range t.Streams {
+			if s.Worktree == path {
+				return true
 			}
 		}
-		if raw := str(args, key+"_json"); raw != "" {
-			err = json.Unmarshal([]byte(raw), &items)
-		}
-	case []string:
-		items = slices.Clone(v)
-	case []any:
-		for _, item := range v {
-			s, ok := item.(string)
-			if !ok {
-				return nil, fmt.Errorf("%s must contain strings", key)
-			}
-			items = append(items, s)
-		}
-	default:
-		return nil, fmt.Errorf("%s must be a list", key)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if len(items) > maxStreams {
-		return nil, fmt.Errorf("too many entries for %s", key)
-	}
-	for i, s := range items {
-		items[i] = strings.TrimSpace(s)
-		if items[i] == "" || len(items[i]) > maxText || strings.ContainsRune(s, 0) {
-			return nil, fmt.Errorf("invalid item in %s", field)
-		}
-	}
-	return items, nil
+	return false
+}
+
+func (m *Manager) taskRepo(t *Task) string {
+	return filepath.Join(m.store.root, t.Root)
 }
 
 // readOnlyAfterStop lists inspection operations that stay available after Stop.
 // Keep action defaults in sync with their handlers.
-func readOnlyAfterStop(name string, args record) bool {
+func readOnlyAfterStop(name string, args map[string]any) bool {
 	switch name {
 	case "project_manage":
-		return slices.Contains([]string{"list", "get"}, action(args, "list"))
+		return slices.Contains([]string{"list", "get"}, actionArg(args, "list"))
 	case "task_manage", "worker_manage":
-		return slices.Contains([]string{"list", "get", "list_checkpoints", "poll", "session"}, action(args, "list"))
+		return slices.Contains([]string{"list", "get", "list_checkpoints", "poll", "session"}, actionArg(args, "list"))
 	case "worktree_manage":
-		return slices.Contains([]string{"list", "verify"}, action(args, "list"))
+		return slices.Contains([]string{"list", "verify"}, actionArg(args, "list"))
 	case "v2_stream_plan":
-		return action(args, "list") == "list"
+		return actionArg(args, "list") == "list"
 	case "recovery_ledger":
-		return action(args, "status") == "status"
+		return actionArg(args, "status") == "status"
 	case "skill_manage":
-		return slices.Contains([]string{"read", "read_file"}, action(args, "read"))
+		return slices.Contains([]string{"read", "read_file"}, actionArg(args, "read"))
 	case "workspace_bootstrap", "skill_list":
 		return true
 	default:
@@ -577,29 +252,30 @@ func readOnlyAfterStop(name string, args record) bool {
 	}
 }
 
+// Call dispatches an MCP/tool request to the corresponding workflow domain service.
 func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	body, err := json.Marshal(args)
-	if err != nil || len(body) > 2*maxText {
+	if err != nil || len(body) > 2*MaxTextBytes {
 		return nil, errors.New("workflow arguments must be bounded JSON")
 	}
 	for key, value := range args {
-		if s, ok := value.(string); ok && (len(s) > maxText || strings.ContainsRune(s, 0)) {
+		if s, ok := value.(string); ok && (len(s) > MaxTextBytes || strings.ContainsRune(s, 0)) {
 			return nil, fmt.Errorf("invalid or oversized argument %s", key)
 		}
 	}
 	if name == "v2_verify_stream" || name == "v2_verify_integration" {
-		return m.verify(ctx, name, args)
+		return (verifyService{m: m}).verify(ctx, name, args)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || ((m.stopped || m.ctx.Err() != nil) && !readOnlyAfterStop(name, args)) {
-		return nil, errManagerStopped
+		return nil, ErrManagerStopped
 	}
-	if m.failure != nil {
-		return nil, m.failure
+	if m.store.failure != nil {
+		return nil, m.store.failure
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -607,23 +283,23 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	var output any
 	switch name {
 	case "project_manage":
-		output, err = m.projects(ctx, args)
+		output, err = (projectService{m: m}).handle(ctx, args)
 	case "task_manage", "worker_manage":
-		output, err = m.tasks(ctx, args)
+		output, err = (taskService{m: m}).handle(ctx, args)
 	case "worktree_manage":
-		output, err = m.worktrees(ctx, args)
+		output, err = (worktreeService{m: m}).handle(ctx, args)
 	case "workspace_bootstrap":
-		output, err = m.bootstrap(args)
+		output, err = (workspaceService{m: m}).bootstrap(args)
 	case "skill_list":
-		output, err = m.skills(args)
+		output, err = (workspaceService{m: m}).listSkills(args)
 	case "skill_manage":
-		output, err = m.skill(args)
+		output, err = (workspaceService{m: m}).manageSkill(args)
 	case "v2_stream_plan":
-		output, err = m.plans(ctx, args)
+		output, err = (planService{m: m}).handle(ctx, args)
 	case "v2_record_verdict":
-		output, err = m.verdict(ctx, args)
+		output, err = (verifyService{m: m}).recordVerdict(ctx, args)
 	case "recovery_ledger":
-		output, err = m.recovery(args)
+		output, err = (recoveryService{m: m}).handle(args)
 	default:
 		return nil, fmt.Errorf("unknown workflow tool %q", name)
 	}

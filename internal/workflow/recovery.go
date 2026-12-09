@@ -9,40 +9,15 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
-const stagnationLimit = 2
-
-type ledger struct {
-	Limit    int                        `json:"limit"`
-	Sequence int                        `json:"sequence"`
-	Scopes   map[string][]recoveryEvent `json:"scopes"`
+type recoveryService struct {
+	m *Manager
 }
 
-type recoveryEvent struct {
-	Sequence         int      `json:"sequence"`
-	At               string   `json:"recorded_at"`
-	Action           string   `json:"action"`
-	Evidence         string   `json:"evidence"`
-	State            string   `json:"state"`
-	Reason           string   `json:"reason"`
-	Stagnation       int      `json:"stagnation"`
-	Attempt          int      `json:"attempt,omitempty"`
-	Kind             string   `json:"kind,omitempty"`
-	Result           string   `json:"result,omitempty"`
-	Failures         []string `json:"failures,omitempty"`
-	Fingerprint      string   `json:"fingerprint,omitempty"`
-	CheckSet         string   `json:"check_set,omitempty"`
-	Comparable       bool     `json:"comparable"`
-	Assumption       bool     `json:"assumption"`
-	ReplanPending    bool     `json:"replan_pending"`
-	BlockSequence    int      `json:"block_sequence,omitempty"`
-	ProgressKey      string   `json:"progress_key,omitempty"`
-	ProgressEvidence string   `json:"progress_evidence,omitempty"`
-	Progress         []string `json:"progress,omitempty"`
-}
-
-func usedAttempts(history []recoveryEvent) int {
+func usedAttempts(history []RecoveryEvent) int {
 	used := 0
 	for _, e := range history {
 		if e.Action == "begin" {
@@ -52,13 +27,18 @@ func usedAttempts(history []recoveryEvent) int {
 	return used
 }
 
-func ledgerView(l *ledger, scope string) record {
-	out := record{"initialized": l != nil, "limit": nil, "stagnation_limit": stagnationLimit, "scopes": map[string]record{}, "storage": "workflow-go-v1/state.json"}
+func buildLedgerView(l *RecoveryLedger, scope string) RecoveryView {
+	out := RecoveryView{
+		Initialized:     l != nil,
+		StagnationLimit: StagnationLimit,
+		Scopes:          map[string]RecoveryScopeView{},
+		Storage:         "workflow-go-v1/state.json",
+	}
 	if l == nil {
 		return out
 	}
-	out["limit"] = l.Limit
-	scopes := out["scopes"].(map[string]record)
+	limit := l.Limit
+	out.Limit = &limit
 	for id, history := range l.Scopes {
 		if scope != "" && id != scope {
 			continue
@@ -66,92 +46,102 @@ func ledgerView(l *ledger, scope string) record {
 		last := history[len(history)-1]
 		used := usedAttempts(history)
 		remaining := l.Limit - used
-		row := record{"state": last.State, "reason": last.Reason, "used": used, "remaining": remaining, "stagnation": last.Stagnation,
-			"replan_pending": last.ReplanPending || last.State == "replan", "next_attempt": nil, "pending_attempt": nil, "block_sequence": nil, "history": history}
+		row := RecoveryScopeView{
+			State:         last.State,
+			Reason:        last.Reason,
+			Used:          used,
+			Remaining:     remaining,
+			Stagnation:    last.Stagnation,
+			ReplanPending: last.ReplanPending || last.State == "replan",
+			History:       history,
+		}
 		if last.State == "ready" && remaining > 0 {
-			row["next_attempt"] = used + 1
+			next := used + 1
+			row.NextAttempt = &next
 		}
 		if last.State == "in_flight" {
-			row["pending_attempt"] = last.Attempt
+			pending := last.Attempt
+			row.PendingAttempt = &pending
 		}
 		if last.Action == "block" {
-			row["block_sequence"] = last.Sequence
+			seq := last.Sequence
+			row.BlockSequence = &seq
 		}
-		scopes[id] = row
+		out.Scopes[id] = row
 	}
 	return out
 }
 
-func (m *Manager) recovery(args record) (any, error) {
-	tid := str(args, "task_id")
-	if !validID(tid) {
-		return nil, errors.New("invalid recovery task_id")
+func (rs recoveryService) handle(args map[string]any) (RecoveryView, error) {
+	tid := argutil.Str(args, "task_id", "")
+	if !ValidID(tid) {
+		return RecoveryView{}, errors.New("invalid recovery task_id")
 	}
-	act := action(args, "status")
-	scope := strings.TrimSpace(str(args, "scope"))
-	l := m.state.Ledgers[tid]
+	act := actionArg(args, "status")
+	scope := strings.TrimSpace(argutil.Str(args, "scope", ""))
+	l := rs.m.store.state.Ledgers[tid]
 	if act == "status" {
 		if scope != "" && (l == nil || len(l.Scopes[scope]) == 0) {
-			return nil, errors.New("unknown recovery scope")
+			return RecoveryView{}, errors.New("unknown recovery scope")
 		}
-		return ledgerView(l, scope), nil
+		return buildLedgerView(l, scope), nil
 	}
-	limit, err := integer(args, "limit", 8, 1, 64)
+	limit, err := argutil.ParseInt(args, "limit", 8, 1, 64)
 	if err != nil {
-		return nil, err
+		return RecoveryView{}, err
 	}
 	if l == nil {
 		if act != "baseline" && act != "init" {
-			return nil, errors.New("baseline this scope first")
+			return RecoveryView{}, errors.New("baseline this scope first")
 		}
-		if len(m.state.Ledgers) >= maxTasks {
-			return nil, errors.New("ledger limit reached")
+		if len(rs.m.store.state.Ledgers) >= MaxTasks {
+			return RecoveryView{}, errors.New("ledger limit reached")
 		}
-		l = &ledger{Limit: limit, Scopes: map[string][]recoveryEvent{}}
+		l = &RecoveryLedger{Limit: limit, Scopes: map[string][]RecoveryEvent{}}
 	} else {
 		if act == "init" {
-			return nil, errors.New("ledger already initialized")
+			return RecoveryView{}, errors.New("ledger already initialized")
 		}
 		if args["limit"] != nil && l.Limit != limit {
-			return nil, errors.New("ledger retry limit is immutable")
+			return RecoveryView{}, errors.New("ledger retry limit is immutable")
 		}
 	}
 	if act != "init" {
-		evidence := strings.TrimSpace(str(args, "evidence"))
+		evidence := strings.TrimSpace(argutil.Str(args, "evidence", ""))
 		if scope == "" || len(scope) > 80 || evidence == "" || len(evidence) > 4096 {
-			return nil, errors.New("bounded scope and evidence required")
+			return RecoveryView{}, errors.New("bounded scope and evidence required")
 		}
 		history := l.Scopes[scope]
-		if len(history) == 0 && len(l.Scopes) >= maxStreams {
-			return nil, errors.New("ledger scope limit reached")
+		if len(history) == 0 && len(l.Scopes) >= MaxStreams {
+			return RecoveryView{}, errors.New("ledger scope limit reached")
 		}
 		if l.Sequence >= 2048 {
-			return nil, errors.New("ledger event limit reached")
+			return RecoveryView{}, errors.New("ledger event limit reached")
 		}
 		e, err := recoveryTransition(args, act, history, l.Limit)
 		if err != nil {
-			return nil, err
+			return RecoveryView{}, err
 		}
-		l = &ledger{Limit: l.Limit, Sequence: l.Sequence + 1, Scopes: maps.Clone(l.Scopes)}
+		l = &RecoveryLedger{Limit: l.Limit, Sequence: l.Sequence + 1, Scopes: maps.Clone(l.Scopes)}
 		e.Sequence, e.At, e.Action, e.Evidence = l.Sequence, now(), act, evidence
 		l.Scopes[scope] = append(slices.Clone(history), e)
 	}
-	m.state.Ledgers[tid] = l
-	if err := m.persist(); err != nil {
-		return nil, err
+	rs.m.store.state.Ledgers[tid] = l
+	if err := rs.m.persist(); err != nil {
+		return RecoveryView{}, err
 	}
-	return ledgerView(l, scope), nil
+	return buildLedgerView(l, scope), nil
 }
 
-func recoveryTransition(args record, act string, history []recoveryEvent, limit int) (recoveryEvent, error) {
-	var last recoveryEvent
+func recoveryTransition(args map[string]any, act string, history []RecoveryEvent, limit int) (RecoveryEvent, error) {
+	var last RecoveryEvent
 	if len(history) > 0 {
 		last = history[len(history)-1]
 	}
 	used := usedAttempts(history)
-	e := recoveryEvent{Stagnation: last.Stagnation, Assumption: flag(args, "assumption")}
-	state := func(name, reason string) (recoveryEvent, error) { e.State, e.Reason = name, reason; return e, nil }
-	attempt, err := integer(args, "attempt", 0, 1, 64)
+	e := RecoveryEvent{Stagnation: last.Stagnation, Assumption: argutil.Bool(args, "assumption", false)}
+	withState := func(name, reason string) (RecoveryEvent, error) { e.State, e.Reason = name, reason; return e, nil }
+	attempt, err := optionalBoundedInt(args, "attempt", 1, 64)
 	if err != nil {
 		return e, err
 	}
@@ -160,35 +150,35 @@ func recoveryTransition(args record, act string, history []recoveryEvent, limit 
 		if (act == "baseline" && last.State != "") || (act == "reopen" && last.State != "complete") {
 			break
 		}
-		if err := failureFields(&e, args, act == "baseline" || !flag(args, "incomparable")); err != nil {
+		if err := failureFields(&e, args, act == "baseline" || !argutil.Bool(args, "incomparable", false)); err != nil {
 			return e, err
 		}
 		e.Stagnation = 0
 		if used == limit {
-			return state("stopped", "limit_reached")
+			return withState("stopped", "limit_reached")
 		}
 		if e.Assumption {
-			return state("replan", "assumption_invalidated")
+			return withState("replan", "assumption_invalidated")
 		}
 		if act == "reopen" {
-			return state("ready", "new_failure")
+			return withState("ready", "new_failure")
 		}
-		return state("ready", "baseline")
+		return withState("ready", "baseline")
 	case "begin":
 		if last.State != "ready" || used >= limit {
 			break
 		}
-		kind := str(args, "kind")
+		kind := argutil.Str(args, "kind", "")
 		if attempt != used+1 || (kind != "edit" && kind != "recheck") {
 			return e, errors.New("begin requires the next attempt and kind edit or recheck")
 		}
 		e.Attempt, e.Kind = attempt, kind
-		return state("in_flight", "reserved")
+		return withState("in_flight", "reserved")
 	case "finish":
 		if last.State != "in_flight" || attempt != last.Attempt {
 			return e, errors.New("finish requires the pending attempt")
 		}
-		e.Attempt, e.Result = attempt, str(args, "result")
+		e.Attempt, e.Result = attempt, argutil.Str(args, "result", "")
 		return finishAttempt(e, args, history, used == limit)
 	case "strategy":
 		if last.State != "change_strategy" {
@@ -196,23 +186,23 @@ func recoveryTransition(args record, act string, history []recoveryEvent, limit 
 		}
 		e.Stagnation = 0
 		if last.ReplanPending {
-			return state("replan", "assumption_invalidated")
+			return withState("replan", "assumption_invalidated")
 		}
-		return state("ready", "strategy_changed")
+		return withState("ready", "strategy_changed")
 	case "assumption":
 		if last.State == "ready" {
-			return state("replan", "assumption_invalidated")
+			return withState("replan", "assumption_invalidated")
 		}
 		if last.State == "change_strategy" {
 			e.ReplanPending = true
-			return state(last.State, last.Reason)
+			return withState(last.State, last.Reason)
 		}
 	case "replan":
 		if last.State != "replan" {
 			break
 		}
 		e.Stagnation = 0
-		return state("ready", "replanned")
+		return withState("ready", "replanned")
 	case "block":
 		if last.State == "" || last.State == "stopped" || last.State == "complete" {
 			break
@@ -221,12 +211,12 @@ func recoveryTransition(args record, act string, history []recoveryEvent, limit 
 		if last.State == "in_flight" {
 			e.Attempt = last.Attempt
 		}
-		return state("stopped", "external_blocker")
+		return withState("stopped", "external_blocker")
 	case "unblock":
 		if last.Action != "block" {
 			break
 		}
-		seq, err := integer(args, "block_sequence", 0, 1, 2048)
+		seq, err := optionalBoundedInt(args, "block_sequence", 1, 2048)
 		if err != nil {
 			return e, err
 		}
@@ -235,13 +225,13 @@ func recoveryTransition(args record, act string, history []recoveryEvent, limit 
 		}
 		previous := history[len(history)-2]
 		e.Attempt, e.BlockSequence, e.ReplanPending = previous.Attempt, seq, previous.ReplanPending
-		return state(previous.State, previous.Reason)
+		return withState(previous.State, previous.Reason)
 	}
 	return e, fmt.Errorf("%s unavailable while scope is %q", act, last.State)
 }
 
-func failureFields(e *recoveryEvent, args record, comparable bool) error {
-	failures, err := listArg(args, "failures")
+func failureFields(e *RecoveryEvent, args map[string]any, comparable bool) error {
+	failures, err := ParseListArg(args, "failures")
 	if err != nil {
 		return err
 	}
@@ -255,7 +245,7 @@ func failureFields(e *recoveryEvent, args record, comparable bool) error {
 	}
 	slices.Sort(failures)
 	e.Failures, e.Comparable = slices.Compact(failures), comparable
-	e.CheckSet = strings.TrimSpace(str(args, "check_set"))
+	e.CheckSet = strings.TrimSpace(argutil.Str(args, "check_set", ""))
 	if e.CheckSet == "" {
 		e.CheckSet = "default"
 	}
@@ -268,12 +258,13 @@ func failureFields(e *recoveryEvent, args record, comparable bool) error {
 	return nil
 }
 
-func finishAttempt(e recoveryEvent, args record, history []recoveryEvent, exhausted bool) (recoveryEvent, error) {
-	key, proof := strings.TrimSpace(str(args, "progress_key")), strings.TrimSpace(str(args, "progress_evidence"))
+func finishAttempt(e RecoveryEvent, args map[string]any, history []RecoveryEvent, exhausted bool) (RecoveryEvent, error) {
+	key := strings.TrimSpace(argutil.Str(args, "progress_key", ""))
+	proof := strings.TrimSpace(argutil.Str(args, "progress_evidence", ""))
 	if (key == "") != (proof == "") || len(key) > 256 || len(proof) > 4096 {
 		return e, errors.New("provide bounded progress_key and progress_evidence together")
 	}
-	if e.Result != "fail" && (args["failures"] != nil || str(args, "failures_csv") != "" || key != "" || str(args, "check_set") != "" || flag(args, "incomparable")) {
+	if e.Result != "fail" && (args["failures"] != nil || argutil.Str(args, "failures_csv", "") != "" || key != "" || argutil.Str(args, "check_set", "") != "" || argutil.Bool(args, "incomparable", false)) {
 		return e, errors.New("failure and progress fields require result=fail")
 	}
 	recurrence := false
@@ -285,7 +276,7 @@ func finishAttempt(e recoveryEvent, args record, history []recoveryEvent, exhaus
 		e.State, e.Reason, e.Stagnation = "complete", "passed", 0
 		return e, nil
 	case "fail":
-		if err := failureFields(&e, args, !flag(args, "incomparable")); err != nil {
+		if err := failureFields(&e, args, !argutil.Bool(args, "incomparable", false)); err != nil {
 			return e, err
 		}
 		start := 0
@@ -333,7 +324,7 @@ func finishAttempt(e recoveryEvent, args record, history []recoveryEvent, exhaus
 		e.State, e.Reason = "stopped", "failure_recurred_after_replan"
 	case exhausted:
 		e.State, e.Reason = "stopped", "limit_reached"
-	case e.Stagnation >= stagnationLimit:
+	case e.Stagnation >= StagnationLimit:
 		e.State, e.Reason, e.ReplanPending = "change_strategy", "stagnation", e.Assumption
 	case e.Assumption:
 		e.State, e.Reason = "replan", "assumption_invalidated"

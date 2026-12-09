@@ -1,0 +1,298 @@
+package workflow
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
+)
+
+type stateStore struct {
+	root             string
+	files            *os.Root
+	dir              string
+	lock             *os.File
+	legacy           []string
+	state            State
+	committed        []byte
+	evidenceReserved int
+	failure          error
+	maxStateBytes    int
+	maxStoredBytes   int
+}
+
+func newStateStore(root string, cfg managerConfig) (*stateStore, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace root: %w", err)
+	}
+	abs, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, fmt.Errorf("eval workspace symlinks: %w", err)
+	}
+	files, err := safefs.OpenRoot(abs)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	s := &stateStore{
+		root:           abs,
+		files:          files,
+		dir:            StateDir,
+		maxStateBytes:  cfg.maxStateBytes,
+		maxStoredBytes: cfg.maxStoredBytes,
+		state: State{
+			Version:  stateVersion,
+			Projects: map[string]*Project{},
+			Tasks:    map[string]*Task{},
+			Sessions: map[string]*Session{},
+			Evidence: map[string]*Evidence{},
+			Ledgers:  map[string]*RecoveryLedger{},
+		},
+	}
+	if err := s.open(); err != nil {
+		if s.lock != nil {
+			_ = s.lock.Close()
+		}
+		_ = files.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *stateStore) open() error {
+	if err := s.makeDirs(s.dir); err != nil {
+		return err
+	}
+	lockName := filepath.Join(s.dir, "lock")
+	if err := s.noSymlinks(lockName); err != nil {
+		return err
+	}
+	// O_NOFOLLOW also pins the lock inode against last-component replacement.
+	file, err := s.files.OpenFile(lockName, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("open state lock: %w", err)
+	}
+	s.lock = file
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("lock workflow state: %w", err)
+	}
+	for _, name := range []string{".harness/state/harness.sqlite3", ".harness/state/ledgers"} {
+		if _, err := s.files.Lstat(name); err == nil {
+			s.legacy = append(s.legacy, name)
+		}
+	}
+	body, err := s.readBound(filepath.Join(s.dir, "state.json"), s.maxStoredBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		s.committed, err = json.Marshal(s.state)
+		if err != nil {
+			return fmt.Errorf("encode initial workflow state: %w", err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read workflow state: %w", err)
+	}
+	if err := json.Unmarshal(body, &s.state); err != nil {
+		return fmt.Errorf("decode workflow state: %w", err)
+	}
+	if s.state.Version != stateVersion || s.state.Projects == nil || s.state.Tasks == nil || s.state.Sessions == nil || s.state.Evidence == nil || s.state.Ledgers == nil {
+		return errors.New("unsupported or incomplete Go workflow state")
+	}
+	s.committed = body
+	return nil
+}
+
+func (s *stateStore) close() error {
+	var lockErr, rootErr error
+	if s.lock != nil {
+		lockErr = s.lock.Close()
+	}
+	if s.files != nil {
+		rootErr = s.files.Close()
+	}
+	return errors.Join(s.failure, lockErr, rootErr)
+}
+
+func (s *stateStore) stats() StateStats {
+	return StateStats{
+		CommittedBytes: len(s.committed),
+		ReservedBytes:  s.evidenceReserved,
+		MaxStateBytes:  s.maxStateBytes,
+		MaxStoredBytes: s.maxStoredBytes,
+	}
+}
+
+func (s *stateStore) persist(onFailure func()) error {
+	return s.commitState(false, onFailure)
+}
+
+func (s *stateStore) persistTerminal(onFailure func()) error {
+	return s.commitState(true, onFailure)
+}
+
+func (s *stateStore) commitState(terminal bool, onFailure func()) error {
+	if s.failure != nil {
+		return s.failure
+	}
+	body, err := s.encodeState(s.state, terminal)
+	if err != nil {
+		return s.rejectState(err, onFailure)
+	}
+	return s.writeState(body, onFailure)
+}
+
+func (s *stateStore) encodeState(next State, terminal bool) ([]byte, error) {
+	body, err := json.Marshal(next)
+	if err != nil {
+		return nil, fmt.Errorf("encode workflow state: %w", err)
+	}
+	size := len(body) + s.evidenceReserved
+	if size > s.maxStoredBytes || (!terminal && size > s.maxStateBytes && len(body) >= len(s.committed)) {
+		return nil, ErrStateCapacity
+	}
+	return body, nil
+}
+
+func (s *stateStore) writeState(body []byte, onFailure func()) error {
+	if err := s.atomicWrite(filepath.Join(s.dir, "state.json"), body, s.maxStoredBytes); err != nil {
+		s.failure = fmt.Errorf("persist workflow state: %w", err)
+		if onFailure != nil {
+			onFailure()
+		}
+		return s.failure
+	}
+	s.committed = body
+	return nil
+}
+
+func (s *stateStore) rejectState(reason error, onFailure func()) error {
+	// Decode into a fresh state so a rejected map insertion cannot survive.
+	var previous State
+	if err := json.Unmarshal(s.committed, &previous); err != nil {
+		s.failure = fmt.Errorf("restore committed workflow state: %w", err)
+		if onFailure != nil {
+			onFailure()
+		}
+		return s.failure
+	}
+	s.state = previous
+	return reason
+}
+
+func uid() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (s *stateStore) atomicWrite(name string, body []byte, limit int) error {
+	if len(body) > limit {
+		return fmt.Errorf("%s exceeds %d bytes", name, limit)
+	}
+	if err := s.noSymlinks(name); err != nil {
+		return err
+	}
+	return safefs.WriteFileAtomic(filepath.Join(s.root, name), body, 0o600)
+}
+
+func (s *stateStore) readBound(name string, limit int) ([]byte, error) {
+	if err := s.noSymlinks(name); err != nil {
+		return nil, err
+	}
+	if limit < 0 {
+		return nil, fmt.Errorf("file exceeds %d bytes: %s", limit, name)
+	}
+	absPath := filepath.Join(s.root, name)
+	if limit == 0 {
+		data, err := safefs.ReadFileNoFollow(absPath, 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > 0 {
+			return nil, fmt.Errorf("file exceeds %d bytes: %s", limit, name)
+		}
+		return data, nil
+	}
+	return safefs.ReadFileNoFollow(absPath, int64(limit))
+}
+
+func (s *stateStore) relative(raw string) (string, error) {
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", errors.New("invalid workspace path")
+	}
+	if filepath.IsAbs(raw) {
+		rel, err := filepath.Rel(s.root, raw)
+		if err != nil {
+			return "", fmt.Errorf("relative workspace path: %w", err)
+		}
+		raw = rel
+	}
+	clean := filepath.Clean(raw)
+	if !filepath.IsLocal(clean) {
+		return "", fmt.Errorf("path outside workspace: %q", raw)
+	}
+	return clean, nil
+}
+
+func (s *stateStore) noSymlinks(name string) error {
+	if !filepath.IsLocal(name) {
+		return fmt.Errorf("invalid relative path: %q", name)
+	}
+	if name == "." {
+		return nil
+	}
+	var prefix string
+	for _, part := range strings.Split(name, string(filepath.Separator)) {
+		prefix = filepath.Join(prefix, part)
+		fi, err := s.files.Lstat(prefix)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink is disallowed: %s", prefix)
+		}
+	}
+	return nil
+}
+
+func (s *stateStore) makeDirs(name string) error {
+	if err := s.noSymlinks(name); err != nil {
+		return err
+	}
+	return s.files.MkdirAll(name, 0o700)
+}
+
+func (s *stateStore) userDir(raw string, allowWorktree bool) (string, error) {
+	rel, err := s.relative(raw)
+	if err != nil {
+		return "", err
+	}
+	var extra []string
+	if !allowWorktree {
+		extra = []string{".wt"}
+	}
+	if _, restricted := safefs.HasProtectedSegment(rel, extra...); restricted {
+		return "", fmt.Errorf("restricted workspace path: %q", raw)
+	}
+	if err := s.noSymlinks(rel); err != nil {
+		return "", err
+	}
+	fi, err := s.files.Stat(rel)
+	if err != nil {
+		return "", err
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("not a directory: %q", raw)
+	}
+	return rel, nil
+}

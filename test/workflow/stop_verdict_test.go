@@ -1,4 +1,4 @@
-package workflow
+package workflow_test
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestStopPreservesWorkflowReads(t *testing.T) {
@@ -17,22 +19,24 @@ func TestStopPreservesWorkflowReads(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
-	call(t, m, "project_manage", record{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
+	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
 	addTask(t, m, "stop")
 	worker := createTree(t, m, "stop", "worker")
 	verify := createTree(t, m, "stop", "verify")
 	queued := createTree(t, m, "stop", "queued")
 	defineStream(t, m, "stop", "worker", base, "worker", nil)
 	defineStream(t, m, "stop", "verify", base, "verify", nil)
-	defineStream(t, m, "stop", "queued", base, "queued", record{"depends_csv": "worker"})
-	active := boundSession(t, m, "stop", "worker", str(worker, "ref"), "worker")
-	pending := boundSession(t, m, "stop", "queued", str(queued, "ref"), "queued")
+	defineStream(t, m, "stop", "queued", base, "queued", map[string]any{"depends_csv": "worker"})
+	active := boundSession(t, m, "stop", "worker", strField(worker, "ref"), "worker")
+	pending := boundSession(t, m, "stop", "queued", strField(queued, "ref"), "queued")
 	if pending["status"] != "queued" {
 		t.Fatalf("dependent worker did not queue: %v", pending)
 	}
 
-	verifyArgs := record{"task_id": "stop", "stream_id": "verify", "expected_ref": verify["ref"], "require_changes": false,
-		"check_commands": []string{"verify", "after-cancellation"}}
+	verifyArgs := map[string]any{
+		"task_id": "stop", "stream_id": "verify", "expected_ref": verify["ref"], "require_changes": false,
+		"check_commands": []string{"verify", "after-cancellation"},
+	}
 	type verificationResult struct {
 		value any
 		err   error
@@ -44,15 +48,11 @@ func TestStopPreservesWorkflowReads(t *testing.T) {
 	}()
 	waiting := map[string]bool{"worker": true, "verify": true}
 	for len(waiting) > 0 {
-		select {
-		case got := <-started:
-			if !waiting[got] {
-				t.Fatalf("unexpected command started: %q", got)
-			}
-			delete(waiting, got)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("commands did not start: %v", waiting)
+		got := testutil.WaitForChan(t, started, 5*time.Second, "command start")
+		if !waiting[got] {
+			t.Fatalf("unexpected command started: %q", got)
 		}
+		delete(waiting, got)
 	}
 
 	stopped := make(chan struct{})
@@ -69,7 +69,7 @@ func TestStopPreservesWorkflowReads(t *testing.T) {
 	if result.err != nil {
 		t.Fatal(result.err)
 	}
-	if row := result.value.(record); row["status"] != "CANCELLED" || row["ok"] != false {
+	if row := result.value.(map[string]any); row["status"] != "CANCELLED" || row["ok"] != false {
 		t.Fatalf("verification did not cancel: %v", row)
 	}
 	select {
@@ -84,38 +84,38 @@ func TestStopPreservesWorkflowReads(t *testing.T) {
 	if rows := call(t, m, "task_manage", nil)["tasks"].([]any); len(rows) != 1 {
 		t.Fatalf("task list after Stop: %v", rows)
 	}
-	if row := getRow(call(t, m, "task_manage", record{"action": " GET ", "task_id": "stop"}), "task"); row["task_id"] != "stop" {
+	if row := getRow(call(t, m, "task_manage", map[string]any{"action": " GET ", "task_id": "stop"}), "task"); row["task_id"] != "stop" {
 		t.Fatalf("task lookup after Stop: %v", row)
 	}
 	for _, request := range []struct {
 		tool, action string
-		session      record
+		session      map[string]any
 	}{
 		{"worker_manage", "poll", active},
 		{"task_manage", "session", pending},
 	} {
-		row := getRow(call(t, m, request.tool, record{"action": request.action, "session_id": request.session["session_id"]}), "session")
+		row := getRow(call(t, m, request.tool, map[string]any{"action": request.action, "session_id": request.session["session_id"]}), "session")
 		if row["status"] != "cancelled" {
 			t.Fatalf("worker state after Stop: %v", row)
 		}
 	}
 	for _, op := range []struct {
 		tool string
-		args record
+		args map[string]any
 	}{
-		{"project_manage", record{"action": "upsert"}},
-		{"task_manage", record{"action": "update", "task_id": "stop"}},
-		{"worker_manage", record{"action": "schedule", "task_id": "stop"}},
-		{"worker_manage", record{"action": "cancel", "session_id": active["session_id"]}},
-		{"worktree_manage", record{"action": "remove"}},
-		{"v2_stream_plan", record{"action": "ready", "task_id": "stop"}},
-		{"skill_manage", record{"action": "remove"}},
-		{"v2_record_verdict", record{"task_id": "stop", "stream_id": "verify", "verdict": "FAIL"}},
-		{"recovery_ledger", record{"action": "baseline"}},
-		{"task_manage", record{"action": "unknown"}},
+		{"project_manage", map[string]any{"action": "upsert"}},
+		{"task_manage", map[string]any{"action": "update", "task_id": "stop"}},
+		{"worker_manage", map[string]any{"action": "schedule", "task_id": "stop"}},
+		{"worker_manage", map[string]any{"action": "cancel", "session_id": active["session_id"]}},
+		{"worktree_manage", map[string]any{"action": "remove"}},
+		{"v2_stream_plan", map[string]any{"action": "ready", "task_id": "stop"}},
+		{"skill_manage", map[string]any{"action": "remove"}},
+		{"v2_record_verdict", map[string]any{"task_id": "stop", "stream_id": "verify", "verdict": "FAIL"}},
+		{"recovery_ledger", map[string]any{"action": "baseline"}},
+		{"task_manage", map[string]any{"action": "unknown"}},
 		{"new_workflow_tool", nil},
 		{"v2_verify_stream", verifyArgs},
-		{"v2_verify_integration", record{"check_commands": []string{"unexpected"}}},
+		{"v2_verify_integration", map[string]any{"check_commands": []string{"unexpected"}}},
 	} {
 		rejected(t, m, op.tool, op.args, "workflow manager stopped")
 	}
@@ -132,18 +132,20 @@ func TestVerdictGUIEvidence(t *testing.T) {
 	addTask(t, m, "gui")
 	tree := createTree(t, m, "gui", "one")
 	defineStream(t, m, "gui", "one", base, "owned", nil)
-	ev := call(t, m, "v2_verify_stream", record{"task_id": "gui", "stream_id": "one", "require_changes": false, "check_commands": []string{"true"}})
-	args := record{"task_id": "gui", "stream_id": "one", "verdict": "PASS", "base_ref": base, "ref": tree["ref"],
-		"mechanical_evidence_id": ev["mechanical_evidence_id"]}
+	ev := call(t, m, "v2_verify_stream", map[string]any{"task_id": "gui", "stream_id": "one", "require_changes": false, "check_commands": []string{"true"}})
+	args := map[string]any{
+		"task_id": "gui", "stream_id": "one", "verdict": "PASS", "base_ref": base, "ref": tree["ref"],
+		"mechanical_evidence_id": ev["mechanical_evidence_id"],
+	}
 	previous := call(t, m, "v2_record_verdict", args)
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
 	m = start(t, root, runner)
-	storedVerdict := func() record {
+	storedVerdict := func() map[string]any {
 		t.Helper()
-		plans := call(t, m, "v2_stream_plan", record{"task_id": "gui"})["plans"].([]any)
-		return getRow(plans[0].(record), "verdict")
+		plans := call(t, m, "v2_stream_plan", map[string]any{"task_id": "gui"})["plans"].([]any)
+		return getRow(plans[0].(map[string]any), "verdict")
 	}
 	if row := storedVerdict(); row["verdict_id"] != previous["verdict_id"] || row["gui_evidence_ids"] != nil {
 		t.Fatalf("verdict without GUI evidence did not reopen: %v", row)

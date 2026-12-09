@@ -7,44 +7,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
-type stream struct {
-	ID          string         `json:"stream_id"`
-	TaskID      string         `json:"task_id"`
-	Worktree    string         `json:"worktree_path"`
-	Branch      string         `json:"branch"`
-	InitialRef  string         `json:"initial_ref"`
-	BaseRef     string         `json:"base_ref"`
-	Writes      []string       `json:"write_globs"`
-	Reads       []string       `json:"read_globs"`
-	Depends     []string       `json:"depends"`
-	ReadDepends []string       `json:"read_depends"`
-	Verdict     *verdictRecord `json:"verdict,omitempty"`
-}
-
-func globArgs(args record, key string) ([]string, error) {
-	values, err := listArg(args, key)
-	if err != nil {
-		return nil, err
-	}
-	for i, g := range values {
-		g = strings.TrimPrefix(g, "./")
-		if strings.HasSuffix(g, "/") {
-			g += "**"
-		}
-		if len(g) > 256 || strings.ContainsAny(g, "\\\r\n") {
-			return nil, fmt.Errorf("invalid glob %q", g)
-		}
-		for _, p := range strings.Split(g, "/") {
-			if p == "" || p == "." || p == ".." || (p != "**" && strings.Contains(p, "**")) {
-				return nil, fmt.Errorf("invalid glob %q (use ** as a whole path component)", g)
-			}
-		}
-		values[i] = g
-	}
-	slices.Sort(values)
-	return slices.Compact(values), nil
+type planService struct {
+	m *Manager
 }
 
 func segmentMatch(a, b string, wildcardB bool) bool {
@@ -119,9 +87,13 @@ func overlapping(a, b []string) bool {
 	return false
 }
 
-func deps(s *stream) []string { return append(slices.Clone(s.Depends), s.ReadDepends...) }
+func streamDeps(s *Stream) []string {
+	return append(slices.Clone(s.Depends), s.ReadDepends...)
+}
 
-func orderStreams(streams map[string]*stream, strict bool) ([]string, error) {
+// OrderStreams returns a deterministic topological ordering of streams, checking for cycles
+// and optionally rejecting missing dependency references.
+func OrderStreams(streams map[string]*Stream, strict bool) ([]string, error) {
 	ids := make([]string, 0, len(streams))
 	for id := range streams {
 		ids = append(ids, id)
@@ -145,7 +117,7 @@ func orderStreams(streams map[string]*stream, strict bool) ([]string, error) {
 			return nil
 		}
 		marks[id] = 1
-		for _, up := range deps(s) {
+		for _, up := range streamDeps(s) {
 			if err := visit(up); err != nil {
 				return err
 			}
@@ -162,81 +134,101 @@ func orderStreams(streams map[string]*stream, strict bool) ([]string, error) {
 	return order, nil
 }
 
-func (m *Manager) streamCheckout(ctx context.Context, t *task, s *stream) (checkout, string, error) {
-	repo := filepath.Join(m.root, t.Root)
-	c, err := m.linked(ctx, repo, s.Worktree)
+func (p planService) streamCheckout(ctx context.Context, t *Task, s *Stream) (Checkout, string, error) {
+	repo := filepath.Join(p.m.store.root, t.Root)
+	c, err := (worktreeService{m: p.m}).linked(ctx, repo, s.Worktree)
 	if err != nil {
-		return checkout{}, "", err
+		return Checkout{}, "", err
 	}
 	if c.Branch != s.Branch || c.Detached {
-		return checkout{}, "", errors.New("stale stream checkout branch")
+		return Checkout{}, "", errors.New("stale stream checkout branch")
 	}
 	base, err := checkBase(ctx, repo, s.BaseRef)
 	if err != nil {
-		return checkout{}, "", err
+		return Checkout{}, "", err
 	}
 	if err := ancestor(ctx, c.Path, base, c.Head); err != nil {
-		return checkout{}, "", err
+		return Checkout{}, "", err
 	}
 	return c, base, nil
 }
 
-func (m *Manager) define(ctx context.Context, t *task, args record) (any, error) {
-	id := str(args, "stream_id")
-	if !validID(id) {
-		return nil, errors.New("invalid stream_id")
+func (p planService) define(ctx context.Context, t *Task, args map[string]any) (DefineStreamResult, error) {
+	id := argutil.Str(args, "stream_id", "")
+	if !ValidID(id) {
+		return DefineStreamResult{}, errors.New("invalid stream_id")
 	}
 	if t.Streams[id] != nil {
-		return nil, errors.New("stream binding is immutable")
+		return DefineStreamResult{}, errors.New("stream binding is immutable")
 	}
-	if len(t.Streams) >= maxStreams {
-		return nil, errors.New("stream limit reached")
+	if len(t.Streams) >= MaxStreams {
+		return DefineStreamResult{}, errors.New("stream limit reached")
 	}
-	if act := str(args, "status"); act != "" && act != "planned" {
-		return nil, errors.New("new streams start in planned state")
+	if status := argutil.Str(args, "status", ""); status != "" && status != "planned" {
+		return DefineStreamResult{}, errors.New("new streams start in planned state")
 	}
-	if t.Status == "done" || t.Status == "cancelled" {
-		return nil, errors.New("task is closed")
+	if TaskStatus(t.Status).IsClosed() {
+		return DefineStreamResult{}, errors.New("task is closed")
 	}
-	repo, err := m.repo(ctx, t.Root)
+	wt := worktreeService{m: p.m}
+	repo, err := wt.repo(ctx, t.Root)
 	if err != nil {
-		return nil, err
+		return DefineStreamResult{}, err
 	}
 	path, err := checkoutPath(repo, t.ID, "stream", id, 0)
 	if err != nil {
-		return nil, err
+		return DefineStreamResult{}, err
 	}
-	if raw := str(args, "worktree_path"); raw != "" {
-		rel, err := m.relative(raw)
-		if err != nil || filepath.Join(m.root, rel) != path {
-			return nil, errors.New("stream must use its canonical checkout path")
+	if raw := argutil.Str(args, "worktree_path", ""); raw != "" {
+		rel, err := p.m.store.relative(raw)
+		if err != nil || filepath.Join(p.m.store.root, rel) != path {
+			return DefineStreamResult{}, errors.New("stream must use its canonical checkout path")
 		}
 	}
-	c, err := m.linked(ctx, repo, path)
+	c, err := wt.linked(ctx, repo, path)
 	if err != nil {
-		return nil, err
+		return DefineStreamResult{}, err
 	}
 	if c.Detached {
-		return nil, errors.New("stream checkout must have a branch")
+		return DefineStreamResult{}, errors.New("stream checkout must have a branch")
 	}
-	baseRef := str(args, "base_ref")
-	baseBranch, _, err := refParts(baseRef)
+	baseRef := argutil.Str(args, "base_ref", "")
+	baseBranch, _, err := ParseRefParts(baseRef)
 	if err != nil {
-		return nil, err
+		return DefineStreamResult{}, err
 	}
 	if baseBranch == c.Branch {
-		return nil, errors.New("stream must use a separate branch from base")
+		return DefineStreamResult{}, errors.New("stream must use a separate branch from base")
 	}
 	base, err := checkBase(ctx, repo, baseRef)
 	if err != nil {
-		return nil, err
+		return DefineStreamResult{}, err
 	}
 	if err := ancestor(ctx, c.Path, base, c.Head); err != nil {
-		return nil, err
+		return DefineStreamResult{}, err
 	}
-	if err := m.clean(ctx, c, false); err != nil {
-		return nil, err
+	if err := wt.clean(ctx, c, false); err != nil {
+		return DefineStreamResult{}, err
 	}
+	s, err := buildStreamFromArgs(t.ID, id, baseRef, c, args)
+	if err != nil {
+		return DefineStreamResult{}, err
+	}
+	if err := validateStreamDependencies(t, s); err != nil {
+		return DefineStreamResult{}, err
+	}
+	t.Streams[id] = s
+	if _, err := OrderStreams(t.Streams, false); err != nil {
+		delete(t.Streams, id)
+		return DefineStreamResult{}, err
+	}
+	if err := p.m.persist(); err != nil {
+		return DefineStreamResult{}, err
+	}
+	return DefineStreamResult{OK: true, Action: "define_stream", Plan: s}, nil
+}
+
+func buildStreamFromArgs(taskID, id, baseRef string, c Checkout, args map[string]any) (*Stream, error) {
 	writes, err := globArgs(args, "write_globs")
 	if err != nil {
 		return nil, err
@@ -248,78 +240,85 @@ func (m *Manager) define(ctx context.Context, t *task, args record) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	hard, err := listArg(args, "depends")
+	hard, err := ParseListArg(args, "depends")
 	if err != nil {
 		return nil, err
 	}
-	read, err := listArg(args, "read_depends")
+	read, err := ParseListArg(args, "read_depends")
 	if err != nil {
 		return nil, err
 	}
-	s := &stream{ID: id, TaskID: t.ID, Worktree: path, Branch: c.Branch, InitialRef: c.Ref, BaseRef: baseRef, Writes: writes, Reads: reads, Depends: hard, ReadDepends: read}
+	return &Stream{
+		ID:          id,
+		TaskID:      taskID,
+		Worktree:    c.Path,
+		Branch:      c.Branch,
+		InitialRef:  c.Ref,
+		BaseRef:     baseRef,
+		Writes:      writes,
+		Reads:       reads,
+		Depends:     hard,
+		ReadDepends: read,
+	}, nil
+}
+
+func validateStreamDependencies(t *Task, s *Stream) error {
 	seen := map[string]bool{}
-	for _, d := range deps(s) {
-		if !validID(d) || seen[d] || d == id {
-			return nil, fmt.Errorf("invalid or duplicate dependency %s", d)
+	for _, d := range streamDeps(s) {
+		if !ValidID(d) || seen[d] || d == s.ID {
+			return fmt.Errorf("invalid or duplicate dependency %s", d)
 		}
 		seen[d] = true
 	}
 	for _, other := range t.Streams {
-		if other.BaseRef != baseRef {
-			return nil, errors.New("streams must share the same base ref")
+		if other.BaseRef != s.BaseRef {
+			return errors.New("streams must share the same base ref")
 		}
-		if other.Branch == c.Branch || other.Worktree == c.Path || overlapping(writes, other.Writes) {
-			return nil, fmt.Errorf("overlapping write ownership or checkout with %s", other.ID)
+		if other.Branch == s.Branch || other.Worktree == s.Worktree || overlapping(s.Writes, other.Writes) {
+			return fmt.Errorf("overlapping write ownership or checkout with %s", other.ID)
 		}
-		if overlapping(reads, other.Writes) && !slices.Contains(read, other.ID) {
-			return nil, fmt.Errorf("read overlap with %s requires read_depends", other.ID)
+		if overlapping(s.Reads, other.Writes) && !slices.Contains(s.ReadDepends, other.ID) {
+			return fmt.Errorf("read overlap with %s requires read_depends", other.ID)
 		}
-		if overlapping(other.Reads, writes) && !slices.Contains(other.ReadDepends, id) {
-			return nil, fmt.Errorf("read overlap with %s requires read_depends", id)
+		if overlapping(other.Reads, s.Writes) && !slices.Contains(other.ReadDepends, s.ID) {
+			return fmt.Errorf("read overlap with %s requires read_depends", s.ID)
 		}
 	}
-	for _, up := range read {
-		if other := t.Streams[up]; other != nil && !overlapping(reads, other.Writes) {
-			return nil, fmt.Errorf("read dependency %s does not overlap read paths", up)
+	for _, up := range s.ReadDepends {
+		if other := t.Streams[up]; other != nil && !overlapping(s.Reads, other.Writes) {
+			return fmt.Errorf("read dependency %s does not overlap read paths", up)
 		}
 	}
 	for _, other := range t.Streams {
-		if slices.Contains(other.ReadDepends, id) && !overlapping(other.Reads, writes) {
-			return nil, fmt.Errorf("read dependency from %s does not overlap read paths", other.ID)
+		if slices.Contains(other.ReadDepends, s.ID) && !overlapping(other.Reads, s.Writes) {
+			return fmt.Errorf("read dependency from %s does not overlap read paths", other.ID)
 		}
 	}
-	t.Streams[id] = s
-	if _, err := orderStreams(t.Streams, false); err != nil {
-		delete(t.Streams, id)
-		return nil, err
-	}
-	if err := m.persist(); err != nil {
-		return nil, err
-	}
-	return record{"ok": true, "action": "define_stream", "plan": s}, nil
+	return nil
 }
 
-func (m *Manager) plans(ctx context.Context, args record) (any, error) {
-	act := action(args, "list")
-	tid, sid := str(args, "task_id"), str(args, "stream_id")
+func (p planService) handle(ctx context.Context, args map[string]any) (any, error) {
+	act := actionArg(args, "list")
+	tid := argutil.Str(args, "task_id", "")
+	sid := argutil.Str(args, "stream_id", "")
 	if act == "list" {
-		items := []*stream{}
-		for _, t := range m.state.Tasks {
+		items := []*Stream{}
+		for _, t := range p.m.store.state.Tasks {
 			if tid == "" || tid == t.ID {
 				for _, s := range t.Streams {
 					items = append(items, s)
 				}
 			}
 		}
-		slices.SortFunc(items, func(a, b *stream) int { return strings.Compare(a.TaskID+"/"+a.ID, b.TaskID+"/"+b.ID) })
-		return record{"ok": true, "action": act, "plans": items, "count": len(items)}, nil
+		slices.SortFunc(items, func(a, b *Stream) int { return strings.Compare(a.TaskID+"/"+a.ID, b.TaskID+"/"+b.ID) })
+		return PlanListReport{OK: true, Action: act, Plans: items, Count: len(items)}, nil
 	}
-	t := m.state.Tasks[tid]
+	t := p.m.store.state.Tasks[tid]
 	if t == nil {
 		return nil, errors.New("unknown task")
 	}
 	if act == "define_stream" {
-		return m.define(ctx, t, args)
+		return p.define(ctx, t, args)
 	}
 	if sid != "" && t.Streams[sid] == nil {
 		return nil, errors.New("unknown stream")
@@ -327,90 +326,89 @@ func (m *Manager) plans(ctx context.Context, args record) (any, error) {
 	if len(t.Streams) == 0 {
 		return nil, errors.New("no streams planned")
 	}
-	order, err := orderStreams(t.Streams, true)
+	order, err := OrderStreams(t.Streams, true)
 	if err != nil {
 		return nil, err
 	}
-	if raw := str(args, "repo_path"); raw != "" {
-		rel, err := m.relative(raw)
+	if raw := argutil.Str(args, "repo_path", ""); raw != "" {
+		rel, err := p.m.store.relative(raw)
 		if err != nil || rel != t.Root {
 			return nil, errors.New("repository disagrees with immutable task root")
 		}
 	}
-	if ref := str(args, "base_ref"); ref != "" && ref != t.Streams[order[0]].BaseRef {
+	if ref := argutil.Str(args, "base_ref", ""); ref != "" && ref != t.Streams[order[0]].BaseRef {
 		return nil, errors.New("base ref disagrees with plan")
 	}
-	issues := []string{}
-	observed := []record{}
 	if act == "join_check" {
-		return m.joinCheck(ctx, t, order, args)
+		return (verifyService{m: p.m}).joinCheck(ctx, t, order, args)
 	}
 	if act != "preflight" && act != "ready" && act != "invalidate" {
 		return nil, fmt.Errorf("unsupported plan action %q", act)
 	}
+	return p.evaluatePlan(ctx, t, order, act, sid)
+}
+
+func (p planService) evaluatePlan(ctx context.Context, t *Task, order []string, act, sid string) (PlanCheckReport, error) {
+	issues := []string{}
+	observed := []StreamObservation{}
 	selected := []string{}
+	wt := worktreeService{m: p.m}
 	for _, id := range order {
 		if sid != "" && id != sid {
 			continue
 		}
 		s := t.Streams[id]
-		c, _, err := m.streamCheckout(ctx, t, s)
+		c, _, err := p.streamCheckout(ctx, t, s)
 		if err == nil {
-			err = m.clean(ctx, c, false)
+			err = wt.clean(ctx, c, false)
 		}
 		if err == nil && act == "ready" {
-			_, err = m.dependencies(ctx, t, s)
+			_, err = p.dependencies(ctx, t, s)
 		}
 		if err == nil && act == "invalidate" {
-			_, err = m.checkedPass(ctx, t, s, map[string]string{})
+			_, err = p.checkedPass(ctx, t, s, map[string]string{})
 		}
 		if err != nil {
 			issues = append(issues, id+": "+err.Error())
 			continue
 		}
 		selected = append(selected, id)
-		observed = append(observed, record{"stream_id": id, "worktree": c.Path, "branch": c.Branch, "head": c.Head, "ref": c.Ref})
+		observed = append(observed, StreamObservation{
+			StreamID: id,
+			Worktree: c.Path,
+			Branch:   c.Branch,
+			Head:     c.Head,
+			Ref:      c.Ref,
+		})
 	}
-	_, base, _ := refParts(t.Streams[order[0]].BaseRef)
-	out := record{
-		"ok":            len(issues) == 0,
-		"action":        act,
-		"adaptive_path": adaptivePath(t, order),
-		"order":         order,
-		"errors":        issues,
-		"base":          base,
-		"streams":       observed,
+	_, base, _ := ParseRefParts(t.Streams[order[0]].BaseRef)
+	report := PlanCheckReport{
+		OK:           len(issues) == 0,
+		Action:       act,
+		AdaptivePath: ComputeAdaptivePath(t, order),
+		Order:        order,
+		Errors:       issues,
+		Base:         base,
+		Streams:      observed,
 	}
 	if act == "ready" {
-		out["ready_streams"] = selected
+		report.ReadyStreams = &selected
 	}
 	if act == "invalidate" {
-		out["valid_streams"] = selected
+		report.ValidStreams = &selected
 	}
-	return out, nil
+	return report, nil
 }
 
-func adaptivePath(t *task, order []string) string {
-	for _, id := range order {
-		if s := t.Streams[id]; s != nil && (len(s.Depends) > 0 || len(s.ReadDepends) > 0) {
-			return "promoted_dag"
-		}
-	}
-	if len(order) <= 1 {
-		return "single_stream_fast"
-	}
-	return "independent_parallel"
-}
-
-func (m *Manager) dependencies(ctx context.Context, t *task, s *stream) (map[string]string, error) {
+func (p planService) dependencies(ctx context.Context, t *Task, s *Stream) (map[string]string, error) {
 	out := map[string]string{}
 	memo := map[string]string{}
-	for _, id := range deps(s) {
+	for _, id := range streamDeps(s) {
 		up := t.Streams[id]
 		if up == nil {
 			return nil, fmt.Errorf("missing dependency %s", id)
 		}
-		ref, err := m.checkedPass(ctx, t, up, memo)
+		ref, err := p.checkedPass(ctx, t, up, memo)
 		if err != nil {
 			return nil, fmt.Errorf("dependency %s: %w", id, err)
 		}
@@ -419,7 +417,7 @@ func (m *Manager) dependencies(ctx context.Context, t *task, s *stream) (map[str
 	return out, nil
 }
 
-func (m *Manager) checkedPass(ctx context.Context, t *task, s *stream, memo map[string]string) (string, error) {
+func (p planService) checkedPass(ctx context.Context, t *Task, s *Stream, memo map[string]string) (string, error) {
 	if ref := memo[s.ID]; ref != "" {
 		return ref, nil
 	}
@@ -427,64 +425,71 @@ func (m *Manager) checkedPass(ctx context.Context, t *task, s *stream, memo map[
 	if v == nil || v.Verdict != "PASS" {
 		return "", fmt.Errorf("no current PASS for %s", s.ID)
 	}
-	if m.pathBusy(s.Worktree) {
+	if p.m.pathBusy(s.Worktree) {
 		return "", fmt.Errorf("dependency %s is busy", s.ID)
 	}
-	c, base, err := m.streamCheckout(ctx, t, s)
+	c, base, err := p.streamCheckout(ctx, t, s)
 	if err != nil {
 		return "", err
 	}
 	if c.Ref != v.Ref || s.BaseRef != v.BaseRef {
 		return "", fmt.Errorf("stale PASS for %s", s.ID)
 	}
-	ev := m.state.Evidence[v.Evidence]
+	ev := p.m.store.state.Evidence[v.Evidence]
 	if ev == nil || !ev.Passed || ev.Ref != v.Ref || ev.BaseRef != v.BaseRef || ev.TaskID != t.ID || ev.StreamID != s.ID || ev.Worktree != c.Path {
 		return "", fmt.Errorf("missing bound evidence for %s", s.ID)
 	}
-	snapshot, err := m.snapshot(ctx, c)
+	snapshot, err := (worktreeService{m: p.m}).snapshot(ctx, c)
 	if err != nil {
 		return "", err
 	}
 	if snapshot != ev.Snapshot {
 		return "", fmt.Errorf("stale checkout snapshot for %s", s.ID)
 	}
-	for _, id := range deps(s) {
+	if err := p.verifyUpstreamPasses(ctx, t, s, c, base, v, memo); err != nil {
+		return "", err
+	}
+	memo[s.ID] = v.Ref
+	return v.Ref, nil
+}
+
+func (p planService) verifyUpstreamPasses(ctx context.Context, t *Task, s *Stream, c Checkout, base string, v *Verdict, memo map[string]string) error {
+	for _, id := range streamDeps(s) {
 		up := t.Streams[id]
 		if up == nil {
-			return "", fmt.Errorf("missing dependency %s", id)
+			return fmt.Errorf("missing dependency %s", id)
 		}
-		ref, err := m.checkedPass(ctx, t, up, memo)
+		ref, err := p.checkedPass(ctx, t, up, memo)
 		if err != nil {
-			return "", err
+			return err
 		}
 		seen := v.Dependencies[id]
 		if seen == ref {
 			continue
 		}
 		if !slices.Contains(s.ReadDepends, id) {
-			return "", fmt.Errorf("stale hard dependency %s", id)
+			return fmt.Errorf("stale hard dependency %s", id)
 		}
-		oldBranch, old, err := refParts(seen)
-		_, head, _ := refParts(ref)
+		oldBranch, old, err := ParseRefParts(seen)
+		_, head, _ := ParseRefParts(ref)
 		if err != nil || oldBranch != up.Branch {
-			return "", fmt.Errorf("invalid historical read binding %s", id)
+			return fmt.Errorf("invalid historical read binding %s", id)
 		}
 		if err := ancestor(ctx, c.Path, base, old); err != nil {
-			return "", err
+			return err
 		}
 		if err := ancestor(ctx, c.Path, old, head); err != nil {
-			return "", err
+			return err
 		}
 		paths, err := readDependencyPaths(ctx, c.Path, old, head)
 		if err != nil {
-			return "", err
+			return err
 		}
-		for _, p := range paths {
-			if matchesAny(p, s.Reads) {
-				return "", fmt.Errorf("stale read dependency %s changed %q", id, p)
+		for _, changed := range paths {
+			if matchesAny(changed, s.Reads) {
+				return fmt.Errorf("stale read dependency %s changed %q", id, changed)
 			}
 		}
 	}
-	memo[s.ID] = v.Ref
-	return v.Ref, nil
+	return nil
 }

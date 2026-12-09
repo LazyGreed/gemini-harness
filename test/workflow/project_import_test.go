@@ -1,4 +1,4 @@
-package workflow
+package workflow_test
 
 import (
 	"context"
@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 const projectTestURL = "https://github.com/LazyGreed/gemini-harness"
@@ -47,20 +50,17 @@ unset GIT_DIR
 %q -C checkout config remote.origin.url %q
 `, calls, git, extra, git, source, git, projectTestURL+".git")
 	shim := filepath.Join(bin, "git")
-	writeFile(t, shim, script)
-	if err := os.Chmod(shim, 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, shim, []byte(script), 0o700)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return calls
 }
 
-func assertProjectImportClean(t *testing.T, m *Manager) {
+func assertProjectImportClean(t *testing.T, m *workflow.Manager) {
 	t.Helper()
 	if count := call(t, m, "project_manage", nil)["count"]; count != float64(0) {
 		t.Fatalf("unexpected project count %v", count)
 	}
-	staged, err := filepath.Glob(filepath.Join(m.root, m.dir, "clone-*"))
+	staged, err := filepath.Glob(filepath.Join(m.WorkspaceRoot(), m.StateDir(), "clone-*"))
 	if err != nil || len(staged) != 0 {
 		t.Fatalf("staged clone remains: %v, %v", staged, err)
 	}
@@ -73,18 +73,18 @@ func TestProjectImportCloneAndReuse(t *testing.T) {
 		t.Setenv(name, "forbidden")
 	}
 	m := start(t, root, nil)
-	args := record{"action": "upsert", "repo_url": projectTestURL}
+	args := map[string]any{"action": "upsert", "repo_url": projectTestURL}
 	p := getRow(call(t, m, "project_manage", args), "project")
 	id := p["project_id"]
 	if p["root_path"] != "gemini-harness" || p["name"] != "gemini-harness" || p["repo_url"] != projectTestURL+".git" {
 		t.Fatalf("wrong project defaults: %v", p)
 	}
 	checkout := filepath.Join(root, "gemini-harness")
-	if body, err := os.ReadFile(filepath.Join(checkout, "seed")); err != nil || string(body) != "seed\n" {
-		t.Fatalf("working checkout missing seed: %q, %v", body, err)
+	if body := testutil.ReadFile(t, filepath.Join(checkout, "seed")); body != "seed\n" {
+		t.Fatalf("working checkout missing seed: %q", body)
 	}
-	writeFile(t, filepath.Join(checkout, "seed"), "local edit\n")
-	updated := getRow(call(t, m, "project_manage", record{"action": "upsert", "repo_url": projectTestURL + ".git", "name": "Harness", "description": "Local notes"}), "project")
+	testutil.WriteFile(t, filepath.Join(checkout, "seed"), "local edit\n")
+	updated := getRow(call(t, m, "project_manage", map[string]any{"action": "upsert", "repo_url": projectTestURL + ".git", "name": "Harness", "description": "Local notes"}), "project")
 	if updated["project_id"] != id || updated["name"] != "Harness" || updated["description"] != "Local notes" {
 		t.Fatalf("wrong project update: %v", updated)
 	}
@@ -93,19 +93,19 @@ func TestProjectImportCloneAndReuse(t *testing.T) {
 	}
 	m = start(t, root, nil)
 	repeat := getRow(call(t, m, "project_manage", args), "project")
-	got := getRow(call(t, m, "project_manage", record{"action": "get", "project_id": id}), "project")
+	got := getRow(call(t, m, "project_manage", map[string]any{"action": "get", "project_id": id}), "project")
 	listed := call(t, m, "project_manage", nil)["projects"].([]any)
 	if repeat["project_id"] != id || repeat["name"] != "Harness" || repeat["description"] != "Local notes" || got["project_id"] != id || len(listed) != 1 || listed[0].(map[string]any)["project_id"] != id {
 		t.Fatalf("project changed across restart: repeat %v, get %v, list %v", repeat, got, listed)
 	}
-	if body, err := os.ReadFile(filepath.Join(checkout, "seed")); err != nil || string(body) != "local edit\n" {
-		t.Fatalf("working copy edit lost: %q, %v", body, err)
+	if body := testutil.ReadFile(t, filepath.Join(checkout, "seed")); body != "local edit\n" {
+		t.Fatalf("working copy edit lost: %q", body)
 	}
-	rejected(t, m, "project_manage", record{"action": "upsert", "repo_url": "https://github.com/another/gemini-harness"}, "registered GitHub repository")
-	if body, err := os.ReadFile(calls); err != nil || string(body) != "clone\n" {
-		t.Fatalf("expected one clone, got %q, %v", body, err)
+	rejected(t, m, "project_manage", map[string]any{"action": "upsert", "repo_url": "https://github.com/another/gemini-harness"}, "registered GitHub repository")
+	if body := testutil.ReadFile(t, calls); body != "clone\n" {
+		t.Fatalf("expected one clone, got %q", body)
 	}
-	local := getRow(call(t, m, "project_manage", record{"action": "upsert", "root_path": "p", "name": "Existing directory"}), "project")
+	local := getRow(call(t, m, "project_manage", map[string]any{"action": "upsert", "root_path": "p", "name": "Existing directory"}), "project")
 	if local["project_id"] == id || local["root_path"] != "p" || local["name"] != "Existing directory" {
 		t.Fatalf("wrong local project: %v", local)
 	}
@@ -122,15 +122,15 @@ func TestProjectImportRejectsUnsafeURLsAndCollisions(t *testing.T) {
 		"https://github.com/../repo", "https://github.com/Owner/..", "https://github.com/Owner/.harness", "https://github.com/Owner/.git",
 		"https://github.com/Owner/repo/", "https://github.com/Owner/repo\n", "git@github.com:Owner/repo", "/tmp/repo",
 	} {
-		rejected(t, m, "project_manage", record{"action": "upsert", "repo_url": url}, "repo_url")
+		rejected(t, m, "project_manage", map[string]any{"action": "upsert", "repo_url": url}, "repo_url")
 	}
-	rejected(t, m, "project_manage", record{"action": "upsert", "repo_url": projectTestURL, "root_path": "p"}, "mutually exclusive")
-	args := record{"action": "upsert", "repo_url": projectTestURL}
+	rejected(t, m, "project_manage", map[string]any{"action": "upsert", "repo_url": projectTestURL, "root_path": "p"}, "mutually exclusive")
+	args := map[string]any{"action": "upsert", "repo_url": projectTestURL}
 	dest := filepath.Join(root, "gemini-harness")
-	writeFile(t, dest, "collision")
+	testutil.WriteFile(t, dest, "collision")
 	rejected(t, m, "project_manage", args, "already exists")
-	if body, err := os.ReadFile(dest); err != nil || string(body) != "collision" {
-		t.Fatalf("collision contents changed: %q, %v", body, err)
+	if body := testutil.ReadFile(t, dest); body != "collision" {
+		t.Fatalf("collision contents changed: %q", body)
 	}
 	if err := os.Remove(dest); err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestProjectImportRejectsUnsafeURLsAndCollisions(t *testing.T) {
 	if err := os.Remove(dest); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(dest, 0700); err != nil {
+	if err := os.Mkdir(dest, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	rejected(t, m, "project_manage", args, "already exists")
@@ -155,14 +155,14 @@ func TestProjectImportRejectsUnsafeURLsAndCollisions(t *testing.T) {
 	if err := os.Rename(source, dest); err != nil {
 		t.Fatal(err)
 	}
-	command(t, dest, "config", "remote.origin.url", "https://github.com/another/gemini-harness.git")
-	command(t, dest, "config", "url."+projectTestURL+".git.insteadOf", "https://github.com/another/gemini-harness.git")
+	testutil.Git(t, dest, "config", "remote.origin.url", "https://github.com/another/gemini-harness.git")
+	testutil.Git(t, dest, "config", "url."+projectTestURL+".git.insteadOf", "https://github.com/another/gemini-harness.git")
 	rejected(t, m, "project_manage", args, "matching GitHub origin")
-	command(t, dest, "config", "remote.origin.url", projectTestURL)
-	command(t, dest, "config", "--add", "remote.origin.url", projectTestURL)
+	testutil.Git(t, dest, "config", "remote.origin.url", projectTestURL)
+	testutil.Git(t, dest, "config", "--add", "remote.origin.url", projectTestURL)
 	rejected(t, m, "project_manage", args, "matching GitHub origin")
-	command(t, dest, "config", "--replace-all", "remote.origin.url", projectTestURL)
-	writeFile(t, filepath.Join(dest, ".git", "shallow"), command(t, dest, "rev-parse", "HEAD")+"\n")
+	testutil.Git(t, dest, "config", "--replace-all", "remote.origin.url", projectTestURL)
+	testutil.WriteFile(t, filepath.Join(dest, ".git", "shallow"), testutil.Git(t, dest, "rev-parse", "HEAD")+"\n")
 	rejected(t, m, "project_manage", args, "safe full checkout")
 	if err := os.Remove(filepath.Join(dest, ".git", "shallow")); err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestProjectImportFailedClone(t *testing.T) {
 	root, source, _ := fixture(t)
 	projectGitShim(t, source, `mkdir checkout; printf 'private Git output\n' >&2; exit 128`)
 	m := start(t, root, nil)
-	_, err := m.Call(context.Background(), "project_manage", record{"action": "upsert", "repo_url": projectTestURL})
+	_, err := m.Call(context.Background(), "project_manage", map[string]any{"action": "upsert", "repo_url": projectTestURL})
 	if err == nil || !strings.Contains(err.Error(), "exists, is public, and is reachable") || strings.Contains(err.Error(), "private Git output") {
 		t.Fatalf("unexpected clone failure: %v", err)
 	}
@@ -193,9 +193,9 @@ func TestProjectImportFailedClone(t *testing.T) {
 func TestProjectImportChecksCapacityAndEnrollsBeforePublication(t *testing.T) {
 	root, source, _ := fixture(t)
 	projectGitShim(t, source, "")
-	m := start(t, root, nil)
+	m := startWithOptions(t, root, nil, workflow.WithStateLimits(32<<10, 64<<10))
 	dest := filepath.Join(root, "gemini-harness")
-	args := record{"action": "upsert", "repo_url": projectTestURL}
+	args := map[string]any{"action": "upsert", "repo_url": projectTestURL}
 	calls := 0
 	m.SetProjectMetadataEnroller(func(_ context.Context, slug, stagedCheckout string) error {
 		calls++
@@ -213,17 +213,16 @@ func TestProjectImportChecksCapacityAndEnrollsBeforePublication(t *testing.T) {
 		}
 		return nil
 	})
-	m.mu.Lock()
-	m.evidenceReserved = maxState
-	m.mu.Unlock()
+
+	addTask(t, m, "pad")
+	fillTaskState(t, m, "pad")
 	rejected(t, m, "project_manage", args, "state capacity")
 	if calls != 0 {
 		t.Fatalf("capacity rejection called enrollment %d times", calls)
 	}
 	assertProjectImportClean(t, m)
-	m.mu.Lock()
-	m.evidenceReserved = 0
-	m.mu.Unlock()
+
+	call(t, m, "task_manage", map[string]any{"action": "update", "task_id": "pad", "state_json": `{}`})
 	rejected(t, m, "project_manage", args, "inventory write failed")
 	assertProjectImportClean(t, m)
 	call(t, m, "project_manage", args)
@@ -238,16 +237,16 @@ func TestProjectImportChecksCapacityAndEnrollsBeforePublication(t *testing.T) {
 func TestProjectImportRetryAfterStateWriteFailure(t *testing.T) {
 	root, source, _ := fixture(t)
 	calls := projectGitShim(t, source, "")
-	m, err := New(root, nil)
+	m, err := workflow.New(root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	statePath := filepath.Join(root, m.dir, "state.json")
+	statePath := filepath.Join(root, m.StateDir(), "state.json")
 	if err := os.Symlink("missing-state-file", statePath); err != nil {
 		t.Fatal(err)
 	}
-	args := record{"action": "upsert", "repo_url": projectTestURL}
+	args := map[string]any{"action": "upsert", "repo_url": projectTestURL}
 	rejected(t, m, "project_manage", args, "persist workflow state")
 	if err := m.Close(); err == nil {
 		t.Fatal("manager did not report its persistence failure")
@@ -258,8 +257,8 @@ func TestProjectImportRetryAfterStateWriteFailure(t *testing.T) {
 	m = start(t, root, nil)
 	assertProjectImportClean(t, m)
 	call(t, m, "project_manage", args)
-	if body, err := os.ReadFile(calls); err != nil || string(body) != "clone\n" {
-		t.Fatalf("retry should reuse the published checkout, got %q, %v", body, err)
+	if body := testutil.ReadFile(t, calls); body != "clone\n" {
+		t.Fatalf("retry should reuse the published checkout, got %q", body)
 	}
 }
 
@@ -277,26 +276,22 @@ while [ ! -e %q ]; do sleep 0.02; done`, ready, release))
 			m := start(t, root, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			args := record{"action": "upsert", "repo_url": projectTestURL}
+			args := map[string]any{"action": "upsert", "repo_url": projectTestURL}
 			done := make(chan error, 1)
 			go func() {
 				_, err := m.Call(ctx, "project_manage", args)
 				done <- err
 			}()
-			var pids []string
-			for len(pids) < 2 && ctx.Err() == nil {
+			pids := testutil.WaitUntilValue(t, 5*time.Second, "blocking Git fixture", func() ([]string, bool) {
 				select {
 				case err := <-done:
 					t.Fatalf("clone finished before reaching the blocking Git fixture: %v", err)
 				default:
 				}
 				body, _ := os.ReadFile(ready)
-				pids = strings.Fields(string(body))
-				time.Sleep(10 * time.Millisecond)
-			}
-			if len(pids) != 2 {
-				t.Fatal("clone did not reach the blocking Git fixture")
-			}
+				fields := strings.Fields(string(body))
+				return fields, len(fields) == 2
+			})
 			if _, err := m.Call(ctx, "project_manage", nil); err != nil {
 				t.Fatalf("list was blocked by the running clone: %v", err)
 			}
@@ -306,10 +301,10 @@ while [ ! -e %q ]; do sleep 0.02; done`, ready, release))
 			dest := filepath.Join(root, "gemini-harness")
 			switch mode {
 			case "collision":
-				if err := os.Mkdir(dest, 0700); err != nil {
+				if err := os.Mkdir(dest, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				writeFile(t, release, "continue")
+				testutil.WriteFile(t, release, "continue")
 			case "caller cancellation":
 				cancel()
 			case "manager stop":
@@ -321,12 +316,7 @@ while [ ! -e %q ]; do sleep 0.02; done`, ready, release))
 					t.Fatal("manager stop waited for the caller deadline")
 				}
 			}
-			var result error
-			select {
-			case result = <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("project call did not finish")
-			}
+			result := testutil.WaitForChan(t, done, 5*time.Second, "project call completion")
 			switch mode {
 			case "collision":
 				if result == nil || !strings.Contains(result.Error(), "appeared during clone") {
@@ -339,7 +329,7 @@ while [ ! -e %q ]; do sleep 0.02; done`, ready, release))
 			case "caller cancellation", "manager stop":
 				want := context.Canceled
 				if mode == "manager stop" {
-					want = errManagerStopped
+					want = workflow.ErrManagerStopped
 				}
 				if !errors.Is(result, want) {
 					t.Fatalf("wanted %v, got %v", want, result)
@@ -348,17 +338,10 @@ while [ ! -e %q ]; do sleep 0.02; done`, ready, release))
 					t.Fatalf("cancellation left a destination: %v", err)
 				}
 				for _, pid := range pids {
-					limit := time.Now().Add(time.Second)
-					for {
+					testutil.WaitUntil(t, time.Second, "Git process "+pid+" exit", func() bool {
 						status, err := os.ReadFile(filepath.Join("/proc", pid, "stat"))
-						if errors.Is(err, os.ErrNotExist) || strings.Contains(string(status), ") Z ") {
-							break
-						}
-						if time.Now().After(limit) {
-							t.Fatalf("Git process %s survived cancellation", pid)
-						}
-						time.Sleep(10 * time.Millisecond)
-					}
+						return errors.Is(err, os.ErrNotExist) || strings.Contains(string(status), ") Z ")
+					})
 				}
 			}
 			assertProjectImportClean(t, m)
@@ -397,43 +380,36 @@ done
 exec %q "$@"
 `, realGit, source, realGit, projectTestURL+".git", realGit, source, realGit)
 	shim := filepath.Join(bin, "git")
-	writeFile(t, shim, script)
-	if err := os.Chmod(shim, 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, shim, []byte(script), 0o700)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	m := start(t, root, nil)
-	p := getRow(call(t, m, "project_manage", record{"action": "upsert", "repo_url": projectTestURL}), "project")
+	p := getRow(call(t, m, "project_manage", map[string]any{"action": "upsert", "repo_url": projectTestURL}), "project")
 	id := p["project_id"].(string)
 	checkout := filepath.Join(root, "gemini-harness")
 
-	// Already up-to-date refresh reports updated=false.
-	same := call(t, m, "project_manage", record{"action": "refresh", "project_id": id})
+	same := call(t, m, "project_manage", map[string]any{"action": "refresh", "project_id": id})
 	if same["updated"] != false || same["previous_commit"] != same["commit"] {
 		t.Fatalf("expected no-op refresh, got %v", same)
 	}
 
-	// Advance upstream and refresh fast-forwards cleanly.
-	writeFile(t, filepath.Join(source, "seed"), "upstream v2\n")
-	command(t, source, "add", "seed")
-	command(t, source, "commit", "-m", "upstream v2")
-	upstreamHead := command(t, source, "rev-parse", "HEAD")
+	testutil.WriteFile(t, filepath.Join(source, "seed"), "upstream v2\n")
+	testutil.Git(t, source, "add", "seed")
+	testutil.Git(t, source, "commit", "-m", "upstream v2")
+	upstreamHead := testutil.Git(t, source, "rev-parse", "HEAD")
 
-	refreshed := call(t, m, "project_manage", record{"action": "refresh", "project_id": id})
+	refreshed := call(t, m, "project_manage", map[string]any{"action": "refresh", "project_id": id})
 	if refreshed["updated"] != true || refreshed["commit"] != upstreamHead {
 		t.Fatalf("expected fast-forward to %s, got %v", upstreamHead, refreshed)
 	}
-	if body, err := os.ReadFile(filepath.Join(checkout, "seed")); err != nil || string(body) != "upstream v2\n" {
-		t.Fatalf("refreshed checkout missing upstream v2: %q, %v", body, err)
+	if body := testutil.ReadFile(t, filepath.Join(checkout, "seed")); body != "upstream v2\n" {
+		t.Fatalf("refreshed checkout missing upstream v2: %q", body)
 	}
 
-	// Dirty tracked file blocks refresh.
-	writeFile(t, filepath.Join(checkout, "seed"), "dirty local\n")
-	rejected(t, m, "project_manage", record{"action": "refresh", "project_id": id}, "uncommitted local changes")
-	writeFile(t, filepath.Join(checkout, "seed"), "upstream v2\n")
+	testutil.WriteFile(t, filepath.Join(checkout, "seed"), "dirty local\n")
+	rejected(t, m, "project_manage", map[string]any{"action": "refresh", "project_id": id}, "uncommitted local changes")
+	testutil.WriteFile(t, filepath.Join(checkout, "seed"), "upstream v2\n")
 
-	// Local non-GitHub project cannot be refreshed.
-	local := getRow(call(t, m, "project_manage", record{"action": "upsert", "root_path": "p", "name": "Local"}), "project")
-	rejected(t, m, "project_manage", record{"action": "refresh", "project_id": local["project_id"]}, "repo_url")
+	local := getRow(call(t, m, "project_manage", map[string]any{"action": "upsert", "root_path": "p", "name": "Local"}), "project")
+	rejected(t, m, "project_manage", map[string]any{"action": "refresh", "project_id": local["project_id"]}, "repo_url")
 }

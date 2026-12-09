@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
 const (
@@ -18,8 +20,12 @@ const (
 	maxSkillDepth   = 8
 )
 
-func (m *Manager) contextFile(path string) (string, bool, error) {
-	b, err := m.readBound(path, maxContextFile)
+type workspaceService struct {
+	m *Manager
+}
+
+func (ws workspaceService) contextFile(path string) (string, bool, error) {
+	b, err := ws.m.store.readBound(path, maxContextFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", false, nil
 	}
@@ -32,59 +38,76 @@ func (m *Manager) contextFile(path string) (string, bool, error) {
 	return string(b), true, nil
 }
 
-func (m *Manager) bootstrap(args record) (any, error) {
-	pid := str(args, "project_id")
-	root, err := m.projectRoot(pid)
+func (ws workspaceService) bootstrap(args map[string]any) (BootstrapReport, error) {
+	pid := argutil.Str(args, "project_id", "")
+	root, err := (projectService{m: ws.m}).rootFor(pid)
 	if err != nil {
-		return nil, err
+		return BootstrapReport{}, err
 	}
-	effective := record{}
+	effective := map[string]ContextDocument{}
 	for _, name := range []string{"AGENTS.md", "GEMINI.md"} {
-		s, exists, err := m.contextFile(name)
+		s, exists, err := ws.contextFile(name)
 		if err != nil {
-			return nil, err
+			return BootstrapReport{}, err
 		}
 		if exists {
-			effective[name] = record{"source": "root", "content": s}
+			effective[name] = ContextDocument{Source: "root", Content: s}
 		}
 		if root == "." {
 			continue
 		}
-		s, exists, err = m.contextFile(filepath.Join(root, name))
+		s, exists, err = ws.contextFile(filepath.Join(root, name))
 		if err != nil {
-			return nil, err
+			return BootstrapReport{}, err
 		}
 		if exists {
-			effective[name] = record{"source": "project", "content": s}
+			effective[name] = ContextDocument{Source: "project", Content: s}
 		}
 	}
-	items := []record{}
-	for _, t := range m.state.Tasks {
-		if (pid == "" || t.ProjectID == pid) && t.Status != "done" && t.Status != "cancelled" {
-			items = append(items, record{"task_id": t.ID, "session_id": t.SessionID, "title": t.Title, "status": t.Status, "project_id": t.ProjectID})
+	items := []ActiveTaskSummary{}
+	for _, t := range ws.m.store.state.Tasks {
+		if (pid == "" || t.ProjectID == pid) && !TaskStatus(t.Status).IsClosed() {
+			items = append(items, ActiveTaskSummary{
+				TaskID:    t.ID,
+				SessionID: t.SessionID,
+				Title:     t.Title,
+				Status:    t.Status,
+				ProjectID: t.ProjectID,
+			})
 		}
 	}
-	slices.SortFunc(items, func(a, b record) int { return strings.Compare(str(a, "task_id"), str(b, "task_id")) })
+	slices.SortFunc(items, func(a, b ActiveTaskSummary) int { return strings.Compare(a.TaskID, b.TaskID) })
 	if len(items) > 25 {
 		items = items[:25]
 	}
-	projectRows := []*project{}
-	for _, p := range m.state.Projects {
+	projectRows := []*Project{}
+	for _, p := range ws.m.store.state.Projects {
 		projectRows = append(projectRows, p)
 	}
-	slices.SortFunc(projectRows, func(a, b *project) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(projectRows, func(a, b *Project) int { return strings.Compare(a.ID, b.ID) })
 	if len(projectRows) > 20 {
 		projectRows = projectRows[:20]
 	}
-	return record{"ok": true, "workspace_root": m.root, "project_id": pid, "project_dir": root, "effective_context": effective,
-		"state": record{"projects": projectRows, "active_tasks": items, "cursor": m.state.Cursor}, "legacy_quarantined": m.legacy}, nil
+	return BootstrapReport{
+		OK:               true,
+		WorkspaceRoot:    ws.m.store.root,
+		ProjectID:        pid,
+		ProjectDir:       root,
+		EffectiveContext: effective,
+		State: BootstrapStateSummary{
+			Projects:    projectRows,
+			ActiveTasks: items,
+			Cursor:      ws.m.store.state.Cursor,
+		},
+		LegacyQuarantined: ws.m.store.legacy,
+	}, nil
 }
 
-func (m *Manager) dirEntries(path string, limit int) ([]os.DirEntry, error) {
-	if err := m.noSymlinks(path); err != nil {
+func (ws workspaceService) dirEntries(path string, limit int) ([]os.DirEntry, error) {
+	if err := ws.m.store.noSymlinks(path); err != nil {
 		return nil, err
 	}
-	f, err := m.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	f, err := ws.m.store.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -100,28 +123,16 @@ func (m *Manager) dirEntries(path string, limit int) ([]os.DirEntry, error) {
 	return items, nil
 }
 
-func (m *Manager) frontmatter(path string) (record, error) {
-	if err := m.noSymlinks(path); err != nil {
-		return nil, err
-	}
-	f, err := m.files.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+func (ws workspaceService) frontmatter(path string) (SkillFrontmatter, error) {
+	b, err := ws.m.store.readBound(path, maxContextFile)
 	if err != nil {
-		return nil, err
+		return SkillFrontmatter{}, err
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() || fi.Size() > maxContextFile {
-		return nil, errors.New("skill entrypoint must be a bounded regular file")
-	}
-	b, err := io.ReadAll(io.LimitReader(f, 8192))
-	if err != nil {
-		return nil, err
+	if len(b) > 8192 {
+		b = b[:8192]
 	}
 	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
-	meta := record{}
+	var meta SkillFrontmatter
 	if len(lines) == 0 || lines[0] != "---" {
 		return meta, nil
 	}
@@ -130,32 +141,46 @@ func (m *Manager) frontmatter(path string) (record, error) {
 			return meta, nil
 		}
 		key, value, found := strings.Cut(line, ":")
-		if found && (key == "name" || key == "description") {
-			meta[key] = strings.Trim(strings.TrimSpace(value), "\"'")
+		if !found {
+			continue
+		}
+		trimmed := strings.Trim(strings.TrimSpace(value), "\"'")
+		switch key {
+		case "name":
+			meta.Name = trimmed
+		case "description":
+			meta.Description = trimmed
 		}
 	}
-	return nil, errors.New("skill frontmatter exceeds discovery bounds or has no closing delimiter")
+	return SkillFrontmatter{}, errors.New("skill frontmatter exceeds discovery bounds or has no closing delimiter")
 }
 
-func (m *Manager) skillMetadata(dir, name, scope string) (record, error) {
+func (ws workspaceService) skillMetadata(dir, name, scope string) (SkillSummary, error) {
 	path := filepath.Join(dir, "SKILL.md")
-	meta, err := m.frontmatter(path)
+	meta, err := ws.frontmatter(path)
 	if err != nil {
-		return nil, err
+		return SkillSummary{}, err
 	}
-	display := str(meta, "name")
+	display := meta.Name
 	if display == "" {
 		display = name
 	}
-	return record{"name": display, "dir_name": name, "description": str(meta, "description"), "scope": scope, "path": path, "frontmatter": meta}, nil
+	return SkillSummary{
+		Name:        display,
+		DirName:     name,
+		Description: meta.Description,
+		Scope:       scope,
+		Path:        path,
+		Frontmatter: meta,
+	}, nil
 }
 
-func (m *Manager) skills(args record) (any, error) {
-	root, err := m.projectRoot(str(args, "project_id"))
+func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, error) {
+	root, err := (projectService{m: ws.m}).rootFor(argutil.Str(args, "project_id", ""))
 	if err != nil {
-		return nil, err
+		return SkillListReport{}, err
 	}
-	items := map[string]record{}
+	items := map[string]SkillSummary{}
 	counts := map[string]int{}
 	dirs, scopes := []string{"skills"}, []string{"workspace"}
 	if root != "." {
@@ -163,38 +188,44 @@ func (m *Manager) skills(args record) (any, error) {
 		scopes = append(scopes, "project")
 	}
 	for i, dir := range dirs {
-		entries, err := m.dirEntries(dir, maxSkillEntries)
+		entries, err := ws.dirEntries(dir, maxSkillEntries)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return SkillListReport{}, err
 		}
 		for _, entry := range entries {
 			name := entry.Name()
-			if !validID(name) || !entry.IsDir() {
+			if !ValidID(name) || !entry.IsDir() {
 				continue
 			}
-			meta, err := m.skillMetadata(filepath.Join(dir, name), name, scopes[i])
+			meta, err := ws.skillMetadata(filepath.Join(dir, name), name, scopes[i])
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return SkillListReport{}, err
 			}
 			if i == 1 {
-				meta["overrides_workspace"] = items[name] != nil
+				_, exists := items[name]
+				meta.OverridesWorkspace = &exists
 			}
 			items[name] = meta
 			counts[scopes[i]]++
 		}
 	}
-	rows := []record{}
+	rows := make([]SkillSummary, 0, len(items))
 	for _, item := range items {
 		rows = append(rows, item)
 	}
-	slices.SortFunc(rows, func(a, b record) int { return strings.Compare(str(a, "dir_name"), str(b, "dir_name")) })
-	return record{"skills": rows, "count": len(rows), "workspace_count": counts["workspace"], "project_count": counts["project"]}, nil
+	slices.SortFunc(rows, func(a, b SkillSummary) int { return strings.Compare(a.DirName, b.DirName) })
+	return SkillListReport{
+		Skills:         rows,
+		Count:          len(rows),
+		WorkspaceCount: counts["workspace"],
+		ProjectCount:   counts["project"],
+	}, nil
 }
 
 func safeSkillFile(path string) bool {
@@ -213,12 +244,12 @@ func safeSkillFile(path string) bool {
 	return true
 }
 
-func (m *Manager) skillFiles(dir string) ([]string, error) {
+func (ws workspaceService) skillFiles(dir string) ([]string, error) {
 	files := []string{}
 	seen := 0
 	var walk func(string, int) error
 	walk = func(rel string, depth int) error {
-		entries, err := m.dirEntries(filepath.Join(dir, rel), maxSkillEntries-seen)
+		entries, err := ws.dirEntries(filepath.Join(dir, rel), maxSkillEntries-seen)
 		if err != nil {
 			return err
 		}
@@ -247,73 +278,80 @@ func (m *Manager) skillFiles(dir string) ([]string, error) {
 	return files, err
 }
 
-func (m *Manager) skill(args record) (any, error) {
-	name := str(args, "name")
-	if !validID(name) {
+func (ws workspaceService) manageSkill(args map[string]any) (any, error) {
+	name := argutil.Str(args, "name", "")
+	if !ValidID(name) {
 		return nil, errors.New("invalid skill name")
 	}
-	root, err := m.projectRoot(str(args, "project_id"))
+	root, err := (projectService{m: ws.m}).rootFor(argutil.Str(args, "project_id", ""))
 	if err != nil {
 		return nil, err
 	}
 	dir := filepath.Join(root, "skills", name)
-	act := action(args, "read")
+	act := actionArg(args, "read")
 	scope := "workspace"
 	if root != "." {
 		scope = "project"
 	}
 	switch act {
 	case "read", "read_file":
-		meta, err := m.skillMetadata(dir, name, scope)
+		meta, err := ws.skillMetadata(dir, name, scope)
 		if errors.Is(err, os.ErrNotExist) && scope == "project" {
 			dir = filepath.Join("skills", name)
-			meta, err = m.skillMetadata(dir, name, "workspace")
+			meta, err = ws.skillMetadata(dir, name, "workspace")
 		}
 		if err != nil {
 			return nil, err
 		}
 		file := "SKILL.md"
 		if act == "read_file" {
-			file = str(args, "path")
+			file = argutil.Str(args, "path", "")
 			if !safeSkillFile(file) {
 				return nil, errors.New("invalid skill-relative file path")
 			}
 		}
-		content, exists, err := m.contextFile(filepath.Join(dir, file))
+		content, exists, err := ws.contextFile(filepath.Join(dir, file))
 		if err != nil {
 			return nil, err
 		}
 		if !exists {
 			return nil, errors.New("skill file not found")
 		}
-		meta["content"] = content
-		meta["path"] = filepath.Join(dir, file)
+		detail := SkillDetail{
+			Name:        meta.Name,
+			DirName:     meta.DirName,
+			Description: meta.Description,
+			Scope:       meta.Scope,
+			Path:        filepath.Join(dir, file),
+			Frontmatter: meta.Frontmatter,
+			Content:     content,
+		}
 		if act == "read" {
-			files, err := m.skillFiles(dir)
+			files, err := ws.skillFiles(dir)
 			if err != nil {
 				return nil, err
 			}
-			meta["references"] = slices.DeleteFunc(files, func(f string) bool { return f == "SKILL.md" })
+			detail.References = slices.DeleteFunc(files, func(f string) bool { return f == "SKILL.md" })
 		}
-		return meta, nil
+		return detail, nil
 	case "install_local":
-		return m.installSkill(args, dir, name)
+		return ws.installSkill(args, dir, name)
 	case "remove":
-		if _, err := m.userDir(dir, false); err != nil {
+		if _, err := ws.m.store.userDir(dir, false); err != nil {
 			return nil, err
 		}
-		if _, err := m.frontmatter(filepath.Join(dir, "SKILL.md")); err != nil {
+		if _, err := ws.frontmatter(filepath.Join(dir, "SKILL.md")); err != nil {
 			return nil, err
 		}
-		quarantine := filepath.Join(m.dir, "quarantine")
-		if err := m.makeDirs(quarantine); err != nil {
+		quarantine := filepath.Join(ws.m.store.dir, "quarantine")
+		if err := ws.m.store.makeDirs(quarantine); err != nil {
 			return nil, err
 		}
 		dest := filepath.Join(quarantine, name+"-"+uid())
-		if err := m.files.Rename(dir, dest); err != nil {
+		if err := ws.m.store.files.Rename(dir, dest); err != nil {
 			return nil, err
 		}
-		return record{"action": act, "name": name, "removed": dir, "quarantined_at": dest}, nil
+		return SkillRemovalResult{Action: act, Name: name, Removed: dir, QuarantinedAt: dest}, nil
 	case "install_git":
 		return nil, errors.New("remote skill installation is unavailable; stage a local workspace copy")
 	default:
@@ -321,54 +359,54 @@ func (m *Manager) skill(args record) (any, error) {
 	}
 }
 
-func (m *Manager) installSkill(args record, dir, name string) (any, error) {
-	src, err := m.userDir(str(args, "source"), false)
+func (ws workspaceService) installSkill(args map[string]any, dir, name string) (SkillInstallResult, error) {
+	src, err := ws.m.store.userDir(argutil.Str(args, "source", ""), false)
 	if err != nil {
-		return nil, err
+		return SkillInstallResult{}, err
 	}
 	if src == "." || within(dir, src) || within(src, dir) {
-		return nil, errors.New("skill source overlaps destination or workspace root")
+		return SkillInstallResult{}, errors.New("skill source overlaps destination or workspace root")
 	}
-	meta, err := m.frontmatter(filepath.Join(src, "SKILL.md"))
+	meta, err := ws.frontmatter(filepath.Join(src, "SKILL.md"))
 	if err != nil {
-		return nil, err
+		return SkillInstallResult{}, err
 	}
-	if err := m.noSymlinks(dir); err != nil {
-		return nil, err
+	if err := ws.m.store.noSymlinks(dir); err != nil {
+		return SkillInstallResult{}, err
 	}
-	if _, err := m.files.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("destination skill already exists or cannot be inspected")
+	if _, err := ws.m.store.files.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		return SkillInstallResult{}, errors.New("destination skill already exists or cannot be inspected")
 	}
-	files, err := m.skillFiles(src)
+	files, err := ws.skillFiles(src)
 	if err != nil {
-		return nil, err
+		return SkillInstallResult{}, err
 	}
 	parent := filepath.Dir(dir)
-	if err := m.makeDirs(parent); err != nil {
-		return nil, err
+	if err := ws.m.store.makeDirs(parent); err != nil {
+		return SkillInstallResult{}, err
 	}
 	stage := filepath.Join(parent, ".workflow-"+uid())
-	if err := m.files.Mkdir(stage, 0700); err != nil {
-		return nil, err
+	if err := ws.m.store.files.Mkdir(stage, 0o700); err != nil {
+		return SkillInstallResult{}, err
 	}
-	defer m.files.RemoveAll(stage)
+	defer ws.m.store.files.RemoveAll(stage)
 	budget := 2 << 20
 	for _, file := range files {
-		b, err := m.readBound(filepath.Join(src, file), min(maxContextFile, budget))
+		b, err := ws.m.store.readBound(filepath.Join(src, file), min(maxContextFile, budget))
 		if err != nil {
-			return nil, err
+			return SkillInstallResult{}, err
 		}
 		budget -= len(b)
 		path := filepath.Join(stage, file)
-		if err := m.makeDirs(filepath.Dir(path)); err != nil {
-			return nil, err
+		if err := ws.m.store.makeDirs(filepath.Dir(path)); err != nil {
+			return SkillInstallResult{}, err
 		}
-		if err := m.atomicWrite(path, b, maxContextFile); err != nil {
-			return nil, err
+		if err := ws.m.store.atomicWrite(path, b, maxContextFile); err != nil {
+			return SkillInstallResult{}, err
 		}
 	}
-	if err := m.files.Rename(stage, dir); err != nil {
-		return nil, err
+	if err := ws.m.store.files.Rename(stage, dir); err != nil {
+		return SkillInstallResult{}, err
 	}
-	return record{"action": "install_local", "name": name, "path": dir, "frontmatter": meta, "files": files}, nil
+	return SkillInstallResult{Action: "install_local", Name: name, Path: dir, Frontmatter: meta, Files: files}, nil
 }

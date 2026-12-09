@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,19 +14,17 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const maxGitOutput = 8 << 20
 
 var oidPattern = regexp.MustCompile(`^(?:[a-f0-9]{40}|[a-f0-9]{64})$`)
 
-type boundedOutput struct{ bytes.Buffer }
-
-func (b *boundedOutput) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > maxGitOutput {
-		return 0, errors.New("Git output limit exceeded")
-	}
-	return b.Buffer.Write(p)
+type worktreeService struct {
+	m *Manager
 }
 
 func git(ctx context.Context, repo string, args ...string) (string, error) {
@@ -37,31 +34,55 @@ func git(ctx context.Context, repo string, args ...string) (string, error) {
 func gitWithIndex(ctx context.Context, repo, indexPath, input string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	base := []string{"-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null", "-c", "core.untrackedCache=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true", "-c", "core.ignoreStat=false"}
+	base := []string{
+		"-C", repo,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.attributesFile=/dev/null",
+		"-c", "core.untrackedCache=false",
+		"-c", "core.fileMode=true",
+		"-c", "core.symlinks=true",
+		"-c", "core.ignoreStat=false",
+	}
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 	cmd.Env = workflowGitEnv("")
 	if indexPath != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+indexPath)
 		cmd.Stdin = strings.NewReader(input)
 	}
-	var out, stderr boundedOutput
-	cmd.Stdout, cmd.Stderr = &out, &stderr
+	out := safefs.NewStrictLimitedBuffer(maxGitOutput)
+	stderr := safefs.NewStrictLimitedBuffer(maxGitOutput)
+	cmd.Stdout, cmd.Stderr = out, stderr
 	cmd.WaitDelay = time.Second
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 1024 {
-			msg = msg[:1024]
+		if errors.Is(err, safefs.ErrBufferLimitExceeded) {
+			return "", fmt.Errorf("git %s: Git output limit exceeded: %w", args[0], err)
 		}
+		msg := safefs.TrimAndTruncateUTF8(stderr.String(), MaxReasonBytes)
 		return "", fmt.Errorf("git %s: %w %s", args[0], err, msg)
 	}
 	return out.String(), nil
 }
 
 func workflowGitEnv(protocol string) []string {
-	return []string{"PATH=" + os.Getenv("PATH"), "HOME=/dev/null", "XDG_CONFIG_HOME=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_PROTOCOL_FROM_USER=0", "GIT_ALLOW_PROTOCOL=" + protocol, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=/dev/null",
+		"XDG_CONFIG_HOME=/dev/null",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_PROTOCOL_FROM_USER=0",
+		"GIT_ALLOW_PROTOCOL=" + protocol,
+		"GIT_TERMINAL_PROMPT=0",
+		"LC_ALL=C",
+	}
 }
 
 func gitLine(ctx context.Context, repo string, args ...string) (string, error) {
@@ -85,7 +106,8 @@ func commitOID(ctx context.Context, repo, spec string) (string, error) {
 	return s, nil
 }
 
-func refParts(ref string) (string, string, error) {
+// ParseRefParts splits a pinned branch@full-commit reference into branch and commit SHA.
+func ParseRefParts(ref string) (string, string, error) {
 	at := strings.LastIndexByte(ref, '@')
 	if at < 1 || !oidPattern.MatchString(ref[at+1:]) {
 		return "", "", fmt.Errorf("expected branch@full-commit, got %q", ref)
@@ -102,7 +124,7 @@ func checkBranch(ctx context.Context, repo, branch string) error {
 }
 
 func checkBase(ctx context.Context, repo, ref string) (string, error) {
-	branch, sha, err := refParts(ref)
+	branch, sha, err := ParseRefParts(ref)
 	if err != nil {
 		return "", err
 	}
@@ -110,8 +132,11 @@ func checkBase(ctx context.Context, repo, ref string) (string, error) {
 		return "", err
 	}
 	tip, err := commitOID(ctx, repo, "refs/heads/"+branch)
-	if err != nil || tip != sha {
-		return "", fmt.Errorf("stale base ref %s (observed %s): %v", ref, tip, err)
+	if err != nil {
+		return "", fmt.Errorf("stale base ref %s (observed %s): %w", ref, tip, err)
+	}
+	if tip != sha {
+		return "", fmt.Errorf("stale base ref %s (observed %s)", ref, tip)
 	}
 	return sha, nil
 }
@@ -124,62 +149,64 @@ func ancestor(ctx context.Context, repo, old, new string) error {
 	return nil
 }
 
-type checkout struct {
-	Path     string `json:"worktree"`
-	Branch   string `json:"branch,omitempty"`
-	Head     string `json:"head"`
-	Ref      string `json:"ref,omitempty"`
-	Detached bool   `json:"detached"`
-	Primary  bool   `json:"is_primary"`
-	Prunable bool   `json:"prunable"`
-	Common   string `json:"common_dir,omitempty"`
-	Admin    string `json:"git_dir,omitempty"`
+func within(path, scope string) bool {
+	rel, err := filepath.Rel(scope, path)
+	return err == nil && filepath.IsLocal(rel)
 }
 
-func (m *Manager) repo(ctx context.Context, raw string) (string, error) {
-	rel, err := m.userDir(raw, false)
+func (w worktreeService) repo(ctx context.Context, raw string) (string, error) {
+	rel, err := w.m.store.userDir(raw, false)
 	if err != nil {
 		return "", err
 	}
-	return m.primaryRepo(ctx, rel)
+	return w.primaryRepo(ctx, rel)
 }
 
-func (m *Manager) primaryRepo(ctx context.Context, rel string) (string, error) {
-	repo := filepath.Join(m.root, rel)
+func (w worktreeService) primaryRepo(ctx context.Context, rel string) (string, error) {
+	repo := filepath.Join(w.m.store.root, rel)
 	gitDir := filepath.Join(rel, ".git")
-	if err := m.noSymlinks(gitDir); err != nil {
+	if err := w.m.store.noSymlinks(gitDir); err != nil {
 		return "", err
 	}
-	fi, err := m.files.Stat(gitDir)
+	fi, err := w.m.store.files.Stat(gitDir)
 	if err != nil || !fi.IsDir() {
 		return "", fmt.Errorf("primary checkout with a local .git directory required: %s", repo)
 	}
-	if err := m.safeGitConfig(ctx, repo); err != nil {
+	if err := w.safeGitConfig(ctx, repo); err != nil {
 		return "", err
 	}
 	loc, err := gitLine(ctx, repo, "rev-parse", "--show-toplevel")
-	if err != nil || loc != repo {
-		return "", fmt.Errorf("not a primary checkout: %s: %v", repo, err)
+	if err != nil {
+		return "", fmt.Errorf("not a primary checkout: %s: %w", repo, err)
+	}
+	if loc != repo {
+		return "", fmt.Errorf("not a primary checkout: %s", repo)
 	}
 	return repo, nil
 }
 
-func (m *Manager) safeGitConfig(ctx context.Context, repo string) error {
-	rel, err := m.relative(repo)
+func (w worktreeService) safeGitConfig(ctx context.Context, repo string) error {
+	rel, err := w.m.store.relative(repo)
 	if err != nil {
 		return err
 	}
 	cfg := filepath.Join(rel, ".git", "config")
-	if _, err := m.readBound(cfg, maxText); err != nil {
+	if _, err := w.m.store.readBound(cfg, MaxTextBytes); err != nil {
 		return err
 	}
-	for _, path := range []string{"HEAD", "index", "packed-refs", "shallow", "commondir", "objects", "objects/info", "objects/info/alternates", "objects/info/http-alternates", "refs", "worktrees", "info", "info/exclude", "info/attributes", "info/grafts"} {
-		if err := m.noSymlinks(filepath.Join(rel, ".git", path)); err != nil {
+	protected := []string{
+		"HEAD", "index", "packed-refs", "shallow", "commondir",
+		"objects", "objects/info", "objects/info/alternates", "objects/info/http-alternates",
+		"refs", "worktrees", "info", "info/exclude", "info/attributes", "info/grafts",
+	}
+	for _, path := range protected {
+		if err := w.m.store.noSymlinks(filepath.Join(rel, ".git", path)); err != nil {
 			return err
 		}
 	}
-	for _, path := range []string{"commondir", "objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"} {
-		if _, err := m.files.Lstat(filepath.Join(rel, ".git", path)); !errors.Is(err, os.ErrNotExist) {
+	disallowed := []string{"commondir", "objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"}
+	for _, path := range disallowed {
+		if _, err := w.m.store.files.Lstat(filepath.Join(rel, ".git", path)); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("external Git metadata is disallowed: %s", path)
 		}
 	}
@@ -197,13 +224,13 @@ func (m *Manager) safeGitConfig(ctx context.Context, repo string) error {
 	return nil
 }
 
-func registrations(ctx context.Context, repo string) ([]checkout, error) {
+func registrations(ctx context.Context, repo string) ([]Checkout, error) {
 	out, err := git(ctx, repo, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, err
 	}
-	rows := []checkout{}
-	var row checkout
+	rows := []Checkout{}
+	var row Checkout
 	for field := range strings.SplitSeq(out, "\x00") {
 		key, val, _ := strings.Cut(field, " ")
 		switch key {
@@ -223,34 +250,29 @@ func registrations(ctx context.Context, repo string) ([]checkout, error) {
 					row.Ref = row.Branch + "@" + row.Head
 				}
 				rows = append(rows, row)
-				row = checkout{}
+				row = Checkout{}
 			}
 		}
 	}
 	return rows, nil
 }
 
-func within(path, scope string) bool {
-	rel, err := filepath.Rel(scope, path)
-	return err == nil && filepath.IsLocal(rel)
-}
-
-func (m *Manager) linked(ctx context.Context, repo, path string) (checkout, error) {
-	var empty checkout
+func (w worktreeService) linked(ctx context.Context, repo, path string) (Checkout, error) {
+	var empty Checkout
 	if !within(path, filepath.Join(repo, ".wt")) || path == filepath.Join(repo, ".wt") {
 		return empty, errors.New("linked checkout must be under the primary checkout's .wt directory")
 	}
-	if _, err := m.userDir(path, true); err != nil {
+	if _, err := w.m.store.userDir(path, true); err != nil {
 		return empty, err
 	}
-	if err := m.safeGitConfig(ctx, repo); err != nil {
+	if err := w.safeGitConfig(ctx, repo); err != nil {
 		return empty, err
 	}
 	rows, err := registrations(ctx, repo)
 	if err != nil {
 		return empty, err
 	}
-	var row checkout
+	var row Checkout
 	for _, r := range rows {
 		if r.Path == path {
 			row = r
@@ -261,63 +283,82 @@ func (m *Manager) linked(ctx context.Context, repo, path string) (checkout, erro
 	if row.Path == "" || row.Prunable || (row.Branch == "" && !row.Detached) || !oidPattern.MatchString(row.Head) {
 		return empty, fmt.Errorf("missing or stale worktree registration: %s", path)
 	}
-	rel, _ := m.relative(path)
-	ptr, err := m.readBound(filepath.Join(rel, ".git"), 4096)
-	if err != nil {
+	if err := w.validateLinkedAdminFiles(repo, path, &row); err != nil {
 		return empty, err
+	}
+	if err := verifyLinkedHeadAndBranch(ctx, path, row); err != nil {
+		return empty, err
+	}
+	loc, err := gitLine(ctx, path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir")
+	if err != nil || loc != strings.Join([]string{path, row.Admin, row.Common}, "\n") {
+		return empty, errors.New("Git resolved an unexpected worktree or common directory")
+	}
+	return row, nil
+}
+
+func (w worktreeService) validateLinkedAdminFiles(repo, path string, row *Checkout) error {
+	rel, err := w.m.store.relative(path)
+	if err != nil {
+		return err
+	}
+	ptr, err := w.m.store.readBound(filepath.Join(rel, ".git"), 4096)
+	if err != nil {
+		return err
 	}
 	admin, found := strings.CutPrefix(strings.TrimSuffix(string(ptr), "\n"), "gitdir: ")
 	common := filepath.Join(repo, ".git")
 	if !found || !filepath.IsAbs(admin) || filepath.Clean(admin) != admin || filepath.Dir(admin) != filepath.Join(common, "worktrees") {
-		return empty, errors.New("invalid linked Git admin location")
+		return errors.New("invalid linked Git admin location")
 	}
-	adminRel, err := m.relative(admin)
+	adminRel, err := w.m.store.relative(admin)
 	if err != nil {
-		return empty, err
+		return err
 	}
 	for _, f := range []string{"index", "HEAD", "commondir", "gitdir"} {
-		if err := m.noSymlinks(filepath.Join(adminRel, f)); err != nil {
-			return empty, err
+		if err := w.m.store.noSymlinks(filepath.Join(adminRel, f)); err != nil {
+			return err
 		}
 	}
-	back, err := m.readBound(filepath.Join(adminRel, "gitdir"), 4096)
+	back, err := w.m.store.readBound(filepath.Join(adminRel, "gitdir"), 4096)
 	if err != nil || strings.TrimSuffix(string(back), "\n") != filepath.Join(path, ".git") {
-		return empty, errors.New("invalid linked Git backlink")
+		return errors.New("invalid linked Git backlink")
 	}
-	commonRef, err := m.readBound(filepath.Join(adminRel, "commondir"), 4096)
+	commonRef, err := w.m.store.readBound(filepath.Join(adminRel, "commondir"), 4096)
 	if err != nil || string(commonRef) != "../..\n" {
-		return empty, errors.New("invalid linked Git common directory")
+		return errors.New("invalid linked Git common directory")
 	}
+	row.Common, row.Admin = common, admin
+	return nil
+}
+
+func verifyLinkedHeadAndBranch(ctx context.Context, path string, row Checkout) error {
 	head, err := commitOID(ctx, path, "HEAD")
 	if err != nil || head != row.Head {
-		return empty, errors.New("worktree HEAD disagrees with Git registration")
+		return errors.New("worktree HEAD disagrees with Git registration")
 	}
 	branch, err := gitLine(ctx, path, "symbolic-ref", "--quiet", "HEAD")
 	if row.Detached {
 		if !gitCode(err, 1) {
-			return empty, errors.New("detached HEAD disagrees with Git registration")
+			return errors.New("detached HEAD disagrees with Git registration")
 		}
-	} else if err != nil || branch != "refs/heads/"+row.Branch {
-		return empty, errors.New("worktree branch disagrees with Git registration")
+		return nil
 	}
-	loc, err := gitLine(ctx, path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir")
-	if err != nil || loc != strings.Join([]string{path, admin, common}, "\n") {
-		return empty, errors.New("Git resolved an unexpected worktree or common directory")
+	if err != nil || branch != "refs/heads/"+row.Branch {
+		return errors.New("worktree branch disagrees with Git registration")
 	}
-	row.Common, row.Admin = common, admin
-	return row, nil
+	return nil
 }
 
-func (m *Manager) checkOperation(c checkout) error {
+func (w worktreeService) checkOperation(c Checkout) error {
 	if c.Prunable || c.Admin == "" {
 		return errors.New("valid linked Git admin directory required")
 	}
-	admin, err := m.relative(c.Admin)
+	admin, err := w.m.store.relative(c.Admin)
 	if err != nil {
 		return err
 	}
 	for _, marker := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"} {
-		_, err := m.files.Lstat(filepath.Join(admin, marker))
+		_, err := w.m.store.files.Lstat(filepath.Join(admin, marker))
 		if err == nil {
 			return fmt.Errorf("Git operation in progress: %s", marker)
 		}
@@ -328,15 +369,15 @@ func (m *Manager) checkOperation(c checkout) error {
 	return nil
 }
 
-func (m *Manager) checkSubmodule(c checkout, path string) error {
-	rel, err := m.relative(filepath.Join(c.Path, path))
+func (w worktreeService) checkSubmodule(c Checkout, path string) error {
+	rel, err := w.m.store.relative(filepath.Join(c.Path, path))
 	if err != nil {
 		return err
 	}
-	if err := m.noSymlinks(rel); err != nil {
+	if err := w.m.store.noSymlinks(rel); err != nil {
 		return err
 	}
-	root, err := m.files.OpenRoot(rel)
+	root, err := w.m.store.files.OpenRoot(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -355,7 +396,7 @@ func (m *Manager) checkSubmodule(c checkout, path string) error {
 	return nil
 }
 
-func (m *Manager) indexEntries(ctx context.Context, c checkout) (string, error) {
+func (w worktreeService) indexEntries(ctx context.Context, c Checkout) (string, error) {
 	index, err := git(ctx, c.Path, "ls-files", "-v", "--stage", "-z")
 	if err != nil {
 		return "", err
@@ -377,7 +418,7 @@ func (m *Manager) indexEntries(ctx context.Context, c checkout) (string, error) 
 			return "", fmt.Errorf("hidden index entry: %q", path)
 		}
 		if strings.HasPrefix(meta, "160000 ") {
-			if err := m.checkSubmodule(c, path); err != nil {
+			if err := w.checkSubmodule(c, path); err != nil {
 				return "", err
 			}
 		}
@@ -387,50 +428,46 @@ func (m *Manager) indexEntries(ctx context.Context, c checkout) (string, error) 
 	return entries.String(), nil
 }
 
-func (m *Manager) worktreeChanges(ctx context.Context, c checkout, includeIgnored bool) ([]string, error) {
-	if err := m.checkOperation(c); err != nil {
-		return nil, err
-	}
+func (w worktreeService) verifyTreeSubmodules(ctx context.Context, c Checkout) error {
 	tree, err := git(ctx, c.Path, "ls-tree", "-r", "-z", c.Head, "--")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for item := range strings.SplitSeq(tree, "\x00") {
-		if strings.HasPrefix(item, "160000 commit ") {
-			_, path, found := strings.Cut(item, "\t")
-			if !found || path == "" {
-				return nil, errors.New("invalid submodule tree entry")
-			}
-			if err := m.checkSubmodule(c, path); err != nil {
-				return nil, err
-			}
+		if !strings.HasPrefix(item, "160000 commit ") {
+			continue
+		}
+		_, path, found := strings.Cut(item, "\t")
+		if !found || path == "" {
+			return errors.New("invalid submodule tree entry")
+		}
+		if err := w.checkSubmodule(c, path); err != nil {
+			return err
 		}
 	}
-	entries, err := m.indexEntries(ctx, c)
+	return nil
+}
+
+func (w worktreeService) rebuildCleanIndex(ctx context.Context, c Checkout, indexPath string) error {
+	entries, err := w.indexEntries(ctx, c)
+	if err != nil {
+		return err
+	}
+	_, err = gitWithIndex(ctx, c.Path, indexPath, entries, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info")
+	return err
+}
+
+func collectWorktreeDiffs(ctx context.Context, c Checkout, indexPath string, includeIgnored bool) ([]string, error) {
+	diffFlags := []string{"--name-only", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv", "-z"}
+	staged, err := git(ctx, c.Path, append([]string{"diff", "--cached", "--ita-visible-in-index", "--ignore-submodules=none"}, append(diffFlags, c.Head, "--")...)...)
 	if err != nil {
 		return nil, err
 	}
-	// Rebuild the index without cached stat data. Git then compares actual file
-	// contents and modes even if repository stat settings mask a modification.
-	tmp, err := os.MkdirTemp("", "gemini-workflow-index-")
+	stagedDeletes, err := git(ctx, c.Path, append([]string{"diff", "--cached", "--ita-invisible-in-index", "--diff-filter=D", "--ignore-submodules=none"}, append(diffFlags, c.Head, "--")...)...)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmp)
-	index := filepath.Join(tmp, "index")
-	if _, err := gitWithIndex(ctx, c.Path, index, entries, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info"); err != nil {
-		return nil, err
-	}
-	diff := []string{"--name-only", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv", "-z"}
-	staged, err := git(ctx, c.Path, append([]string{"diff", "--cached", "--ita-visible-in-index", "--ignore-submodules=none"}, append(diff, c.Head, "--")...)...)
-	if err != nil {
-		return nil, err
-	}
-	stagedDeletes, err := git(ctx, c.Path, append([]string{"diff", "--cached", "--ita-invisible-in-index", "--diff-filter=D", "--ignore-submodules=none"}, append(diff, c.Head, "--")...)...)
-	if err != nil {
-		return nil, err
-	}
-	unstaged, err := gitWithIndex(ctx, c.Path, index, "", append([]string{"diff", "--ignore-submodules=all"}, append(diff, "--")...)...)
+	unstaged, err := gitWithIndex(ctx, c.Path, indexPath, "", append([]string{"diff", "--ignore-submodules=all"}, append(diffFlags, "--")...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -445,24 +482,6 @@ func (m *Manager) worktreeChanges(ctx context.Context, c checkout, includeIgnore
 			return nil, err
 		}
 	}
-	if err := m.checkOperation(c); err != nil {
-		return nil, err
-	}
-	head, err := commitOID(ctx, c.Path, "HEAD")
-	if err != nil {
-		return nil, err
-	}
-	if head != c.Head {
-		return nil, errors.New("worktree HEAD changed during scan")
-	}
-	branch, err := gitLine(ctx, c.Path, "symbolic-ref", "--quiet", "HEAD")
-	if c.Detached {
-		if !gitCode(err, 1) {
-			return nil, errors.New("detached HEAD changed during scan")
-		}
-	} else if err != nil || branch != "refs/heads/"+c.Branch {
-		return nil, errors.New("worktree branch changed during scan")
-	}
 	var changed []string
 	for _, raw := range []string{staged, stagedDeletes, unstaged, untracked, ignored} {
 		for path := range strings.SplitSeq(raw, "\x00") {
@@ -474,8 +493,60 @@ func (m *Manager) worktreeChanges(ctx context.Context, c checkout, includeIgnore
 	return changed, nil
 }
 
-func (m *Manager) clean(ctx context.Context, c checkout, includeIgnored bool) error {
-	paths, err := m.worktreeChanges(ctx, c, includeIgnored)
+func (w worktreeService) verifyCheckoutHeadStable(ctx context.Context, c Checkout) error {
+	if err := w.checkOperation(c); err != nil {
+		return err
+	}
+	head, err := commitOID(ctx, c.Path, "HEAD")
+	if err != nil {
+		return err
+	}
+	if head != c.Head {
+		return errors.New("worktree HEAD changed during scan")
+	}
+	branch, err := gitLine(ctx, c.Path, "symbolic-ref", "--quiet", "HEAD")
+	if c.Detached {
+		if !gitCode(err, 1) {
+			return errors.New("detached HEAD changed during scan")
+		}
+		return nil
+	}
+	if err != nil || branch != "refs/heads/"+c.Branch {
+		return errors.New("worktree branch changed during scan")
+	}
+	return nil
+}
+
+func (w worktreeService) worktreeChanges(ctx context.Context, c Checkout, includeIgnored bool) ([]string, error) {
+	if err := w.checkOperation(c); err != nil {
+		return nil, err
+	}
+	if err := w.verifyTreeSubmodules(ctx, c); err != nil {
+		return nil, err
+	}
+	// Rebuild the index without cached stat data. Git then compares actual file
+	// contents and modes even if repository stat settings mask a modification.
+	tmp, err := os.MkdirTemp("", "gemini-workflow-index-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	indexPath := filepath.Join(tmp, "index")
+	if err := w.rebuildCleanIndex(ctx, c, indexPath); err != nil {
+		return nil, err
+	}
+	changed, err := collectWorktreeDiffs(ctx, c, indexPath, includeIgnored)
+	if err != nil {
+		return nil, err
+	}
+	if err := w.verifyCheckoutHeadStable(ctx, c); err != nil {
+		return nil, err
+	}
+	return changed, nil
+}
+
+func (w worktreeService) clean(ctx context.Context, c Checkout, includeIgnored bool) error {
+	paths, err := w.worktreeChanges(ctx, c, includeIgnored)
 	if err != nil {
 		return err
 	}
@@ -485,18 +556,18 @@ func (m *Manager) clean(ctx context.Context, c checkout, includeIgnored bool) er
 	return nil
 }
 
-func (m *Manager) snapshot(ctx context.Context, c checkout) (string, error) {
-	if err := m.clean(ctx, c, false); err != nil {
+func (w worktreeService) snapshot(ctx context.Context, c Checkout) (string, error) {
+	if err := w.clean(ctx, c, false); err != nil {
 		return "", err
 	}
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00", c.Head, c.Ref)
 	// Capture branch and index state plus ignored content that status excludes.
-	index, err := m.relative(filepath.Join(c.Admin, "index"))
+	index, err := w.m.store.relative(filepath.Join(c.Admin, "index"))
 	if err != nil {
 		return "", err
 	}
-	b, err := m.readBound(index, maxGitOutput)
+	b, err := w.m.store.readBound(index, maxGitOutput)
 	if err != nil {
 		return "", err
 	}
@@ -513,27 +584,27 @@ func (m *Manager) snapshot(ctx context.Context, c checkout) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		name, err := m.relative(filepath.Join(c.Path, path))
+		name, err := w.m.store.relative(filepath.Join(c.Path, path))
 		if err != nil {
 			return "", err
 		}
-		if err := m.noSymlinks(filepath.Dir(name)); err != nil {
+		if err := w.m.store.noSymlinks(filepath.Dir(name)); err != nil {
 			return "", err
 		}
-		fi, err := m.files.Lstat(name)
+		fi, err := w.m.store.files.Lstat(name)
 		if err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "\x00%q %d %d\x00", path, fi.Mode(), fi.Size())
 		if fi.Mode()&os.ModeSymlink != 0 {
-			target, err := m.files.Readlink(name)
+			target, err := w.m.store.files.Readlink(name)
 			if err != nil {
 				return "", err
 			}
 			budget -= len(target)
-			io.WriteString(h, target)
+			_, _ = io.WriteString(h, target)
 		} else {
-			b, err := m.readBound(name, budget)
+			b, err := w.m.store.readBound(name, budget)
 			if err != nil {
 				return "", err
 			}
@@ -548,7 +619,7 @@ func (m *Manager) snapshot(ctx context.Context, c checkout) (string, error) {
 }
 
 func checkoutPath(repo, taskID, kind, streamID string, attempt int) (string, error) {
-	if !validID(taskID) {
+	if !ValidID(taskID) {
 		return "", errors.New("invalid task_id")
 	}
 	root := filepath.Join(repo, ".wt", taskID)
@@ -556,7 +627,7 @@ func checkoutPath(repo, taskID, kind, streamID string, attempt int) (string, err
 	case "integration":
 		return filepath.Join(root, "_integration"), nil
 	case "stream", "review":
-		if !validID(streamID) {
+		if !ValidID(streamID) {
 			return "", errors.New("invalid stream_id")
 		}
 		if kind == "stream" {
@@ -571,17 +642,19 @@ func checkoutPath(repo, taskID, kind, streamID string, attempt int) (string, err
 	}
 }
 
-func (m *Manager) worktrees(ctx context.Context, args record) (any, error) {
-	act := action(args, "list")
-	raw := str(args, "repo_path")
+func (w worktreeService) handle(ctx context.Context, args map[string]any) (any, error) {
+	act := actionArg(args, "list")
+	raw := argutil.Str(args, "repo_path", "")
 	if raw == "" {
 		raw = "."
 	}
-	repo, err := m.repo(ctx, raw)
+	repo, err := w.repo(ctx, raw)
 	if err != nil {
 		return nil, err
 	}
-	tid, sid, kind := str(args, "task_id"), str(args, "stream_id"), str(args, "kind")
+	tid := argutil.Str(args, "task_id", "")
+	sid := argutil.Str(args, "stream_id", "")
+	kind := argutil.Str(args, "kind", "")
 	if kind == "" {
 		kind = "stream"
 	}
@@ -590,30 +663,30 @@ func (m *Manager) worktrees(ctx context.Context, args record) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if tid != "" && !validID(tid) {
+		if tid != "" && !ValidID(tid) {
 			return nil, errors.New("invalid task_id")
 		}
 		prefix := filepath.Join(repo, ".wt", tid)
-		filtered := []checkout{}
+		filtered := []Checkout{}
 		for _, row := range rows {
 			if (row.Primary && tid == "") || within(row.Path, prefix) {
 				filtered = append(filtered, row)
 			}
 		}
-		return record{"ok": true, "action": act, "repo": repo, "worktrees": filtered, "count": len(filtered)}, nil
+		return WorktreeListReport{OK: true, Action: act, Repo: repo, Worktrees: filtered, Count: len(filtered)}, nil
 	}
 	var path string
-	if raw := str(args, "path"); raw != "" {
+	if rawPath := argutil.Str(args, "path", ""); rawPath != "" {
 		if act == "create" {
 			return nil, errors.New("create uses the canonical checkout path")
 		}
-		rel, err := m.relative(raw)
+		rel, err := w.m.store.relative(rawPath)
 		if err != nil {
 			return nil, err
 		}
-		path = filepath.Join(m.root, rel)
+		path = filepath.Join(w.m.store.root, rel)
 	} else {
-		attempt, err := integer(args, "attempt", 0, 1, 100000)
+		attempt, err := optionalBoundedInt(args, "attempt", 1, 100000)
 		if err != nil {
 			return nil, err
 		}
@@ -622,15 +695,16 @@ func (m *Manager) worktrees(ctx context.Context, args record) (any, error) {
 			return nil, err
 		}
 	}
-	branch, commit := str(args, "branch"), str(args, "commit")
+	branch := argutil.Str(args, "branch", "")
+	commit := argutil.Str(args, "commit", "")
 	if act == "create" {
-		c, err := m.createCheckout(ctx, repo, path, tid, sid, kind, branch, commit, flag(args, "recover"))
+		c, err := w.createCheckout(ctx, repo, path, tid, sid, kind, branch, commit, argutil.Bool(args, "recover", false))
 		if err != nil {
 			return nil, err
 		}
-		return checkoutResult(act, c), nil
+		return newWorktreeResult(act, c), nil
 	}
-	c, err := m.linked(ctx, repo, path)
+	c, err := w.linked(ctx, repo, path)
 	if err != nil {
 		return nil, err
 	}
@@ -645,15 +719,15 @@ func (m *Manager) worktrees(ctx context.Context, args record) (any, error) {
 				return nil, errors.New("worktree commit mismatch")
 			}
 		}
-		return checkoutResult(act, c), nil
+		return newWorktreeResult(act, c), nil
 	case "remove":
-		if flag(args, "force") {
+		if argutil.Bool(args, "force", false) {
 			return nil, errors.New("forced removal requires direct operator intervention")
 		}
-		if m.pathBusy(path) || m.pathBound(path) {
+		if w.m.pathBusy(path) || w.m.pathBound(path) {
 			return nil, errors.New("worktree is bound to a workflow; remove it directly after resolving the task")
 		}
-		if err := m.clean(ctx, c, true); err != nil {
+		if err := w.clean(ctx, c, true); err != nil {
 			return nil, err
 		}
 		base, err := commitOID(ctx, repo, "HEAD")
@@ -666,24 +740,33 @@ func (m *Manager) worktrees(ctx context.Context, args record) (any, error) {
 		if _, err := git(ctx, repo, "worktree", "remove", "--", path); err != nil {
 			return nil, err
 		}
-		return record{"ok": true, "action": act, "removed": path, "branch": c.Branch, "head": c.Head, "forced": false}, nil
+		return WorktreeRemoveResult{OK: true, Action: act, Removed: path, Branch: c.Branch, Head: c.Head, Forced: false}, nil
 	default:
 		return nil, fmt.Errorf("unsupported worktree action %q", act)
 	}
 }
 
-func checkoutResult(act string, c checkout) record {
-	return record{"ok": true, "action": act, "worktree": c.Path, "branch": c.Branch, "head": c.Head, "ref": c.Ref,
-		"detached": c.Detached, "common_dir": c.Common, "git_dir": c.Admin}
+func newWorktreeResult(act string, c Checkout) WorktreeResult {
+	return WorktreeResult{
+		OK:        true,
+		Action:    act,
+		Worktree:  c.Path,
+		Branch:    c.Branch,
+		Head:      c.Head,
+		Ref:       c.Ref,
+		Detached:  c.Detached,
+		CommonDir: c.Common,
+		GitDir:    c.Admin,
+	}
 }
 
-func (m *Manager) createCheckout(ctx context.Context, repo, path, tid, sid, kind, branch, commit string, recover bool) (checkout, error) {
-	var empty checkout
-	if t := m.state.Tasks[tid]; t != nil && filepath.Join(m.root, t.Root) != repo {
+func (w worktreeService) createCheckout(ctx context.Context, repo, path, tid, sid, kind, branch, commit string, recover bool) (Checkout, error) {
+	var empty Checkout
+	if t := w.m.store.state.Tasks[tid]; t != nil && filepath.Join(w.m.store.root, t.Root) != repo {
 		return empty, errors.New("worktree repository disagrees with immutable task root")
 	}
-	if m.worktreeRootValidator != nil {
-		if err := m.worktreeRootValidator(repo); err != nil {
+	if w.m.worktreeRootValidator != nil {
+		if err := w.m.worktreeRootValidator(repo); err != nil {
 			return empty, err
 		}
 	}
@@ -709,11 +792,11 @@ func (m *Manager) createCheckout(ctx context.Context, repo, path, tid, sid, kind
 			return empty, err
 		}
 	}
-	rel, err := m.relative(path)
+	rel, err := w.m.store.relative(path)
 	if err != nil {
 		return empty, err
 	}
-	if err := m.noSymlinks(rel); err != nil {
+	if err := w.m.store.noSymlinks(rel); err != nil {
 		return empty, err
 	}
 	rows, err := registrations(ctx, repo)
@@ -725,14 +808,14 @@ func (m *Manager) createCheckout(ctx context.Context, repo, path, tid, sid, kind
 			continue
 		}
 		if row.Path == path && recover {
-			c, err := m.linked(ctx, repo, path)
+			c, err := w.linked(ctx, repo, path)
 			if err != nil || c.Branch != branch || c.Head != sha {
 				return empty, errors.New("recovery checkout does not match requested branch and commit")
 			}
-			if err := m.clean(ctx, c, false); err != nil {
+			if err := w.clean(ctx, c, false); err != nil {
 				return empty, err
 			}
-			if err := m.ensureWorktreeExclude(ctx, repo, sha, path); err != nil {
+			if err := w.ensureWorktreeExclude(ctx, repo, sha, path); err != nil {
 				return empty, err
 			}
 			return c, nil
@@ -741,13 +824,13 @@ func (m *Manager) createCheckout(ctx context.Context, repo, path, tid, sid, kind
 			return empty, fmt.Errorf("worktree path or branch overlaps %s", row.Path)
 		}
 	}
-	if _, err := m.files.Lstat(rel); !errors.Is(err, os.ErrNotExist) {
+	if _, err := w.m.store.files.Lstat(rel); !errors.Is(err, os.ErrNotExist) {
 		return empty, errors.New("worktree destination already exists or cannot be checked")
 	}
-	if err := m.ensureWorktreeExclude(ctx, repo, sha, path); err != nil {
+	if err := w.ensureWorktreeExclude(ctx, repo, sha, path); err != nil {
 		return empty, err
 	}
-	if err := m.makeDirs(filepath.Dir(rel)); err != nil {
+	if err := w.m.store.makeDirs(filepath.Dir(rel)); err != nil {
 		return empty, err
 	}
 	options := []string{"worktree", "add", "--detach"}
@@ -757,10 +840,10 @@ func (m *Manager) createCheckout(ctx context.Context, repo, path, tid, sid, kind
 	if _, err := git(ctx, repo, append(options, "--", path, sha)...); err != nil {
 		return empty, err
 	}
-	return m.linked(ctx, repo, path)
+	return w.linked(ctx, repo, path)
 }
 
-func (m *Manager) ensureWorktreeExclude(ctx context.Context, repo, sha, path string) error {
+func (w worktreeService) ensureWorktreeExclude(ctx context.Context, repo, sha, path string) error {
 	tracked, err := git(ctx, repo, "ls-files", "-z", "--", ".wt")
 	if err != nil {
 		return err
@@ -781,19 +864,19 @@ func (m *Manager) ensureWorktreeExclude(ctx context.Context, repo, sha, path str
 	} else if !gitCode(err, 1) {
 		return err
 	}
-	info, err := m.relative(filepath.Join(repo, ".git", "info"))
+	info, err := w.m.store.relative(filepath.Join(repo, ".git", "info"))
 	if err != nil {
 		return err
 	}
-	if err := m.makeDirs(info); err != nil {
+	if err := w.m.store.makeDirs(info); err != nil {
 		return err
 	}
 	exclude := filepath.Join(info, "exclude")
-	body, err := m.readBound(exclude, maxText)
+	body, err := w.m.store.readBound(exclude, MaxTextBytes)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := m.atomicWrite(exclude, append(body, []byte("\n/.wt/\n")...), maxText); err != nil {
+	if err := w.m.store.atomicWrite(exclude, append(body, []byte("\n/.wt/\n")...), MaxTextBytes); err != nil {
 		return err
 	}
 	_, err = git(ctx, repo, "check-ignore", "--", pathRel+"/")
@@ -842,28 +925,31 @@ func readDependencyPaths(ctx context.Context, repo, old, head string) ([]string,
 	return paths, nil
 }
 
-func linearOwnership(ctx context.Context, c checkout, base string, writes []string, requireChanges bool) error {
+func verifyOwnershipRange(ctx context.Context, repo, from, to string, writes []string, require bool) error {
+	paths, err := changedPaths(ctx, repo, from, to)
+	if err != nil {
+		return err
+	}
+	if require && len(paths) == 0 {
+		return errors.New("no net changes above base")
+	}
+	for _, p := range paths {
+		if !matchesAny(p, writes) {
+			return fmt.Errorf("out-of-ownership path %q in %s..%s", p, from, to)
+		}
+	}
+	return nil
+}
+
+// LinearOwnership verifies linear commit history from base to c.Head and enforces
+// per-commit and net write-glob ownership boundaries.
+func LinearOwnership(ctx context.Context, c Checkout, base string, writes []string, requireChanges bool) error {
 	if err := ancestor(ctx, c.Path, base, c.Head); err != nil {
 		return err
 	}
 	raw, err := git(ctx, c.Path, "rev-list", "--max-count=1025", "--reverse", "--parents", base+".."+c.Head, "--")
 	if err != nil {
 		return err
-	}
-	check := func(from, to string, require bool) error {
-		paths, err := changedPaths(ctx, c.Path, from, to)
-		if err != nil {
-			return err
-		}
-		if require && len(paths) == 0 {
-			return errors.New("no net changes above base")
-		}
-		for _, p := range paths {
-			if !matchesAny(p, writes) {
-				return fmt.Errorf("out-of-ownership path %q in %s..%s", p, from, to)
-			}
-		}
-		return nil
 	}
 	prev := base
 	s := bufio.NewScanner(strings.NewReader(raw))
@@ -872,7 +958,7 @@ func linearOwnership(ctx context.Context, c checkout, base string, writes []stri
 		if count >= 1024 || len(parts) != 2 || parts[1] != prev {
 			return errors.New("history exceeds limit or is not linear from base")
 		}
-		if err := check(prev, parts[0], false); err != nil {
+		if err := verifyOwnershipRange(ctx, c.Path, prev, parts[0], writes, false); err != nil {
 			return err
 		}
 		prev = parts[0]
@@ -883,28 +969,5 @@ func linearOwnership(ctx context.Context, c checkout, base string, writes []stri
 	if prev != c.Head {
 		return errors.New("history does not reach HEAD")
 	}
-	return check(base, c.Head, requireChanges)
-}
-
-func (m *Manager) pathBusy(path string) bool {
-	if m.checking[path] {
-		return true
-	}
-	for _, s := range m.state.Sessions {
-		if s.Worktree == path && sessionOpen(s.Status) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *Manager) pathBound(path string) bool {
-	for _, t := range m.state.Tasks {
-		for _, s := range t.Streams {
-			if s.Worktree == path {
-				return true
-			}
-		}
-	}
-	return false
+	return verifyOwnershipRange(ctx, c.Path, base, c.Head, writes, requireChanges)
 }
