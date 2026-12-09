@@ -18,7 +18,8 @@ func TestDashboardLivePolicyReloadAndSecurity(t *testing.T) {
 	root := t.TempDir()
 	cfg := config.Default()
 	cfg.WorkspaceRoot = root
-	cfg.ExecutionMode = config.ModeSandbox
+	cfg.AllowGit = false
+	cfg.AllowNetwork = false
 	cfgPath := filepath.Join(root, ".harness", "config.toml")
 	if err := config.Write(cfg, cfgPath, true); err != nil {
 		t.Fatal(err)
@@ -62,23 +63,22 @@ func TestDashboardLivePolicyReloadAndSecurity(t *testing.T) {
 	}
 
 	// 2. Reject invalid CSRF token or missing Origin on /action/policy.
-	bad := doReq(http.MethodPost, "/action/policy", "http://"+host, "token=wrong&execution_mode=host")
+	bad := doReq(http.MethodPost, "/action/policy", "http://"+host, "token=wrong&allow_git=1")
 	if bad.Code != 403 {
 		t.Fatalf("expected 403 for wrong token, got %d", bad.Code)
 	}
-	noOrigin := doReq(http.MethodPost, "/action/policy", "", url.Values{"token": {token}, "execution_mode": {"host"}}.Encode())
+	noOrigin := doReq(http.MethodPost, "/action/policy", "", url.Values{"token": {token}, "allow_git": {"1"}}.Encode())
 	if noOrigin.Code != 403 {
 		t.Fatalf("expected 403 for missing origin, got %d", noOrigin.Code)
 	}
 
-	// 3. Valid /action/policy switches sandbox -> host live without restart.
+	// 3. Valid /action/policy updates live policy flags without restart.
 	form := url.Values{
-		"token":          {token},
-		"execution_mode": {"host"},
-		"allow_git":      {"1"},
-		"allow_network":  {"1"},
-		"allow_gpu":      {"1"},
-		"cdp_url":        {"http://127.0.0.1:9333"},
+		"token":         {token},
+		"allow_git":     {"1"},
+		"allow_network": {"1"},
+		"allow_gpu":     {"1"},
+		"cdp_url":       {"http://127.0.0.1:9333"},
 	}.Encode()
 	okResp := doReq(http.MethodPost, "/action/policy", "http://"+host, form)
 	if okResp.Code != http.StatusSeeOther {
@@ -89,8 +89,8 @@ func TestDashboardLivePolicyReloadAndSecurity(t *testing.T) {
 		t.Fatalf("live policy update did not apply: mode=%s net=%v gpu=%v git=%v cdp=%s", mode, allowNet, allowGPU, allowGit, app.CDP().URL())
 	}
 
-	// 4. Live config reload restores values from config.toml (sandbox).
-	if err := os.WriteFile(cfgPath, []byte("execution_mode = \"sandbox\"\nallow_git = false\nallow_network = false\nallow_gpu = true\ncdp_url = \"http://127.0.0.1:9222\"\n"), 0o600); err != nil {
+	// 4. Live config reload restores values from config.toml.
+	if err := os.WriteFile(cfgPath, []byte("allow_git = false\nallow_network = false\nallow_gpu = true\ncdp_url = \"http://127.0.0.1:9222\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reloadResp := doReq(http.MethodPost, "/action/reload", "http://"+host, url.Values{"token": {token}}.Encode())
@@ -98,16 +98,16 @@ func TestDashboardLivePolicyReloadAndSecurity(t *testing.T) {
 		t.Fatalf("expected 303 on reload, got %d: %s", reloadResp.Code, reloadResp.Body.String())
 	}
 	mode, allowNet, allowGPU, allowGit = app.Compute().Policy()
-	if mode != "sandbox" || allowNet || !allowGPU || allowGit || app.CDP().URL() != "http://127.0.0.1:9222" {
+	if mode != "host" || allowNet || !allowGPU || allowGit || app.CDP().URL() != "http://127.0.0.1:9222" {
 		t.Fatalf("config reload did not restore policy: mode=%s net=%v gpu=%v git=%v cdp=%s", mode, allowNet, allowGPU, allowGit, app.CDP().URL())
 	}
 
-	// 5. Health reflects live mode.
+	// 5. Health reflects native runtime.
 	h, err := app.Health(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.(map[string]any)["execution_mode"] != "sandbox" {
-		t.Fatalf("unexpected health execution_mode: %v", h)
+	if h.(map[string]any)["runtime"] != "native" {
+		t.Fatalf("unexpected health runtime: %v", h)
 	}
 }

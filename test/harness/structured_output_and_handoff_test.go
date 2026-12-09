@@ -175,47 +175,23 @@ func TestSessionHandoffCompactAndFallbacks(t *testing.T) {
 	}
 }
 
-func TestModeAwareCatalogDescriptions(t *testing.T) {
-	targets := []string{"shell_exec", "job_start", "v2_verify_stream", "v2_verify_integration"}
-	sandboxOps := map[string]dispatch.Operation{}
-	for _, op := range dispatch.HarnessCatalog(60, config.ModeSandbox) {
-		sandboxOps[op.Name] = op
+func TestNativeCatalogDescriptionsExcludeSandbox(t *testing.T) {
+	ops := map[string]dispatch.Operation{}
+	for _, op := range dispatch.HarnessCatalog(60) {
+		ops[op.Name] = op
 	}
-	hostOps := map[string]dispatch.Operation{}
-	for _, op := range dispatch.HarnessCatalog(60, config.ModeHost) {
-		hostOps[op.Name] = op
-	}
-	for _, name := range targets {
-		sd := sandboxOps[name].Description
-		hd := hostOps[name].Description
-		if !strings.Contains(strings.ToLower(sd), "bubblewrap") && !strings.Contains(strings.ToLower(sd), "sandbox") {
-			t.Fatalf("sandbox %s description should mention bubblewrap/sandbox: %q", name, sd)
+	for _, name := range []string{"shell_exec", "job_start", "v2_verify_stream", "v2_verify_integration"} {
+		desc := strings.ToLower(ops[name].Description)
+		if strings.Contains(desc, "bubblewrap") || strings.Contains(desc, "sandbox") {
+			t.Fatalf("%s description must not mention bubblewrap/sandbox: %q", name, ops[name].Description)
 		}
-		if strings.Contains(strings.ToLower(hd), "bubblewrap") || strings.Contains(strings.ToLower(hd), "sandbox") {
-			t.Fatalf("host %s description must not mention bubblewrap/sandbox: %q", name, hd)
-		}
-		if !strings.Contains(strings.ToLower(hd), "host") {
-			t.Fatalf("host %s description should mention host: %q", name, hd)
+		if !strings.Contains(desc, "native") {
+			t.Fatalf("%s description should mention native Linux runtime: %q", name, ops[name].Description)
 		}
 	}
-
-	sandboxCode := dispatch.CodeSignature(config.ModeSandbox).Description
-	hostCode := dispatch.CodeSignature(config.ModeHost).Description
-	if !strings.Contains(sandboxCode, "Bubblewrap") {
-		t.Fatalf("sandbox code_run should mention Bubblewrap: %q", sandboxCode)
-	}
-	if strings.Contains(hostCode, "Bubblewrap") || !strings.Contains(strings.ToLower(hostCode), "host") {
-		t.Fatalf("host code_run should mention host and not Bubblewrap: %q", hostCode)
-	}
-	for _, name := range []string{"file_read", "file_write", "file_edit", "multi_edit", "file_search", "file_tree"} {
-		sd := sandboxOps[name].Description
-		hd := hostOps[name].Description
-		if !strings.Contains(strings.ToLower(sd), "workspace") {
-			t.Fatalf("sandbox %s description should mention workspace: %q", name, sd)
-		}
-		if !strings.Contains(strings.ToLower(hd), "host mode") || !strings.Contains(strings.ToLower(hd), "outside workspace") {
-			t.Fatalf("host %s description should note host mode access outside workspace: %q", name, hd)
-		}
+	codeDesc := dispatch.CodeSignature().Description
+	if strings.Contains(strings.ToLower(codeDesc), "bubblewrap") || strings.Contains(strings.ToLower(codeDesc), "sandbox") {
+		t.Fatalf("code_run description must not mention bubblewrap/sandbox: %q", codeDesc)
 	}
 }
 
@@ -231,7 +207,6 @@ func TestPiExtensionsAutoLoadOnStartup(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.WorkspaceRoot = ws
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = true
 	app := runtimeFixture(t, cfg)
@@ -264,7 +239,6 @@ func TestWorkspaceBootstrapLeanPiExtensions(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.WorkspaceRoot = ws
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = true
 	app := runtimeFixture(t, cfg)
@@ -382,7 +356,6 @@ func TestJobStartAllowGPUDefaultFalse(t *testing.T) {
 	cfg := config.Default()
 	cfg.AllowGPU = true
 	cfg.DisableDesktop = true
-	cfg.ExecutionMode = config.ModeHost
 	app := runtimeFixture(t, cfg)
 
 	jobStart, ok := app.Dispatch().CatalogOperation("job_start")
@@ -463,7 +436,6 @@ func TestPiExtensionsCallToolHooks(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.WorkspaceRoot = ws
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = true
 	cfg.PiExtensionPaths = []string{extDir}
@@ -528,7 +500,6 @@ func TestPiExtensionsToolResultTransformsNativeFileRead(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.WorkspaceRoot = ws
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = true
 	cfg.PiExtensionPaths = []string{extDir}
@@ -553,8 +524,8 @@ func TestPiExtensionsToolResultTransformsNativeFileRead(t *testing.T) {
 
 func TestActAllowsMixedOpReadOnlySubActions(t *testing.T) {
 	var called []string
-	ops := dispatch.HarnessCatalog(60, config.ModeHost)
-	d := dispatch.New(ops, dispatch.ToolSignatures("compact", nil, config.ModeHost), map[string]dispatch.CallBackend{
+	ops := dispatch.HarnessCatalog(60)
+	d := dispatch.New(ops, dispatch.ToolSignatures("compact", nil), map[string]dispatch.CallBackend{
 		"compute": func(_ context.Context, name string, _ map[string]any) (any, error) {
 			called = append(called, name)
 			return map[string]any{"ok": true, "op": name}, nil
@@ -606,7 +577,6 @@ func TestActAllowsMixedOpReadOnlySubActions(t *testing.T) {
 
 func TestBootstrapFullParallelBoundedTimeout(t *testing.T) {
 	cfg := config.Default()
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.CDPURL = "http://127.0.0.1:1"
 	app := runtimeFixture(t, cfg)
@@ -661,7 +631,6 @@ func TestSessionHandoffNoNullArraysAndSkills(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.WorkspaceRoot = ws
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = true
 	cfg.PiExtensionPaths = []string{}
@@ -725,7 +694,6 @@ func TestEnableWorkflowV2ConfigPruning(t *testing.T) {
 	}
 
 	defaultCfg := config.Default()
-	defaultCfg.ExecutionMode = config.ModeHost
 	defaultCfg.DisableDesktop = true
 	defaultApp := runtimeFixture(t, defaultCfg)
 	var defaultDesc struct {
@@ -749,7 +717,6 @@ func TestEnableWorkflowV2ConfigPruning(t *testing.T) {
 
 	enabled := true
 	v2Cfg := config.Default()
-	v2Cfg.ExecutionMode = config.ModeHost
 	v2Cfg.DisableDesktop = true
 	v2Cfg.EnableWorkflowV2 = &enabled
 	v2App := runtimeFixture(t, v2Cfg)
@@ -772,7 +739,6 @@ func TestEnableWorkflowV2ConfigPruning(t *testing.T) {
 
 func TestGitOpsCommitIncludeUntracked(t *testing.T) {
 	cfg := config.Default()
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	app := runtimeFixture(t, cfg)
 	repoDir := filepath.Join(app.Config().WorkspaceRoot, "w2repo")

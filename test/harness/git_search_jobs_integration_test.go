@@ -16,7 +16,6 @@ func TestGitSearchJobsAndPiExtIntegration(t *testing.T) {
 	t.Run("catalog", func(t *testing.T) {
 		cfg := config.Default()
 		cfg.WorkspaceRoot = t.TempDir()
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		app := runtimeFixture(t, cfg)
 
@@ -67,7 +66,6 @@ func TestGitSearchJobsAndPiExtIntegration(t *testing.T) {
 		root := t.TempDir()
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		app := runtimeFixture(t, cfg)
 		initRuntimeRepo(t, root)
@@ -155,7 +153,6 @@ func TestGitSearchJobsAndPiExtIntegration(t *testing.T) {
 	t.Run("pi extensions enabled", func(t *testing.T) {
 		cfg := config.Default()
 		cfg.WorkspaceRoot = t.TempDir()
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		cfg.EnablePiExtensions = true
 		cfg.PiExtensionPaths = []string{}
@@ -209,7 +206,6 @@ func TestGitSearchJobsAndPiExtIntegration(t *testing.T) {
 		initRuntimeRepo(t, sub)
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		app := runtimeFixture(t, cfg)
 

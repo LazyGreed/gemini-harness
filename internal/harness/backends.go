@@ -9,6 +9,7 @@ import (
 	"math"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/compute"
@@ -19,6 +20,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/hooks"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 )
 
@@ -86,10 +88,16 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 	}
 	isEditOp := name == "file_write" || name == "file_edit" || name == "apply_patch"
 	if !isEditOp {
-		return app.compute.Call(ctx, name, forwardArgs)
+		started := time.Now()
+		res, err := app.compute.Call(ctx, name, forwardArgs)
+		if err == nil && name == "shell_exec" {
+			app.attachCommandReceipt(name, argutil.Str(forwardArgs, "command", ""), time.Since(started), res)
+		}
+		return res, err
 	}
 	dryRun := name == "apply_patch" && argutil.Bool(forwardArgs, "dry_run", false)
 	cfg := app.Config()
+	started := time.Now()
 	var rawRes any
 	out, err := hooks.RunWithEditMiddleware(ctx, hooks.EditMiddlewareOptions{
 		WorkspaceRoot:   cfg.WorkspaceRoot,
@@ -115,7 +123,11 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 		return rawRes, err
 	}
 	if out != nil {
+		app.attachEditReceipt(name, EditedPaths(name, forwardArgs, out, 0), time.Since(started), out)
 		return out, nil
+	}
+	if m, ok := rawRes.(map[string]any); ok {
+		app.attachEditReceipt(name, EditedPaths(name, forwardArgs, m, 0), time.Since(started), m)
 	}
 	return rawRes, nil
 }
@@ -362,6 +374,23 @@ func (app *Application) CallPiExt(ctx context.Context, name string, args map[str
 			return nil, err
 		}
 		return map[string]any{"ok": true, "updated": pkgs, "count": len(pkgs)}, nil
+	case "compat":
+		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		if rawPath == "" {
+			rawPath = strings.TrimSpace(argutil.Str(args, "source", ""))
+		}
+		if rawPath == "" {
+			return nil, errors.New("pi_extensions: path or source is required for compat")
+		}
+		resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, true)
+		if err != nil {
+			return nil, fmt.Errorf("pi_extensions compat path: %w", err)
+		}
+		report, err := piext.VerifyPackageCompat(ctx, resolved)
+		if err != nil {
+			return nil, fmt.Errorf("pi_extensions compat: %w", err)
+		}
+		return map[string]any{"ok": true, "report": report}, nil
 	case "call_tool", "call_command":
 		target, _ := args["name"].(string)
 		if strings.TrimSpace(target) == "" {
@@ -415,12 +444,12 @@ func (app *Application) callConfigReload(_ context.Context, _ string, _ map[stri
 	}
 	cfg := app.Config()
 	return map[string]any{
-		"ok":             true,
-		"execution_mode": string(cfg.ExecutionMode),
-		"allow_git":      cfg.AllowGit,
-		"allow_network":  cfg.AllowNetwork,
-		"allow_gpu":      cfg.AllowGPU,
-		"cdp_url":        cfg.CDPURL,
+		"ok":            true,
+		"runtime":       "native",
+		"allow_git":     cfg.AllowGit,
+		"allow_network": cfg.AllowNetwork,
+		"allow_gpu":     cfg.AllowGPU,
+		"cdp_url":       cfg.CDPURL,
 	}, nil
 }
 
@@ -440,7 +469,7 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 	case "multi_edit":
 		return app.callMultiEdit(ctx, cfg.WorkspaceRoot, isHost, args)
 	case "test_run":
-		return devtools.RunTests(ctx, cfg.WorkspaceRoot, devtools.TestRunOptions{
+		res, err := devtools.RunTests(ctx, cfg.WorkspaceRoot, devtools.TestRunOptions{
 			RepoPath:   argutil.Str(args, "repo_path", ""),
 			Runner:     argutil.Str(args, "runner", ""),
 			Command:    argutil.Str(args, "command", ""),
@@ -450,6 +479,10 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 			HostMode:   isHost,
 			Executor:   app.runComputeCommand,
 		})
+		if err != nil {
+			return nil, err
+		}
+		return app.wrapTestRunWithReceipt(res), nil
 	case "web_fetch":
 		return devtools.FetchURL(ctx, devtools.WebFetchOptions{
 			URL:        argutil.Str(args, "url", ""),
@@ -493,7 +526,8 @@ func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string,
 		})
 	}
 	dryRun := argutil.Bool(args, "dry_run", false)
-	return hooks.RunWithEditMiddleware(ctx, hooks.EditMiddlewareOptions{
+	started := time.Now()
+	out, err := hooks.RunWithEditMiddleware(ctx, hooks.EditMiddlewareOptions{
 		WorkspaceRoot:   workspaceRoot,
 		HostMode:        isHost,
 		DryRun:          dryRun,
@@ -513,6 +547,10 @@ func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string,
 		}
 		return out, edited, nil
 	})
+	if err == nil && out != nil {
+		app.attachEditReceipt("multi_edit", prePaths, time.Since(started), out)
+	}
+	return out, err
 }
 
 func (app *Application) jobCommand(ctx context.Context, args map[string]any) (*exec.Cmd, error) {

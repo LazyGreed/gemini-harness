@@ -19,21 +19,21 @@ func TestConfigReloadAndDeclarativeHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfgPath := filepath.Join(cfgDir, "config.toml")
-		if err := os.WriteFile(cfgPath, []byte("execution_mode = \"sandbox\"\nallow_git = false\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte("allow_git = false\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeSandbox
+		cfg.AllowGit = false
 		cfg.DisableDesktop = true
 		app := runtimeFixture(t, cfg)
 		app.SetConfigPath(cfgPath)
 
-		if err := os.WriteFile(cfgPath, []byte("execution_mode = \"host\"\nallow_git = true\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte("allow_git = true\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		res := v020Call(t, app, "act", "config_reload", map[string]any{})
-		if res["ok"] != true || res["execution_mode"] != "host" || res["allow_git"] != true {
+		if res["ok"] != true || res["runtime"] != "native" || res["allow_git"] != true {
 			t.Fatalf("unexpected config_reload response: %+v", res)
 		}
 	})
@@ -63,7 +63,6 @@ func TestConfigReloadAndDeclarativeHooks(t *testing.T) {
 		}
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		cfg.EnablePiExtensions = true
 		app := runtimeFixture(t, cfg)
@@ -126,7 +125,6 @@ block_on_fail = true
 
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		app := runtimeFixture(t, cfg)
 

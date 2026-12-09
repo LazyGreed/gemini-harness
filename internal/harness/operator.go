@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -111,10 +110,8 @@ func ShowCredentials(cfg config.Config, reveal bool, out io.Writer) error {
 	return PrintJSON(out, credentialSummary(creds, reveal))
 }
 
-// Doctor checks sandbox, desktop, and HTTP/OAuth health and prints a JSON diagnostic report.
+// Doctor checks desktop and HTTP/OAuth health and prints a JSON diagnostic report.
 func Doctor(ctx context.Context, cfg config.Config, public, noDesktop bool, out io.Writer) (int, error) {
-	bwrap, bwrapErr := exec.LookPath("bwrap")
-	systemd, systemdErr := exec.LookPath("systemd-run")
 	local := LocalURL(cfg)
 	var bearer string
 	if address, err := url.Parse(local); err == nil && config.IsLoopback(address.Hostname()) {
@@ -167,13 +164,10 @@ func Doctor(ctx context.Context, cfg config.Config, public, noDesktop bool, out 
 			}
 		}
 	}
-	hostMode := cfg.IsHostMode()
-	ok := (hostMode || bwrapErr == nil) && desktopOK && localOK && publicOK
+	ok := desktopOK && localOK && publicOK
 	err := PrintJSON(out, map[string]any{
-		"ok": ok, "execution_mode": string(cfg.ExecutionMode), "workspace_root": cfg.WorkspaceRoot,
-		"bwrap":       map[string]any{"ok": hostMode || bwrapErr == nil, "available": bwrapErr == nil, "required": !hostMode, "path": bwrap},
-		"systemd_run": map[string]any{"available": systemdErr == nil, "path": systemd},
-		"cua_driver":  driver, "desktop": desk,
+		"ok": ok, "runtime": "native", "workspace_root": cfg.WorkspaceRoot,
+		"cua_driver": driver, "desktop": desk,
 		"local_http": map[string]any{"base_url": local, "checks": localChecks}, "public_http": publicHTTP,
 	})
 	if !ok {
@@ -317,7 +311,6 @@ func (app *Application) DashboardData(ctx context.Context) dashboard.Data {
 		JobsStopFailed:      app.jobsStopFailed.Load(),
 		Version:             strings.TrimPrefix(ver, "v"),
 		WorkspaceRoot:       cfg.WorkspaceRoot,
-		ExecutionMode:       string(cfg.ExecutionMode.Normalize()),
 		AllowGit:            cfg.AllowGit,
 		AllowNetwork:        cfg.AllowNetwork,
 		AllowGPU:            cfg.AllowGPU,
@@ -426,8 +419,6 @@ func (app *Application) DashboardActions() *dashboard.Actions {
 }
 
 func (app *Application) dashboardLightState() map[string]any {
-	cfg := app.Config()
-	mode := cfg.ExecutionMode.Normalize()
 	jobsRunning := 0
 	if app.jobs != nil {
 		if jobList, err := app.jobs.Call(context.Background(), "job_inspect", map[string]any{"tail_lines": 0}); err == nil {
@@ -439,38 +430,34 @@ func (app *Application) dashboardLightState() map[string]any {
 		}
 	}
 	return map[string]any{
-		"execution_mode": string(mode),
-		"uptime_sec":     int(time.Since(app.started).Seconds()),
-		"jobs_running":   jobsRunning,
-		"stopped":        app.dispatch != nil && app.dispatch.IsStopped(),
+		"runtime":      "native",
+		"uptime_sec":   int(time.Since(app.started).Seconds()),
+		"jobs_running": jobsRunning,
+		"stopped":      app.dispatch != nil && app.dispatch.IsStopped(),
 	}
 }
 
 func (app *Application) permissionSection() dashboard.Section {
 	cfg := app.Config()
-	modeDesc := "Bubblewrap sandbox."
-	if cfg.IsHostMode() {
-		modeDesc = "Direct host execution (local CLI mode)."
-	}
 	netDesc := "Network disabled."
-	if cfg.IsHostMode() || cfg.AllowNetwork {
+	if cfg.AllowNetwork {
 		netDesc = "Network enabled."
 	}
 	gitDesc := ".git masked."
-	if cfg.IsHostMode() || cfg.AllowGit {
+	if cfg.AllowGit {
 		gitDesc = ".git exposed."
 	}
 	gpuDesc := "GPU disabled."
-	if cfg.IsHostMode() || cfg.AllowGPU {
+	if cfg.AllowGPU {
 		gpuDesc = "GPU enabled."
 	}
 	desk := "Disabled."
 	if app.desktop != nil {
-		desk = "Allowlisted operations in the isolated desktop."
+		desk = "Allowlisted operations on the native desktop."
 	}
 	return dashboard.Section{Title: "Permissions", Rows: []dashboard.Row{
 		{Title: "Gateway", Detail: "OAuth authorization required. Chats using the same OAuth connection share its identity."},
-		{Title: "Compute", Detail: modeDesc + " " + netDesc + " " + gitDesc + " " + gpuDesc},
+		{Title: "Compute", Detail: "Native Linux runtime. " + netDesc + " " + gitDesc + " " + gpuDesc},
 		{Title: "PTY / LSP", Detail: "Workspace-confined interactive terminals and local language servers."},
 		{Title: "CDP", Detail: "Loopback Chrome DevTools bridge (" + cfg.CDPURL + ")."},
 		{Title: "Desktop", Detail: desk},

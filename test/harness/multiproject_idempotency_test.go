@@ -15,7 +15,6 @@ import (
 
 func TestMultiProjectIdempotencyAndCompactReceipts(t *testing.T) {
 	cfg := config.Default()
-	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = false
 	app := runtimeFixture(t, cfg)

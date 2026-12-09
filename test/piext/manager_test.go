@@ -438,10 +438,21 @@ func TestSidecarEnvAllowlist(t *testing.T) {
 	}
 }
 
-func TestNativeExecutionNormalizesLegacySandboxMode(t *testing.T) {
-	requireRuntime(t)
+func TestNativeExecutionRejectsRemovedSandboxMode(t *testing.T) {
 	workspace := t.TempDir()
 	home := t.TempDir()
+	perms := piext.Permissions{FS: true}
+	if _, err := piext.New(piext.Config{
+		WorkspaceRoot:      workspace,
+		HomeDir:            home,
+		ExecutionMode:      "sandbox",
+		DefaultPermissions: &perms,
+		StartTimeout:       20 * time.Second,
+	}); err == nil {
+		t.Fatal("expected piext.New to reject removed sandbox execution_mode")
+	}
+
+	requireRuntime(t)
 	testutil.WriteFile(t, filepath.Join(home, ".pi", "agent", "extensions", "native.js"), `
 module.exports = {
   activate(pi) {
@@ -449,11 +460,10 @@ module.exports = {
   },
 };
 `)
-	perms := piext.Permissions{FS: true}
 	m, err := piext.New(piext.Config{
 		WorkspaceRoot:      workspace,
 		HomeDir:            home,
-		ExecutionMode:      piext.ExecutionSandbox,
+		ExecutionMode:      "",
 		DefaultPermissions: &perms,
 		StartTimeout:       20 * time.Second,
 	})

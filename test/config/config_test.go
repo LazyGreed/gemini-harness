@@ -62,10 +62,16 @@ func TestConfigRejectsUndecodedKeysAndNonLoopbackCDP(t *testing.T) {
 }
 
 func TestExecutionModeHelpers(t *testing.T) {
-	if config.ExecutionMode("").Normalize() != config.ModeSandbox {
-		t.Fatal("empty mode must normalize to sandbox")
+	if config.ExecutionMode("").Normalize() != config.ModeHost {
+		t.Fatal("empty mode must normalize to native host mode")
 	}
-	if !config.ModeHost.IsHost() || config.ModeSandbox.IsHost() {
+	if !config.ModeHost.IsHost() || !config.ExecutionMode("").IsHost() {
 		t.Fatal("unexpected IsHost result")
+	}
+	if config.ExecutionMode("sandbox").Valid() {
+		t.Fatal("removed sandbox execution mode must not be valid")
+	}
+	if !config.Default().IsHostMode() {
+		t.Fatal("Default config must run in native host mode")
 	}
 }

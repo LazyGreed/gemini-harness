@@ -19,7 +19,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 )
 
-// RunWorkflow executes a workflow command inside a confined sandboxed checkout.
+// RunWorkflow executes a workflow command inside a confined checkout.
 func (app *Application) RunWorkflow(ctx context.Context, worktree, command string, readOnly bool) (any, error) {
 	appCfg := app.Config()
 	path, err := filepath.EvalSymlinks(worktree)
@@ -36,7 +36,6 @@ func (app *Application) RunWorkflow(ctx context.Context, worktree, command strin
 		}
 	}
 	cfg := computeConfig(appCfg, path)
-	cfg.ExecutionMode = string(config.ModeSandbox)
 	cfg.AllowGPU = false
 	cfg.AllowGit = false
 	engine, err := compute.NewScoped(cfg)
@@ -59,7 +58,7 @@ func (app *Application) RunWorkflow(ctx context.Context, worktree, command strin
 		if result, ok := value.(map[string]any); ok {
 			exit = result["exit_code"]
 		}
-		err = fmt.Errorf("sandboxed workflow command failed (exit code %v)", exit)
+		err = fmt.Errorf("workflow command failed (exit code %v)", exit)
 	}
 	return value, err
 }
@@ -125,7 +124,7 @@ func (app *Application) translateSessionLookup(ctx context.Context, name string,
 
 func (app *Application) enrichWorkspaceBootstrap(ctx context.Context, result map[string]any, full bool) {
 	cfg := app.Config()
-	result["execution_mode"] = string(cfg.ExecutionMode)
+	result["runtime"] = "native"
 	if app.piext != nil {
 		if pi := app.bootstrapPiSummary(full); len(pi) > 0 {
 			result["pi_extensions"] = pi
@@ -312,7 +311,7 @@ func (app *Application) CallSessionHandoff(ctx context.Context, _ string, args m
 		"ok":             true,
 		"generated_at":   time.Now().UTC().Format(time.RFC3339),
 		"workspace_root": cfg.WorkspaceRoot,
-		"execution_mode": string(cfg.ExecutionMode),
+		"runtime":        "native",
 	}
 	projectRows := app.handoffWorkflowAndJobs(ctx, projectID, handoff)
 	app.handoffGitSummary(ctx, cfg.WorkspaceRoot, projectID, repoPath, projectRows, handoff)

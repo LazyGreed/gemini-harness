@@ -56,7 +56,6 @@ func TestPiExtHooksAndDiagnostics(t *testing.T) {
 
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		cfg.EnablePiExtensions = true
 		app := runtimeFixture(t, cfg)
@@ -100,7 +99,6 @@ func TestPiExtHooksAndDiagnostics(t *testing.T) {
 		root := t.TempDir()
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		app := runtimeFixture(t, cfg)
 
@@ -135,7 +133,6 @@ func TestPiExtHooksAndDiagnostics(t *testing.T) {
 
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
-		cfg.ExecutionMode = config.ModeHost
 		cfg.DisableDesktop = true
 		app := runtimeFixture(t, cfg)
 

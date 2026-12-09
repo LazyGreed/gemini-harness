@@ -89,7 +89,7 @@ func New(cfg Config) (*Manager, error) {
 	}
 	cfg.WorkspaceRoot = absolute
 	switch cfg.ExecutionMode {
-	case "", ExecutionHost, ExecutionSandbox:
+	case "", ExecutionHost:
 		cfg.ExecutionMode = ExecutionHost
 	default:
 		return nil, fmt.Errorf("piext: unsupported execution_mode %q", cfg.ExecutionMode)

@@ -173,7 +173,7 @@ done
 exec %q "$@"`, source, git))
 	app := runtimeFixture(t, config.Default())
 	ctx := context.Background()
-	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace nesting exceeds sandbox inspection limit") {
+	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace nesting exceeds inspection limit") {
 		t.Fatalf("import over depth limit: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(app.Config().WorkspaceRoot, "gemini-harness")); !errors.Is(err, os.ErrNotExist) {
@@ -186,7 +186,7 @@ exec %q "$@"`, source, git))
 	if err := app.Compute().EnrollProjectMetadata(ctx, "gemini-harness", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace nesting exceeds sandbox inspection limit") {
+	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace nesting exceeds inspection limit") {
 		t.Fatalf("import over depth limit with existing metadata mask: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(app.Config().WorkspaceRoot, "gemini-harness")); !errors.Is(err, os.ErrNotExist) {
@@ -694,21 +694,21 @@ func TestWorkspaceNetworkConfig(t *testing.T) {
 			t.Fatalf("override %q: allow_network=%t, want %t, error %v", env, cfg.AllowNetwork, want, err)
 		}
 	}
-	read("", false)
-	read("true", true)
+	read("", true)
+	read("false", false)
 	path := filepath.Join(workspace, ".harness", "config.toml")
 	cfg := config.Default()
-	cfg.WorkspaceRoot, cfg.AllowNetwork = workspace, true
+	cfg.WorkspaceRoot, cfg.AllowNetwork = workspace, false
 	if err := config.Write(cfg, path, false); err != nil {
 		t.Fatal(err)
 	}
-	read("", true)
-	read("false", false)
+	read("", false)
+	read("true", true)
 }
 
 func TestRuntimeCommandNetworking(t *testing.T) {
-	if out, err := exec.Command("bwrap", "--unshare-user", "--ro-bind", "/", "/", "--", "true").CombinedOutput(); err != nil {
-		t.Skipf("Bubblewrap namespace unavailable: %v %s", err, out)
+	if _, err := exec.LookPath("/bin/bash"); err != nil {
+		t.Skip("/bin/bash unavailable")
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -726,153 +726,22 @@ func TestRuntimeCommandNetworking(t *testing.T) {
 printf "GET / HTTP/1.0\r\n\r\n" >&3
 /usr/bin/grep -q "network fixture" <&3'`, port)
 
-	workspace := t.TempDir()
-	initRuntimeRepo(t, workspace)
-	baseBranch, err := exec.Command("git", "-C", workspace, "branch", "--show-current").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var app *harness.Application
-	call := func(t *testing.T, route, name string, args map[string]any) map[string]any {
-		t.Helper()
-		if route != "" {
-			raw, err := json.Marshal(args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			name, args = route, map[string]any{"name": name, "args_json": string(raw)}
+	cfg := config.Default()
+	cfg.DisableDesktop = true
+	app := runtimeFixture(t, cfg)
+	for _, name := range []string{"shell_exec", "code_run", "job_start", "task_manage"} {
+		_, err := app.Dispatch().Prepare(name, map[string]any{"allow_network": false})
+		if err == nil || !strings.Contains(err.Error(), "unknown argument") {
+			t.Fatalf("%s accepted a network override: %v", name, err)
 		}
-		var response struct {
-			Content []struct{ Text string }
-			IsError bool
-		}
-		appRPC(t, app, "tools/call", map[string]any{"name": name, "arguments": args}, &response)
-		if response.IsError || len(response.Content) != 1 {
-			t.Fatalf("%s: %+v", name, response)
-		}
-		var result map[string]any
-		if err := json.Unmarshal([]byte(response.Content[0].Text), &result); err != nil {
-			t.Fatal(err)
-		}
-		return result
 	}
-	configPath := filepath.Join(workspace, ".harness", "config.toml")
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	checks, err := json.Marshal([]string{script})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const task = "net-fixture"
-	var streamArgs, integrationArgs map[string]any
-	for _, allowed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("allow_network=%t", allowed), func(t *testing.T) {
-			if err := os.WriteFile(configPath, fmt.Appendf(nil, "allow_network = %t\n", allowed), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			cfg, _, err := config.Load(workspace, "", func(string) string { return "" })
-			if err != nil || cfg.AllowNetwork != allowed {
-				t.Fatalf("load allow_network=%t: %v, %v", allowed, cfg.AllowNetwork, err)
-			}
-			enabled := true
-			cfg.EnableWorkflowV2 = &enabled
-			app = runtimeFixture(t, cfg)
-			if streamArgs == nil {
-				call(t, "act", "task_manage", map[string]any{"action": "create", "task_id": task, "title": "Networking fixture"})
-				stream := call(t, "act", "worktree_manage", map[string]any{"action": "create", "task_id": task, "stream_id": "command"})
-				worktree := stream["worktree"].(string)
-				base := strings.TrimSpace(string(baseBranch)) + "@" + stream["head"].(string)
-				call(t, "act", "v2_stream_plan", map[string]any{"action": "define_stream", "task_id": task, "stream_id": "command", "base_ref": base, "write_globs_csv": "fixture"})
-				if err := os.WriteFile(filepath.Join(worktree, "fixture"), []byte("tracked"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				gitRuntimeFixture(t, worktree, "add", "fixture")
-				gitRuntimeFixture(t, worktree, "-c", "user.name=Harness Test", "-c", "user.email=harness@example.invalid", "commit", "-qm", "network fixture")
-				stream = call(t, "inspect", "worktree_manage", map[string]any{"action": "verify", "path": worktree})
-				streamArgs = map[string]any{
-					"task_id": task, "stream_id": "command", "worktree_path": worktree, "base_ref": base,
-					"expected_ref": stream["ref"], "write_globs_csv": "fixture", "check_commands_json": `["true"]`,
-				}
-				verified := call(t, "act", "v2_verify_stream", streamArgs)
-				verdict := call(t, "act", "v2_record_verdict", map[string]any{
-					"task_id": task, "stream_id": "command", "verdict": "PASS", "ref": stream["ref"], "base_ref": base,
-					"reviewer_kind": "mechanical_only", "mechanical_evidence_id": verified["mechanical_evidence_id"],
-				})
-				if verdict["verdict"] != "PASS" {
-					t.Fatalf("setup verdict: %v", verdict)
-				}
-				streamArgs["check_commands_json"] = string(checks)
-				integration := call(t, "act", "worktree_manage", map[string]any{"action": "create", "task_id": task, "kind": "integration"})
-				path := integration["worktree"].(string)
-				gitRuntimeFixture(t, path, "merge", "--ff-only", stream["branch"].(string))
-				integration = call(t, "inspect", "worktree_manage", map[string]any{"action": "verify", "path": path})
-				integrationArgs = map[string]any{"task_id": task, "integration_ref": integration["ref"], "check_commands_json": string(checks)}
-			}
-			for _, name := range []string{"shell_exec", "code_run", "job_start", "task_manage", "v2_verify_stream", "v2_verify_integration"} {
-				_, err := app.Dispatch().Prepare(name, map[string]any{"allow_network": !allowed})
-				if err == nil || !strings.Contains(err.Error(), "unknown argument") {
-					t.Fatalf("%s accepted a network override: %v", name, err)
-				}
-			}
-			wantExit := float64(23)
-			if allowed {
-				wantExit = 0
-			}
-			foreground := []struct {
-				route string
-				name  string
-				args  map[string]any
-			}{
-				{"act", "shell_exec", map[string]any{"command": script}},
-				{"", "code_run", map[string]any{"code": script, "language": "shell"}},
-			}
-			for _, tool := range foreground {
-				out := call(t, tool.route, tool.name, tool.args)
-				if out["exit_code"] != wantExit || out["allow_network"] != allowed {
-					t.Fatalf("%s: %v", tool.name, out)
-				}
-			}
-			job := call(t, "act", "job_start", map[string]any{"command": script, "timeout_sec": 5})
-			out := call(t, "inspect", "job_control", map[string]any{"job_id": job["id"], "action": "wait"})
-			if out["exit_code"] != wantExit || out["allow_network"] != allowed {
-				t.Fatalf("job: %v", out)
-			}
-
-			worker := call(t, "act", "task_manage", map[string]any{
-				"action": "schedule", "task_id": task, "stream_id": "command", "expected_ref": streamArgs["expected_ref"], "command": script,
-			})["session"].(map[string]any)
-			for deadline := time.Now().Add(5 * time.Second); worker["status"] == "running" || worker["status"] == "queued"; {
-				if time.Now().After(deadline) {
-					t.Fatalf("worker did not finish: %v", worker)
-				}
-				time.Sleep(10 * time.Millisecond)
-				worker = call(t, "inspect", "task_manage", map[string]any{"action": "session", "session_id": worker["session_id"]})["session"].(map[string]any)
-			}
-			result, ok := worker["result"].(map[string]any)
-			if !ok || result["exit_code"] != wantExit || result["allow_network"] != allowed {
-				t.Fatalf("worker: %v", worker)
-			}
-			for name, args := range map[string]map[string]any{"v2_verify_stream": streamArgs, "v2_verify_integration": integrationArgs} {
-				verified := call(t, "act", name, args)
-				evidence := verified["evidence"].(map[string]any)
-				checks := evidence["checks"].([]any)
-				check := checks[0].(map[string]any)["result"].(map[string]any)
-				if verified["ok"] != allowed || check["allow_network"] != allowed || check["exit_code"] != wantExit {
-					t.Fatalf("%s: %v", name, verified)
-				}
-			}
-		})
+	out := v020Call(t, app, "act", "shell_exec", map[string]any{"command": script})
+	if out["exit_code"] != float64(0) {
+		t.Fatalf("native shell_exec networking failed: %v", out)
 	}
 }
 
 func TestRuntimeWorkflowDeadlines(t *testing.T) {
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Skip("Bubblewrap is unavailable")
-	}
-	if out, err := exec.Command("bwrap", "--unshare-user", "--uid", "0", "--gid", "0", "--ro-bind", "/", "/", "--", "true").CombinedOutput(); err != nil {
-		t.Skipf("Bubblewrap namespace unavailable: %v %s", err, out)
-	}
 	cfg := config.Default()
 	workspace, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

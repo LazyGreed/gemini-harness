@@ -19,84 +19,75 @@ import (
 // EnvPrefix is the environment variable prefix for configuration overrides.
 const EnvPrefix = "GEMINI_HARNESS_"
 
-// ExecutionMode controls whether tools run inside the Bubblewrap sandbox or directly on the host.
+// ExecutionMode represents the native Linux runtime execution mode.
 type ExecutionMode string
 
 const (
-	// ModeSandbox isolates execution inside Bubblewrap and confines file paths to the workspace.
-	ModeSandbox ExecutionMode = "sandbox"
-	// ModeHost runs commands directly on the host and allows paths outside the workspace.
+	// ModeHost runs commands directly on the native Linux host.
 	ModeHost ExecutionMode = "host"
 )
 
-// Normalize returns ModeSandbox when m is empty, otherwise m.
+// Normalize returns ModeHost for the native Linux runtime.
 func (m ExecutionMode) Normalize() ExecutionMode {
 	if m == "" {
-		return ModeSandbox
+		return ModeHost
 	}
 	return m
 }
 
-// IsHost reports whether m selects direct host execution.
+// IsHost reports whether m selects native host execution.
 func (m ExecutionMode) IsHost() bool {
-	return m == ModeHost
+	return m == "" || m == ModeHost
 }
 
-// Valid reports whether m is empty, ModeSandbox, or ModeHost.
+// Valid reports whether m is empty or ModeHost.
 func (m ExecutionMode) Valid() bool {
-	return m == "" || m == ModeSandbox || m == ModeHost
+	return m == "" || m == ModeHost
 }
 
-// Config holds the runtime, gateway, sandbox, and subsystem configuration.
+// Config holds the runtime, gateway, and subsystem configuration.
 type Config struct {
-	WorkspaceRoot          string        `toml:"workspace_root"`
-	Host                   string        `toml:"host"`
-	Port                   int           `toml:"port"`
-	PublicURL              string        `toml:"public_url"`
-	StaticRedirectURIs     []string      `toml:"static_redirect_uris,omitempty"`
-	TrustCloudflare        bool          `toml:"trust_cloudflare"`
-	TunnelName             string        `toml:"tunnel_name"`
-	DashboardPort          int           `toml:"dashboard_port"`
-	ToolMode               string        `toml:"tool_mode"`
-	StructuredOutput       bool          `toml:"structured_output"`
-	ExecutionMode          ExecutionMode `toml:"execution_mode,omitempty"`
-	DefaultTimeoutSec      int           `toml:"default_timeout_sec"`
-	MaxTimeoutSec          int           `toml:"max_timeout_sec"`
-	MemoryMax              string        `toml:"memory_max"`
-	TmpSize                string        `toml:"tmp_size,omitempty"`
-	TmpHostPath            string        `toml:"tmp_host_path,omitempty"`
-	CPUQuota               string        `toml:"cpu_quota"`
-	TasksMax               int           `toml:"tasks_max"`
-	RequireAggregateLimits bool          `toml:"require_aggregate_limits"`
-	RepositoryRoots        []string      `toml:"repository_roots,omitempty"`
-	MaxOutputChars         int           `toml:"max_output_chars"`
-	AllowGPU               bool          `toml:"allow_gpu"`
-	AllowNetwork           bool          `toml:"allow_network"`
-	AllowGit               bool          `toml:"allow_git"`
-	DisableDesktop         bool          `toml:"disable_desktop,omitempty"`
-	EnableWorkflowV2       *bool         `toml:"enable_workflow_v2,omitempty"`
-	EnablePiExtensions     bool          `toml:"enable_pi_extensions,omitempty"`
-	PiExtensionPaths       []string      `toml:"pi_extension_paths,omitempty"`
-	DesktopDisplay         string        `toml:"desktop_display"`
-	DesktopResolution      string        `toml:"desktop_resolution"`
-	CuaImageMode           string        `toml:"cua_image_mode"`
-	CuaJPEGQuality         int           `toml:"cua_jpeg_quality"`
-	CuaMaxImageWidth       int           `toml:"cua_max_image_width"`
-	CuaSocketPath          string        `toml:"cua_socket_path,omitempty"`
-	CDPURL                 string        `toml:"cdp_url,omitempty"`
-	AuditMaxBytes          int           `toml:"audit_max_bytes"`
-	MaxRunningJobs         int           `toml:"max_running_jobs,omitempty"`
-	MaxQueuedJobs          int           `toml:"max_queued_jobs,omitempty"`
-	UnixSocket             string        `toml:"-"`
-	TrustedProxy           bool          `toml:"-"`
+	WorkspaceRoot      string   `toml:"workspace_root"`
+	Host               string   `toml:"host"`
+	Port               int      `toml:"port"`
+	PublicURL          string   `toml:"public_url"`
+	StaticRedirectURIs []string `toml:"static_redirect_uris,omitempty"`
+	TrustCloudflare    bool     `toml:"trust_cloudflare"`
+	TunnelName         string   `toml:"tunnel_name"`
+	DashboardPort      int      `toml:"dashboard_port"`
+	ToolMode           string   `toml:"tool_mode"`
+	StructuredOutput   bool     `toml:"structured_output"`
+	DefaultTimeoutSec  int      `toml:"default_timeout_sec"`
+	MaxTimeoutSec      int      `toml:"max_timeout_sec"`
+	RepositoryRoots    []string `toml:"repository_roots,omitempty"`
+	MaxOutputChars     int      `toml:"max_output_chars"`
+	AllowGPU           bool     `toml:"allow_gpu"`
+	AllowNetwork       bool     `toml:"allow_network"`
+	AllowGit           bool     `toml:"allow_git"`
+	DisableDesktop     bool     `toml:"disable_desktop,omitempty"`
+	EnableWorkflowV2   *bool    `toml:"enable_workflow_v2,omitempty"`
+	EnablePiExtensions bool     `toml:"enable_pi_extensions,omitempty"`
+	PiExtensionPaths   []string `toml:"pi_extension_paths,omitempty"`
+	DesktopDisplay     string   `toml:"desktop_display"`
+	DesktopResolution  string   `toml:"desktop_resolution"`
+	CuaImageMode       string   `toml:"cua_image_mode"`
+	CuaJPEGQuality     int      `toml:"cua_jpeg_quality"`
+	CuaMaxImageWidth   int      `toml:"cua_max_image_width"`
+	CuaSocketPath      string   `toml:"cua_socket_path,omitempty"`
+	CDPURL             string   `toml:"cdp_url,omitempty"`
+	AuditMaxBytes      int      `toml:"audit_max_bytes"`
+	MaxRunningJobs     int      `toml:"max_running_jobs,omitempty"`
+	MaxQueuedJobs      int      `toml:"max_queued_jobs,omitempty"`
+	UnixSocket         string   `toml:"-"`
+	TrustedProxy       bool     `toml:"-"`
 }
 
-// Default returns the baseline configuration with safe sandbox defaults.
+// Default returns the baseline configuration for the native Linux runtime.
 func Default() Config {
 	return Config{
 		Host: "127.0.0.1", Port: 8765, PublicURL: "https://mcp.example.com", TunnelName: "gemini-mcp",
-		DashboardPort: 8766, ToolMode: "compact", ExecutionMode: ModeSandbox, DefaultTimeoutSec: 60, MaxTimeoutSec: 1800,
-		MemoryMax: "8G", TmpSize: "1G", CPUQuota: "800%", TasksMax: 512, MaxOutputChars: 12000, AllowGPU: true,
+		DashboardPort: 8766, ToolMode: "compact", DefaultTimeoutSec: 60, MaxTimeoutSec: 1800,
+		MaxOutputChars: 12000, AllowGPU: true, AllowNetwork: true, AllowGit: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
 		MaxRunningJobs: 16, MaxQueuedJobs: 64,
@@ -257,19 +248,13 @@ func (cfg Config) Validate() error {
 	if cfg.ToolMode != "compact" && cfg.ToolMode != "legacy" && cfg.ToolMode != "antigravity" {
 		return errors.New("tool_mode must be compact, legacy or antigravity")
 	}
-	if !cfg.ExecutionMode.Valid() {
-		return errors.New("execution_mode must be sandbox or host")
-	}
-	if cfg.DefaultTimeoutSec < 1 || cfg.MaxTimeoutSec < cfg.DefaultTimeoutSec || cfg.TasksMax < 1 || cfg.MaxOutputChars < 1 || cfg.AuditMaxBytes < 1 {
+	if cfg.DefaultTimeoutSec < 1 || cfg.MaxTimeoutSec < cfg.DefaultTimeoutSec || cfg.MaxOutputChars < 1 || cfg.AuditMaxBytes < 1 {
 		return errors.New("timeouts and runtime limits must be positive, and max_timeout_sec must cover default_timeout_sec")
 	}
 	for _, root := range cfg.RepositoryRoots {
 		if !filepath.IsLocal(root) {
 			return fmt.Errorf("repository_roots entry %q must be workspace-relative", root)
 		}
-	}
-	if cfg.TmpHostPath != "" && !filepath.IsAbs(cfg.TmpHostPath) {
-		return errors.New("tmp_host_path must be an absolute path")
 	}
 	if cfg.CuaImageMode != "multimodal" && cfg.CuaImageMode != "text_only" {
 		return errors.New("cua_image_mode must be multimodal or text_only")
@@ -290,9 +275,9 @@ func IsLoopback(host string) bool {
 	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }
 
-// IsHostMode reports whether cfg configures direct host execution.
+// IsHostMode reports whether cfg runs on the native Linux host (always true).
 func (cfg Config) IsHostMode() bool {
-	return cfg.ExecutionMode.IsHost()
+	return true
 }
 
 // SocketPath returns the resolved Unix socket path for the CUA desktop driver.

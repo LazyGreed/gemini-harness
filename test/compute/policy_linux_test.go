@@ -155,7 +155,6 @@ func TestDetachedCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	compute.ReleaseCommandFiles(foreground)
 	if foreground.SysProcAttr == nil || foreground.SysProcAttr.Pdeathsig != syscall.SIGKILL || !foreground.SysProcAttr.Setpgid {
 		t.Fatalf("foreground command lacks process-group and parent-death isolation: %+v", foreground.SysProcAttr)
 	}
@@ -192,7 +191,6 @@ func TestDetachedLauncher(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	compute.ReleaseCommandFiles(cmd)
 	waitForFile(t, filepath.Join(root, "launched"))
 	os.Exit(0)
 }

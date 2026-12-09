@@ -34,22 +34,6 @@ type Config struct {
 	// StagedCheckoutPrefix overrides the trusted relative prefix under .harness/state/
 	// accepted by EnrollProjectMetadata for staged project clones.
 	StagedCheckoutPrefix string
-
-	// Deprecated: ignored in the native Linux runtime; retained until Wave B removes
-	// these fields from internal/config and internal/harness.
-	ExecutionMode string
-	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
-	TasksMax int
-	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
-	MemoryMax string
-	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
-	TmpSize string
-	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
-	TmpHostPath string
-	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
-	CPUQuota string
-	// Deprecated: ignored in the native Linux runtime; retained for Wave B removal.
-	RequireAggregateLimits bool
 }
 
 // Request describes a shell command. A zero TimeoutSec leaves Command's
@@ -105,7 +89,6 @@ func (e *Engine) SetPolicy(_ string, allowNetwork, allowGPU, allowGit bool) erro
 		return errors.New("cannot change policy on a scoped compute engine")
 	}
 	e.mu.Lock()
-	e.cfg.ExecutionMode = "host"
 	e.cfg.AllowNetwork = allowNetwork
 	e.cfg.AllowGPU = allowGPU
 	e.cfg.AllowGit = allowGit
@@ -123,7 +106,6 @@ func New(cfg Config) (*Engine, error) {
 // directories. The caller must validate the checkout against its workspace and
 // plan first.
 func NewScoped(cfg Config) (*Engine, error) {
-	cfg.ExecutionMode = "host"
 	cfg.AllowGPU = false
 	cfg.AllowGit = false
 	return newEngine(cfg, true)
@@ -145,7 +127,6 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 		return nil, errors.New("scoped checkout requires a canonical absolute path")
 	}
 	cfg.Root = canonical
-	cfg.ExecutionMode = "host"
 	workspaceSetupMu.Lock()
 	defer workspaceSetupMu.Unlock()
 	if err = validateRoot(cfg.Root, scoped, accountHomeDir()); err != nil {

@@ -38,10 +38,6 @@ func (e *Engine) Command(ctx context.Context, request Request) (*exec.Cmd, error
 	return e.command(ctx, request, shellProgram(request.Command, request.LoginShell))
 }
 
-// ReleaseCommandFiles is a no-op retained for compatibility with callers that
-// release per-command descriptors.
-func ReleaseCommandFiles(_ *exec.Cmd) {}
-
 func shellProgram(script string, login bool) []string {
 	if login {
 		return []string{"/bin/bash", "-l", "-c", script}

@@ -223,7 +223,7 @@ func watchSIGHUP(base context.Context, app *Application, level string) func() {
 				if rErr := app.ReloadConfig(); rErr != nil && (level == "debug" || level == "info" || level == "warning") {
 					log.Printf("config reload failed: %v", rErr)
 				} else if level == "debug" || level == "info" {
-					log.Printf("reloaded config live (execution_mode=%s)", app.Config().ExecutionMode)
+					log.Printf("reloaded config live (runtime=native)")
 				}
 			}
 		}

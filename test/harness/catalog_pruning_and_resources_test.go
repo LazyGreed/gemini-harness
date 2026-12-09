@@ -18,7 +18,6 @@ func TestCatalogPruningAndResourceRemoval(t *testing.T) {
 	fullApp := runtimeFixture(t, fullCfg)
 
 	prunedCfg := config.Default()
-	prunedCfg.ExecutionMode = config.ModeHost
 	prunedCfg.DisableDesktop = true
 	prunedApp := runtimeFixture(t, prunedCfg)
 

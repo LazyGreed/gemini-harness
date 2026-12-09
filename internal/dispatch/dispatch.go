@@ -52,6 +52,7 @@ type Dispatcher struct {
 	projectRouter func(context.Context, string, map[string]any) (map[string]any, error)
 	beforeTool    func(context.Context, string, map[string]any) (map[string]any, error)
 	afterTool     func(context.Context, string, map[string]any, any) (any, error)
+	postProcess   func(context.Context, string, map[string]any, any) any
 	describeExtra func() map[string]any
 	piextLookup   func(toolName string) (Operation, bool)
 }
@@ -105,6 +106,11 @@ func (d *Dispatcher) SetBeforeTool(fn func(context.Context, string, map[string]a
 // SetAfterTool configures a post-execution result transformation hook.
 func (d *Dispatcher) SetAfterTool(fn func(context.Context, string, map[string]any, any) (any, error)) {
 	d.afterTool = fn
+}
+
+// SetPostProcessor configures deterministic output post-processing (masking + context indexing).
+func (d *Dispatcher) SetPostProcessor(fn func(context.Context, string, map[string]any, any) any) {
+	d.postProcess = fn
 }
 
 // SetDescribeExtra configures extra metadata merged into full describe responses.
@@ -543,7 +549,11 @@ func (d *Dispatcher) Execute(ctx context.Context, call PreparedCall, auditCall b
 			res = modified
 		}
 	}
-	return routing.CompactToolReceipt(call.Op.Name, res), nil
+	compacted := routing.CompactToolReceipt(call.Op.Name, res)
+	if d.postProcess != nil {
+		compacted = d.postProcess(ctx, call.Op.Name, callArgs, compacted)
+	}
+	return compacted, nil
 }
 
 // CallSucceeded reports whether a tool execution result represents success.

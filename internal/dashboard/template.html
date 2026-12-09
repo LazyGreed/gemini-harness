@@ -38,7 +38,7 @@ main{padding-block:1rem 2.25rem}.ov{margin-block-end:var(--gap)}.meta,.note,.sub
 <header class="top"><div class="frame top-in">
   <div class="brand"><span>Gemini Harness</span>{{if .Version}}<span class="pill">v{{.Version}}</span>{{end}}</div>
   <div class="pills">
-    {{if eq .ExecutionMode "host"}}<span class="pill warn">MODE: HOST CLI</span>{{else}}<span class="pill ok">MODE: SANDBOX</span>{{end}}
+    <span class="pill ok">RUNTIME: NATIVE LINUX</span>
     {{if .AllowGit}}<span class="pill ok">GIT: ON</span>{{end}}{{if .AllowNetwork}}<span class="pill ok">NET: ON</span>{{end}}{{if .AllowGPU}}<span class="pill ok">GPU: ON</span>{{end}}
     {{if .CDPURL}}<span class="pill">CDP: {{.CDPURL}}</span>{{end}}
     {{if .UptimeSec}}<span class="pill" id="pill-uptime">UP: {{uptime .UptimeSec}}</span>{{end}}
@@ -70,10 +70,6 @@ main{padding-block:1rem 2.25rem}.ov{margin-block-end:var(--gap)}.meta,.note,.sub
     <div class="head"><h2>Live Execution Policy (Hot-Reload — No Restart)</h2><span class="pill">SIGHUP supported</span></div>
     <div class="body"><form class="pform" method="post" action="/action/policy">
       <input type="hidden" name="token" value="{{.Token}}">
-      <label class="fld"><span>Execution Mode</span><select name="execution_mode">
-        <option value="sandbox"{{if ne .ExecutionMode "host"}} selected{{end}}>sandbox (Bubblewrap)</option>
-        <option value="host"{{if eq .ExecutionMode "host"}} selected{{end}}>host (local CLI)</option>
-      </select></label>
       <label class="fld" style="flex:1 1 13rem"><span>Chrome CDP URL (loopback)</span><input type="text" name="cdp_url" value="{{.CDPURL}}" placeholder="http://127.0.0.1:9222"></label>
       <div class="checks">
         <label><input type="checkbox" name="allow_git" value="1"{{if .AllowGit}} checked{{end}}> Allow Git</label>

@@ -35,7 +35,6 @@ func TestCommandContextCancelKillsProcessGroup(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	compute.ReleaseCommandFiles(cmd)
 	waited := false
 	t.Cleanup(func() {
 		if !waited {

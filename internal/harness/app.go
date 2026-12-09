@@ -8,19 +8,22 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/adaptive"
+	"github.com/LazyGreed/gemini-harness/internal/artifacts"
 	"github.com/LazyGreed/gemini-harness/internal/audit"
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
 	"github.com/LazyGreed/gemini-harness/internal/checkpoint"
 	"github.com/LazyGreed/gemini-harness/internal/codemode"
 	"github.com/LazyGreed/gemini-harness/internal/compute"
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/contextmode"
+	"github.com/LazyGreed/gemini-harness/internal/continuation"
 	"github.com/LazyGreed/gemini-harness/internal/dashboard"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
@@ -29,11 +32,14 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
 	"github.com/LazyGreed/gemini-harness/internal/locks"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/internal/masking"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
+	"github.com/LazyGreed/gemini-harness/internal/receipts"
 	"github.com/LazyGreed/gemini-harness/internal/release"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 	"github.com/LazyGreed/gemini-harness/internal/search"
+	"github.com/LazyGreed/gemini-harness/internal/semantic"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
@@ -57,22 +63,30 @@ type Application struct {
 	checkpoint     *checkpoint.Manager
 	codemode       *codemode.Runner
 	piext          *piext.Manager
+	contextmode    *contextmode.Store
+	masking        *masking.RuleSet
+	artifacts      *artifacts.Store
+	semantic       *semantic.Index
+	semanticMu     sync.Mutex
+	semanticReady  bool
+	machines       *routing.MachineRegistry
+	machineExec    *routing.MachineExecutor
+	continuation   *continuation.Store
+	adaptive       *adaptive.Planner
+	receipts       *receipts.Builder
 	idempotency    *idempotency.Store
 	dispatch       *dispatch.Dispatcher
 	gateway        *gateway.Server
 	started        time.Time
 	jobsStopFailed atomic.Bool
 
-	// Publishing a clone adds Git metadata that existing sandbox mounts cannot mask.
 	projectImport sync.RWMutex
 }
 
 func computeConfig(cfg config.Config, root string) compute.Config {
 	return compute.Config{
-		Root: root, ExecutionMode: string(cfg.ExecutionMode), AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, AllowGit: cfg.AllowGit,
+		Root: root, AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, AllowGit: cfg.AllowGit,
 		DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec, MaxOutputChars: cfg.MaxOutputChars,
-		TasksMax: cfg.TasksMax, MemoryMax: cfg.MemoryMax, TmpSize: cfg.TmpSize, TmpHostPath: cfg.TmpHostPath, CPUQuota: cfg.CPUQuota,
-		RequireAggregateLimits: cfg.RequireAggregateLimits,
 	}
 }
 
@@ -129,7 +143,6 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 	app.jobs, err = jobs.NewWithOptions(cfg.WorkspaceRoot, app.jobCommand, jobs.Options{
 		AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, ManageNetwork: true,
 		MaxRunning: cfg.MaxRunningJobs, MaxQueued: cfg.MaxQueuedJobs,
-		ReleaseCommandFiles: compute.ReleaseCommandFiles,
 	})
 	if err != nil {
 		return err
@@ -153,23 +166,53 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 	if app.cdp, err = cdp.New(cfg.WorkspaceRoot, cfg.CDPURL); err != nil {
 		return err
 	}
-	app.checkpoint, err = checkpoint.New(cfg.WorkspaceRoot)
-	return err
+	if app.checkpoint, err = checkpoint.New(cfg.WorkspaceRoot); err != nil {
+		return err
+	}
+	return app.initCapabilitySubsystems(cfg)
+}
+
+func (app *Application) initCapabilitySubsystems(cfg config.Config) error {
+	stateRoot := filepath.Join(cfg.WorkspaceRoot, ".harness", "state")
+	var err error
+	if app.contextmode, err = contextmode.NewStore(filepath.Join(stateRoot, "contextmode"), contextmode.DefaultIndexOptions()); err != nil {
+		return fmt.Errorf("init contextmode store: %w", err)
+	}
+	app.masking = masking.DefaultRuleSet()
+	if app.artifacts, err = artifacts.NewStore(filepath.Join(stateRoot, "artifacts")); err != nil {
+		return fmt.Errorf("init artifacts store: %w", err)
+	}
+	if app.semantic, err = semantic.NewIndex(semantic.IndexOptions{
+		Root:      cfg.WorkspaceRoot,
+		StatePath: filepath.Join(stateRoot, "semantic-index.json"),
+	}); err != nil {
+		return fmt.Errorf("init semantic index: %w", err)
+	}
+	if app.machines, err = routing.NewMachineRegistry(filepath.Join(stateRoot, "machines.json")); err != nil {
+		return fmt.Errorf("init machine registry: %w", err)
+	}
+	app.machineExec = routing.NewMachineExecutor(app.machines)
+	if app.continuation, err = continuation.NewStore(filepath.Join(stateRoot, "continuation")); err != nil {
+		return fmt.Errorf("init continuation store: %w", err)
+	}
+	app.adaptive = adaptive.DefaultPlanner()
+	logStore, err := receipts.NewLogStore(filepath.Join(stateRoot, "receipts"))
+	if err != nil {
+		return fmt.Errorf("init receipts log store: %w", err)
+	}
+	app.receipts = receipts.NewBuilder(receipts.WithLogStore(logStore))
+	return nil
 }
 
 func (app *Application) initPiExtensions(cfg config.Config) error {
 	if !cfg.EnablePiExtensions {
 		return nil
 	}
-	mode := piext.ExecutionSandbox
-	if cfg.ExecutionMode.IsHost() {
-		mode = piext.ExecutionHost
-	}
 	var err error
 	app.piext, err = piext.New(piext.Config{
 		WorkspaceRoot:  cfg.WorkspaceRoot,
 		ExtensionPaths: cfg.PiExtensionPaths,
-		ExecutionMode:  mode,
+		ExecutionMode:  piext.ExecutionHost,
 	})
 	if err != nil {
 		return err
@@ -182,19 +225,13 @@ func (app *Application) initPiExtensions(cfg config.Config) error {
 	return nil
 }
 
-// ExecutionMode returns the live typed execution mode reported by compute.
+// ExecutionMode returns the native Linux execution mode.
 func (app *Application) ExecutionMode() config.ExecutionMode {
-	if app.compute == nil {
-		return app.Config().ExecutionMode.Normalize()
-	}
-	mode, _, _, _ := app.compute.Policy()
-	return config.ExecutionMode(mode).Normalize()
+	return config.ModeHost
 }
 
 func (app *Application) hostModeFunc() func() bool {
-	return func() bool {
-		return app.ExecutionMode().IsHost()
-	}
+	return func() bool { return true }
 }
 
 func (app *Application) wireSubsystemExecutionMode() {
@@ -225,7 +262,7 @@ func (app *Application) wireWorkflowValidators() {
 }
 
 func (app *Application) initDispatchAndGateway(cfg config.Config) error {
-	ops := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(cfg.DefaultTimeoutSec, cfg.ExecutionMode), cfg)
+	ops := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(cfg.DefaultTimeoutSec), cfg)
 	if !cfg.DisableDesktop {
 		cuaOps, err := dispatch.DesktopCatalog(desktop.Names())
 		if err != nil {
@@ -243,7 +280,7 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 		}
 		catalog[op.Name] = op
 	}
-	published := dispatch.ToolSignatures(cfg.ToolMode, catalog, cfg.ExecutionMode)
+	published := dispatch.ToolSignatures(cfg.ToolMode, catalog)
 	app.initCodeMode(cfg, catalog)
 	app.dispatch = dispatch.New(ops, published, map[string]dispatch.CallBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
@@ -251,13 +288,20 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.CallPiExt,
-		"piext_direct": app.callPiExtDirect, "config_reload": app.callConfigReload,
-		"handoff": app.CallSessionHandoff, "devtools": app.callDevTools,
+		"piext_direct": app.callPiExtDirect, "pi_compat": app.callPiCompat,
+		"config_reload": app.callConfigReload, "handoff": app.CallSessionHandoff, "devtools": app.callDevTools,
+		"contextmode": app.callContextMode, "artifacts": app.callArtifacts,
+		"semantic": app.callSemantic, "machine_route": app.callMachineRoute,
+		"continuation": app.callContinuation, "adaptive": app.callAdaptive,
 	}, audit.NewForConfig(cfg), app.Stop)
 	app.dispatch.SetIdempotency(app.idempotency)
 	app.dispatch.SetProjectRouter(func(ctx context.Context, opName string, args map[string]any) (map[string]any, error) {
+		if opName == "account_continuation" {
+			return args, nil
+		}
 		return routing.ApplyProjectRouting(ctx, opName, args, app.ResolveProjectRoot)
 	})
+	app.dispatch.SetPostProcessor(app.postProcessOutput)
 	if app.piext != nil {
 		app.wirePiExtHooks()
 	}
@@ -430,6 +474,12 @@ func (app *Application) Close() error {
 	if app.piext != nil {
 		errs = append(errs, app.piext.Close())
 	}
+	if app.contextmode != nil {
+		errs = append(errs, app.contextmode.Close())
+	}
+	if app.artifacts != nil {
+		errs = append(errs, app.artifacts.Close())
+	}
 	if app.workflow != nil {
 		errs = append(errs, app.workflow.Close())
 	}
@@ -475,18 +525,14 @@ func (app *Application) Stop() {
 }
 
 // UpdatePolicy validates and applies live execution policy changes without restarting.
-func (app *Application) UpdatePolicy(executionMode string, allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error {
-	mode := config.ExecutionMode(executionMode).Normalize()
-	if !mode.Valid() {
-		return errors.New("execution_mode must be sandbox or host")
-	}
+func (app *Application) UpdatePolicy(allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error {
 	trimmedCDPURL := strings.TrimSpace(cdpURL)
 	if trimmedCDPURL != "" {
 		if err := cdp.ValidateLoopbackURL(trimmedCDPURL); err != nil {
 			return err
 		}
 	}
-	if err := app.compute.SetPolicy(string(mode), allowNetwork, allowGPU, allowGit); err != nil {
+	if err := app.compute.SetPolicy(string(config.ModeHost), allowNetwork, allowGPU, allowGit); err != nil {
 		return err
 	}
 	if app.cdp != nil && trimmedCDPURL != "" {
@@ -495,7 +541,6 @@ func (app *Application) UpdatePolicy(executionMode string, allowNetwork, allowGP
 		}
 	}
 	app.cfgMu.Lock()
-	app.cfg.ExecutionMode = mode
 	app.cfg.AllowNetwork = allowNetwork
 	app.cfg.AllowGPU = allowGPU
 	app.cfg.AllowGit = allowGit
@@ -529,7 +574,7 @@ func (app *Application) ReloadConfig() error {
 		}
 		return err
 	}
-	if err := app.UpdatePolicy(string(next.ExecutionMode), next.AllowNetwork, next.AllowGPU, next.AllowGit, next.CDPURL, false); err != nil {
+	if err := app.UpdatePolicy(next.AllowNetwork, next.AllowGPU, next.AllowGit, next.CDPURL, false); err != nil {
 		return err
 	}
 	if app.dispatch != nil {
@@ -541,13 +586,6 @@ func (app *Application) ReloadConfig() error {
 // Health returns a runtime health summary for the /healthz endpoint.
 func (app *Application) Health(context.Context) (any, error) {
 	cfg := app.Config()
-	_, bwrapErr := exec.LookPath("bwrap")
-	hostMode := cfg.IsHostMode()
-	ok := hostMode || bwrapErr == nil
-	status := "ok"
-	if !ok {
-		status = "degraded"
-	}
 	ptyActive := 0
 	if app.pty != nil {
 		for _, s := range app.pty.Snapshot() {
@@ -565,9 +603,8 @@ func (app *Application) Health(context.Context) (any, error) {
 		}
 	}
 	return map[string]any{
-		"ok": ok, "status": status, "execution_mode": string(cfg.ExecutionMode),
+		"ok": true, "status": "ok", "runtime": "native",
 		"allow_git": cfg.AllowGit, "allow_network": cfg.AllowNetwork, "allow_gpu": cfg.AllowGPU,
-		"sandbox":         map[string]bool{"bwrap": bwrapErr == nil},
 		"pty_active":      ptyActive,
 		"lsp_running":     lspRunning,
 		"desktop_enabled": app.desktop != nil, "pi_extensions_enabled": app.piext != nil,

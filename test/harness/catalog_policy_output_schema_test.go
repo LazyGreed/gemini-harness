@@ -69,25 +69,21 @@ func TestApplyPatchEditedPathsUncappedForHooks(t *testing.T) {
 
 func TestUpdatePolicyValidatesCDPURLBeforeMutatingCompute(t *testing.T) {
 	cfg := config.Default()
-	cfg.ExecutionMode = config.ModeSandbox
+	cfg.AllowNetwork = false
+	cfg.AllowGit = false
 	cfg.DisableDesktop = true
 	app := runtimeFixture(t, cfg)
 
-	outsideDir := t.TempDir()
-	outsideFile := filepath.Join(outsideDir, "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("hello"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	err := app.UpdatePolicy("host", true, true, true, "http://example.com:9222", false)
+	err := app.UpdatePolicy(true, true, true, "http://example.com:9222", false)
 	if err == nil {
 		t.Fatal("expected non-loopback cdpURL to fail UpdatePolicy")
 	}
-	if got := app.Config().ExecutionMode; got != config.ModeSandbox {
-		t.Fatalf("config ExecutionMode mutated to %q after failed UpdatePolicy", got)
+	if app.Config().AllowNetwork || app.Config().AllowGit {
+		t.Fatalf("config policy mutated after failed UpdatePolicy: net=%v git=%v", app.Config().AllowNetwork, app.Config().AllowGit)
 	}
-	if _, err := app.Compute().Call(context.Background(), "file_read", map[string]any{"path": outsideFile}); err == nil {
-		t.Fatal("compute policy was mutated to host mode despite invalid cdpURL")
+	_, allowNet, _, allowGit := app.Compute().Policy()
+	if allowNet || allowGit {
+		t.Fatalf("compute policy was mutated despite invalid cdpURL: net=%v git=%v", allowNet, allowGit)
 	}
 }
 

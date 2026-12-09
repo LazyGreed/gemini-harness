@@ -63,20 +63,20 @@ type Job struct {
 
 // Data holds the rendered snapshot state for the Control Center page.
 type Data struct {
-	Version, WorkspaceRoot, ExecutionMode, CDPURL, GPUState, Token string
-	AllowGit, AllowNetwork, AllowGPU, HasActions                   bool
-	PiExtensionsEnabled, Stopped, Stopping, JobsStopFailed         bool
-	UptimeSec                                                      int
-	PiExt                                                          piext.Status
-	Projects                                                       []Project
-	Jobs                                                           []Job
-	Sections                                                       []Section
-	GPU                                                            []Metric
+	Version, WorkspaceRoot, CDPURL, GPUState, Token        string
+	AllowGit, AllowNetwork, AllowGPU, HasActions           bool
+	PiExtensionsEnabled, Stopped, Stopping, JobsStopFailed bool
+	UptimeSec                                              int
+	PiExt                                                  piext.Status
+	Projects                                               []Project
+	Jobs                                                   []Job
+	Sections                                               []Section
+	GPU                                                    []Metric
 }
 
 // Actions configures optional live control endpoints on the dashboard.
 type Actions struct {
-	UpdatePolicy   func(executionMode string, allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error
+	UpdatePolicy   func(allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error
 	ReloadConfig   func() error
 	JobControl     func(ctx context.Context, jobID, action string) (any, error)
 	JobLog         func(ctx context.Context, jobID string) (any, error)
@@ -256,11 +256,10 @@ func (d *Dashboard) dispatchAction(ctx context.Context, r *http.Request) (any, e
 		if d.actions.UpdatePolicy == nil {
 			return nil, fmt.Errorf("policy update unavailable")
 		}
-		mode := r.PostForm.Get("execution_mode")
 		on := func(k string) bool { v := r.PostForm.Get(k); return v == "1" || v == "on" }
 		persist := on("persist")
-		err := d.actions.UpdatePolicy(mode, on("allow_network"), on("allow_gpu"), on("allow_git"), strings.TrimSpace(r.PostForm.Get("cdp_url")), persist)
-		return map[string]any{"ok": err == nil, "execution_mode": mode, "persisted": persist}, err
+		err := d.actions.UpdatePolicy(on("allow_network"), on("allow_gpu"), on("allow_git"), strings.TrimSpace(r.PostForm.Get("cdp_url")), persist)
+		return map[string]any{"ok": err == nil, "runtime": "native", "persisted": persist}, err
 	case "/action/reload":
 		if d.actions.ReloadConfig == nil {
 			return nil, fmt.Errorf("config reload unavailable")
@@ -316,10 +315,10 @@ func (d *Dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			state = map[string]any{
-				"execution_mode": snap.ExecutionMode,
-				"uptime_sec":     snap.UptimeSec,
-				"jobs_running":   runningJobs,
-				"stopped":        d.controller != nil && d.controller.IsStopped(),
+				"runtime":      "native",
+				"uptime_sec":   snap.UptimeSec,
+				"jobs_running": runningJobs,
+				"stopped":      d.controller != nil && d.controller.IsStopped(),
 			}
 		}
 		payload, err := json.Marshal(state)
