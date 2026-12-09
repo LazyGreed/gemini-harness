@@ -9,13 +9,15 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
-// pathIndex is a durable snapshot of a declared artifact or checkpoint path.
+// PathIndex is a durable snapshot of a declared artifact or checkpoint path.
 // It records only metadata observed through workspace-confined descriptors, so
 // restarting the manager does not require following symlinks or reading payload
 // contents.
-type pathIndex struct {
+type PathIndex struct {
 	Path       string     `json:"path"`
 	Available  bool       `json:"available"`
 	Directory  bool       `json:"directory,omitempty"`
@@ -24,7 +26,7 @@ type pathIndex struct {
 	Error      string     `json:"error,omitempty"`
 }
 
-func (p pathIndex) view() map[string]any {
+func (p PathIndex) view() map[string]any {
 	entry := map[string]any{"path": p.Path, "available": p.Available}
 	if p.Directory {
 		entry["directory"] = true
@@ -41,7 +43,7 @@ func (p pathIndex) view() map[string]any {
 	return entry
 }
 
-func pathIndexViews(indexes []pathIndex) []map[string]any {
+func pathIndexViews(indexes []PathIndex) []map[string]any {
 	views := make([]map[string]any, 0, len(indexes))
 	for _, index := range indexes {
 		views = append(views, index.view())
@@ -49,7 +51,7 @@ func pathIndexViews(indexes []pathIndex) []map[string]any {
 	return views
 }
 
-func sameIndexes(left, right []pathIndex) bool {
+func sameIndexes(left, right []PathIndex) bool {
 	if len(left) != len(right) {
 		return false
 	}
@@ -98,21 +100,21 @@ func sameMetrics(left, right map[string]any) bool {
 
 // indexPath resolves a workspace-relative path with openat and O_NOFOLLOW at
 // every component. The final entry is inspected without opening it for read.
-func (s *store) indexPath(path string) (pathIndex, error) {
+func (s *Store) indexPath(path string) (PathIndex, error) {
 	canonical, err := workspacePath(path)
 	if err != nil {
-		return pathIndex{Path: path}, err
+		return PathIndex{Path: path}, err
 	}
-	index := pathIndex{Path: canonical}
+	index := PathIndex{Path: canonical}
 	parts := strings.Split(canonical, "/")
 	parent := s.workspace
 	defer func() {
 		if parent != s.workspace {
-			parent.Close()
+			_ = parent.Close()
 		}
 	}()
 	for component, part := range parts {
-		file, err := openChild(parent, part, openPath, 0)
+		file, err := safefs.OpenAtNoFollow(parent, part, openPath, 0)
 		if errors.Is(err, os.ErrNotExist) {
 			return index, nil
 		}
@@ -120,7 +122,7 @@ func (s *store) indexPath(path string) (pathIndex, error) {
 			return index, err
 		}
 		if parent != s.workspace {
-			parent.Close()
+			_ = parent.Close()
 		}
 		parent = file
 		info, err := file.Stat()
@@ -139,8 +141,8 @@ func (s *store) indexPath(path string) (pathIndex, error) {
 	return index, nil
 }
 
-func (m *Manager) indexPaths(paths []string) []pathIndex {
-	indexes := make([]pathIndex, 0, len(paths))
+func (m *Manager) indexPaths(paths []string) []PathIndex {
+	indexes := make([]PathIndex, 0, len(paths))
 	for _, path := range paths {
 		index, err := m.store.indexPath(path)
 		if err != nil {
@@ -151,7 +153,7 @@ func (m *Manager) indexPaths(paths []string) []pathIndex {
 	return indexes
 }
 
-func (m *Manager) pathStatuses(paths []string) ([]map[string]any, []pathIndex) {
+func (m *Manager) pathStatuses(paths []string) ([]map[string]any, []PathIndex) {
 	indexes := m.indexPaths(paths)
 	return pathIndexViews(indexes), indexes
 }
@@ -159,7 +161,7 @@ func (m *Manager) pathStatuses(paths []string) ([]map[string]any, []pathIndex) {
 // captureIndex refreshes the durable artifact, checkpoint, and metric snapshot.
 // Callers hold m.mu and only pay for a write when the snapshot changed.
 func (m *Manager) captureIndex(j *entry) error {
-	next := j.record
+	next := j.Record
 	artifactIndex := m.indexPaths(next.ArtifactPaths)
 	checkpointIndex := m.indexPaths(next.CheckpointPaths)
 	changed := !sameIndexes(next.ArtifactIndex, artifactIndex) || !sameIndexes(next.CheckpointIndex, checkpointIndex)

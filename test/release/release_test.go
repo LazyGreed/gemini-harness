@@ -1,4 +1,4 @@
-package release
+package release_test
 
 import (
 	"bytes"
@@ -10,8 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/release"
 )
 
 func checksum(data []byte) string {
@@ -19,7 +20,7 @@ func checksum(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func fixtureFetch(binary []byte, manifest string) fetchFunc {
+func fixtureFetch(binary []byte, manifest string) release.FetchFunc {
 	return func(_ context.Context, url string, _ int64) ([]byte, error) {
 		switch {
 		case strings.HasSuffix(url, "/SHA256SUMS"):
@@ -32,8 +33,8 @@ func fixtureFetch(binary []byte, manifest string) fetchFunc {
 	}
 }
 
-func testConfig(executable string, fetch fetchFunc) config {
-	return config{goos: "linux", goarch: "amd64", executable: executable, baseURL: "https://example.invalid/releases", fetch: fetch}
+func testConfig(executable string, fetch release.FetchFunc) release.Config {
+	return release.Config{GOOS: "linux", GOARCH: "amd64", Executable: executable, BaseURL: "https://example.invalid/releases", Fetch: fetch}
 }
 
 func tempDir(t *testing.T) string {
@@ -42,7 +43,7 @@ func tempDir(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
 }
 
@@ -87,7 +88,7 @@ func TestUpdateInstallsVerifiedBinary(t *testing.T) {
 	manifest := checksum(next) + "  gemini-harness_linux_amd64\n"
 	var out bytes.Buffer
 
-	if err := update(context.Background(), &out, testConfig(target, fixtureFetch(next, manifest))); err != nil {
+	if err := release.UpdateWithConfig(context.Background(), &out, testConfig(target, fixtureFetch(next, manifest))); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if got := readFile(t, target); !bytes.Equal(got, next) {
@@ -114,7 +115,7 @@ func TestUpdateReportsAlreadyUpToDate(t *testing.T) {
 	manifest := checksum(current) + "  gemini-harness_linux_amd64\n"
 	var out bytes.Buffer
 
-	if err := update(context.Background(), &out, testConfig(target, fixtureFetch(current, manifest))); err != nil {
+	if err := release.UpdateWithConfig(context.Background(), &out, testConfig(target, fixtureFetch(current, manifest))); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if got := readFile(t, target); !bytes.Equal(got, current) {
@@ -131,7 +132,7 @@ func TestUpdateRejectsCorruptDownload(t *testing.T) {
 	corrupt := []byte("corrupt binary")
 	manifest := checksum([]byte("something else")) + "  gemini-harness_linux_amd64\n"
 
-	err := update(context.Background(), &bytes.Buffer{}, testConfig(target, fixtureFetch(corrupt, manifest)))
+	err := release.UpdateWithConfig(context.Background(), &bytes.Buffer{}, testConfig(target, fixtureFetch(corrupt, manifest)))
 	if err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("error = %v, want a digest mismatch", err)
 	}
@@ -153,7 +154,7 @@ func TestUpdatePreservesExecutableWhenDownloadFails(t *testing.T) {
 		return nil, errors.New("connection reset")
 	}
 
-	err := update(context.Background(), &bytes.Buffer{}, testConfig(target, fetch))
+	err := release.UpdateWithConfig(context.Background(), &bytes.Buffer{}, testConfig(target, fetch))
 	if err == nil || !strings.Contains(err.Error(), "connection reset") {
 		t.Fatalf("error = %v, want the download failure", err)
 	}
@@ -164,17 +165,17 @@ func TestUpdatePreservesExecutableWhenDownloadFails(t *testing.T) {
 
 func TestUpdateRejectsUnsupportedPlatform(t *testing.T) {
 	target := writeExecutable(t, []byte("binary"), 0o755)
-	for _, platform := range []config{
-		{goos: "darwin", goarch: "amd64"},
-		{goos: "linux", goarch: "386"},
+	for _, platform := range []release.Config{
+		{GOOS: "darwin", GOARCH: "amd64"},
+		{GOOS: "linux", GOARCH: "386"},
 	} {
 		cfg := testConfig(target, func(context.Context, string, int64) ([]byte, error) {
 			t.Fatal("fetch called for an unsupported platform")
 			return nil, nil
 		})
-		cfg.goos, cfg.goarch = platform.goos, platform.goarch
-		if err := update(context.Background(), &bytes.Buffer{}, cfg); err == nil || !strings.Contains(err.Error(), "Linux amd64 and arm64") {
-			t.Fatalf("%s/%s error = %v, want an unsupported-platform error", platform.goos, platform.goarch, err)
+		cfg.GOOS, cfg.GOARCH = platform.GOOS, platform.GOARCH
+		if err := release.UpdateWithConfig(context.Background(), &bytes.Buffer{}, cfg); err == nil || !strings.Contains(err.Error(), "Linux amd64 and arm64") {
+			t.Fatalf("%s/%s error = %v, want an unsupported-platform error", platform.GOOS, platform.GOARCH, err)
 		}
 	}
 }
@@ -189,7 +190,7 @@ func TestUpdateRejectsSymlinkExecutable(t *testing.T) {
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
-	err := update(context.Background(), &bytes.Buffer{}, testConfig(link, func(context.Context, string, int64) ([]byte, error) {
+	err := release.UpdateWithConfig(context.Background(), &bytes.Buffer{}, testConfig(link, func(context.Context, string, int64) ([]byte, error) {
 		t.Fatal("fetch called for a symlink executable")
 		return nil, nil
 	}))
@@ -211,9 +212,9 @@ func TestUpdateRejectsWritableAncestor(t *testing.T) {
 	if err := os.Chmod(ancestor, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Chmod(ancestor, 0o700) })
+	t.Cleanup(func() { _ = os.Chmod(ancestor, 0o700) })
 
-	err := update(context.Background(), &bytes.Buffer{}, testConfig(target, func(context.Context, string, int64) ([]byte, error) {
+	err := release.UpdateWithConfig(context.Background(), &bytes.Buffer{}, testConfig(target, func(context.Context, string, int64) ([]byte, error) {
 		t.Fatal("fetch called for a writable ancestor")
 		return nil, nil
 	}))
@@ -223,11 +224,10 @@ func TestUpdateRejectsWritableAncestor(t *testing.T) {
 }
 
 func TestIsUnsafeWriteModeRejectsSharedGroupAndWorld(t *testing.T) {
-	stat := &syscall.Stat_t{Uid: uint32(os.Geteuid()), Gid: 0}
-	if !isUnsafeWriteMode(0o775, stat) {
+	if !release.IsUnsafeWriteMode(0o775, uint32(os.Geteuid()), 0) {
 		t.Fatal("expected group-writable root/shared group to be rejected")
 	}
-	if !isUnsafeWriteMode(0o757, &syscall.Stat_t{Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid())}) {
+	if !release.IsUnsafeWriteMode(0o757, uint32(os.Geteuid()), uint32(os.Getegid())) {
 		t.Fatal("expected world-writable mode to be rejected")
 	}
 }
@@ -249,7 +249,7 @@ func TestManifestDigest(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := manifestDigest([]byte(test.manifest), test.asset)
+			got, err := release.ManifestDigest([]byte(test.manifest), test.asset)
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("error = %v, want %q", err, test.wantErr)
@@ -257,14 +257,14 @@ func TestManifestDigest(t *testing.T) {
 				return
 			}
 			if err != nil || got != test.want {
-				t.Fatalf("manifestDigest = %q, %v; want %q", got, err, test.want)
+				t.Fatalf("ManifestDigest = %q, %v; want %q", got, err, test.want)
 			}
 		})
 	}
 }
 
 func TestFetchHTTPSRejectsPlainHTTP(t *testing.T) {
-	if _, err := fetchHTTPS(context.Background(), "http://example.invalid/SHA256SUMS", maxManifestSize); err == nil || !strings.Contains(err.Error(), "HTTPS is required") {
+	if _, err := release.FetchHTTPS(context.Background(), "http://example.invalid/SHA256SUMS", release.MaxManifestSize); err == nil || !strings.Contains(err.Error(), "HTTPS is required") {
 		t.Fatalf("error = %v, want an HTTPS refusal", err)
 	}
 }

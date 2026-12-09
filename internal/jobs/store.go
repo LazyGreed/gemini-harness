@@ -8,30 +8,27 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
-	storePath = ".harness/private/jobs-go"
-	maxRecord = 256 << 10
-	openPath  = 0x200000 // Linux O_PATH
+	// StoreRelPath is the workspace-relative directory where job state and logs live.
+	StoreRelPath = ".harness/private/jobs-go"
+	maxRecord    = 256 << 10
+	openPath     = 0x200000 // Linux O_PATH
 )
 
-type store struct {
+// Store manages durable, symlink-safe job records and files under .harness/private/jobs-go.
+type Store struct {
 	workspace *os.File
 	dir       *os.File
 	lock      *os.File
+	baseSync  func() error
 	syncDir   func() error
-}
-
-func openChild(parent *os.File, name string, flags int, mode uint32) (*os.File, error) {
-	fd, err := syscall.Openat(int(parent.Fd()), name, flags|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, mode)
-	if err != nil {
-		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
-	}
-	return os.NewFile(uintptr(fd), name), nil
 }
 
 func childDir(parent *os.File, name string, mode uint32) (*os.File, error) {
@@ -39,7 +36,7 @@ func childDir(parent *os.File, name string, mode uint32) (*os.File, error) {
 	if err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
-	file, err := openChild(parent, name, syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
+	file, err := safefs.OpenAtNoFollow(parent, name, syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -49,22 +46,23 @@ func childDir(parent *os.File, name string, mode uint32) (*os.File, error) {
 		err = fmt.Errorf("unsafe ownership or permissions on job storage directory %q", name)
 	}
 	if err != nil {
-		file.Close()
+		_ = file.Close()
 		return nil, err
 	}
 	return file, nil
 }
 
-func openStore(root string) (_ *store, err error) {
+// OpenStore opens and locks the job storage directory under workspace root.
+func OpenStore(root string) (_ *Store, err error) {
 	fd, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open job workspace: %w", err)
 	}
 	workspace := os.NewFile(uintptr(fd), root)
-	s := &store{workspace: workspace}
+	s := &Store{workspace: workspace}
 	defer func() {
 		if err != nil {
-			s.close()
+			_ = s.Close()
 		}
 	}()
 	harness, err := childDir(workspace, ".harness", 0o700)
@@ -81,7 +79,8 @@ func openStore(root string) (_ *store, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s.syncDir = s.dir.Sync
+	s.baseSync = s.dir.Sync
+	s.syncDir = s.baseSync
 	s.lock, err = s.file("manager.lock", syscall.O_CREAT|syscall.O_RDWR)
 	if err != nil {
 		return nil, err
@@ -97,7 +96,8 @@ func openStore(root string) (_ *store, err error) {
 	return s, nil
 }
 
-func (s *store) close() error {
+// Close releases the store lock and open directory descriptors.
+func (s *Store) Close() error {
 	var err error
 	for _, file := range []*os.File{s.lock, s.dir, s.workspace} {
 		if file != nil {
@@ -107,8 +107,8 @@ func (s *store) close() error {
 	return err
 }
 
-func (s *store) file(name string, flags int) (*os.File, error) {
-	file, err := openChild(s.dir, name, flags|syscall.O_NONBLOCK, 0o600)
+func (s *Store) file(name string, flags int) (*os.File, error) {
+	file, err := safefs.OpenAtNoFollow(s.dir, name, flags|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -118,21 +118,22 @@ func (s *store) file(name string, flags int) (*os.File, error) {
 		err = fmt.Errorf("unsafe job storage file %q", name)
 	}
 	if err != nil {
-		file.Close()
+		_ = file.Close()
 		return nil, err
 	}
 	return file, nil
 }
 
-func (s *store) save(record *record) error {
-	data, err := json.Marshal(record)
+// Save atomically persists rec to <id>.json inside the confined job store.
+func (s *Store) Save(rec *Record) error {
+	data, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
 	if len(data) > maxRecord {
 		return errors.New("job metadata exceeds size limit")
 	}
-	tmp, err := newID()
+	tmp, err := NewID()
 	if err != nil {
 		return err
 	}
@@ -142,7 +143,10 @@ func (s *store) save(record *record) error {
 		return err
 	}
 	defer syscall.Unlinkat(int(s.dir.Fd()), tmp)
-	_, err = file.Write(data)
+	n, err := file.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
 	if err == nil {
 		err = file.Sync()
 	}
@@ -152,13 +156,13 @@ func (s *store) save(record *record) error {
 	if err != nil {
 		return err
 	}
-	if err := syscall.Renameat(int(s.dir.Fd()), tmp, int(s.dir.Fd()), record.ID+".json"); err != nil {
+	if err := syscall.Renameat(int(s.dir.Fd()), tmp, int(s.dir.Fd()), rec.ID+".json"); err != nil {
 		return err
 	}
-	return s.dir.Sync()
+	return s.syncDir()
 }
 
-func (s *store) read(name string, limit int64) ([]byte, error) {
+func (s *Store) read(name string, limit int64) ([]byte, error) {
 	file, err := s.file(name, syscall.O_RDONLY)
 	if err != nil {
 		return nil, err
@@ -171,46 +175,48 @@ func (s *store) read(name string, limit int64) ([]byte, error) {
 	return data, err
 }
 
-func (s *store) load() ([]*record, error) {
+func (s *Store) load() ([]*Record, error) {
 	entries, err := s.dir.Readdirnames(-1)
 	if err != nil {
 		return nil, err
 	}
-	var records []*record
+	var records []*Record
 	for _, filename := range entries {
 		id, ok := strings.CutSuffix(filename, ".json")
-		if !ok || !validID(id) {
+		if !ok || !ValidID(id) {
 			continue
 		}
 		data, err := s.read(filename, maxRecord)
 		if err != nil {
 			return nil, err
 		}
-		var record record
-		if err := json.Unmarshal(data, &record); err != nil {
+		var rec Record
+		if err := json.Unmarshal(data, &rec); err != nil {
 			return nil, fmt.Errorf("decode %s: %w", filename, err)
 		}
-		if record.ID != id || record.Version != 1 || !record.validStatus() || !validOwner(record.Owner) || record.Priority < 0 || !validProjectID(record.ProjectID) || !validDedupeKey(record.DedupeKey) {
+		if rec.ID != id || rec.Version != 1 || !rec.validStatus() || !validOwner(rec.Owner) || rec.Priority < 0 || !validProjectID(rec.ProjectID) || !validDedupeKey(rec.DedupeKey) {
 			return nil, fmt.Errorf("invalid job record %q", filename)
 		}
-		records = append(records, &record)
+		records = append(records, &rec)
 	}
 	return records, nil
 }
 
 func workspacePath(path string) (string, error) {
-	if path == "" || len(path) > 1024 || filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+	if path == "" || len(path) > 1024 || strings.ContainsRune(path, 0) {
 		return "", fmt.Errorf("invalid workspace-relative job path %q", path)
 	}
-	for _, part := range strings.Split(path, "/") {
-		if part == ".." || part == ".git" || part == ".harness" {
-			return "", fmt.Errorf("disallowed component in job path %q", path)
-		}
+	if slices.Contains(strings.Split(path, "/"), "..") {
+		return "", fmt.Errorf("disallowed component in job path %q", path)
 	}
-	return filepath.Clean(path), nil
+	cleaned, err := safefs.ValidateRelativePath(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid workspace-relative job path %q: %w", path, err)
+	}
+	return cleaned, nil
 }
 
-func (s *store) artifact(path string) (bool, error) {
+func (s *Store) artifact(path string) (bool, error) {
 	index, err := s.indexPath(path)
 	return index.Available, err
 }

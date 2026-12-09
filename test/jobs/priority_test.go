@@ -1,6 +1,6 @@
 //go:build linux
 
-package jobs
+package jobs_test
 
 import (
 	"context"
@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
 )
 
-func startJob(t *testing.T, m *Manager, args map[string]any) string {
+func startJob(t *testing.T, m *jobs.Manager, args map[string]any) string {
 	t.Helper()
 	result, err := m.Call(context.Background(), "job_start", args)
 	if err != nil {
@@ -30,7 +32,7 @@ func TestPriorityOrdersQueuedLanes(t *testing.T) {
 	} {
 		t.Run(lane.name, func(t *testing.T) {
 			root := t.TempDir()
-			options := Options{MaxRunning: 4, MaxGPU: 1, AllowGPU: true}
+			options := jobs.Options{MaxRunning: 4, MaxGPU: 1, AllowGPU: true}
 			if !lane.gpu {
 				options.MaxRunning = 1
 			}
@@ -41,7 +43,7 @@ func TestPriorityOrdersQueuedLanes(t *testing.T) {
 				"allow_gpu": lane.gpu,
 			}
 			blocker := startJob(t, m, blockerArgs)
-			waitFor(t, m, blocker, running)
+			waitFor(t, m, blocker, jobs.StatusRunning)
 
 			low := startJob(t, m, map[string]any{
 				"command":   "test -f high-ran && touch low-ran",
@@ -54,7 +56,7 @@ func TestPriorityOrdersQueuedLanes(t *testing.T) {
 				"priority":  10,
 			})
 			for _, id := range []string{low, high} {
-				if view := call(t, m, "job_inspect", map[string]any{"job_id": id}); view["status"] != queued {
+				if view := call(t, m, "job_inspect", map[string]any{"job_id": id}); view["status"] != string(jobs.StatusQueued) {
 					t.Fatalf("job %s was not queued behind the lane blocker: %+v", id, view)
 				}
 			}
@@ -62,9 +64,9 @@ func TestPriorityOrdersQueuedLanes(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(root, release), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, m, blocker, completed)
-			waitFor(t, m, high, completed)
-			waitFor(t, m, low, completed)
+			waitFor(t, m, blocker, jobs.StatusCompleted)
+			waitFor(t, m, high, jobs.StatusCompleted)
+			waitFor(t, m, low, jobs.StatusCompleted)
 			if _, err := os.Stat(filepath.Join(root, "low-ran")); err != nil {
 				t.Fatalf("high-priority %s job did not run first: %v", lane.name, err)
 			}
@@ -74,12 +76,12 @@ func TestPriorityOrdersQueuedLanes(t *testing.T) {
 
 func TestProjectFilteringAndRestart(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	alpha := startJob(t, m, map[string]any{"command": "true", "project_id": "alpha", "priority": 7})
 	beta := startJob(t, m, map[string]any{"command": "true", "project_id": "beta"})
 	legacy := startJob(t, m, map[string]any{"command": "true"})
 	for _, id := range []string{alpha, beta, legacy} {
-		waitFor(t, m, id, completed)
+		waitFor(t, m, id, jobs.StatusCompleted)
 	}
 
 	alphaList := call(t, m, "job_inspect", map[string]any{"project_id": "alpha"})
@@ -99,14 +101,14 @@ func TestProjectFilteringAndRestart(t *testing.T) {
 	if _, err := m.Call(context.Background(), "job_inspect", map[string]any{"job_id": beta, "project_id": "alpha"}); err == nil {
 		t.Fatal("project scoping exposed a job from another project")
 	}
-	if view := call(t, m, "job_inspect", map[string]any{"job_id": beta, "project_id": "beta"}); view["status"] != completed {
+	if view := call(t, m, "job_inspect", map[string]any{"job_id": beta, "project_id": "beta"}); view["status"] != string(jobs.StatusCompleted) {
 		t.Fatalf("project-scoped inspect failed for the owning project: %+v", view)
 	}
 
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m = manager(t, root, mockBuilder(root), Options{})
+	m = manager(t, root, mockBuilder(root), jobs.Options{})
 	reloaded := call(t, m, "job_inspect", map[string]any{"project_id": "alpha"})
 	items = reloaded["jobs"].([]map[string]any)
 	if reloaded["count"] != 1 || len(items) != 1 || items[0]["project_id"] != "alpha" || items[0]["priority"] != 7 {
@@ -116,7 +118,7 @@ func TestProjectFilteringAndRestart(t *testing.T) {
 
 func TestArtifactMetricIndexPersistsAcrossRestart(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	id := startJob(t, m, map[string]any{
 		"command":          `printf '{"epoch":3,"loss":0.25}\n'; printf artifact-data > result.txt; printf checkpoint-data > ckpt.bin; printf 'acc=0.88\n'`,
 		"metric_regex":     `acc=(?P<acc>[0-9.]+)`,
@@ -124,7 +126,7 @@ func TestArtifactMetricIndexPersistsAcrossRestart(t *testing.T) {
 		"checkpoint_paths": []string{"ckpt.bin"},
 	})
 	done := call(t, m, "job_control", map[string]any{"job_id": id, "action": "wait", "wait_sec": 4})
-	if done["status"] != completed {
+	if done["status"] != string(jobs.StatusCompleted) {
 		t.Fatalf("fixture job failed: %+v", done)
 	}
 	view := call(t, m, "job_inspect", map[string]any{"job_id": id})
@@ -145,10 +147,10 @@ func TestArtifactMetricIndexPersistsAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Remove the log so only the durable record can supply the metric snapshot.
-	if err := os.Remove(filepath.Join(root, storePath, id+".log")); err != nil {
+	if err := os.Remove(filepath.Join(root, jobs.StoreRelPath, id+".log")); err != nil {
 		t.Fatal(err)
 	}
-	m = manager(t, root, mockBuilder(root), Options{})
+	m = manager(t, root, mockBuilder(root), jobs.Options{})
 	reloaded := call(t, m, "job_inspect", nil)
 	items := reloaded["jobs"].([]map[string]any)
 	if len(items) != 1 || items[0]["id"] != id {

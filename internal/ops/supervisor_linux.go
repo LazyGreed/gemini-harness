@@ -11,30 +11,35 @@ import (
 	"unsafe"
 )
 
+// ShutdownGrace is the grace period between SIGTERM and SIGKILL when stopping supervised processes.
 // The application allows up to 10 seconds to drain HTTP requests after desktop startup unwinds.
-const shutdownGrace = 15 * time.Second
+const ShutdownGrace = 15 * time.Second
 
 const (
 	tunnelReadinessTimeout = 20 * time.Second
 	readyMessage           = "ready\n"
 )
 
-type service struct {
-	name        string
-	cmd         *exec.Cmd
-	hint        string
-	beforeStart func()
-	readyWithin time.Duration
+// Service describes one child process managed by Supervise.
+type Service struct {
+	Name            string
+	Cmd             *exec.Cmd
+	Hint            string
+	BeforeStart     func()
+	ReadyWithin     time.Duration
+	MustStayRunning bool
 }
 
 type exitNotice struct {
-	child *service
+	child *Service
 	err   error
 }
 
-func supervise(signals <-chan os.Signal, services ...service) (int, error) {
+// Supervise starts services in order, enforces readiness probes, and shuts down
+// all process groups cleanly when any service exits or a signal arrives.
+func Supervise(signals <-chan os.Signal, services ...Service) (int, error) {
 	exits := make(chan exitNotice, len(services))
-	var started []*service
+	var started []*Service
 	var exited exitNotice
 	var interrupted os.Signal
 	var startErr error
@@ -54,7 +59,7 @@ start:
 			break
 		}
 		started = append(started, child)
-		pid := child.cmd.Process.Pid
+		pid := child.Cmd.Process.Pid
 		go func() {
 			_, err := waitChildExit(pid, 0)
 			exits <- exitNotice{child, err}
@@ -67,7 +72,7 @@ start:
 		case exited = <-exits:
 			startErr = child.failure("exited before confirming readiness", exited.err)
 		case interrupted = <-signals:
-		case err := <-readiness(pipe, child.readyWithin):
+		case err := <-readiness(pipe, child.ReadyWithin):
 			if err != nil {
 				startErr = child.failure("could not confirm readiness", err)
 			} else if exited, err := waitChildExit(pid, syscall.WNOHANG); exited || err != nil {
@@ -75,7 +80,7 @@ start:
 				startErr = child.failure("did not remain running after reporting readiness", err)
 			}
 		}
-		pipe.Close()
+		_ = pipe.Close()
 		if startErr != nil || interrupted != nil {
 			break
 		}
@@ -94,7 +99,7 @@ start:
 	stopChildren(started, exits, observed, signals)
 	var exitErr error
 	for _, child := range started {
-		err := child.cmd.Wait()
+		err := child.Cmd.Wait()
 		if child == exited.child {
 			exitErr = err
 		}
@@ -122,19 +127,19 @@ start:
 		}
 		return code, exited.child.failure("failed", exitErr)
 	}
-	if exited.child.name == "cloudflared" {
+	if exited.child.MustStayRunning {
 		return 1, exited.child.failure("exited while the harness was running", nil)
 	}
 	return 0, nil
 }
 
-func (child service) start() (*os.File, error) {
-	if child.beforeStart != nil {
-		child.beforeStart()
+func (child Service) start() (*os.File, error) {
+	if child.BeforeStart != nil {
+		child.BeforeStart()
 	}
-	child.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if child.readyWithin == 0 {
-		return nil, child.cmd.Start()
+	child.Cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if child.ReadyWithin == 0 {
+		return nil, child.Cmd.Start()
 	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -142,10 +147,10 @@ func (child service) start() (*os.File, error) {
 	}
 	defer writer.Close()
 	// The write end is unique to this launch. ExtraFiles assigns it descriptor 3.
-	child.cmd.ExtraFiles = []*os.File{writer}
-	child.cmd.Args = append(child.cmd.Args, "--ready-fd=3")
-	if err := child.cmd.Start(); err != nil {
-		reader.Close()
+	child.Cmd.ExtraFiles = []*os.File{writer}
+	child.Cmd.Args = append(child.Cmd.Args, "--ready-fd=3")
+	if err := child.Cmd.Start(); err != nil {
+		_ = reader.Close()
 		return nil, err
 	}
 	return reader, nil
@@ -194,14 +199,14 @@ func waitChildExit(pid int, options int) (bool, error) {
 	}
 }
 
-func stopChildren(children []*service, exits <-chan exitNotice, observed int, signals <-chan os.Signal) {
+func stopChildren(children []*Service, exits <-chan exitNotice, observed int, signals <-chan os.Signal) {
 	if len(children) == 0 {
 		return
 	}
 	for _, child := range children {
-		_ = syscall.Kill(-child.cmd.Process.Pid, syscall.SIGTERM)
+		_ = syscall.Kill(-child.Cmd.Process.Pid, syscall.SIGTERM)
 	}
-	timer := time.NewTimer(shutdownGrace)
+	timer := time.NewTimer(ShutdownGrace)
 	defer timer.Stop()
 wait:
 	for observed < len(children) {
@@ -216,18 +221,18 @@ wait:
 	}
 	// A process group can still contain descendants after its leader exits.
 	for _, child := range children {
-		_ = syscall.Kill(-child.cmd.Process.Pid, syscall.SIGKILL)
+		_ = syscall.Kill(-child.Cmd.Process.Pid, syscall.SIGKILL)
 	}
 }
 
-func (child service) failure(message string, err error) error {
+func (child Service) failure(message string, err error) error {
 	if err != nil {
 		message += ": " + err.Error()
 	}
-	if child.hint != "" {
-		message += " (" + child.hint + ")"
+	if child.Hint != "" {
+		message += " (" + child.Hint + ")"
 	}
-	return fmt.Errorf("%s %s", child.name, message)
+	return fmt.Errorf("%s %s", child.Name, message)
 }
 
 func pendingSignal(signals <-chan os.Signal) os.Signal {

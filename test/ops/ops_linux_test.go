@@ -1,4 +1,6 @@
-package ops
+//go:build linux
+
+package ops_test
 
 import (
 	"bytes"
@@ -14,12 +16,15 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/ops"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestMain(m *testing.M) {
 	if os.Getenv("HARNESS_OPS_TEST_PROCESS") == "1" {
 		self, _ := os.Executable()
-		code, err := Run(Options{WorkspaceRoot: os.Getenv("GEMINI_HARNESS_WORKSPACE_ROOT"), Self: self}, os.Args[1:], nil, os.Stdout, os.Stderr)
+		code, err := ops.Run(ops.Options{WorkspaceRoot: os.Getenv("GEMINI_HARNESS_WORKSPACE_ROOT"), Self: self}, os.Args[1:], nil, os.Stdout, os.Stderr)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
@@ -157,9 +162,7 @@ func newFixture(t *testing.T) fixture {
 
 func put(t *testing.T, path, contents string, mode os.FileMode) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(contents), mode); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteFileMode(t, path, []byte(contents), mode)
 }
 
 func (f fixture) command(t *testing.T, args ...string) *exec.Cmd {
@@ -199,13 +202,7 @@ func requireFile(t *testing.T, path, want string) {
 
 func waitForFile(t *testing.T, path string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if _, err := os.Stat(path); err == nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", path)
+	testutil.WaitForFile(t, path, 5*time.Second)
 }
 
 func TestLocalStart(t *testing.T) {
@@ -230,7 +227,7 @@ func TestStartUsesSelfByDefault(t *testing.T) {
 	f := newFixture(t)
 	t.Setenv("OPS_TEST_ROOT", f.root)
 	t.Setenv("OPS_TEST_MODE", "exit")
-	code, err := Run(Options{WorkspaceRoot: f.root, Self: f.app}, []string{"start", "--local-only"}, nil, io.Discard, io.Discard)
+	code, err := ops.Run(ops.Options{WorkspaceRoot: f.root, Self: f.app}, []string{"start", "--local-only"}, nil, io.Discard, io.Discard)
 	if code != 0 || err != nil {
 		t.Fatalf("start with the running executable returned %d, %v", code, err)
 	}
@@ -404,7 +401,7 @@ func TestTunnelBlockedStatusPreservesOutputAndInterrupt(t *testing.T) {
 			var runErr error
 			go func() {
 				defer close(done)
-				code, runErr = Run(Options{WorkspaceRoot: f.root, Self: f.app}, []string{"start", "--tunnel"}, signals, struct{ io.Writer }{appOutput}, blocked)
+				code, runErr = ops.Run(ops.Options{WorkspaceRoot: f.root, Self: f.app}, []string{"start", "--tunnel"}, signals, struct{ io.Writer }{appOutput}, blocked)
 			}()
 			defer func() {
 				close(blocked.release)
@@ -445,17 +442,13 @@ func TestTunnelBlockedStatusPreservesOutputAndInterrupt(t *testing.T) {
 
 func waitForLog(t *testing.T, path, want string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+	testutil.WaitUntil(t, 5*time.Second, fmt.Sprintf("log %q", want), func() bool {
 		logs, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(logs), want) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %q", want)
+		return strings.Contains(string(logs), want)
+	})
 }
 
 func requireAbsent(t *testing.T, path string) {
@@ -492,12 +485,38 @@ func TestTunnelReadinessTimeout(t *testing.T) {
 	app.Env = append(os.Environ(), "OPS_TEST_ROOT="+f.root, "OPS_TEST_MODE=no-ready")
 	cf := exec.Command(filepath.Join(f.path, "cloudflared"))
 	cf.Env = append(os.Environ(), "OPS_TEST_ROOT="+f.root)
-	code, err := supervise(nil, service{name: "harness serve", cmd: app, readyWithin: 250 * time.Millisecond}, service{name: "cloudflared", cmd: cf})
+	code, err := ops.Supervise(nil,
+		ops.Service{Name: "harness serve", Cmd: app, ReadyWithin: 250 * time.Millisecond},
+		ops.Service{Name: "cloudflared", Cmd: cf, MustStayRunning: true},
+	)
 	if code != 1 || err == nil || !strings.Contains(err.Error(), "no readiness message within 250ms") {
 		t.Fatalf("timeout returned %d, %v", code, err)
 	}
 	requireFile(t, filepath.Join(f.root, "app-stop"), "stopped")
 	requireAbsent(t, filepath.Join(f.root, "tunnel"))
+}
+
+func TestSuperviseMustStayRunningUniform(t *testing.T) {
+	primary := exec.Command("/bin/sleep", "20")
+	aux := exec.Command("/bin/sh", "-c", "exit 0")
+	code, err := ops.Supervise(nil,
+		ops.Service{Name: "harness serve", Cmd: primary},
+		ops.Service{Name: "tailscale serve", Cmd: aux, MustStayRunning: true},
+	)
+	if code != 1 || err == nil || !strings.Contains(err.Error(), "exited while the harness was running") {
+		t.Fatalf("expected uniform MustStayRunning failure, got code=%d err=%v", code, err)
+	}
+}
+
+func TestTailscaleRejectsCorruptConfigTOML(t *testing.T) {
+	f := newFixture(t)
+	put(t, filepath.Join(f.path, "tailscale"), "#!/bin/sh\nexit 0\n", 0o700)
+	put(t, filepath.Join(f.root, ".harness", "config.toml"), "port = [invalid toml\n", 0o600)
+	t.Setenv("PATH", f.path)
+	code, err := ops.Run(ops.Options{WorkspaceRoot: f.root, Self: f.app}, []string{"start", "--tailscale"}, nil, io.Discard, io.Discard)
+	if code != 1 || err == nil || !strings.Contains(err.Error(), "read config") {
+		t.Fatalf("expected TOML parse error from --tailscale, got code=%d err=%v", code, err)
+	}
 }
 
 func TestHangupBeforeTunnelReadiness(t *testing.T) {
@@ -538,8 +557,8 @@ func TestShutdownEscalates(t *testing.T) {
 	}
 	err := cmd.Wait()
 	requireExit(t, err, 143, logs.String())
-	if elapsed := time.Since(start); elapsed < shutdownGrace || elapsed > 2*shutdownGrace+2*time.Second {
-		t.Fatalf("shutdown took %s with a grace period of %s", elapsed, shutdownGrace)
+	if elapsed := time.Since(start); elapsed < ops.ShutdownGrace || elapsed > 2*ops.ShutdownGrace+2*time.Second {
+		t.Fatalf("shutdown took %s with a grace period of %s", elapsed, ops.ShutdownGrace)
 	}
 }
 
@@ -619,11 +638,11 @@ func TestInstallIgnoresUnrelatedGoProject(t *testing.T) {
 	put(t, filepath.Join(project, "go.mod"), "module example.com/unrelated\n\ngo 1.20\n", 0o600)
 	t.Chdir(project)
 
-	ws, err := openWorkspace(f.root, "", io.Discard, io.Discard)
+	ws, err := ops.OpenWorkspace(f.root, "", io.Discard, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, err := (installOptions{}).run(ws, f.app, nil)
+	code, err := (ops.InstallOptions{}).Run(ws, f.app, nil)
 	if code != 0 || err != nil {
 		t.Fatalf("install = %d, %v; want success from the running executable", code, err)
 	}

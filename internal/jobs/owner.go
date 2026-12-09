@@ -30,11 +30,11 @@ func callerOwner(ctx context.Context) (string, error) {
 	return owner, nil
 }
 
-func (r *record) visibleTo(owner string) bool {
+func (r *Record) visibleTo(owner string) bool {
 	return owner == "" || r.Owner == owner
 }
 
-func (m *Manager) authorizeAssociation(ctx context.Context, r *record) error {
+func (m *Manager) authorizeAssociation(ctx context.Context, r *Record) error {
 	if r.Owner == "" || r.TaskID == "" {
 		return nil
 	}

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -23,7 +25,8 @@ const (
 	maxStatusBytes  = 16 << 10
 )
 
-type identity struct {
+// ProcessIdentity records the kernel-verified identity of a job leader or sandbox child.
+type ProcessIdentity struct {
 	PID     int    `json:"pid"`
 	Group   int    `json:"group"`
 	Session int    `json:"session"`
@@ -32,11 +35,20 @@ type identity struct {
 }
 
 type proc struct {
-	identity
+	ProcessIdentity
 	parent  int
 	state   string
 	rssKB   *int
 	threads int
+}
+
+// CurrentProcessIdentity returns the verified /proc identity of the current process.
+func CurrentProcessIdentity() (ProcessIdentity, error) {
+	info, err := processInfo(os.Getpid())
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	return info.ProcessIdentity, nil
 }
 
 func processInfo(pid int) (proc, error) {
@@ -50,12 +62,12 @@ func processInfo(pid int) (proc, error) {
 	if err := syscall.Fstat(int(dir.Fd()), &stat); err != nil {
 		return info, err
 	}
-	file, err := openChild(dir, "stat", syscall.O_RDONLY, 0)
+	file, err := safefs.OpenAtNoFollow(dir, "stat", syscall.O_RDONLY, 0)
 	if err != nil {
 		return info, err
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 8192))
-	file.Close()
+	_ = file.Close()
 	if err != nil {
 		return info, err
 	}
@@ -76,7 +88,18 @@ func processInfo(pid int) (proc, error) {
 	if err := errors.Join(e1, e2, e3, e4, e5, e6); err != nil {
 		return info, err
 	}
-	info = proc{identity: identity{PID: pid, Group: group, Session: session, Start: start, Inode: stat.Ino}, parent: parent, state: fields[0], threads: threads}
+	info = proc{
+		ProcessIdentity: ProcessIdentity{
+			PID:     pid,
+			Group:   group,
+			Session: session,
+			Start:   start,
+			Inode:   stat.Ino,
+		},
+		parent:  parent,
+		state:   fields[0],
+		threads: threads,
+	}
 	if rss >= 0 {
 		rssKB := rss * (os.Getpagesize() / 1024)
 		info.rssKB = &rssKB
@@ -158,7 +181,7 @@ func signalPidfd(fd int, sig syscall.Signal, flags uintptr) error {
 
 // Reopen a process handle before reading its identity. All signals use that
 // handle, so a replacement PID cannot be signaled after validation.
-func verifiedProcess(id identity) (int, proc, error) {
+func verifiedProcess(id ProcessIdentity) (int, proc, error) {
 	var info proc
 	if id.PID == 0 {
 		return -1, info, nil
@@ -177,7 +200,7 @@ func verifiedProcess(id identity) (int, proc, error) {
 			return fd, info, nil
 		}
 	}
-	syscall.Close(fd)
+	_ = syscall.Close(fd)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 		err = nil
 	}
@@ -190,7 +213,7 @@ type sandboxStatus struct {
 	ExitCode     *int   `json:"exit-code"`
 }
 
-func (s *store) sandboxStatus(id string) (sandboxStatus, error) {
+func (s *Store) sandboxStatus(id string) (sandboxStatus, error) {
 	var result sandboxStatus
 	data, err := s.read(id+".status", maxStatusBytes)
 	if err != nil {
@@ -214,29 +237,29 @@ func (s *store) sandboxStatus(id string) (sandboxStatus, error) {
 	}
 }
 
-func sandboxChild(status sandboxStatus, leader proc) (identity, error) {
+func sandboxChild(status sandboxStatus, leader proc) (ProcessIdentity, error) {
 	if status.ChildPID <= 1 || status.PIDNamespace == 0 {
-		return identity{}, errors.New("bubblewrap did not report an isolated PID namespace")
+		return ProcessIdentity{}, errors.New("bubblewrap did not report an isolated PID namespace")
 	}
 	info, err := processInfo(status.ChildPID)
 	if err != nil {
-		return identity{}, err
+		return ProcessIdentity{}, err
 	}
 	if !info.alive() || info.Start < leader.Start || !descendsFrom(info, leader) {
-		return identity{}, errors.New("bubblewrap child identity failed validation")
+		return ProcessIdentity{}, errors.New("bubblewrap child identity failed validation")
 	}
 	namespace, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", info.PID))
 	if err != nil {
-		return identity{}, err
+		return ProcessIdentity{}, err
 	}
 	outer, err := os.Readlink("/proc/self/ns/pid")
 	if err != nil {
-		return identity{}, err
+		return ProcessIdentity{}, err
 	}
 	if namespace != fmt.Sprintf("pid:[%d]", status.PIDNamespace) || namespace == outer {
-		return identity{}, errors.New("bubblewrap child PID namespace failed validation")
+		return ProcessIdentity{}, errors.New("bubblewrap child PID namespace failed validation")
 	}
-	return info.identity, nil
+	return info.ProcessIdentity, nil
 }
 
 func descendsFrom(child, ancestor proc) bool {
@@ -253,15 +276,15 @@ func descendsFrom(child, ancestor proc) bool {
 	return false
 }
 
-func (m *Manager) jobProcess(record *record, sandboxOnly bool) (int, proc, error) {
-	if record.BootID != m.bootID {
+func (m *Manager) jobProcess(rec *Record, sandboxOnly bool) (int, proc, error) {
+	if rec.BootID != m.bootID {
 		return -1, proc{}, nil
 	}
-	fd, info, err := verifiedProcess(record.Target)
-	if fd >= 0 || err != nil || sandboxOnly && record.Sandbox {
+	fd, info, err := verifiedProcess(rec.Target)
+	if fd >= 0 || err != nil || sandboxOnly && rec.Sandbox {
 		return fd, info, err
 	}
-	return verifiedProcess(record.Leader)
+	return verifiedProcess(rec.Leader)
 }
 
 func signalProcess(fd int, info proc, sandbox bool, sig syscall.Signal) (bool, error) {

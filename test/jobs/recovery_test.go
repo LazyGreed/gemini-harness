@@ -1,6 +1,6 @@
 //go:build linux
 
-package jobs
+package jobs_test
 
 import (
 	"context"
@@ -14,14 +14,16 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
 )
 
 func TestOwnerIsolationAndTaskAssociationAcrossRestart(t *testing.T) {
 	root := t.TempDir()
 	operator := context.Background()
-	alice := WithOwner(operator, "issuer:alice")
-	bob := WithOwner(operator, "issuer:bob")
-	options := Options{AuthorizeTask: func(_ context.Context, owner, taskID string) error {
+	alice := jobs.WithOwner(operator, "issuer:alice")
+	bob := jobs.WithOwner(operator, "issuer:bob")
+	options := jobs.Options{AuthorizeTask: func(_ context.Context, owner, taskID string) error {
 		if owner == "issuer:alice" && taskID == "alice-task" {
 			return nil
 		}
@@ -37,7 +39,7 @@ func TestOwnerIsolationAndTaskAssociationAcrossRestart(t *testing.T) {
 			t.Fatalf("owner override via %s was accepted", key)
 		}
 	}
-	if _, err := m.Call(WithOwner(operator, ""), "job_inspect", nil); err == nil {
+	if _, err := m.Call(jobs.WithOwner(operator, ""), "job_inspect", nil); err == nil {
 		t.Fatal("an empty authenticated principal gained operator access")
 	}
 	value, err := m.Call(alice, "job_start", map[string]any{"command": "true", "task_id": "alice-task"})
@@ -45,12 +47,12 @@ func TestOwnerIsolationAndTaskAssociationAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := value.(map[string]any)["id"].(string)
-	waitFor(t, m, id, completed)
-	waitFor(t, m, legacy, completed)
+	waitFor(t, m, id, jobs.StatusCompleted)
+	waitFor(t, m, legacy, jobs.StatusCompleted)
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m = manager(t, root, mockBuilder(root), Options{})
+	m = manager(t, root, mockBuilder(root), jobs.Options{})
 	if _, err := m.Call(alice, "job_start", map[string]any{"command": "true", "task_id": "alice-task"}); err == nil {
 		t.Fatal("remote task association succeeded without the authorization hook")
 	}
@@ -91,14 +93,14 @@ func TestWorkspaceNetworkModeForRestoredJobs(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("allow_network=%t", enabled), func(t *testing.T) {
 			root := t.TempDir()
-			options := Options{MaxRunning: 1, AllowNetwork: !enabled, ManageNetwork: true}
+			options := jobs.Options{MaxRunning: 1, AllowNetwork: !enabled, ManageNetwork: true}
 			m := manager(t, root, mockBuilder(root), options)
 			active := enqueue(t, m, "while [ ! -f release ]; do sleep .05; done")
-			if view := waitFor(t, m, active, running); view["allow_network"] != !enabled {
+			if view := waitFor(t, m, active, jobs.StatusRunning); view["allow_network"] != !enabled {
 				t.Fatalf("running job lost its launch setting: %v", view)
 			}
 			pending := enqueue(t, m, "true")
-			if view := waitFor(t, m, pending, queued); view["allow_network"] != !enabled {
+			if view := waitFor(t, m, pending, jobs.StatusQueued); view["allow_network"] != !enabled {
 				t.Fatalf("queued job lost its submission setting: %v", view)
 			}
 			if err := m.Close(); err != nil {
@@ -112,16 +114,16 @@ func TestWorkspaceNetworkModeForRestoredJobs(t *testing.T) {
 				}
 				return build(ctx, args)
 			}, options)
-			if view := waitFor(t, m, active, running); view["allow_network"] != !enabled {
+			if view := waitFor(t, m, active, jobs.StatusRunning); view["allow_network"] != !enabled {
 				t.Fatalf("restored running job was assigned a new setting: %v", view)
 			}
-			if view := waitFor(t, m, pending, queued); view["allow_network"] != enabled {
+			if view := waitFor(t, m, pending, jobs.StatusQueued); view["allow_network"] != enabled {
 				t.Fatalf("restored queued job kept a stale setting: %v", view)
 			}
-			if err := os.WriteFile(filepath.Join(root, "release"), nil, 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if view := waitFor(t, m, pending, completed); view["allow_network"] != enabled {
+			if view := waitFor(t, m, pending, jobs.StatusCompleted); view["allow_network"] != enabled {
 				t.Fatalf("completed job has a stale setting: %v", view)
 			}
 		})
@@ -130,18 +132,18 @@ func TestWorkspaceNetworkModeForRestoredJobs(t *testing.T) {
 
 func TestEmergencyStopSurvivesRestart(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 1})
 	active := enqueue(t, m, "sleep 30")
-	waitFor(t, m, active, running)
+	waitFor(t, m, active, jobs.StatusRunning)
 	pending := enqueue(t, m, "touch should-not-run")
 	if err := m.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, m, active, killed)
+	waitFor(t, m, active, jobs.StatusKilled)
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m = manager(t, root, mockBuilder(root), Options{})
+	m = manager(t, root, mockBuilder(root), jobs.Options{})
 	if _, err := m.Call(context.Background(), "job_start", map[string]any{"command": "true"}); err == nil {
 		t.Fatal("restart cleared the emergency stop latch")
 	}
@@ -149,12 +151,12 @@ func TestEmergencyStopSurvivesRestart(t *testing.T) {
 	if status["accepting"] != false || status["emergency_stop_durable"] != true {
 		t.Fatalf("operator lost stop status after restart: %+v", status)
 	}
-	waitFor(t, m, pending, canceled)
+	waitFor(t, m, pending, jobs.StatusCanceled)
 	if err := m.ResetStop(); err != nil {
 		t.Fatal(err)
 	}
 	id := enqueue(t, m, "true")
-	waitFor(t, m, id, completed)
+	waitFor(t, m, id, jobs.StatusCompleted)
 	if _, err := os.Stat(filepath.Join(root, "should-not-run")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pending job escaped emergency stop: %v", err)
 	}
@@ -162,41 +164,36 @@ func TestEmergencyStopSurvivesRestart(t *testing.T) {
 
 func TestFailedResetSyncPreservesAdmissionGuard(t *testing.T) {
 	root := t.TempDir()
-	m, err := New(root, mockBuilder(root))
+	m, err := jobs.New(root, mockBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
+	t.Cleanup(func() { _ = m.Close() })
 	if err := m.Stop(); err != nil {
 		t.Fatal(err)
 	}
 
 	resetSyncErr := errors.New("injected directory sync failure")
-	marker := filepath.Join(root, storePath, emergencyLatch)
-	m.mu.Lock()
-	syncDir := m.store.syncDir
-	m.store.syncDir = func() error {
+	marker := filepath.Join(root, jobs.StoreRelPath, jobs.EmergencyStopFile)
+	m.SetSyncDirHook(func(_ func() error) error {
 		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("emergency marker was still present at directory sync: %v", err)
 		}
 		return resetSyncErr
-	}
-	m.mu.Unlock()
+	})
 	resetErr := m.ResetStop()
-	m.mu.Lock()
-	m.store.syncDir = syncDir
-	m.mu.Unlock()
+	m.SetSyncDirHook(nil)
 	if !errors.Is(resetErr, resetSyncErr) {
 		t.Fatalf("reset did not surface directory sync failure: %v", resetErr)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, storePath, admissionGuard)); err != nil {
+	if _, err := os.Stat(filepath.Join(root, jobs.StoreRelPath, jobs.AdmissionGuardFile)); err != nil {
 		t.Fatalf("shutdown removed the admission guard after failed reset: %v", err)
 	}
 
-	reopened := manager(t, root, mockBuilder(root), Options{})
+	reopened := manager(t, root, mockBuilder(root), jobs.Options{})
 	status := call(t, reopened, "job_inspect", nil)["admission"].(map[string]any)
 	if status["accepting"] != false || (status["unclean_shutdown"] != true && status["emergency_stop_durable"] != true) {
 		t.Fatalf("failed reset reopened admission: %+v", status)
@@ -207,26 +204,26 @@ func TestFailedResetSyncPreservesAdmissionGuard(t *testing.T) {
 	if err := reopened.ResetStop(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, reopened, enqueue(t, reopened, "true"), completed)
+	waitFor(t, reopened, enqueue(t, reopened, "true"), jobs.StatusCompleted)
 }
 
 func TestFailedStopPersistenceLeavesDurableAdmissionGuard(t *testing.T) {
 	root := t.TempDir()
-	m, err := New(root, mockBuilder(root))
+	m, err := jobs.New(root, mockBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
+	t.Cleanup(func() { _ = m.Close() })
 	id := enqueue(t, m, "sleep 30")
-	waitFor(t, m, id, running)
-	marker := filepath.Join(root, storePath, emergencyLatch)
+	waitFor(t, m, id, jobs.StatusRunning)
+	marker := filepath.Join(root, jobs.StoreRelPath, jobs.EmergencyStopFile)
 	if err := os.Mkdir(marker, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Stop(); err == nil || !strings.Contains(err.Error(), "persist emergency stop") {
 		t.Fatalf("stop persistence failure was hidden: %v", err)
 	}
-	waitFor(t, m, id, running)
+	waitFor(t, m, id, jobs.StatusRunning)
 	status := call(t, m, "job_inspect", nil)["admission"].(map[string]any)
 	if status["accepting"] != false || status["error"] == "" {
 		t.Fatalf("operator lost persistence failure: %+v", status)
@@ -237,33 +234,33 @@ func TestFailedStopPersistenceLeavesDurableAdmissionGuard(t *testing.T) {
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
-	adopted := manager(t, root, mockBuilder(root), Options{})
+	adopted := manager(t, root, mockBuilder(root), jobs.Options{})
 	status = call(t, adopted, "job_inspect", nil)["admission"].(map[string]any)
 	if status["accepting"] != false || status["unclean_shutdown"] != true {
 		t.Fatalf("a failed durable stop reopened admission: %+v", status)
 	}
-	waitFor(t, adopted, id, running)
+	waitFor(t, adopted, id, jobs.StatusRunning)
 	if err := adopted.Stop(); err != nil {
 		t.Fatal(err)
 	}
 	// The first manager may still reap its child. The adopted manager has no
 	// Bubblewrap receipt from this mock and must report the exit as unknown.
-	waitFor(t, adopted, id, interrupted)
+	waitFor(t, adopted, id, jobs.StatusInterrupted)
 }
 
 func TestSignalRequiresDurableIntent(t *testing.T) {
 	root := t.TempDir()
-	m, err := New(root, mockBuilder(root))
+	m, err := jobs.New(root, mockBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		m.Stop()
-		m.Close()
+		_ = m.Stop()
+		_ = m.Close()
 	})
 	id := enqueue(t, m, "sleep 30")
-	waitFor(t, m, id, running)
-	path := filepath.Join(root, storePath, id+".json")
+	waitFor(t, m, id, jobs.StatusRunning)
+	path := filepath.Join(root, jobs.StoreRelPath, id+".json")
 	backup := path + ".bak"
 	if err := os.Rename(path, backup); err != nil {
 		t.Fatal(err)
@@ -281,21 +278,25 @@ func TestSignalRequiresDurableIntent(t *testing.T) {
 	if controlErr == nil || !strings.Contains(controlErr.Error(), "persist signal intent") {
 		t.Fatalf("intent write failure was hidden: %v", controlErr)
 	}
-	live := waitFor(t, m, id, running)
+	live := waitFor(t, m, id, jobs.StatusRunning)
 	if live["pending_signal"] != nil || live["delivered_signal"] != nil {
 		t.Fatalf("a signal was recorded despite the failed intent write: %+v", live)
 	}
 	if err := m.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, m, id, killed)
+	waitFor(t, m, id, jobs.StatusKilled)
 }
 
 func TestReleaseBuilderFilesOnEveryLaunchPath(t *testing.T) {
 	for _, test := range []struct {
-		name, status string
+		name   string
+		status jobs.JobStatus
 	}{
-		{"success", completed}, {"start-failure", failed}, {"build-failure", failed}, {"abandoned", canceled},
+		{"success", jobs.StatusCompleted},
+		{"start-failure", jobs.StatusFailed},
+		{"build-failure", jobs.StatusFailed},
+		{"abandoned", jobs.StatusCanceled},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -324,7 +325,7 @@ func TestReleaseBuilderFilesOnEveryLaunchPath(t *testing.T) {
 					<-proceed
 				}
 				return cmd, err
-			}, Options{ReleaseCommandFiles: func(cmd *exec.Cmd) {
+			}, jobs.Options{ReleaseCommandFiles: func(cmd *exec.Cmd) {
 				if files := cmd.ExtraFiles; len(files) != 2 || files[0] != shared || files[1] != owned {
 					t.Errorf("callback received modified builder descriptors: %+v", files)
 				}
@@ -368,39 +369,39 @@ func TestReleaseBuilderFilesOnEveryLaunchPath(t *testing.T) {
 
 func TestUnconfirmedCrashStatesDoNotClaimExitCode(t *testing.T) {
 	root := t.TempDir()
-	s, err := openStore(root)
+	s, err := jobs.OpenStore(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tests := []struct {
-		record record
+		record jobs.Record
 		code   int
 		error  string
 	}{
-		{record{Status: starting, LaunchPhase: releasePending, Sandbox: true}, 125, "payload release"},
-		{record{Status: running, LaunchPhase: releaseSent, Sandbox: true, PendingSignal: int(syscall.SIGKILL)}, 137, "signal delivery"},
+		{jobs.Record{Status: jobs.StatusStarting, LaunchPhase: jobs.PhaseReleasePending, Sandbox: true}, 125, "payload release"},
+		{jobs.Record{Status: jobs.StatusRunning, LaunchPhase: jobs.PhaseReleaseSent, Sandbox: true, PendingSignal: int(syscall.SIGKILL)}, 137, "signal delivery"},
 	}
 	for i := range tests {
 		test := &tests[i]
-		test.record.ID, err = newID()
+		test.record.ID, err = jobs.NewID()
 		if err != nil {
 			t.Fatal(err)
 		}
 		test.record.Version = 1
-		if err := s.save(&test.record); err != nil {
+		if err := s.Save(&test.record); err != nil {
 			t.Fatal(err)
 		}
-		path := filepath.Join(root, storePath, test.record.ID+".status")
+		path := filepath.Join(root, jobs.StoreRelPath, test.record.ID+".status")
 		if err := os.WriteFile(path, fmt.Appendf(nil, "{\"exit-code\":%d}\n", test.code), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.close(); err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	for _, test := range tests {
-		view := waitFor(t, m, test.record.ID, interrupted)
+		view := waitFor(t, m, test.record.ID, jobs.StatusInterrupted)
 		if view["exit_code"] != nil || view["observed_exit_code"] != test.code || !strings.Contains(view["error"].(string), test.error) {
 			t.Fatalf("crash state asserted an unconfirmed result: %+v", view)
 		}

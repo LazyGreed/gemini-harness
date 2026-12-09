@@ -10,11 +10,13 @@ import (
 )
 
 const (
-	admissionGuard = "admission.open"
-	emergencyLatch = "emergency.stop"
+	// AdmissionGuardFile marks an open job manager session for crash detection.
+	AdmissionGuardFile = "admission.open"
+	// EmergencyStopFile persists an operator emergency stop across restarts.
+	EmergencyStopFile = "emergency.stop"
 )
 
-func (s *store) hasMarker(name string) (bool, error) {
+func (s *Store) hasMarker(name string) (bool, error) {
 	file, err := s.file(name, syscall.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -25,7 +27,7 @@ func (s *store) hasMarker(name string) (bool, error) {
 	return true, file.Close()
 }
 
-func (s *store) setMarker(name string) error {
+func (s *Store) setMarker(name string) error {
 	file, err := s.file(name, syscall.O_RDONLY|syscall.O_CREAT)
 	if err != nil {
 		return err
@@ -33,10 +35,10 @@ func (s *store) setMarker(name string) error {
 	if err = errors.Join(file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	return s.dir.Sync()
+	return s.syncDir()
 }
 
-func (s *store) clearMarker(name string) error {
+func (s *Store) clearMarker(name string) error {
 	if err := syscall.Unlinkat(int(s.dir.Fd()), name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -44,17 +46,17 @@ func (s *store) clearMarker(name string) error {
 }
 
 func (m *Manager) restoreAdmission() error {
-	guard, err := m.store.hasMarker(admissionGuard)
+	guard, err := m.store.hasMarker(AdmissionGuardFile)
 	if err != nil {
 		return fmt.Errorf("read admission guard: %w", err)
 	}
-	stopped, err := m.store.hasMarker(emergencyLatch)
+	stopped, err := m.store.hasMarker(EmergencyStopFile)
 	if err != nil {
 		return fmt.Errorf("read emergency stop: %w", err)
 	}
 	// Establish the guard before admission. A crash or an I/O error while
 	// recording emergency stop then leaves a durable reason to deny admission.
-	if err := m.store.setMarker(admissionGuard); err != nil {
+	if err := m.store.setMarker(AdmissionGuardFile); err != nil {
 		return fmt.Errorf("persist admission guard: %w", err)
 	}
 	m.unclean, m.stopped, m.stopDurable = guard && !stopped, stopped, stopped
@@ -63,7 +65,7 @@ func (m *Manager) restoreAdmission() error {
 
 func (m *Manager) enforceStop() error {
 	if !m.stopDurable {
-		if err := m.store.setMarker(emergencyLatch); err != nil {
+		if err := m.store.setMarker(EmergencyStopFile); err != nil {
 			return fmt.Errorf("persist emergency stop: %w", err)
 		}
 		m.stopDurable = true
@@ -115,7 +117,7 @@ func (m *Manager) ResetStop() error {
 			}
 		}
 	}
-	if err := m.store.clearMarker(emergencyLatch); err != nil {
+	if err := m.store.clearMarker(EmergencyStopFile); err != nil {
 		// Unlink may have succeeded before sync failed. Preserve the admission
 		// guard on Close so restart still requires operator recovery.
 		m.unclean, m.stopDurable = true, false

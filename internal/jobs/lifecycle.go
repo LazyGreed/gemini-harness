@@ -21,10 +21,16 @@ exec </dev/null
 unset job_ready
 `
 
+// LaunchPhase tracks the startup handshake state of a job launch.
+type LaunchPhase string
+
 const (
-	launchPreparing = "preparing"
-	releasePending  = "release_pending"
-	releaseSent     = "release_sent"
+	// PhasePreparing indicates the sandbox command is being constructed.
+	PhasePreparing LaunchPhase = "preparing"
+	// PhaseReleasePending indicates the process started and awaits gate confirmation.
+	PhaseReleasePending LaunchPhase = "release_pending"
+	// PhaseReleaseSent indicates the startup gate was released to the payload.
+	PhaseReleaseSent LaunchPhase = "release_sent"
 )
 
 // sandboxIndex finds Bubblewrap in the command built by compute. Trusted
@@ -42,32 +48,80 @@ func sandboxIndex(cmd *exec.Cmd) int {
 	return -1
 }
 
+type launchResources struct {
+	cmd          *exec.Cmd
+	logFile      *os.File
+	statusFile   *os.File
+	gateRead     *os.File
+	gateWrite    *os.File
+	cancel       context.CancelFunc
+	releaseFiles func()
+	released     bool
+}
+
+func (lr *launchResources) cleanup() {
+	if lr.gateWrite != nil {
+		_ = lr.gateWrite.Close()
+	}
+	if lr.gateRead != nil {
+		_ = lr.gateRead.Close()
+	}
+	if lr.logFile != nil {
+		_ = lr.logFile.Close()
+	}
+	if lr.releaseFiles != nil {
+		lr.releaseFiles()
+	}
+	if !lr.released && lr.cancel != nil {
+		lr.cancel()
+	}
+}
+
 func (m *Manager) launch(j *entry) {
-	m.mu.Lock()
-	if j.Status != starting || m.stopped || m.closed {
-		m.mu.Unlock()
+	r, ok := m.claimLaunchRecord(j)
+	if !ok {
 		return
 	}
-	r := j.record
-	m.mu.Unlock()
+	res, err := m.prepareLaunch(r)
+	defer res.cleanup()
+	if err != nil {
+		m.launchError(j, err)
+		return
+	}
 
+	leader, target, wait, err := m.startAndAwaitSandbox(j, r, res)
+	if err != nil {
+		m.launchError(j, err)
+		return
+	}
+	res.released = m.releaseLaunchGate(j, r, leader, target, wait, res.gateWrite)
+}
+
+func (m *Manager) claimLaunchRecord(j *entry) (Record, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j.Status != StatusStarting || m.stopped || m.closed {
+		return Record{}, false
+	}
+	return j.Record, true
+}
+
+func (m *Manager) prepareLaunch(r Record) (*launchResources, error) {
 	// A shutdown can cancel construction. Once construction hands off to Start,
 	// only the manager's identity-checked controls can cancel the payload.
 	ctx, cancel := context.WithCancel(context.Background())
+	res := &launchResources{cancel: cancel}
 	stopCancel := context.AfterFunc(m.ctx, cancel)
-	defer stopCancel()
 	cmd, err := m.build(ctx, map[string]any{
 		"command": gateProgram + r.Command, "cwd": r.CWD, "env_profile": r.EnvProfile,
 		"allow_gpu": r.AllowGPU, "allow_network": r.AllowNetwork, "timeout_sec": r.TimeoutSec,
 		"detached": true,
 	})
 	stopCancel()
-	var statusFile *os.File
-	releaseFiles := func() {}
 	if cmd != nil {
 		originalFiles := cmd.ExtraFiles
 		released := false
-		releaseFiles = func() {
+		res.releaseFiles = func() {
 			if released {
 				return
 			}
@@ -76,136 +130,131 @@ func (m *Manager) launch(j *entry) {
 			if m.options.ReleaseCommandFiles != nil {
 				m.options.ReleaseCommandFiles(cmd)
 			}
-			if statusFile != nil {
-				statusFile.Close()
+			if res.statusFile != nil {
+				_ = res.statusFile.Close()
 			}
 		}
 	}
-	defer releaseFiles()
 	if err != nil || cmd == nil || len(cmd.Args) == 0 {
-		cancel()
 		if err == nil {
 			err = errors.New("sandbox builder returned an invalid command")
 		}
-		m.launchError(j, err)
-		return
+		return res, err
 	}
-	log, err := m.store.file(r.ID+".log", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_APPEND)
+	res.cmd = cmd
+	res.logFile, err = m.store.file(r.ID+".log", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_APPEND)
 	if err != nil {
-		cancel()
-		m.launchError(j, err)
-		return
+		return res, err
 	}
-	defer log.Close()
-	index := sandboxIndex(cmd)
-	if index >= 0 {
-		options := cmd.Args[index+1:]
-		if end := slices.Index(options, "--"); end >= 0 {
-			options = options[:end]
-		}
-		if slices.Contains(options, "--die-with-parent") {
-			cancel()
-			m.launchError(j, errors.New("detached Bubblewrap command must omit --die-with-parent"))
-			return
-		}
-		if slices.Contains(options, "--json-status-fd") {
-			cancel()
-			m.launchError(j, errors.New("the job manager owns the Bubblewrap status descriptor"))
-			return
-		}
-		statusFile, err = m.store.file(r.ID+".status", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_APPEND)
-		if err != nil {
-			cancel()
-			m.launchError(j, err)
-			return
-		}
-		count := len(cmd.ExtraFiles)
-		fd := strconv.Itoa(3 + count)
-		cmd.ExtraFiles = append(cmd.ExtraFiles[:count:count], statusFile)
-		cmd.Args = slices.Insert(cmd.Args, index+1, "--json-status-fd", fd)
-		r.Sandbox = true
+	if err := m.attachSandboxStatus(&r, res); err != nil {
+		return res, err
 	}
-	gateRead, gateWrite, err := os.Pipe()
+	res.gateRead, res.gateWrite, err = os.Pipe()
 	if err != nil {
-		cancel()
-		m.launchError(j, err)
-		return
+		return res, err
 	}
-	released := false
-	defer func() {
-		gateWrite.Close()
-		if !released {
-			cancel()
-		}
-	}()
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = gateRead, log, log
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = res.gateRead, res.logFile, res.logFile
 	attr := syscall.SysProcAttr{}
 	if cmd.SysProcAttr != nil {
 		attr = *cmd.SysProcAttr
 	}
 	attr.Setsid, attr.Setpgid, attr.Pdeathsig = true, false, 0
 	cmd.SysProcAttr = &attr
+	return res, nil
+}
 
-	m.mu.Lock()
-	if m.closed || m.stopped || j.Status != starting {
-		m.mu.Unlock()
-		gateRead.Close()
-		cancel()
-		m.launchError(j, errors.New("launch aborted before starting the sandbox"))
-		return
+func (m *Manager) attachSandboxStatus(r *Record, res *launchResources) error {
+	index := sandboxIndex(res.cmd)
+	if index < 0 {
+		return nil
 	}
-	err = cmd.Start()
-	m.mu.Unlock()
-	releaseFiles()
-	gateRead.Close()
+	options := res.cmd.Args[index+1:]
+	if end := slices.Index(options, "--"); end >= 0 {
+		options = options[:end]
+	}
+	if slices.Contains(options, "--die-with-parent") {
+		return errors.New("detached Bubblewrap command must omit --die-with-parent")
+	}
+	if slices.Contains(options, "--json-status-fd") {
+		return errors.New("the job manager owns the Bubblewrap status descriptor")
+	}
+	statusFile, err := m.store.file(r.ID+".status", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_APPEND)
 	if err != nil {
-		cancel()
-		m.launchError(j, err)
-		return
+		return err
 	}
-	leader, err := processInfo(cmd.Process.Pid)
-	wait := startWait(cmd, cancel)
-	var target identity
-	if err == nil && r.Sandbox {
+	res.statusFile = statusFile
+	count := len(res.cmd.ExtraFiles)
+	fd := strconv.Itoa(3 + count)
+	res.cmd.ExtraFiles = append(res.cmd.ExtraFiles[:count:count], statusFile)
+	res.cmd.Args = slices.Insert(res.cmd.Args, index+1, "--json-status-fd", fd)
+	return nil
+}
+
+func (m *Manager) startAndAwaitSandbox(j *entry, r Record, res *launchResources) (ProcessIdentity, ProcessIdentity, *waitState, error) {
+	m.mu.Lock()
+	if m.closed || m.stopped || j.Status != StatusStarting {
+		m.mu.Unlock()
+		return ProcessIdentity{}, ProcessIdentity{}, nil, errors.New("launch aborted before starting the sandbox")
+	}
+	err := res.cmd.Start()
+	m.mu.Unlock()
+	res.releaseFiles()
+	_ = res.gateRead.Close()
+	res.gateRead = nil
+	if err != nil {
+		return ProcessIdentity{}, ProcessIdentity{}, nil, err
+	}
+	leader, err := processInfo(res.cmd.Process.Pid)
+	wait := startWait(res.cmd, res.cancel)
+	var target ProcessIdentity
+	if err == nil && res.statusFile != nil {
 		target, err = m.awaitSandbox(r.ID, leader, wait)
 	}
 	if err != nil {
-		gateWrite.Close()
-		m.launchError(j, err)
-		return
+		_ = res.gateWrite.Close()
+		res.gateWrite = nil
+		return ProcessIdentity{}, ProcessIdentity{}, nil, err
 	}
+	return leader.ProcessIdentity, target, wait, nil
+}
 
+func (m *Manager) releaseLaunchGate(j *entry, r Record, leader, target ProcessIdentity, wait *waitState, gateWrite *os.File) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j.Status != starting {
-		return
+	if j.Status != StatusStarting {
+		return false
 	}
 	if m.closed || m.stopped {
 		m.saveLaunchError(j, errors.New("admission closed before releasing job payload"))
-		return
+		return false
 	}
 	now := time.Now().UTC()
-	r.Leader, r.Target, r.BootID = leader.identity, target, m.bootID
-	r.LaunchPhase = releasePending
+	r.Leader, r.Target, r.BootID = leader, target, m.bootID
+	r.Sandbox = target.PID != 0
+	r.LaunchPhase = PhaseReleasePending
 	if r.TimeoutSec > 0 {
 		r.Deadline = now.Add(time.Duration(r.TimeoutSec) * time.Second)
 	}
 	if err := m.persist(j, r); err != nil {
 		m.saveLaunchError(j, err)
-		return
+		return false
 	}
 	j.wait = wait
 	if _, err := gateWrite.WriteString("go\n"); err != nil {
 		r.Error = fmt.Sprintf("startup handshake failed: %v", err)
-		m.persist(j, r)
-		return
+		if pErr := m.persist(j, r); pErr != nil {
+			j.refreshErr = pErr
+		}
+		return false
 	}
-	released = true
-	r.Status, r.LaunchPhase, r.StartedAt = running, releaseSent, &now
-	m.persist(j, r)
+	r.Status, r.LaunchPhase, r.StartedAt = StatusRunning, PhaseReleaseSent, &now
+	if err := m.persist(j, r); err != nil {
+		j.refreshErr = err
+	}
+	return true
 }
 
-func (m *Manager) awaitSandbox(id string, leader proc, wait *waitState) (identity, error) {
+func (m *Manager) awaitSandbox(id string, leader proc, wait *waitState) (ProcessIdentity, error) {
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -213,18 +262,18 @@ func (m *Manager) awaitSandbox(id string, leader proc, wait *waitState) (identit
 	for {
 		status, err := m.store.sandboxStatus(id)
 		if err != nil {
-			return identity{}, err
+			return ProcessIdentity{}, err
 		}
 		if status.ChildPID != 0 {
 			return sandboxChild(status, leader)
 		}
 		select {
 		case <-m.ctx.Done():
-			return identity{}, m.ctx.Err()
+			return ProcessIdentity{}, m.ctx.Err()
 		case <-wait.done:
-			return identity{}, fmt.Errorf("sandbox exited before startup confirmation: %v", wait.err)
+			return ProcessIdentity{}, fmt.Errorf("sandbox exited before startup confirmation: %v", wait.err)
 		case <-deadline.C:
-			return identity{}, errors.New("sandbox startup confirmation timed out")
+			return ProcessIdentity{}, errors.New("sandbox startup confirmation timed out")
 		case <-ticker.C:
 		}
 	}
@@ -237,28 +286,30 @@ func (m *Manager) launchError(j *entry, err error) {
 }
 
 func (m *Manager) saveLaunchError(j *entry, err error) {
-	if j.Status != starting {
+	if j.Status != StatusStarting {
 		return
 	}
-	next := j.record
-	status := failed
+	next := j.Record
+	status := StatusFailed
 	if m.closed {
-		status = interrupted
+		status = StatusInterrupted
 	}
 	terminal(&next, status, nil, err.Error())
-	m.persist(j, next)
+	if pErr := m.persist(j, next); pErr != nil {
+		j.refreshErr = pErr
+	}
 }
 
 func (m *Manager) refresh(j *entry, now time.Time) (*proc, error) {
 	if !j.monitoring() {
 		return nil, nil
 	}
-	fd, info, err := m.jobProcess(&j.record, false)
+	fd, info, err := m.jobProcess(&j.Record, false)
 	if err != nil {
 		return nil, err
 	}
 	if fd >= 0 {
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 		if j.StopReason == "" && !j.Deadline.IsZero() && !now.Before(j.Deadline) {
 			err = m.requestStop(j, syscall.SIGKILL, "timeout", 0)
 		} else if !j.KillAfter.IsZero() && !now.Before(j.KillAfter) && j.Signal != int(syscall.SIGKILL) {
@@ -284,26 +335,26 @@ func (m *Manager) refresh(j *entry, now time.Time) (*proc, error) {
 			return nil, nil
 		}
 	}
-	next := j.record
+	next := j.Record
 	switch {
-	case j.LaunchPhase == releasePending || j.LaunchPhase == "" && code != nil && *code == 125:
+	case j.LaunchPhase == PhaseReleasePending || j.LaunchPhase == "" && code != nil && *code == 125:
 		next.ObservedExitCode = code
-		terminal(&next, interrupted, nil, "payload release was not confirmed")
+		terminal(&next, StatusInterrupted, nil, "payload release was not confirmed")
 	case j.PendingSignal != 0:
 		next.ObservedExitCode = code
-		terminal(&next, interrupted, nil, "signal delivery was not confirmed")
+		terminal(&next, StatusInterrupted, nil, "signal delivery was not confirmed")
 	case code == nil:
-		terminal(&next, interrupted, nil, "job exited without a verified exit code")
+		terminal(&next, StatusInterrupted, nil, "job exited without a verified exit code")
 	case *code == 0:
-		terminal(&next, completed, code, "")
+		terminal(&next, StatusCompleted, code, "")
 	case *code < 0 || j.Signal != 0 && *code == 128+j.Signal:
-		status := killed
+		status := StatusKilled
 		if j.StopReason == "timeout" {
-			status = timedOut
+			status = StatusTimedOut
 		}
 		terminal(&next, status, code, "")
 	default:
-		terminal(&next, failed, code, next.Error)
+		terminal(&next, StatusFailed, code, next.Error)
 	}
 	if err := m.persist(j, next); err != nil {
 		return nil, err
@@ -312,12 +363,12 @@ func (m *Manager) refresh(j *entry, now time.Time) (*proc, error) {
 }
 
 func (m *Manager) requestStop(j *entry, sig syscall.Signal, reason string, grace time.Duration) error {
-	next := j.record
+	next := j.Record
 	if !j.monitoring() {
 		if !j.active() {
 			return nil
 		}
-		terminal(&next, canceled, nil, "")
+		terminal(&next, StatusCanceled, nil, "")
 		next.StopReason = reason
 		return m.persist(j, next)
 	}
@@ -350,12 +401,10 @@ func (m *Manager) requestStop(j *entry, sig syscall.Signal, reason string, grace
 	}
 	if delivered {
 		next.Signal = int(sig)
-	}
-	// A disappearing process on a retry cannot disprove an earlier pending
-	// delivery. Keep that uncertainty if the retry did not deliver a signal.
-	if delivered {
 		next.PendingSignal = 0
 	} else {
+		// A disappearing process on a retry cannot disprove an earlier pending
+		// delivery. Keep that uncertainty if the retry did not deliver a signal.
 		next.PendingSignal = previousPending
 	}
 	if err := m.persist(j, next); err != nil {
@@ -387,7 +436,12 @@ func (m *Manager) resumeAdmission(owner string) (any, error) {
 	now := time.Now().UTC()
 	for _, j := range m.order {
 		if j.monitoring() {
-			_, _ = m.refresh(j, now)
+			if _, err := m.refresh(j, now); err != nil {
+				j.refreshErr = err
+				m.mu.Unlock()
+				return nil, err
+			}
+			j.refreshErr = nil
 		}
 	}
 	activeCount, summary := m.activeSummary(owner)

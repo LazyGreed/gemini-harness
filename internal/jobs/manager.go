@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/telemetry"
 )
 
 // Builder constructs a command from trusted workspace policy. Production
@@ -45,63 +47,69 @@ type Options struct {
 	ReleaseCommandFiles func(*exec.Cmd)
 }
 
+// JobStatus identifies the lifecycle state of a background job.
+type JobStatus string
+
 const (
-	queued      = "queued"
-	starting    = "starting"
-	running     = "running"
-	completed   = "completed"
-	failed      = "failed"
-	killed      = "killed"
-	canceled    = "canceled"
-	interrupted = "interrupted"
-	timedOut    = "timed_out"
-	pollEvery   = 100 * time.Millisecond
+	StatusQueued      JobStatus = "queued"
+	StatusStarting    JobStatus = "starting"
+	StatusRunning     JobStatus = "running"
+	StatusCompleted   JobStatus = "completed"
+	StatusFailed      JobStatus = "failed"
+	StatusKilled      JobStatus = "killed"
+	StatusCanceled    JobStatus = "canceled"
+	StatusInterrupted JobStatus = "interrupted"
+	StatusTimedOut    JobStatus = "timed_out"
+
+	pollEvery = 100 * time.Millisecond
 )
 
-type record struct {
-	Version          int            `json:"version"`
-	ID               string         `json:"id"`
-	Name             string         `json:"name"`
-	Command          string         `json:"command"`
-	CWD              string         `json:"cwd"`
-	Owner            string         `json:"owner,omitempty"`
-	TaskID           string         `json:"task_id,omitempty"`
-	EnvProfile       string         `json:"env_profile,omitempty"`
-	AllowGPU         bool           `json:"allow_gpu,omitempty"`
-	AllowNetwork     bool           `json:"allow_network,omitempty"`
-	TimeoutSec       int            `json:"timeout_sec,omitempty"`
-	MetricRegex      string         `json:"metric_regex,omitempty"`
-	ArtifactPaths    []string       `json:"artifact_paths,omitempty"`
-	CheckpointPaths  []string       `json:"checkpoint_paths,omitempty"`
-	Priority         int            `json:"priority,omitempty"`
-	ProjectID        string         `json:"project_id,omitempty"`
-	DedupeKey        string         `json:"dedupe_key,omitempty"`
-	ArtifactIndex    []pathIndex    `json:"artifact_index,omitempty"`
-	CheckpointIndex  []pathIndex    `json:"checkpoint_index,omitempty"`
-	LatestMetrics    map[string]any `json:"latest_metrics,omitempty"`
-	MetricsUpdatedAt *time.Time     `json:"metrics_updated_at,omitempty"`
-	Status           string         `json:"status"`
-	Error            string         `json:"error,omitempty"`
-	BootID           string         `json:"boot_id,omitempty"`
-	Leader           identity       `json:"leader"`
-	Target           identity       `json:"target"`
-	Sandbox          bool           `json:"sandbox,omitempty"`
-	ExitCode         *int           `json:"exit_code,omitempty"`
-	CreatedAt        time.Time      `json:"created_at"`
-	StartedAt        *time.Time     `json:"started_at,omitempty"`
-	FinishedAt       *time.Time     `json:"finished_at,omitempty"`
-	Deadline         time.Time      `json:"deadline,omitempty"`
-	StopReason       string         `json:"stop_reason,omitempty"`
-	KillAfter        time.Time      `json:"kill_after,omitempty"`
-	LaunchPhase      string         `json:"launch_phase,omitempty"`
-	ObservedExitCode *int           `json:"observed_exit_code,omitempty"`
-	PendingSignal    int            `json:"pending_signal,omitempty"`
-	Signal           int            `json:"signal,omitempty"`
+// Record is the durable JSON representation of a job persisted in the workspace store.
+type Record struct {
+	Version          int             `json:"version"`
+	ID               string          `json:"id"`
+	Name             string          `json:"name"`
+	Command          string          `json:"command"`
+	CWD              string          `json:"cwd"`
+	Owner            string          `json:"owner,omitempty"`
+	TaskID           string          `json:"task_id,omitempty"`
+	EnvProfile       string          `json:"env_profile,omitempty"`
+	AllowGPU         bool            `json:"allow_gpu,omitempty"`
+	AllowNetwork     bool            `json:"allow_network,omitempty"`
+	TimeoutSec       int             `json:"timeout_sec,omitempty"`
+	MetricRegex      string          `json:"metric_regex,omitempty"`
+	ArtifactPaths    []string        `json:"artifact_paths,omitempty"`
+	CheckpointPaths  []string        `json:"checkpoint_paths,omitempty"`
+	Priority         int             `json:"priority,omitempty"`
+	ProjectID        string          `json:"project_id,omitempty"`
+	DedupeKey        string          `json:"dedupe_key,omitempty"`
+	ArtifactIndex    []PathIndex     `json:"artifact_index,omitempty"`
+	CheckpointIndex  []PathIndex     `json:"checkpoint_index,omitempty"`
+	LatestMetrics    map[string]any  `json:"latest_metrics,omitempty"`
+	MetricsUpdatedAt *time.Time      `json:"metrics_updated_at,omitempty"`
+	Status           JobStatus       `json:"status"`
+	Error            string          `json:"error,omitempty"`
+	BootID           string          `json:"boot_id,omitempty"`
+	Leader           ProcessIdentity `json:"leader"`
+	Target           ProcessIdentity `json:"target"`
+	Sandbox          bool            `json:"sandbox,omitempty"`
+	ExitCode         *int            `json:"exit_code,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	StartedAt        *time.Time      `json:"started_at,omitempty"`
+	FinishedAt       *time.Time      `json:"finished_at,omitempty"`
+	Deadline         time.Time       `json:"deadline,omitempty"`
+	StopReason       string          `json:"stop_reason,omitempty"`
+	KillAfter        time.Time       `json:"kill_after,omitempty"`
+	LaunchPhase      LaunchPhase     `json:"launch_phase,omitempty"`
+	ObservedExitCode *int            `json:"observed_exit_code,omitempty"`
+	PendingSignal    int             `json:"pending_signal,omitempty"`
+	Signal           int             `json:"signal,omitempty"`
 }
 
 type entry struct {
-	record
-	wait *waitState
+	Record
+	wait       *waitState
+	refreshErr error
 }
 
 type waitState struct {
@@ -127,7 +135,8 @@ func startWait(cmd *exec.Cmd, cancel context.CancelFunc) *waitState {
 	return wait
 }
 
-func newID() (string, error) {
+// NewID generates a random job identifier prefixed with "job-".
+func NewID() (string, error) {
 	var value [12]byte
 	if _, err := rand.Read(value[:]); err != nil {
 		return "", err
@@ -135,7 +144,8 @@ func newID() (string, error) {
 	return "job-" + hex.EncodeToString(value[:]), nil
 }
 
-func validID(id string) bool {
+// ValidID reports whether id matches the canonical lowercase job identifier format.
+func ValidID(id string) bool {
 	if len(id) != 28 || !strings.HasPrefix(id, "job-") {
 		return false
 	}
@@ -143,34 +153,34 @@ func validID(id string) bool {
 	return err == nil && id == strings.ToLower(id)
 }
 
-func (r *record) active() bool {
-	return r.Status == queued || r.Status == starting || r.Status == running
+func (r *Record) active() bool {
+	return r.Status == StatusQueued || r.Status == StatusStarting || r.Status == StatusRunning
 }
 
-func (r *record) monitoring() bool {
-	return r.Status == running || r.Status == starting && r.LaunchPhase == releasePending
+func (r *Record) monitoring() bool {
+	return r.Status == StatusRunning || r.Status == StatusStarting && r.LaunchPhase == PhaseReleasePending
 }
 
-func (r *record) validStatus() bool {
-	return r.active() || r.Status == completed || r.Status == failed || r.Status == killed || r.Status == canceled || r.Status == interrupted || r.Status == timedOut
+func (r *Record) validStatus() bool {
+	return r.active() || r.Status == StatusCompleted || r.Status == StatusFailed || r.Status == StatusKilled || r.Status == StatusCanceled || r.Status == StatusInterrupted || r.Status == StatusTimedOut
 }
 
-func terminal(r *record, status string, code *int, message string) {
+func terminal(r *Record, status JobStatus, code *int, message string) {
 	now := time.Now().UTC()
 	r.Status, r.ExitCode, r.Error, r.FinishedAt = status, code, message, &now
 }
 
-func (r *record) view() map[string]any {
+func (r *Record) view() map[string]any {
 	out := map[string]any{
-		"id":               r.ID,
-		"name":             r.Name,
-		"command":          r.Command,
-		"cwd":              r.CWD,
-		"status":           r.Status,
-		"allow_gpu":        r.AllowGPU,
-		"allow_network":    r.AllowNetwork,
-		"log_path":         filepath.Join(storePath, r.ID+".log"),
-		"created_at":       r.CreatedAt,
+		"id":            r.ID,
+		"name":          r.Name,
+		"command":       r.Command,
+		"cwd":           r.CWD,
+		"status":        string(r.Status),
+		"allow_gpu":     r.AllowGPU,
+		"allow_network": r.AllowNetwork,
+		"log_path":      filepath.Join(StoreRelPath, r.ID+".log"),
+		"created_at":    r.CreatedAt,
 	}
 	if r.PendingSignal != 0 {
 		out["pending_signal"] = r.PendingSignal
@@ -237,7 +247,7 @@ func (r *record) view() map[string]any {
 		out["stop_reason"] = r.StopReason
 	}
 	if r.LaunchPhase != "" {
-		out["launch_phase"] = r.LaunchPhase
+		out["launch_phase"] = string(r.LaunchPhase)
 	}
 	if r.ObservedExitCode != nil {
 		out["observed_exit_code"] = *r.ObservedExitCode
@@ -245,10 +255,10 @@ func (r *record) view() map[string]any {
 	return out
 }
 
-func (r *record) listView(now time.Time, includeCommand bool) map[string]any {
+func (r *Record) listView(now time.Time, includeCommand bool) map[string]any {
 	out := map[string]any{
 		"id":         r.ID,
-		"status":     r.Status,
+		"status":     string(r.Status),
 		"created_at": r.CreatedAt.UTC().Format(time.RFC3339),
 	}
 	if r.Name != "" {
@@ -311,21 +321,17 @@ func (r *record) listView(now time.Time, includeCommand bool) map[string]any {
 // Manager owns admission and monitoring for one workspace. Its private store
 // is locked exclusively until Close. Every state transition is journaled.
 type Manager struct {
-	root         string
-	store        *store
-	build        Builder
-	options      Options
-	bootID       string
-	ctx          context.Context
-	cancel       context.CancelFunc
-	wake         chan struct{}
-	done         chan struct{}
-	gpuSlot      chan struct{}
-	gpuMu        sync.Mutex
-	gpuInflight  *gpuCall
-	gpuCacheAt   time.Time
-	gpuCacheData []map[string]any
-	gpuCacheErr  error
+	root      string
+	store     *Store
+	build     Builder
+	options   Options
+	bootID    string
+	telemetry *telemetry.Collector
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wake      chan struct{}
+	done      chan struct{}
+	gpuSlot   chan struct{}
 
 	mu          sync.Mutex
 	closed      bool
@@ -342,10 +348,12 @@ type Manager struct {
 	closeErr  error
 }
 
+// New creates a Manager for root using default Options.
 func New(root string, build Builder) (*Manager, error) {
 	return NewWithOptions(root, build, Options{})
 }
 
+// NewWithOptions creates a Manager for root configured with options.
 func NewWithOptions(root string, build Builder, options Options) (*Manager, error) {
 	if root == "" || build == nil {
 		return nil, errors.New("workspace root and sandbox builder are required")
@@ -382,46 +390,55 @@ func NewWithOptions(root string, build Builder, options Options) (*Manager, erro
 		return nil, fmt.Errorf("job control requires Linux pidfd support: %w", err)
 	}
 	err = signalPidfd(probe, 0, 0)
-	syscall.Close(probe)
+	_ = syscall.Close(probe)
 	if err != nil {
 		return nil, fmt.Errorf("job control requires pidfd signals: %w", err)
 	}
-	s, err := openStore(root)
+	s, err := OpenStore(root)
 	if err != nil {
 		return nil, err
 	}
 	records, err := s.load()
 	if err != nil {
-		s.close()
+		_ = s.Close()
 		return nil, err
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].CreatedAt.Before(records[j].CreatedAt) })
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		root: root, store: s, build: build, options: options, bootID: strings.TrimSpace(string(boot)),
-		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}),
-		gpuSlot: make(chan struct{}, 1), jobs: make(map[string]*entry),
+		root:      root,
+		store:     s,
+		build:     build,
+		options:   options,
+		bootID:    strings.TrimSpace(string(boot)),
+		telemetry: telemetry.NewCollector(telemetry.Options{NvidiaSMI: options.NvidiaSMI, DisableGPU: options.DisableGPUTelemetry}),
+		ctx:       ctx,
+		cancel:    cancel,
+		wake:      make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		gpuSlot:   make(chan struct{}, 1),
+		jobs:      make(map[string]*entry),
 	}
 	if err := m.restoreAdmission(); err != nil {
 		cancel()
-		s.close()
+		_ = s.Close()
 		return nil, err
 	}
 	for _, r := range records {
-		j := &entry{record: *r}
+		j := &entry{Record: *r}
 		m.jobs[j.ID], m.order = j, append(m.order, j)
-		if j.Status == starting && !j.monitoring() {
-			terminal(&j.record, interrupted, nil, "daemon exited before confirming launch")
-			err = s.save(&j.record)
+		if j.Status == StatusStarting && !j.monitoring() {
+			terminal(&j.Record, StatusInterrupted, nil, "daemon exited before confirming launch")
+			err = s.Save(&j.Record)
 		} else if j.monitoring() {
 			_, err = m.refresh(j, time.Now().UTC())
-		} else if j.Status == queued && options.ManageNetwork && j.AllowNetwork != options.AllowNetwork {
+		} else if j.Status == StatusQueued && options.ManageNetwork && j.AllowNetwork != options.AllowNetwork {
 			j.AllowNetwork = options.AllowNetwork
-			err = s.save(&j.record)
+			err = s.Save(&j.Record)
 		}
 		if err != nil {
 			cancel()
-			s.close()
+			_ = s.Close()
 			return nil, err
 		}
 	}
@@ -430,14 +447,33 @@ func NewWithOptions(root string, build Builder, options Options) (*Manager, erro
 	return m, nil
 }
 
-func (m *Manager) persist(j *entry, next record) error {
-	if err := m.store.save(&next); err != nil {
+// BootID returns the Linux kernel boot ID observed when the manager opened.
+func (m *Manager) BootID() string {
+	return m.bootID
+}
+
+// SetSyncDirHook overrides store directory sync (pass nil to restore default sync).
+func (m *Manager) SetSyncDirHook(fn func(next func() error) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if fn == nil {
+		m.store.syncDir = m.store.baseSync
+		return
+	}
+	base := m.store.baseSync
+	m.store.syncDir = func() error {
+		return fn(base)
+	}
+}
+
+func (m *Manager) persist(j *entry, next Record) error {
+	if err := m.store.Save(&next); err != nil {
 		if m.saveErr == nil {
 			m.saveErr = err
 		}
 		return err
 	}
-	j.record = next
+	j.Record = next
 	return nil
 }
 
@@ -485,7 +521,11 @@ func (m *Manager) IsJobActive(jobID string) bool {
 		return false
 	}
 	if j.monitoring() {
-		_, _ = m.refresh(j, time.Now().UTC())
+		if _, err := m.refresh(j, time.Now().UTC()); err != nil {
+			j.refreshErr = err
+		} else {
+			j.refreshErr = nil
+		}
 	}
 	return j.active()
 }
@@ -528,9 +568,13 @@ func (m *Manager) schedule() *entry {
 	var cpuActive, gpuActive int
 	for _, j := range m.order {
 		if j.monitoring() {
-			m.refresh(j, now)
+			if _, err := m.refresh(j, now); err != nil {
+				j.refreshErr = err
+			} else {
+				j.refreshErr = nil
+			}
 		}
-		if j.Status == running || j.Status == starting {
+		if j.Status == StatusRunning || j.Status == StatusStarting {
 			if j.AllowGPU {
 				gpuActive++
 			} else {
@@ -543,13 +587,15 @@ func (m *Manager) schedule() *entry {
 	}
 	var candidate *entry
 	for _, j := range m.order {
-		if j.Status != queued {
+		if j.Status != StatusQueued {
 			continue
 		}
-		next := j.record
+		next := j.Record
 		if (j.AllowGPU && !m.options.AllowGPU) || (j.AllowNetwork && !m.options.AllowNetwork) {
-			terminal(&next, failed, nil, "job permissions disabled by current configuration")
-			m.persist(j, next)
+			terminal(&next, StatusFailed, nil, "job permissions disabled by current configuration")
+			if err := m.persist(j, next); err != nil {
+				j.refreshErr = err
+			}
 			continue
 		}
 		if j.AllowGPU {
@@ -568,12 +614,13 @@ func (m *Manager) schedule() *entry {
 	if candidate == nil {
 		return nil
 	}
-	next := candidate.record
-	next.Status, next.LaunchPhase = starting, launchPreparing
-	if m.persist(candidate, next) == nil {
-		return candidate
+	next := candidate.Record
+	next.Status, next.LaunchPhase = StatusStarting, PhasePreparing
+	if err := m.persist(candidate, next); err != nil {
+		candidate.refreshErr = err
+		return nil
 	}
-	return nil
+	return candidate
 }
 
 func (m *Manager) laneLimit(allowGPU bool) int {
@@ -583,8 +630,8 @@ func (m *Manager) laneLimit(allowGPU bool) int {
 	return m.options.MaxRunning
 }
 
-func (m *Manager) blockingJobID(owner string, target *record) string {
-	if target.Status != queued {
+func (m *Manager) blockingJobID(owner string, target *Record) string {
+	if target.Status != StatusQueued {
 		return ""
 	}
 	limit := m.laneLimit(target.AllowGPU)
@@ -594,7 +641,7 @@ func (m *Manager) blockingJobID(owner string, target *record) string {
 		if j.ID == target.ID || j.AllowGPU != target.AllowGPU {
 			continue
 		}
-		if j.Status == running || j.Status == starting {
+		if j.Status == StatusRunning || j.Status == StatusStarting {
 			active++
 			if blocker == "" && j.visibleTo(owner) {
 				blocker = j.ID
@@ -658,7 +705,7 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 	if err := m.authorizeAssociation(ctx, r); err != nil {
 		return nil, err
 	}
-	r.ID, err = newID()
+	r.ID, err = NewID()
 	if err != nil {
 		return nil, err
 	}
@@ -680,14 +727,18 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 				continue
 			}
 			if j.monitoring() {
-				m.refresh(j, now)
+				if _, err := m.refresh(j, now); err != nil {
+					j.refreshErr = err
+					return nil, err
+				}
+				j.refreshErr = nil
 			}
 			if !j.active() {
 				continue
 			}
 			view := j.view()
 			view["deduplicated"] = true
-			if blocker := m.blockingJobID(owner, &j.record); blocker != "" {
+			if blocker := m.blockingJobID(owner, &j.Record); blocker != "" {
 				view["blocked_by"] = blocker
 			}
 			return view, nil
@@ -696,9 +747,9 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 	active, pending := 0, 0
 	for _, j := range m.order {
 		switch j.Status {
-		case queued:
+		case StatusQueued:
 			pending++
-		case starting, running:
+		case StatusStarting, StatusRunning:
 			active++
 		}
 	}
@@ -717,9 +768,13 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 			continue
 		}
 		if j.monitoring() {
-			m.refresh(j, now)
+			if _, err := m.refresh(j, now); err != nil {
+				j.refreshErr = err
+				return nil, err
+			}
+			j.refreshErr = nil
 		}
-		if j.Status == running || j.Status == starting {
+		if j.Status == StatusRunning || j.Status == StatusStarting {
 			laneJobs = append(laneJobs, j)
 		}
 	}
@@ -745,7 +800,7 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 	m.jobs[r.ID], m.order = j, append(m.order, j)
 	m.notify()
 	view := j.view()
-	if blocker := m.blockingJobID(owner, &j.record); blocker != "" {
+	if blocker := m.blockingJobID(owner, &j.Record); blocker != "" {
 		view["blocked_by"] = blocker
 	}
 	return view, nil
@@ -764,9 +819,9 @@ func (m *Manager) Close() error {
 		m.launches.Wait()
 		var guardErr error
 		if !m.unclean && (!m.stopped || m.stopDurable) && m.saveErr == nil {
-			guardErr = m.store.clearMarker(admissionGuard)
+			guardErr = m.store.clearMarker(AdmissionGuardFile)
 		}
-		m.closeErr = errors.Join(m.saveErr, m.stopErr, guardErr, m.store.close())
+		m.closeErr = errors.Join(m.saveErr, m.stopErr, guardErr, m.store.Close())
 	})
 	return m.closeErr
 }

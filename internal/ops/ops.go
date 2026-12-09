@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -56,6 +57,34 @@ type options struct {
 	err    io.Writer
 }
 
+type startMode int
+
+const (
+	modeLocal startMode = iota
+	modeCloudflare
+	modeTailscaleServe
+	modeTailscaleFunnel
+)
+
+type parsedCommand struct {
+	name    string
+	opts    options
+	install InstallOptions
+	mode    startMode
+	help    bool
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 func (o *options) flags(name string) *flag.FlagSet {
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(o.err)
@@ -66,8 +95,7 @@ func (o *options) flags(name string) *flag.FlagSet {
 	return flags
 }
 
-// Run executes an ops command and returns its exit status. For start --tunnel,
-// stderr may receive concurrent writes from the application and the tunnel status writer.
+// Run executes an ops command and returns its exit status.
 func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr io.Writer) (int, error) {
 	if signals == nil {
 		owned := make(chan os.Signal, 2)
@@ -75,6 +103,28 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 		defer signal.Stop(owned)
 		signals = owned
 	}
+	cmd, code, err := parseOpsCommand(input, args, stdout, stderr)
+	if err != nil || cmd.help {
+		return code, err
+	}
+	safeErr := stderr
+	if cmd.name == "start" && cmd.mode != modeLocal && stderr != nil {
+		safeErr = &syncWriter{w: stderr}
+	}
+	ws, err := OpenWorkspace(cmd.opts.root, cmd.opts.config, stdout, safeErr)
+	if err != nil {
+		return 1, err
+	}
+	if cmd.name == "install" {
+		if err := checkDependencies(); err != nil {
+			return 1, err
+		}
+		return cmd.install.Run(ws, cmd.opts.self, signals)
+	}
+	return runStart(ws, cmd.opts.self, cmd.mode, signals, safeErr)
+}
+
+func parseOpsCommand(input Options, args []string, stdout, stderr io.Writer) (parsedCommand, int, error) {
 	root := input.WorkspaceRoot
 	if root == "" {
 		root = os.Getenv("GEMINI_HARNESS_WORKSPACE_ROOT")
@@ -82,43 +132,63 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 	opts := options{root: root, config: input.ConfigPath, self: input.Self, out: stdout, err: stderr}
 	global := opts.flags("gemini-harness")
 	if err := global.Parse(args); err != nil {
-		return flagResult(err)
+		code, err := flagResult(err)
+		return parsedCommand{help: err == nil}, code, err
 	}
 	if global.NArg() == 0 {
-		return 2, errors.New("specify install or start (use --help)")
+		return parsedCommand{}, 2, errors.New("specify install or start (use --help)")
 	}
 	name := global.Arg(0)
 	if name == "help" {
 		global.Usage()
-		return 0, nil
+		return parsedCommand{help: true}, 0, nil
 	}
 	flags := opts.flags(name)
-	var install installOptions
+	var install InstallOptions
 	var localOnly, tunnel, tailscaleServe, tailscaleFunnel bool
 	switch name {
 	case "install":
-		flags.StringVar(&install.source, "source-root", "", "Go application source checkout")
-		flags.StringVar(&install.pkg, "package", "", "local prebuilt application executable")
-		flags.StringVar(&install.sha256, "sha256", "", "expected SHA-256 of the prebuilt executable")
+		flags.StringVar(&install.Source, "source-root", "", "Go application source checkout")
+		flags.StringVar(&install.Package, "package", "", "local prebuilt application executable")
+		flags.StringVar(&install.SHA256, "sha256", "", "expected SHA-256 of the prebuilt executable")
 	case "start":
 		flags.BoolVar(&localOnly, "local-only", false, "run only the application (default)")
 		flags.BoolVar(&tunnel, "tunnel", false, "run cloudflared with the existing config")
 		flags.BoolVar(&tailscaleServe, "tailscale", false, "expose over private Tailscale Serve HTTPS")
 		flags.BoolVar(&tailscaleFunnel, "tailscale-funnel", false, "expose publicly over Tailscale Funnel HTTPS")
 	default:
-		return 2, fmt.Errorf("unknown command %q (use --help)", name)
+		return parsedCommand{}, 2, fmt.Errorf("unknown command %q (use --help)", name)
 	}
 	if err := flags.Parse(global.Args()[1:]); err != nil {
-		return flagResult(err)
+		code, err := flagResult(err)
+		return parsedCommand{help: err == nil}, code, err
 	}
 	if flags.NArg() != 0 {
-		return 2, errors.New("unexpected positional argument (use --help)")
+		return parsedCommand{}, 2, errors.New("unexpected positional argument (use --help)")
 	}
 	explicitBinary := false
 	flags.Visit(func(f *flag.Flag) { explicitBinary = explicitBinary || f.Name == "harness-binary" })
 	if name == "install" && explicitBinary {
-		return 2, errors.New("use --package and --sha256 to install a prebuilt executable")
+		return parsedCommand{}, 2, errors.New("use --package and --sha256 to install a prebuilt executable")
 	}
+	mode, err := resolveStartMode(localOnly, tunnel, tailscaleServe, tailscaleFunnel)
+	if err != nil {
+		return parsedCommand{}, 2, err
+	}
+	if opts.config != "" && !filepath.IsAbs(opts.config) {
+		absolute, err := filepath.Abs(opts.config)
+		if err != nil {
+			return parsedCommand{}, 2, err
+		}
+		opts.config = absolute
+	}
+	if err := install.Validate(); err != nil {
+		return parsedCommand{}, 2, err
+	}
+	return parsedCommand{name: name, opts: opts, install: install, mode: mode}, 0, nil
+}
+
+func resolveStartMode(localOnly, tunnel, tailscaleServe, tailscaleFunnel bool) (startMode, error) {
 	modeCount := 0
 	for _, enabled := range []bool{localOnly, tunnel, tailscaleServe, tailscaleFunnel} {
 		if enabled {
@@ -126,54 +196,51 @@ func Run(input Options, args []string, signals <-chan os.Signal, stdout, stderr 
 		}
 	}
 	if modeCount > 1 {
-		return 2, errors.New("--local-only, --tunnel, --tailscale, and --tailscale-funnel are mutually exclusive")
+		return modeLocal, errors.New("--local-only, --tunnel, --tailscale, and --tailscale-funnel are mutually exclusive")
 	}
-	if opts.config != "" && !filepath.IsAbs(opts.config) {
-		absolute, err := filepath.Abs(opts.config)
-		if err != nil {
-			return 2, err
-		}
-		opts.config = absolute
+	switch {
+	case tunnel:
+		return modeCloudflare, nil
+	case tailscaleServe:
+		return modeTailscaleServe, nil
+	case tailscaleFunnel:
+		return modeTailscaleFunnel, nil
+	default:
+		return modeLocal, nil
 	}
-	if err := install.validate(); err != nil {
-		return 2, err
-	}
+}
 
-	ws, err := openWorkspace(opts.root, opts.config, stdout, stderr)
+func runStart(ws Workspace, self string, mode startMode, signals <-chan os.Signal, stderr io.Writer) (int, error) {
+	binary, err := ws.application(self)
 	if err != nil {
 		return 1, err
 	}
-	if name == "install" {
-		if err := checkDependencies(); err != nil {
-			return 1, err
-		}
-		return install.run(ws, opts.self, signals)
+	appCmd := ws.command(binary, "serve")
+	appCmd.WaitDelay = ShutdownGrace
+	app := Service{
+		Name: "harness serve",
+		Cmd:  appCmd,
+		Hint: "check the workspace configuration and run gemini-harness doctor",
 	}
-	binary, err := ws.application(opts.self)
-	if err != nil {
-		return 1, err
-	}
-	app := service{
-		name: "harness serve",
-		cmd:  ws.command(binary, "serve"),
-		hint: "check the workspace configuration and run gemini-harness doctor",
-	}
-	if !tunnel && !tailscaleServe && !tailscaleFunnel {
-		return supervise(signals, app)
+	if mode == modeLocal {
+		return Supervise(signals, app)
 	}
 	notices, finish := startTunnelNotices(stderr)
 	defer finish()
-	var tun service
-	if tunnel {
+	var tun Service
+	switch mode {
+	case modeCloudflare:
 		tun, err = ws.tunnel(notices)
-	} else {
-		tun, err = ws.tailscaleTunnel(tailscaleFunnel, notices)
+	case modeTailscaleServe:
+		tun, err = ws.tailscaleTunnel(false, notices)
+	case modeTailscaleFunnel:
+		tun, err = ws.tailscaleTunnel(true, notices)
 	}
 	if err != nil {
 		return 1, err
 	}
-	app.readyWithin = tunnelReadinessTimeout
-	return supervise(signals, app, tun)
+	app.ReadyWithin = tunnelReadinessTimeout
+	return Supervise(signals, app, tun)
 }
 
 func flagResult(err error) (int, error) {
@@ -192,20 +259,20 @@ func checkDependencies() error {
 	return nil
 }
 
-func (ws workspace) tunnel(notices chan<- string) (service, error) {
+func (ws Workspace) tunnel(notices chan<- string) (Service, error) {
 	cfg := filepath.Join(ws.private, "cloudflared-config.yml")
 	if err := checkFile(cfg, false, true); err != nil {
-		return service{}, fmt.Errorf("cannot use the existing tunnel config: %w (restore the named tunnel config or use --local-only)", err)
+		return Service{}, fmt.Errorf("cannot use the existing tunnel config: %w (restore the named tunnel config or use --local-only)", err)
 	}
 	binary, err := exec.LookPath("cloudflared")
 	if err != nil {
-		return service{}, fmt.Errorf("make cloudflared available on PATH or use --local-only: %w", err)
+		return Service{}, fmt.Errorf("make cloudflared available on PATH or use --local-only: %w", err)
 	}
 	status := &tunnelLog{notices: notices}
 	cmd := exec.Command(binary, "tunnel", "--config", cfg, "--no-autoupdate", "run")
 	cmd.Dir = ws.root
 	cmd.Stderr = status
-	cmd.WaitDelay = shutdownGrace
+	cmd.WaitDelay = ShutdownGrace
 	env := cmd.Environ()
 	cmd.Env = make([]string, 0, len(env))
 	for _, variable := range env {
@@ -213,10 +280,11 @@ func (ws workspace) tunnel(notices chan<- string) (service, error) {
 			cmd.Env = append(cmd.Env, variable)
 		}
 	}
-	return service{
-		name:        "cloudflared",
-		cmd:         cmd,
-		hint:        "check the existing cloudflared config and its credentials-file path and permissions",
-		beforeStart: func() { status.notice("Cloudflare tunnel connecting") },
+	return Service{
+		Name:            "cloudflared",
+		Cmd:             cmd,
+		Hint:            "check the existing cloudflared config and its credentials-file path and permissions",
+		MustStayRunning: true,
+		BeforeStart:     func() { status.notice("Cloudflare tunnel connecting") },
 	}, nil
 }

@@ -1,17 +1,19 @@
 //go:build linux
 
-package jobs
+package jobs_test
 
 import (
 	"context"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
 )
 
 func TestJobStartDeduplicationActiveAndCompleted(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 2})
 
 	releasePath := filepath.Join(root, "release")
 	cmd := "while [ ! -f release ]; do sleep .05; done; echo done"
@@ -28,7 +30,7 @@ func TestJobStartDeduplicationActiveAndCompleted(t *testing.T) {
 		t.Fatalf("expected dedupe_key in view, got %+v", first)
 	}
 
-	waitFor(t, m, firstID, running)
+	waitFor(t, m, firstID, jobs.StatusRunning)
 
 	// Duplicate start while active returns the existing job with deduplicated: true.
 	dup := call(t, m, "job_start", map[string]any{
@@ -51,7 +53,7 @@ func TestJobStartDeduplicationActiveAndCompleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := call(t, m, "job_control", map[string]any{"job_id": firstID, "action": "wait", "wait_sec": 4})
-	if done["status"] != completed {
+	if done["status"] != string(jobs.StatusCompleted) {
 		t.Fatalf("expected completed, got %+v", done)
 	}
 
@@ -65,17 +67,17 @@ func TestJobStartDeduplicationActiveAndCompleted(t *testing.T) {
 		t.Fatalf("completed job should allow new start: first=%s second=%+v", firstID, second)
 	}
 	secondDone := call(t, m, "job_control", map[string]any{"job_id": secondID, "action": "wait", "wait_sec": 4})
-	if secondDone["status"] != completed {
+	if secondDone["status"] != string(jobs.StatusCompleted) {
 		t.Fatalf("expected second job completed, got %+v", secondDone)
 	}
 }
 
 func TestJobStartDeduplicationOwnerAndProjectScope(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 4})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 4})
 
-	alice := WithOwner(context.Background(), "issuer:alice")
-	bob := WithOwner(context.Background(), "issuer:bob")
+	alice := jobs.WithOwner(context.Background(), "issuer:alice")
+	bob := jobs.WithOwner(context.Background(), "issuer:bob")
 
 	res1, err := m.Call(alice, "job_start", map[string]any{
 		"command":    "sleep 30",
@@ -132,7 +134,7 @@ func TestJobStartDeduplicationOwnerAndProjectScope(t *testing.T) {
 
 func TestJobStartDeduplicationPersistsAcrossRestart(t *testing.T) {
 	root := t.TempDir()
-	m1, err := NewWithOptions(root, mockBuilder(root), Options{MaxRunning: 2})
+	m1, err := jobs.NewWithOptions(root, mockBuilder(root), jobs.Options{MaxRunning: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,14 +145,14 @@ func TestJobStartDeduplicationPersistsAcrossRestart(t *testing.T) {
 		"dedupe_key": "persist-key",
 	})
 	firstID := first["id"].(string)
-	waitFor(t, m1, firstID, running)
+	waitFor(t, m1, firstID, jobs.StatusRunning)
 
 	// Close manager cleanly without stopping the running job; reopen to adopt it.
 	if err := m1.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	m2 := manager(t, root, mockBuilder(root), Options{MaxRunning: 2})
+	m2 := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 2})
 	inspected := call(t, m2, "job_inspect", map[string]any{"job_id": firstID})
 	if inspected["dedupe_key"] != "persist-key" {
 		t.Fatalf("dedupe_key not persisted across restart: %+v", inspected)

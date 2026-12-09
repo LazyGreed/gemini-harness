@@ -19,6 +19,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // Version is the harness release version.
@@ -28,22 +30,22 @@ const (
 	repository  = "LazyGreed/gemini-harness"
 	releaseBase = "https://github.com/" + repository + "/releases/latest/download"
 
-	maxManifestSize = 1 << 20
+	// MaxManifestSize caps the downloaded SHA256SUMS manifest size.
+	MaxManifestSize = 1 << 20
 	maxBinarySize   = 256 << 20
 	maxRedirects    = 5
 )
 
-// fetchFunc downloads one release asset, reading at most limit bytes.
-type fetchFunc func(ctx context.Context, url string, limit int64) ([]byte, error)
+// FetchFunc downloads one release asset, reading at most limit bytes.
+type FetchFunc func(ctx context.Context, url string, limit int64) ([]byte, error)
 
-// config carries the process-dependent inputs so tests can exercise the
-// update decision without touching the network or the running executable.
-type config struct {
-	goos       string
-	goarch     string
-	executable string
-	baseURL    string
-	fetch      fetchFunc
+// Config carries the process-dependent inputs for UpdateWithConfig.
+type Config struct {
+	GOOS       string
+	GOARCH     string
+	Executable string
+	BaseURL    string
+	Fetch      FetchFunc
 }
 
 // Update replaces the running executable with the latest published Linux
@@ -54,34 +56,38 @@ func Update(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("locate the running executable: %w", err)
 	}
-	return update(ctx, out, config{
-		goos:       runtime.GOOS,
-		goarch:     runtime.GOARCH,
-		executable: executable,
-		baseURL:    releaseBase,
-		fetch:      fetchHTTPS,
+	return UpdateWithConfig(ctx, out, Config{
+		GOOS:       runtime.GOOS,
+		GOARCH:     runtime.GOARCH,
+		Executable: executable,
+		BaseURL:    releaseBase,
+		Fetch:      FetchHTTPS,
 	})
 }
 
-func update(ctx context.Context, out io.Writer, cfg config) error {
-	if cfg.goos != "linux" || (cfg.goarch != "amd64" && cfg.goarch != "arm64") {
-		return fmt.Errorf("self-update supports Linux amd64 and arm64 only (running %s/%s)", cfg.goos, cfg.goarch)
+// UpdateWithConfig performs a release update using explicit platform, path, and fetch inputs.
+func UpdateWithConfig(ctx context.Context, out io.Writer, cfg Config) error {
+	if cfg.GOOS != "linux" || (cfg.GOARCH != "amd64" && cfg.GOARCH != "arm64") {
+		return fmt.Errorf("self-update supports Linux amd64 and arm64 only (running %s/%s)", cfg.GOOS, cfg.GOARCH)
 	}
-	target, dir, mode, err := inspectExecutable(cfg.executable)
+	if cfg.Fetch == nil {
+		cfg.Fetch = FetchHTTPS
+	}
+	target, _, mode, err := inspectExecutable(cfg.Executable)
 	if err != nil {
 		return err
 	}
 
-	asset := "gemini-harness_linux_" + cfg.goarch
-	manifest, err := cfg.fetch(ctx, cfg.baseURL+"/SHA256SUMS", maxManifestSize)
+	asset := "gemini-harness_linux_" + cfg.GOARCH
+	manifest, err := cfg.Fetch(ctx, cfg.BaseURL+"/SHA256SUMS", MaxManifestSize)
 	if err != nil {
 		return fmt.Errorf("download SHA256SUMS: %w", err)
 	}
-	expected, err := manifestDigest(manifest, asset)
+	expected, err := ManifestDigest(manifest, asset)
 	if err != nil {
 		return err
 	}
-	binary, err := cfg.fetch(ctx, cfg.baseURL+"/"+asset, maxBinarySize)
+	binary, err := cfg.Fetch(ctx, cfg.BaseURL+"/"+asset, maxBinarySize)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", asset, err)
 	}
@@ -98,7 +104,7 @@ func update(ctx context.Context, out io.Writer, cfg config) error {
 		fmt.Fprintf(out, "gemini-harness %s is already up to date at %s\n", Version, target)
 		return nil
 	}
-	if err := install(target, dir, mode, binary); err != nil {
+	if err := install(target, mode, binary); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Updated gemini-harness at %s\n", target)
@@ -162,7 +168,7 @@ func checkOwnerMode(path string, info os.FileInfo, directory bool) error {
 	if !ok || int(stat.Uid) != os.Geteuid() {
 		return fmt.Errorf("refusing to update %s: it must be owned by the current user", path)
 	}
-	if isUnsafeWriteMode(info.Mode().Perm(), stat) {
+	if IsUnsafeWriteMode(info.Mode().Perm(), stat.Uid, stat.Gid) {
 		kind := "file"
 		if directory {
 			kind = "directory"
@@ -180,21 +186,21 @@ func checkAncestorMode(path string, info os.FileInfo) error {
 	if !ok || (int(stat.Uid) != os.Geteuid() && stat.Uid != 0) {
 		return fmt.Errorf("refusing to update %s: it must be owned by the current user or root", path)
 	}
-	if isUnsafeWriteMode(info.Mode().Perm(), stat) {
+	if IsUnsafeWriteMode(info.Mode().Perm(), stat.Uid, stat.Gid) {
 		return fmt.Errorf("refusing to update %s: directory must not be writable by group or other (use chmod go-w)", path)
 	}
 	return nil
 }
 
-// isUnsafeWriteMode rejects any world-writable entry and any group-writable
+// IsUnsafeWriteMode rejects any world-writable entry and any group-writable
 // entry unless the group is the current user's own single-user private group
 // (standard UPG layout on Linux distros with umask 0002).
-func isUnsafeWriteMode(perm os.FileMode, stat *syscall.Stat_t) bool {
+func IsUnsafeWriteMode(perm os.FileMode, uid, gid uint32) bool {
 	if perm&0o002 != 0 {
 		return true
 	}
 	if perm&0o020 != 0 {
-		return !isPrivateUserGroup(stat.Uid, stat.Gid)
+		return !isPrivateUserGroup(uid, gid)
 	}
 	return false
 }
@@ -215,7 +221,7 @@ func isPrivateUserGroup(uid, gid uint32) bool {
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Split(line, ":")
 		if len(fields) >= 4 && fields[0] == g.Name {
 			members := strings.TrimSpace(fields[3])
@@ -225,11 +231,11 @@ func isPrivateUserGroup(uid, gid uint32) bool {
 	return false
 }
 
-// manifestDigest selects the exact asset filename from SHA256SUMS. Missing,
+// ManifestDigest selects the exact asset filename from SHA256SUMS. Missing,
 // malformed, or conflicting entries fail instead of falling back.
-func manifestDigest(manifest []byte, asset string) (string, error) {
+func ManifestDigest(manifest []byte, asset string) (string, error) {
 	digest := ""
-	for _, line := range strings.Split(string(manifest), "\n") {
+	for line := range strings.SplitSeq(string(manifest), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
@@ -269,43 +275,13 @@ func fileDigest(path string) (string, error) {
 }
 
 // install stages the verified bytes next to the target and renames them into
-// place, so the existing executable stays intact until the final atomic step.
-func install(target, dir string, mode os.FileMode, binary []byte) error {
+// place atomically, so the existing executable stays intact until the final step.
+func install(target string, mode os.FileMode, binary []byte) error {
 	if mode&0o111 == 0 {
 		mode |= 0o755
 	}
-	staged, err := os.CreateTemp(dir, "."+filepath.Base(target)+"-*")
-	if err != nil {
-		return fmt.Errorf("stage the update in %s: %w", dir, err)
-	}
-	name := staged.Name()
-	discard := func() {
-		staged.Close()
-		os.Remove(name)
-	}
-	if _, err := staged.Write(binary); err != nil {
-		discard()
-		return fmt.Errorf("write the staged update: %w", err)
-	}
-	if err := staged.Sync(); err != nil {
-		discard()
-		return fmt.Errorf("flush the staged update: %w", err)
-	}
-	if err := staged.Chmod(mode); err != nil {
-		discard()
-		return fmt.Errorf("set the staged update mode: %w", err)
-	}
-	if err := staged.Close(); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("close the staged update: %w", err)
-	}
-	if err := os.Rename(name, target); err != nil {
-		os.Remove(name)
+	if err := safefs.WriteFileAtomic(target, binary, mode); err != nil {
 		return fmt.Errorf("replace %s: %w", target, err)
-	}
-	if directory, err := os.Open(dir); err == nil {
-		directory.Sync()
-		directory.Close()
 	}
 	return nil
 }
@@ -323,8 +299,8 @@ var httpClient = &http.Client{
 	},
 }
 
-// fetchHTTPS downloads release assets over HTTPS only, with bounded bodies.
-func fetchHTTPS(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
+// FetchHTTPS downloads release assets over HTTPS only, with bounded bodies.
+func FetchHTTPS(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid release URL: %w", err)

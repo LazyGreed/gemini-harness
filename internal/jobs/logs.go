@@ -43,7 +43,7 @@ func emptyLog() logView {
 	return logView{lines: []string{}, metrics: map[string]any{}, history: []map[string]any{}, total: 0}
 }
 
-func (s *store) inspectLog(r record, cursor *int64, tail int) (logView, error) {
+func (s *Store) inspectLog(r Record, cursor *int64, tail int) (logView, error) {
 	view := emptyLog()
 	file, err := s.file(r.ID+".log", syscall.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
@@ -207,58 +207,83 @@ func parseMetric(line string, pattern *regexp.Regexp) map[string]any {
 	return entry
 }
 
-func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any) (any, error) {
-	id, err := stringArg(args, "job_id", "", 64)
+type inspectRequest struct {
+	jobID          string
+	projectID      string
+	limit          int
+	includeCommand bool
+	tailLines      int
+	cursor         *int64
+	wait           time.Duration
+}
+
+func parseInspectRequest(args map[string]any) (inspectRequest, error) {
+	var req inspectRequest
+	var err error
+	req.jobID, err = stringArg(args, "job_id", "", 64)
 	if err != nil {
-		return nil, err
+		return req, err
 	}
-	project, err := stringArg(args, "project_id", "", 256)
+	req.projectID, err = stringArg(args, "project_id", "", 256)
 	if err != nil {
-		return nil, err
+		return req, err
 	}
-	if id == "" {
+	if req.jobID == "" {
 		limitArg, err := numberArg(args, "limit", defaultListLimit, 1<<53-1, true)
 		if err != nil {
-			return nil, err
+			return req, err
 		}
-		limit := min(int(limitArg), maxListLimit)
-		includeCommand, err := boolArg(args, "include_command")
-		if err != nil {
-			return nil, err
-		}
-		return m.list(owner, project, limit, includeCommand)
+		req.limit = min(int(limitArg), maxListLimit)
+		req.includeCommand, err = boolArg(args, "include_command")
+		return req, err
 	}
 	tail, err := numberArg(args, "tail_lines", 80, maxTail, true)
 	if err != nil {
-		return nil, err
+		return req, err
 	}
-	var cursor *int64
+	req.tailLines = int(tail)
 	if args["cursor"] != nil {
 		value, err := numberArg(args, "cursor", 0, 1<<53-1, true)
 		if err != nil {
-			return nil, err
+			return req, err
 		}
 		offset := int64(value)
-		cursor = &offset
+		req.cursor = &offset
 	}
 	seconds, err := numberArg(args, "wait_sec", 0, maxWait.Seconds(), false)
 	if err != nil {
-		return nil, err
+		return req, err
 	}
-	if cursor == nil && seconds > 0 {
-		return nil, errors.New("job_inspect wait_sec requires a cursor")
+	if req.cursor == nil && seconds > 0 {
+		return req, errors.New("job_inspect wait_sec requires a cursor")
 	}
-	includeCommand := cursor == nil
+	req.wait = time.Duration(seconds * float64(time.Second))
+	req.includeCommand = req.cursor == nil
 	if args["include_command"] != nil {
-		includeCommand, err = boolArg(args, "include_command")
+		req.includeCommand, err = boolArg(args, "include_command")
 		if err != nil {
-			return nil, err
+			return req, err
 		}
 	}
-	deadline := time.Now().Add(time.Duration(seconds * float64(time.Second)))
+	return req, nil
+}
+
+func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any) (any, error) {
+	req, err := parseInspectRequest(args)
+	if err != nil {
+		return nil, err
+	}
+	if req.jobID == "" {
+		return m.list(owner, req.projectID, req.limit, req.includeCommand)
+	}
+	return m.inspectJob(ctx, owner, req)
+}
+
+func (m *Manager) inspectJob(ctx context.Context, owner string, req inspectRequest) (map[string]any, error) {
+	deadline := time.Now().Add(req.wait)
 	for {
 		m.mu.Lock()
-		j, err := m.findProject(owner, id, project)
+		j, err := m.findProject(owner, req.jobID, req.projectID)
 		var stats *proc
 		if err == nil {
 			stats, err = m.refresh(j, time.Now().UTC())
@@ -268,73 +293,14 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 			return nil, err
 		}
 		// Open and read under the manager lock so Close cannot reuse its store FD.
-		r := j.record
-		log, err := m.store.inspectLog(r, cursor, int(tail))
+		r := j.Record
+		log, err := m.store.inspectLog(r, req.cursor, req.tailLines)
 		if err != nil {
 			m.mu.Unlock()
 			return nil, err
 		}
-		if cursor == nil || log.nextCursor > *cursor || !r.active() || !time.Now().Before(deadline) {
-			artifactView, artifactIndex := m.pathStatuses(r.ArtifactPaths)
-			checkpointView, checkpointIndex := m.pathStatuses(r.CheckpointPaths)
-			next := j.record
-			changed := false
-			if !sameIndexes(next.ArtifactIndex, artifactIndex) {
-				next.ArtifactIndex, changed = artifactIndex, true
-			}
-			if !sameIndexes(next.CheckpointIndex, checkpointIndex) {
-				next.CheckpointIndex, changed = checkpointIndex, true
-			}
-			if len(log.metrics) > 0 && !sameMetrics(next.LatestMetrics, log.metrics) {
-				now := time.Now().UTC()
-				next.LatestMetrics, next.MetricsUpdatedAt, changed = cloneMetrics(log.metrics), &now, true
-			}
-			var indexErr error
-			if changed {
-				indexErr = m.persist(j, next)
-			}
-			view := j.record.view()
-			if !includeCommand {
-				delete(view, "command")
-			}
-			if r.Status == queued {
-				if blocker := m.blockingJobID(owner, &r); blocker != "" {
-					view["blocked_by"] = blocker
-				}
-			}
-			if indexErr != nil {
-				view["index_error"] = indexErr.Error()
-			}
-			if stats != nil {
-				view["proc_stats"] = stats.view()
-			}
-			view["elapsed_sec"] = elapsedSec(j.record, time.Now().UTC())
-			view["tail"] = strings.Join(log.lines, "\n")
-			if log.total != nil {
-				view["total_lines"] = log.total
-			}
-			if cursor == nil {
-				view["tail_lines"] = log.lines
-			}
-			if len(log.metrics) > 0 {
-				view["metrics"] = log.metrics
-			}
-			if len(log.history) > 0 {
-				view["metric_history"] = log.history
-			}
-			if len(j.record.LatestMetrics) > 0 {
-				view["latest_metrics"] = cloneMetrics(j.record.LatestMetrics)
-			}
-			if len(artifactView) > 0 {
-				view["artifacts"] = artifactView
-			}
-			if len(checkpointView) > 0 {
-				view["checkpoints"] = checkpointView
-			}
-			view["cursor"], view["next_cursor"], view["log_size"] = log.cursor, log.nextCursor, log.size
-			if log.truncated {
-				view["log_truncated"] = true
-			}
+		if req.cursor == nil || log.nextCursor > *req.cursor || !r.active() || !time.Now().Before(deadline) {
+			view := m.buildInspectView(j, r, log, stats, req, owner)
 			m.mu.Unlock()
 			return view, nil
 		}
@@ -345,7 +311,76 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 	}
 }
 
-func elapsedSec(r record, now time.Time) float64 {
+func (m *Manager) updateJobIndex(j *entry, r Record, log logView) ([]map[string]any, []map[string]any, error) {
+	artifactView, artifactIndex := m.pathStatuses(r.ArtifactPaths)
+	checkpointView, checkpointIndex := m.pathStatuses(r.CheckpointPaths)
+	next := j.Record
+	changed := false
+	if !sameIndexes(next.ArtifactIndex, artifactIndex) {
+		next.ArtifactIndex, changed = artifactIndex, true
+	}
+	if !sameIndexes(next.CheckpointIndex, checkpointIndex) {
+		next.CheckpointIndex, changed = checkpointIndex, true
+	}
+	if len(log.metrics) > 0 && !sameMetrics(next.LatestMetrics, log.metrics) {
+		now := time.Now().UTC()
+		next.LatestMetrics, next.MetricsUpdatedAt, changed = cloneMetrics(log.metrics), &now, true
+	}
+	var indexErr error
+	if changed {
+		indexErr = m.persist(j, next)
+	}
+	return artifactView, checkpointView, indexErr
+}
+
+func (m *Manager) buildInspectView(j *entry, r Record, log logView, stats *proc, req inspectRequest, owner string) map[string]any {
+	artifactView, checkpointView, indexErr := m.updateJobIndex(j, r, log)
+	view := j.Record.view()
+	if !req.includeCommand {
+		delete(view, "command")
+	}
+	if r.Status == StatusQueued {
+		if blocker := m.blockingJobID(owner, &r); blocker != "" {
+			view["blocked_by"] = blocker
+		}
+	}
+	if indexErr != nil {
+		view["index_error"] = indexErr.Error()
+	}
+	if stats != nil {
+		view["proc_stats"] = stats.view()
+	}
+	view["elapsed_sec"] = elapsedSec(j.Record, time.Now().UTC())
+	view["tail"] = strings.Join(log.lines, "\n")
+	if log.total != nil {
+		view["total_lines"] = log.total
+	}
+	if req.cursor == nil {
+		view["tail_lines"] = log.lines
+	}
+	if len(log.metrics) > 0 {
+		view["metrics"] = log.metrics
+	}
+	if len(log.history) > 0 {
+		view["metric_history"] = log.history
+	}
+	if len(j.Record.LatestMetrics) > 0 {
+		view["latest_metrics"] = cloneMetrics(j.Record.LatestMetrics)
+	}
+	if len(artifactView) > 0 {
+		view["artifacts"] = artifactView
+	}
+	if len(checkpointView) > 0 {
+		view["checkpoints"] = checkpointView
+	}
+	view["cursor"], view["next_cursor"], view["log_size"] = log.cursor, log.nextCursor, log.size
+	if log.truncated {
+		view["log_truncated"] = true
+	}
+	return view
+}
+
+func elapsedSec(r Record, now time.Time) float64 {
 	if r.StartedAt == nil {
 		return 0
 	}
@@ -398,17 +433,17 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 		m.mu.Unlock()
 		return nil, err
 	}
-	r := j.record
+	r := j.Record
 	log, err := m.store.inspectLog(r, nil, int(tail))
 	if err != nil {
 		m.mu.Unlock()
 		return nil, err
 	}
 	var blocker string
-	if r.Status == queued {
+	if r.Status == StatusQueued {
 		blocker = m.blockingJobID(owner, &r)
 	}
-	latestMetrics := cloneMetrics(j.record.LatestMetrics)
+	latestMetrics := cloneMetrics(j.Record.LatestMetrics)
 	if len(log.metrics) > 0 {
 		if latestMetrics == nil {
 			latestMetrics = map[string]any{}
@@ -422,7 +457,7 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 	out := map[string]any{
 		"id":          r.ID,
 		"name":        r.Name,
-		"status":      r.Status,
+		"status":      string(r.Status),
 		"elapsed_sec": elapsedSec(r, now),
 		"tail_lines":  log.lines,
 		"log_size":    log.size,
@@ -452,12 +487,16 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 		out["latest_metrics"] = latestMetrics
 	}
 	if includeGPU {
-		if gpus, gpuErr := m.queryGPU(ctx); gpuErr == nil && len(gpus) > 0 {
-			out["vram_used_mb"] = gpus[0]["memory_used_mb"]
-			out["vram_total_mb"] = gpus[0]["memory_total_mb"]
-			out["gpu_util_pct"] = gpus[0]["utilization_gpu_pct"]
+		if gpus, gpuErr := m.telemetry.QueryGPU(ctx); gpuErr == nil && len(gpus) > 0 {
+			out["vram_used_mb"] = gpus[0].MemoryUsedMB.Any()
+			out["vram_total_mb"] = gpus[0].MemoryTotalMB.Any()
+			out["gpu_util_pct"] = gpus[0].UtilizationGPUPct.Any()
 			if len(gpus) > 1 {
-				out["gpus"] = gpus
+				gpuMaps := make([]map[string]any, 0, len(gpus))
+				for _, dev := range gpus {
+					gpuMaps = append(gpuMaps, dev.Map())
+				}
+				out["gpus"] = gpuMaps
 			}
 		}
 	}
@@ -505,6 +544,8 @@ func (m *Manager) list(owner, project string, limit int, includeCommand bool) (a
 			if err != nil && owner != "" {
 				return nil, err
 			}
+		} else if j.refreshErr != nil {
+			err = j.refreshErr
 		}
 		if j.active() {
 			activeCandidates = append(activeCandidates, listCandidate{entry: j, stats: stats, err: err})
@@ -529,8 +570,8 @@ func (m *Manager) list(owner, project string, limit int, includeCommand bool) (a
 	for _, c := range selected {
 		j := c.entry
 		view := j.listView(now, includeCommand)
-		if j.Status == queued {
-			if blocker := m.blockingJobID(owner, &j.record); blocker != "" {
+		if j.Status == StatusQueued {
+			if blocker := m.blockingJobID(owner, &j.Record); blocker != "" {
 				view["blocked_by"] = blocker
 			}
 		}

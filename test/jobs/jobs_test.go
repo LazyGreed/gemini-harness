@@ -1,6 +1,6 @@
 //go:build linux
 
-package jobs
+package jobs_test
 
 import (
 	"context"
@@ -14,9 +14,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/telemetry"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
-func mockBuilder(root string) Builder {
+func mockBuilder(root string) jobs.Builder {
 	return func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
 		if args["detached"] != true {
 			return nil, errors.New("builder did not receive detached mode")
@@ -27,14 +31,14 @@ func mockBuilder(root string) Builder {
 	}
 }
 
-func manager(t *testing.T, root string, builder Builder, opts Options) *Manager {
+func manager(t *testing.T, root string, builder jobs.Builder, opts jobs.Options) *jobs.Manager {
 	t.Helper()
-	m, err := NewWithOptions(root, builder, opts)
+	m, err := jobs.NewWithOptions(root, builder, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		m.Stop()
+		_ = m.Stop()
 		if err := m.Close(); err != nil {
 			t.Error(err)
 		}
@@ -42,7 +46,7 @@ func manager(t *testing.T, root string, builder Builder, opts Options) *Manager 
 	return m
 }
 
-func call(t *testing.T, m *Manager, name string, args map[string]any) map[string]any {
+func call(t *testing.T, m *jobs.Manager, name string, args map[string]any) map[string]any {
 	t.Helper()
 	result, err := m.Call(context.Background(), name, args)
 	if err != nil {
@@ -51,24 +55,18 @@ func call(t *testing.T, m *Manager, name string, args map[string]any) map[string
 	return result.(map[string]any)
 }
 
-func enqueue(t *testing.T, m *Manager, command string) string {
+func enqueue(t *testing.T, m *jobs.Manager, command string) string {
 	t.Helper()
 	return call(t, m, "job_start", map[string]any{"command": command})["id"].(string)
 }
 
-func waitFor(t *testing.T, m *Manager, id, status string) map[string]any {
+func waitFor(t *testing.T, m *jobs.Manager, id string, status jobs.JobStatus) map[string]any {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	want := string(status)
+	return testutil.WaitUntilValue(t, 5*time.Second, fmt.Sprintf("job %s to reach %s", id, want), func() (map[string]any, bool) {
 		view := call(t, m, "job_inspect", map[string]any{"job_id": id})
-		if view["status"] == status {
-			return view
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("job never reached %s: %+v", status, view)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return view, view["status"] == want
+	})
 }
 
 func exitCode(t *testing.T, result map[string]any) int {
@@ -82,7 +80,7 @@ func exitCode(t *testing.T, result map[string]any) int {
 
 func TestLifecycleMetricsAndCursor(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	ctx, cancel := context.WithCancel(context.Background())
 	result, err := m.Call(ctx, "job_start", map[string]any{
 		"command":         `printf '%s\n' '{"epoch":1,"loss":0.75}'; sleep .1; printf 'step=2 acc=0.91\n' >&2; printf ok >model.bin`,
@@ -96,7 +94,7 @@ func TestLifecycleMetricsAndCursor(t *testing.T) {
 	}
 	id := result.(map[string]any)["id"]
 	complete := call(t, m, "job_control", map[string]any{"job_id": id, "action": "wait", "wait_sec": 4})
-	if complete["status"] != completed || exitCode(t, complete) != 0 {
+	if complete["status"] != string(jobs.StatusCompleted) || exitCode(t, complete) != 0 {
 		t.Fatalf("unexpected completion: %+v", complete)
 	}
 	full := call(t, m, "job_inspect", map[string]any{"job_id": id})
@@ -115,16 +113,16 @@ func TestLifecycleMetricsAndCursor(t *testing.T) {
 	}
 	failure := enqueue(t, m, "echo boom; exit 7")
 	failedJob := call(t, m, "job_control", map[string]any{"job_id": failure, "action": "wait", "wait_sec": 4})
-	if failedJob["status"] != failed || exitCode(t, failedJob) != 7 {
+	if failedJob["status"] != string(jobs.StatusFailed) || exitCode(t, failedJob) != 7 {
 		t.Fatalf("unexpected failure: %+v", failedJob)
 	}
 }
 
 func TestConcurrentStopAndAdmission(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1, MaxQueued: 1})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 1, MaxQueued: 1})
 	active := enqueue(t, m, "sleep 30")
-	live := waitFor(t, m, active, running)
+	live := waitFor(t, m, active, jobs.StatusRunning)
 	if live["proc_stats"] == nil {
 		t.Fatalf("missing live process stats: %+v", live)
 	}
@@ -156,11 +154,11 @@ func TestConcurrentStopAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	checks.Wait()
-	stopped := waitFor(t, m, active, killed)
+	stopped := waitFor(t, m, active, jobs.StatusKilled)
 	if exitCode(t, stopped) != -9 || stopped["stop_reason"] != "emergency" {
 		t.Fatalf("unexpected stop: %+v", stopped)
 	}
-	waitFor(t, m, pending, canceled)
+	waitFor(t, m, pending, jobs.StatusCanceled)
 	if _, err := os.Stat(filepath.Join(root, "should-not-exist")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("canceled job ran: %v", err)
 	}
@@ -171,41 +169,41 @@ func TestConcurrentStopAndAdmission(t *testing.T) {
 
 func TestCloseSurvivalAndUnknownMockExit(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 1})
 	id := enqueue(t, m, "while [ ! -f release ]; do sleep .05; done; echo released")
-	waitFor(t, m, id, running)
+	waitFor(t, m, id, jobs.StatusRunning)
 	pending := enqueue(t, m, "echo second")
-	if other, err := New(root, mockBuilder(root)); err == nil {
-		other.Close()
+	if other, err := jobs.New(root, mockBuilder(root)); err == nil {
+		_ = other.Close()
 		t.Fatal("concurrent managers acquired the same store")
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	adopted := manager(t, root, mockBuilder(root), Options{MaxRunning: 1})
-	waitFor(t, adopted, id, running)
-	waitFor(t, adopted, pending, queued)
+	adopted := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 1})
+	waitFor(t, adopted, id, jobs.StatusRunning)
+	waitFor(t, adopted, pending, jobs.StatusQueued)
 	if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	unknown := waitFor(t, adopted, id, interrupted)
+	unknown := waitFor(t, adopted, id, jobs.StatusInterrupted)
 	if unknown["exit_code"] != nil || unknown["tail"] != "released" {
 		t.Fatalf("unknown exit was reported as known: %+v", unknown)
 	}
-	waitFor(t, adopted, pending, completed)
+	waitFor(t, adopted, pending, jobs.StatusCompleted)
 }
 
 func TestDeadlineAndPartialLine(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	id := call(t, m, "job_start", map[string]any{"command": `printf '{"step":1}'; sleep 30`, "timeout_sec": 1})["id"]
-	waitFor(t, m, id.(string), running)
+	waitFor(t, m, id.(string), jobs.StatusRunning)
 	log := call(t, m, "job_inspect", map[string]any{"job_id": id, "cursor": 0, "wait_sec": .2})
 	if log["next_cursor"] != int64(0) || log["tail"] != "" {
 		t.Fatalf("active partial line consumed the cursor: %+v", log)
 	}
 	done := call(t, m, "job_control", map[string]any{"job_id": id, "action": "wait", "wait_sec": 4})
-	if done["status"] != timedOut || exitCode(t, done) != -9 {
+	if done["status"] != string(jobs.StatusTimedOut) || exitCode(t, done) != -9 {
 		t.Fatalf("deadline did not terminate the job: %+v", done)
 	}
 	log = call(t, m, "job_inspect", map[string]any{"job_id": id, "cursor": 0})
@@ -216,7 +214,7 @@ func TestDeadlineAndPartialLine(t *testing.T) {
 
 func TestRejectsSymlinkPathsAndStaleIdentity(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
@@ -227,8 +225,8 @@ func TestRejectsSymlinkPathsAndStaleIdentity(t *testing.T) {
 		}
 	}
 	id := enqueue(t, m, "echo test")
-	waitFor(t, m, id, completed)
-	logPath := filepath.Join(root, storePath, id+".log")
+	waitFor(t, m, id, jobs.StatusCompleted)
+	logPath := filepath.Join(root, jobs.StoreRelPath, id+".log")
 	if err := os.Remove(logPath); err != nil {
 		t.Fatal(err)
 	}
@@ -238,39 +236,43 @@ func TestRejectsSymlinkPathsAndStaleIdentity(t *testing.T) {
 	if _, err := m.Call(context.Background(), "job_inspect", map[string]any{"job_id": id}); err == nil {
 		t.Fatal("opened a symlink in private storage")
 	}
+	bootID := m.BootID()
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	own, err := processInfo(os.Getpid())
+	own, err := jobs.CurrentProcessIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := openStore(root)
+	s, err := jobs.OpenStore(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale, err := newID()
+	stale, err := jobs.NewID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate := own.identity
+	candidate := own
 	candidate.Start++
-	if err := s.save(&record{Version: 1, ID: stale, Status: running, BootID: m.bootID, Leader: candidate, Target: candidate, Sandbox: true}); err != nil {
+	if err := s.Save(&jobs.Record{
+		Version: 1, ID: stale, Status: jobs.StatusRunning, BootID: bootID,
+		Leader: candidate, Target: candidate, Sandbox: true,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.close(); err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened := manager(t, root, mockBuilder(root), Options{})
+	reopened := manager(t, root, mockBuilder(root), jobs.Options{})
 	view := call(t, reopened, "job_control", map[string]any{"job_id": stale, "action": "kill"})
-	if view["status"] != interrupted || view["exit_code"] != nil {
+	if view["status"] != string(jobs.StatusInterrupted) || view["exit_code"] != nil {
 		t.Fatalf("stale identity was treated as live: %+v", view)
 	}
 }
 
 func TestGPUUnavailableAndGPUCSV(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{NvidiaSMI: filepath.Join(root, "nvidia-smi")})
+	m := manager(t, root, mockBuilder(root), jobs.Options{NvidiaSMI: filepath.Join(root, "nvidia-smi")})
 	view := call(t, m, "gpu_status", nil)
 	if view["gpu_available"] != false || view["gpu_error"] == nil || len(view["gpus"].([]map[string]any)) != 0 {
 		t.Fatalf("unexpected GPU status: %+v", view)
@@ -278,13 +280,13 @@ func TestGPUUnavailableAndGPUCSV(t *testing.T) {
 	if view["host"].(map[string]any)["cpu_count"].(int) < 1 {
 		t.Fatalf("missing host status: %+v", view)
 	}
-	devices, err := parseGPU([]byte("0, NVIDIA Test, 12, 1024, 4096, N/A, 17.5\n"))
-	if err != nil || len(devices) != 1 || devices[0]["memory_total_mb"] != int64(4096) || devices[0]["power_draw_w"] != 17.5 || devices[0]["temperature_c"] != nil {
+	devices, err := telemetry.ParseGPU([]byte("0, NVIDIA Test, 12, 1024, 4096, N/A, 17.5\n"))
+	if err != nil || len(devices) != 1 || devices[0].MemoryTotalMB.Any() != int64(4096) || devices[0].PowerDrawW.Any() != 17.5 || devices[0].TemperatureC.Any() != nil {
 		t.Fatalf("invalid CSV parse: %+v %v", devices, err)
 	}
 }
 
-func bwrapBuilder(root string) Builder {
+func bwrapBuilder(root string) jobs.Builder {
 	return func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
 		argv := []string{"/usr/bin/bwrap", "--unshare-all", "--new-session", "--ro-bind", "/usr", "/usr",
 			"--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
@@ -304,12 +306,12 @@ func TestDaemonProcess(t *testing.T) {
 	if root == "" {
 		return
 	}
-	m, err := New(root, bwrapBuilder(root))
+	m, err := jobs.New(root, bwrapBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := enqueue(t, m, `while [ ! -f release ]; do sleep .05; done; printf 'resumed\n'; exit 7`)
-	waitFor(t, m, id, running)
+	waitFor(t, m, id, jobs.StatusRunning)
 	fmt.Print(id)
 	os.Exit(0) // The test daemon exits without running Manager.Close or Cmd.Wait.
 }
@@ -326,16 +328,16 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonProcess$")
 	cmd.Env = append(os.Environ(), daemonRootEnv+"="+root)
 	output, err := cmd.CombinedOutput()
-	if err != nil || !validID(string(output)) {
+	if err != nil || !jobs.ValidID(string(output)) {
 		t.Fatalf("test daemon failed: %v %s", err, output)
 	}
 	id := string(output)
-	m := manager(t, root, bwrapBuilder(root), Options{})
-	waitFor(t, m, id, running)
+	m := manager(t, root, bwrapBuilder(root), jobs.Options{})
+	waitFor(t, m, id, jobs.StatusRunning)
 	if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	failure := waitFor(t, m, id, failed)
+	failure := waitFor(t, m, id, jobs.StatusFailed)
 	if exitCode(t, failure) != 7 || failure["tail"] != "resumed" {
 		t.Fatalf("missing post-restart exit receipt or log: %+v", failure)
 	}
@@ -353,9 +355,9 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m = manager(t, root, bwrapBuilder(root), Options{})
+	m = manager(t, root, bwrapBuilder(root), jobs.Options{})
 	control := call(t, m, "job_control", map[string]any{"job_id": kill, "action": "kill", "wait_sec": 4})
-	if control["status"] != killed || exitCode(t, control) != 137 {
+	if control["status"] != string(jobs.StatusKilled) || exitCode(t, control) != 137 {
 		t.Fatalf("sandbox process tree did not terminate: %+v", control)
 	}
 	t.Run("systemd-scope", func(t *testing.T) {
@@ -384,7 +386,7 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 			cmd, err := builder(ctx, args)
 			cmd.ExtraFiles = []*os.File{shared, owned}
 			return cmd, err
-		}, Options{ReleaseCommandFiles: func(cmd *exec.Cmd) {
+		}, jobs.Options{ReleaseCommandFiles: func(cmd *exec.Cmd) {
 			if files := cmd.ExtraFiles; len(files) != 2 || files[0] != shared || files[1] != owned {
 				t.Errorf("callback received the jobs status descriptor: %+v", files)
 			}
@@ -393,7 +395,7 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 			}
 		}})
 		id := enqueue(t, scoped, "echo scoped; exit 3")
-		failedJob := waitFor(t, scoped, id, failed)
+		failedJob := waitFor(t, scoped, id, jobs.StatusFailed)
 		if exitCode(t, failedJob) != 3 || failedJob["tail"] != "scoped" {
 			t.Fatalf("scope lost the status receipt: %+v", failedJob)
 		}
@@ -408,16 +410,16 @@ func TestBubblewrapExitReceiptAfterDaemonExit(t *testing.T) {
 
 func TestJobStopRunningQueuedAndOwnerIsolation(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1})
-	alice := WithOwner(context.Background(), "issuer:alice")
-	bob := WithOwner(context.Background(), "issuer:bob")
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 1})
+	alice := jobs.WithOwner(context.Background(), "issuer:alice")
+	bob := jobs.WithOwner(context.Background(), "issuer:bob")
 
 	res, err := m.Call(alice, "job_start", map[string]any{"command": "sleep 30"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	activeID := res.(map[string]any)["id"].(string)
-	waitFor(t, m, activeID, running)
+	waitFor(t, m, activeID, jobs.StatusRunning)
 
 	res, err = m.Call(alice, "job_start", map[string]any{"command": "touch should-not-run-stop"})
 	if err != nil {
@@ -435,7 +437,7 @@ func TestJobStopRunningQueuedAndOwnerIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if canceledView.(map[string]any)["status"] != canceled {
+	if canceledView.(map[string]any)["status"] != string(jobs.StatusCanceled) {
 		t.Fatalf("expected queued job canceled via job_stop: %+v", canceledView)
 	}
 
@@ -443,7 +445,7 @@ func TestJobStopRunningQueuedAndOwnerIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stoppedView.(map[string]any)["status"] != killed {
+	if stoppedView.(map[string]any)["status"] != string(jobs.StatusKilled) {
 		t.Fatalf("expected running job killed via job_stop: %+v", stoppedView)
 	}
 	if _, err := os.Stat(filepath.Join(root, "should-not-run-stop")); !errors.Is(err, os.ErrNotExist) {
@@ -453,16 +455,16 @@ func TestJobStopRunningQueuedAndOwnerIsolation(t *testing.T) {
 
 func TestQueuedBlockedByAndCancelActive(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1, AllowGPU: true, MaxGPU: 1})
-	alice := WithOwner(context.Background(), "issuer:alice")
-	bob := WithOwner(context.Background(), "issuer:bob")
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 1, AllowGPU: true, MaxGPU: 1})
+	alice := jobs.WithOwner(context.Background(), "issuer:alice")
+	bob := jobs.WithOwner(context.Background(), "issuer:bob")
 
 	res, err := m.Call(alice, "job_start", map[string]any{"command": "sleep 30", "allow_gpu": true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	gpu1 := res.(map[string]any)["id"].(string)
-	waitFor(t, m, gpu1, running)
+	waitFor(t, m, gpu1, jobs.StatusRunning)
 
 	res, err = m.Call(alice, "job_start", map[string]any{"command": "echo queued-gpu", "allow_gpu": true})
 	if err != nil {
@@ -470,7 +472,7 @@ func TestQueuedBlockedByAndCancelActive(t *testing.T) {
 	}
 	gpu2View := res.(map[string]any)
 	gpu2 := gpu2View["id"].(string)
-	if gpu2View["status"] != queued || gpu2View["blocked_by"] != gpu1 {
+	if gpu2View["status"] != string(jobs.StatusQueued) || gpu2View["blocked_by"] != gpu1 {
 		t.Fatalf("job_start missing blocked_by: %+v", gpu2View)
 	}
 	inspected, err := m.Call(alice, "job_inspect", map[string]any{"job_id": gpu2})
@@ -494,7 +496,7 @@ func TestQueuedBlockedByAndCancelActive(t *testing.T) {
 	if _, leaked := bobView["blocked_by"]; leaked {
 		t.Fatalf("cross-owner blocked_by leaked: %+v", bobView)
 	}
-	if aliceNow := call(t, m, "job_inspect", map[string]any{"job_id": gpu1}); aliceNow["status"] != running {
+	if aliceNow := call(t, m, "job_inspect", map[string]any{"job_id": gpu1}); aliceNow["status"] != string(jobs.StatusRunning) {
 		t.Fatalf("bob's cancel_active stopped alice's job: %+v", aliceNow)
 	}
 	if _, err := m.Call(bob, "job_stop", map[string]any{"job_id": bobID}); err != nil {
@@ -507,11 +509,11 @@ func TestQueuedBlockedByAndCancelActive(t *testing.T) {
 		t.Fatal(err)
 	}
 	replID := replRes.(map[string]any)["id"].(string)
-	oldDone := waitFor(t, m, gpu1, killed)
+	oldDone := waitFor(t, m, gpu1, jobs.StatusKilled)
 	if oldDone["stop_reason"] != "cancel_active" {
 		t.Fatalf("unexpected stop_reason on replaced job: %+v", oldDone)
 	}
-	newDone := waitFor(t, m, replID, completed)
+	newDone := waitFor(t, m, replID, jobs.StatusCompleted)
 	if newDone["tail"] != "replaced" {
 		t.Fatalf("replacement job did not complete cleanly: %+v", newDone)
 	}
@@ -519,10 +521,10 @@ func TestQueuedBlockedByAndCancelActive(t *testing.T) {
 
 func TestNonGPUAsyncLaneConcurrentWithGPU(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
 
 	gpu1 := call(t, m, "job_start", map[string]any{"command": "while [ ! -f release-gpu ]; do sleep .05; done; echo gpu1", "allow_gpu": true})["id"].(string)
-	waitFor(t, m, gpu1, running)
+	waitFor(t, m, gpu1, jobs.StatusRunning)
 
 	gpu2View := call(t, m, "job_start", map[string]any{"command": "echo gpu2", "allow_gpu": true})
 	gpu2 := gpu2View["id"].(string)
@@ -532,32 +534,32 @@ func TestNonGPUAsyncLaneConcurrentWithGPU(t *testing.T) {
 
 	cpu1 := call(t, m, "job_start", map[string]any{"command": "while [ ! -f release-cpu ]; do sleep .05; done; echo cpu1", "allow_gpu": false})["id"].(string)
 	cpu2 := call(t, m, "job_start", map[string]any{"command": "while [ ! -f release-cpu ]; do sleep .05; done; echo cpu2", "allow_gpu": false})["id"].(string)
-	waitFor(t, m, cpu1, running)
-	waitFor(t, m, cpu2, running)
+	waitFor(t, m, cpu1, jobs.StatusRunning)
+	waitFor(t, m, cpu2, jobs.StatusRunning)
 
 	// GPU job 2 must still be queued behind GPU job 1 while both CPU jobs run concurrently.
-	if view := call(t, m, "job_inspect", map[string]any{"job_id": gpu2}); view["status"] != queued || view["blocked_by"] != gpu1 {
+	if view := call(t, m, "job_inspect", map[string]any{"job_id": gpu2}); view["status"] != string(jobs.StatusQueued) || view["blocked_by"] != gpu1 {
 		t.Fatalf("second GPU job did not stay serialized behind gpu1: %+v", view)
 	}
 
 	if err := os.WriteFile(filepath.Join(root, "release-cpu"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, m, cpu1, completed)
-	waitFor(t, m, cpu2, completed)
+	waitFor(t, m, cpu1, jobs.StatusCompleted)
+	waitFor(t, m, cpu2, jobs.StatusCompleted)
 
 	if err := os.WriteFile(filepath.Join(root, "release-gpu"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, m, gpu1, completed)
-	waitFor(t, m, gpu2, completed)
+	waitFor(t, m, gpu1, jobs.StatusCompleted)
+	waitFor(t, m, gpu2, jobs.StatusCompleted)
 }
 
 func TestInspectPollingTrimsCommandAndTailLines(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 	id := enqueue(t, m, `printf 'alpha\nbeta\n'`)
-	waitFor(t, m, id, completed)
+	waitFor(t, m, id, jobs.StatusCompleted)
 
 	initial := call(t, m, "job_inspect", map[string]any{"job_id": id})
 	if initial["command"] != `printf 'alpha\nbeta\n'` {

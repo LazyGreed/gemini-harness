@@ -1,6 +1,6 @@
 //go:build linux
 
-package jobs
+package jobs_test
 
 import (
 	"context"
@@ -10,12 +10,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/telemetry"
 )
 
 func TestAdmissionDeniedErrorsAndResumeAdmission(t *testing.T) {
 	t.Run("unclean shutdown descriptive error and resume_admission", func(t *testing.T) {
 		root := t.TempDir()
-		m, err := New(root, mockBuilder(root))
+		m, err := jobs.New(root, mockBuilder(root))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -23,12 +26,12 @@ func TestAdmissionDeniedErrorsAndResumeAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Simulate an unclean shutdown by leaving admission.open behind with no active jobs.
-		guardPath := filepath.Join(root, storePath, admissionGuard)
+		guardPath := filepath.Join(root, jobs.StoreRelPath, jobs.AdmissionGuardFile)
 		if err := os.WriteFile(guardPath, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 
-		reopened := manager(t, root, mockBuilder(root), Options{})
+		reopened := manager(t, root, mockBuilder(root), jobs.Options{})
 		_, err = reopened.Call(context.Background(), "job_start", map[string]any{"command": "true"})
 		if err == nil {
 			t.Fatal("expected job_start to fail while unclean")
@@ -49,21 +52,21 @@ func TestAdmissionDeniedErrorsAndResumeAdmission(t *testing.T) {
 			t.Fatalf("admission did not reopen after resume_admission: %+v", adm)
 		}
 		id := enqueue(t, reopened, "true")
-		waitFor(t, reopened, id, completed)
+		waitFor(t, reopened, id, jobs.StatusCompleted)
 	})
 
 	t.Run("emergency stop descriptive error, owner isolation, and resume_admission", func(t *testing.T) {
 		root := t.TempDir()
-		m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2})
-		alice := WithOwner(context.Background(), "issuer:alice")
-		bob := WithOwner(context.Background(), "issuer:bob")
+		m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 2})
+		alice := jobs.WithOwner(context.Background(), "issuer:alice")
+		bob := jobs.WithOwner(context.Background(), "issuer:bob")
 
 		res, err := m.Call(alice, "job_start", map[string]any{"command": "sleep 30"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		activeID := res.(map[string]any)["id"].(string)
-		waitFor(t, m, activeID, running)
+		waitFor(t, m, activeID, jobs.StatusRunning)
 
 		if err := m.Stop(); err != nil {
 			t.Fatal(err)
@@ -82,7 +85,7 @@ func TestAdmissionDeniedErrorsAndResumeAdmission(t *testing.T) {
 			t.Fatalf("bob error leaked alice job ID or succeeded: %v", bobErr)
 		}
 
-		waitFor(t, m, activeID, killed)
+		waitFor(t, m, activeID, jobs.StatusKilled)
 
 		resumed := call(t, m, "job_control", map[string]any{"action": "resume_admission"})
 		adm := resumed["admission"].(map[string]any)
@@ -90,27 +93,27 @@ func TestAdmissionDeniedErrorsAndResumeAdmission(t *testing.T) {
 			t.Fatalf("emergency stop did not clear via resume_admission: %+v", adm)
 		}
 		id := enqueue(t, m, "true")
-		waitFor(t, m, id, completed)
+		waitFor(t, m, id, jobs.StatusCompleted)
 	})
 
 	t.Run("resume_admission rejects while active jobs remain", func(t *testing.T) {
 		root := t.TempDir()
-		m, err := New(root, mockBuilder(root))
+		m, err := jobs.New(root, mockBuilder(root))
 		if err != nil {
 			t.Fatal(err)
 		}
 		activeID := enqueue(t, m, "sleep 30")
-		waitFor(t, m, activeID, running)
+		waitFor(t, m, activeID, jobs.StatusRunning)
 		if err := m.Close(); err != nil {
 			t.Fatal(err)
 		}
-		guardPath := filepath.Join(root, storePath, admissionGuard)
+		guardPath := filepath.Join(root, jobs.StoreRelPath, jobs.AdmissionGuardFile)
 		if err := os.WriteFile(guardPath, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 
-		reopened := manager(t, root, mockBuilder(root), Options{})
-		waitFor(t, reopened, activeID, running)
+		reopened := manager(t, root, mockBuilder(root), jobs.Options{})
+		waitFor(t, reopened, activeID, jobs.StatusRunning)
 
 		_, err = reopened.Call(context.Background(), "job_start", map[string]any{"command": "true"})
 		if err == nil || !strings.Contains(err.Error(), activeID) {
@@ -124,7 +127,7 @@ func TestAdmissionDeniedErrorsAndResumeAdmission(t *testing.T) {
 
 	t.Run("closed manager error", func(t *testing.T) {
 		root := t.TempDir()
-		m, err := New(root, mockBuilder(root))
+		m, err := jobs.New(root, mockBuilder(root))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,7 +143,7 @@ func TestAdmissionDeniedErrorsAndResumeAdmission(t *testing.T) {
 
 func TestCompactJobReceipts(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{})
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
 
 	started := call(t, m, "job_start", map[string]any{"command": "echo hi"})
 	for _, omitted := range []string{
@@ -155,7 +158,7 @@ func TestCompactJobReceipts(t *testing.T) {
 	}
 
 	id := started["id"].(string)
-	waitFor(t, m, id, completed)
+	waitFor(t, m, id, jobs.StatusCompleted)
 	inspected := call(t, m, "job_inspect", map[string]any{"job_id": id})
 	for _, omitted := range []string{
 		"owner", "task_id", "env_profile", "project_id", "dedupe_key", "priority",
@@ -174,51 +177,49 @@ func TestCompactJobReceipts(t *testing.T) {
 
 func TestGB10UnifiedMemoryFallback(t *testing.T) {
 	t.Run("synthetic meminfo fallback", func(t *testing.T) {
-		gpus := []map[string]any{
+		gpus := []telemetry.GPUDevice{
 			{
-				"index":               int64(0),
-				"name":                "NVIDIA GB10",
-				"utilization_gpu_pct": int64(5),
-				"memory_used_mb":      nil,
-				"memory_total_mb":     nil,
-				"temperature_c":       int64(42),
-				"power_draw_w":        18.2,
+				Index:             telemetry.IntValue(0),
+				Name:              "NVIDIA GB10",
+				UtilizationGPUPct: telemetry.IntValue(5),
+				TemperatureC:      telemetry.IntValue(42),
+				PowerDrawW:        telemetry.FloatValue(18.2),
 			},
 		}
 		meminfo := []byte("MemTotal:       131072000 kB\nMemFree:        10000000 kB\nMemAvailable:   98304000 kB\n")
-		applyUnifiedMemoryFallback(gpus, meminfo)
-		if gpus[0]["memory_total_mb"] != int64(128000) || gpus[0]["memory_used_mb"] != int64(32000) || gpus[0]["unified_memory"] != true {
+		telemetry.ApplyUnifiedMemoryFallback(gpus, meminfo)
+		if gpus[0].MemoryTotalMB.Any() != int64(128000) || gpus[0].MemoryUsedMB.Any() != int64(32000) || !gpus[0].UnifiedMemory {
 			t.Fatalf("unexpected unified memory fallback result: %+v", gpus[0])
 		}
 	})
 
-	t.Run("parseGPU GB10 N/A triggers host /proc/meminfo fallback", func(t *testing.T) {
-		devices, err := parseGPU([]byte("0, NVIDIA GB10, 5, [N/A], [N/A], 42, 18.2\n"))
+	t.Run("ParseGPU GB10 N/A triggers host /proc/meminfo fallback", func(t *testing.T) {
+		devices, err := telemetry.ParseGPU([]byte("0, NVIDIA GB10, 5, [N/A], [N/A], 42, 18.2\n"))
 		if err != nil || len(devices) != 1 {
-			t.Fatalf("parseGPU failed on GB10 CSV: %+v %v", devices, err)
+			t.Fatalf("ParseGPU failed on GB10 CSV: %+v %v", devices, err)
 		}
-		total, ok := devices[0]["memory_total_mb"].(int64)
+		total, ok := devices[0].MemoryTotalMB.Any().(int64)
 		if !ok || total <= 0 {
 			t.Fatalf("expected positive int64 memory_total_mb from /proc/meminfo, got: %+v", devices[0])
 		}
-		used, ok := devices[0]["memory_used_mb"].(int64)
+		used, ok := devices[0].MemoryUsedMB.Any().(int64)
 		if !ok || used < 0 || used > total {
 			t.Fatalf("expected valid int64 memory_used_mb from /proc/meminfo, got: %+v", devices[0])
 		}
-		if devices[0]["unified_memory"] != true {
+		if !devices[0].UnifiedMemory {
 			t.Fatalf("expected unified_memory=true, got: %+v", devices[0])
 		}
 	})
 
 	t.Run("discrete GPU keeps nvidia-smi VRAM without unified_memory flag", func(t *testing.T) {
-		devices, err := parseGPU([]byte("0, NVIDIA RTX 5070 Ti, 12, 1024, 16384, 55, 110.5\n"))
+		devices, err := telemetry.ParseGPU([]byte("0, NVIDIA RTX 5070 Ti, 12, 1024, 16384, 55, 110.5\n"))
 		if err != nil || len(devices) != 1 {
-			t.Fatalf("parseGPU failed on discrete CSV: %+v %v", devices, err)
+			t.Fatalf("ParseGPU failed on discrete CSV: %+v %v", devices, err)
 		}
-		if devices[0]["memory_total_mb"] != int64(16384) || devices[0]["memory_used_mb"] != int64(1024) {
+		if devices[0].MemoryTotalMB.Any() != int64(16384) || devices[0].MemoryUsedMB.Any() != int64(1024) {
 			t.Fatalf("discrete VRAM altered: %+v", devices[0])
 		}
-		if _, exists := devices[0]["unified_memory"]; exists {
+		if _, exists := devices[0].Map()["unified_memory"]; exists {
 			t.Fatalf("discrete GPU should not set unified_memory: %+v", devices[0])
 		}
 	})
@@ -226,7 +227,7 @@ func TestGB10UnifiedMemoryFallback(t *testing.T) {
 
 func TestCompactJobInspectListMode(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 4, MaxQueued: 32})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 4, MaxQueued: 32})
 
 	longPayload := strings.Repeat("x", 3000)
 	// Start 24 short terminal jobs with multi-KB commands.
@@ -237,19 +238,18 @@ func TestCompactJobInspectListMode(t *testing.T) {
 		terminalIDs = append(terminalIDs, id)
 	}
 	for _, id := range terminalIDs {
-		waitFor(t, m, id, completed)
+		waitFor(t, m, id, jobs.StatusCompleted)
 	}
 
-	// Start 2 active jobs with multi-KB commands (older than? No, newer, and we also test older active jobs below).
 	active1 := enqueue(t, m, fmt.Sprintf("sleep 30 # active-1 %s", longPayload))
-	waitFor(t, m, active1, running)
+	waitFor(t, m, active1, jobs.StatusRunning)
 
 	// Complete one more terminal job AFTER active1 so active1 is NOT the newest job in m.order.
 	newestTerminal := enqueue(t, m, fmt.Sprintf("true # newest-terminal %s", longPayload))
-	waitFor(t, m, newestTerminal, completed)
+	waitFor(t, m, newestTerminal, jobs.StatusCompleted)
 
 	active2 := enqueue(t, m, fmt.Sprintf("sleep 30 # active-2 %s", longPayload))
-	waitFor(t, m, active2, running)
+	waitFor(t, m, active2, jobs.StatusRunning)
 
 	// Default job_inspect({}) with 27 total jobs.
 	listed := call(t, m, "job_inspect", map[string]any{})
@@ -306,10 +306,10 @@ func TestCompactJobInspectListMode(t *testing.T) {
 
 func TestJobQueueFullBackpressureError(t *testing.T) {
 	root := t.TempDir()
-	m := manager(t, root, mockBuilder(root), Options{MaxRunning: 1, MaxQueued: 2})
+	m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 1, MaxQueued: 2})
 
 	active := enqueue(t, m, "sleep 30")
-	waitFor(t, m, active, running)
+	waitFor(t, m, active, jobs.StatusRunning)
 
 	_ = enqueue(t, m, "sleep 30")
 	_ = enqueue(t, m, "sleep 30")
@@ -329,7 +329,7 @@ func TestJobQueueFullBackpressureError(t *testing.T) {
 func TestJobStartAllowGPUDefaultParallelVsSerialized(t *testing.T) {
 	t.Run("omitted allow_gpu defaults false and runs concurrently", func(t *testing.T) {
 		root := t.TempDir()
-		m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
+		m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
 
 		j1View := call(t, m, "job_start", map[string]any{"command": "sleep 30"})
 		j1 := j1View["id"].(string)
@@ -339,7 +339,7 @@ func TestJobStartAllowGPUDefaultParallelVsSerialized(t *testing.T) {
 		if _, blocked := j1View["blocked_by"]; blocked {
 			t.Fatalf("unexpected blocked_by on first CPU job: %+v", j1View)
 		}
-		waitFor(t, m, j1, running)
+		waitFor(t, m, j1, jobs.StatusRunning)
 
 		j2View := call(t, m, "job_start", map[string]any{"command": "sleep 30"})
 		j2 := j2View["id"].(string)
@@ -349,11 +349,11 @@ func TestJobStartAllowGPUDefaultParallelVsSerialized(t *testing.T) {
 		if _, blocked := j2View["blocked_by"]; blocked {
 			t.Fatalf("second CPU job should run in parallel without blocked_by: %+v", j2View)
 		}
-		waitFor(t, m, j2, running)
+		waitFor(t, m, j2, jobs.StatusRunning)
 
 		for _, id := range []string{j1, j2} {
 			inspected := call(t, m, "job_inspect", map[string]any{"job_id": id})
-			if inspected["status"] != running {
+			if inspected["status"] != string(jobs.StatusRunning) {
 				t.Fatalf("expected job %s running concurrently, got %+v", id, inspected)
 			}
 			if _, blocked := inspected["blocked_by"]; blocked {
@@ -367,7 +367,7 @@ func TestJobStartAllowGPUDefaultParallelVsSerialized(t *testing.T) {
 
 	t.Run("allow_gpu true serializes with blocked_by on second job", func(t *testing.T) {
 		root := t.TempDir()
-		m := manager(t, root, mockBuilder(root), Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
+		m := manager(t, root, mockBuilder(root), jobs.Options{MaxRunning: 2, AllowGPU: true, MaxGPU: 1})
 
 		gpu1View := call(t, m, "job_start", map[string]any{"command": "sleep 30", "allow_gpu": true})
 		gpu1 := gpu1View["id"].(string)
@@ -377,19 +377,19 @@ func TestJobStartAllowGPUDefaultParallelVsSerialized(t *testing.T) {
 		if _, blocked := gpu1View["blocked_by"]; blocked {
 			t.Fatalf("unexpected blocked_by on first GPU job: %+v", gpu1View)
 		}
-		waitFor(t, m, gpu1, running)
+		waitFor(t, m, gpu1, jobs.StatusRunning)
 
 		gpu2View := call(t, m, "job_start", map[string]any{"command": "sleep 30", "allow_gpu": true})
 		gpu2 := gpu2View["id"].(string)
 		if gpu2View["allow_gpu"] != true {
 			t.Fatalf("expected allow_gpu=true on gpu2: %+v", gpu2View)
 		}
-		if gpu2View["status"] != queued || gpu2View["blocked_by"] != gpu1 {
+		if gpu2View["status"] != string(jobs.StatusQueued) || gpu2View["blocked_by"] != gpu1 {
 			t.Fatalf("expected second GPU job queued and blocked_by %s, got: %+v", gpu1, gpu2View)
 		}
 
 		inspected := call(t, m, "job_inspect", map[string]any{"job_id": gpu2})
-		if inspected["status"] != queued || inspected["blocked_by"] != gpu1 {
+		if inspected["status"] != string(jobs.StatusQueued) || inspected["blocked_by"] != gpu1 {
 			t.Fatalf("expected job_inspect blocked_by=%s on second GPU job, got: %+v", gpu1, inspected)
 		}
 

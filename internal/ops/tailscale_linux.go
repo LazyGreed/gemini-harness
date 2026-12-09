@@ -3,7 +3,9 @@
 package ops
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -12,7 +14,9 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-func (ws workspace) mcpPort() int {
+const defaultMCPPort = 8765
+
+func (ws Workspace) mcpPort() (int, error) {
 	cfgPath := ws.config
 	if cfgPath == "" {
 		cfgPath = filepath.Join(ws.runtime, "config.toml")
@@ -20,18 +24,30 @@ func (ws workspace) mcpPort() int {
 	var parsed struct {
 		Port int `toml:"port"`
 	}
-	if _, err := toml.DecodeFile(cfgPath, &parsed); err == nil && parsed.Port > 0 {
-		return parsed.Port
+	if _, err := toml.DecodeFile(cfgPath, &parsed); err != nil {
+		if errors.Is(err, os.ErrNotExist) && ws.config == "" {
+			return defaultMCPPort, nil
+		}
+		return 0, fmt.Errorf("read config %s: %w", cfgPath, err)
 	}
-	return 8765
+	if parsed.Port == 0 {
+		return defaultMCPPort, nil
+	}
+	if parsed.Port < 1 || parsed.Port > 65535 {
+		return 0, fmt.Errorf("invalid port %d in %s", parsed.Port, cfgPath)
+	}
+	return parsed.Port, nil
 }
 
-func (ws workspace) tailscaleTunnel(funnel bool, notices chan<- string) (service, error) {
+func (ws Workspace) tailscaleTunnel(funnel bool, notices chan<- string) (Service, error) {
 	binary, err := exec.LookPath("tailscale")
 	if err != nil {
-		return service{}, fmt.Errorf("make tailscale available on PATH or use --local-only: %w", err)
+		return Service{}, fmt.Errorf("make tailscale available on PATH or use --local-only: %w", err)
 	}
-	port := ws.mcpPort()
+	port, err := ws.mcpPort()
+	if err != nil {
+		return Service{}, err
+	}
 	target := "http://127.0.0.1:" + strconv.Itoa(port)
 	subcmd := "serve"
 	label := "Tailscale Serve"
@@ -43,12 +59,13 @@ func (ws workspace) tailscaleTunnel(funnel bool, notices chan<- string) (service
 	cmd.Dir = ws.root
 	cmd.Stdout = ws.out
 	cmd.Stderr = ws.err
-	cmd.WaitDelay = shutdownGrace
-	return service{
-		name: "tailscale " + subcmd,
-		cmd:  cmd,
-		hint: fmt.Sprintf("verify tailscale is logged in and %s is enabled on your tailnet", strings.ToLower(label)),
-		beforeStart: func() {
+	cmd.WaitDelay = ShutdownGrace
+	return Service{
+		Name:            "tailscale " + subcmd,
+		Cmd:             cmd,
+		Hint:            fmt.Sprintf("verify tailscale is logged in and %s is enabled on your tailnet", strings.ToLower(label)),
+		MustStayRunning: true,
+		BeforeStart: func() {
 			if notices != nil {
 				select {
 				case notices <- fmt.Sprintf("%s starting -> %s", label, target):

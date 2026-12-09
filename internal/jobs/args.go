@@ -3,7 +3,6 @@
 package jobs
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -11,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
 const (
@@ -19,79 +20,39 @@ const (
 )
 
 func stringArg(args map[string]any, key, fallback string, limit int) (string, error) {
-	if args[key] == nil {
-		return fallback, nil
-	}
-	value, ok := args[key].(string)
-	if !ok || len(value) > limit || strings.ContainsRune(value, 0) {
+	value, err := argutil.ParseStr(args, key, fallback)
+	if err != nil || len(value) > limit || strings.ContainsRune(value, 0) {
 		return "", fmt.Errorf("%s must be a string of at most %d bytes without NUL", key, limit)
 	}
 	return value, nil
 }
 
 func boolArg(args map[string]any, key string) (bool, error) {
-	if args[key] == nil {
-		return false, nil
-	}
-	value, ok := args[key].(bool)
-	if !ok {
-		return false, fmt.Errorf("%s must be a boolean", key)
-	}
-	return value, nil
+	return argutil.ParseBool(args, key, false)
 }
 
-func numberArg(args map[string]any, key string, fallback, max float64, integer bool) (float64, error) {
-	value := fallback
-	switch v := args[key].(type) {
-	case nil:
-	case json.Number:
-		number, err := v.Float64()
-		if err != nil {
-			return 0, fmt.Errorf("invalid %s: %w", key, err)
-		}
-		value = number
-	case float64:
-		value = v
-	case int:
-		value = float64(v)
-	case int64:
-		value = float64(v)
-	default:
-		return 0, fmt.Errorf("%s must be numeric", key)
-	}
-	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > max || integer && value != math.Trunc(value) {
-		return 0, fmt.Errorf("%s must be between 0 and %g%s", key, max, integerSuffix(integer))
-	}
-	return value, nil
-}
-
-func integerSuffix(integer bool) string {
+func numberArg(args map[string]any, key string, fallback, maxVal float64, integer bool) (float64, error) {
 	if integer {
-		return " and integral"
+		n, err := argutil.ParseInt64(args, key, int64(fallback), 0, int64(maxVal))
+		if err != nil {
+			return 0, fmt.Errorf("%s must be between 0 and %g and integral: %w", key, maxVal, err)
+		}
+		return float64(n), nil
 	}
-	return ""
+	value, err := argutil.ParseFloat64(args, key, fallback)
+	if err != nil || value < 0 || value > maxVal {
+		return 0, fmt.Errorf("%s must be between 0 and %g", key, maxVal)
+	}
+	return value, nil
 }
 
 func pathArgs(args map[string]any, key string) ([]string, error) {
-	var paths []string
-	switch value := args[key].(type) {
-	case nil:
+	paths, err := argutil.ParseStrSlice(args, key)
+	if err != nil {
+		return nil, err
+	}
+	if paths == nil {
 		return []string{}, nil
-	case []string:
-		paths = value
-	case []any:
-		if len(value) > 16 {
-			return nil, fmt.Errorf("%s supports at most 16 paths", key)
-		}
-		for _, item := range value {
-			path, ok := item.(string)
-			if !ok {
-				return nil, fmt.Errorf("%s must contain only strings", key)
-			}
-			paths = append(paths, path)
-		}
-	default:
-		return nil, fmt.Errorf("%s must be an array of paths", key)
 	}
 	if len(paths) > 16 {
 		return nil, fmt.Errorf("%s supports at most 16 paths", key)
@@ -107,8 +68,8 @@ func pathArgs(args map[string]any, key string) ([]string, error) {
 	return clean, nil
 }
 
-func (m *Manager) startRequest(args map[string]any) (*record, error) {
-	r := &record{Version: 1, Status: queued}
+func (m *Manager) startRequest(args map[string]any) (*Record, error) {
+	r := &Record{Version: 1, Status: StatusQueued}
 	for _, key := range []string{"memory_max", "cpu_quota", "tasks_max"} {
 		if args[key] != nil {
 			return nil, fmt.Errorf("per-job %s is unsupported; resource settings belong to the sandbox builder", key)
