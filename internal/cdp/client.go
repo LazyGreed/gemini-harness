@@ -458,25 +458,18 @@ func (c *Client) callEval(ctx context.Context, targetID, projectID string, args 
 }
 
 func (c *Client) callDOMSnapshot(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {
-	maxChars := argutil.Int(args, "max_chars", 8000, 500, 32000)
+	maxChars := domSnapshotMaxChars(args)
+	sel := strings.TrimSpace(argutil.Str(args, "selector", ""))
 	tid, err := c.resolveTargetID(ctx, targetID, projectID)
 	if err != nil {
 		return nil, err
 	}
-	script := fmt.Sprintf(`(() => {
-  const clip = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
-  const headings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 20).map(e => ({tag: e.tagName, text: clip(e.innerText, 120)}));
-  const links = [...document.querySelectorAll('a[href]')].slice(0, 30).map(e => ({text: clip(e.innerText, 80), href: e.getAttribute('href')}));
-  const controls = [...document.querySelectorAll('button,input,select,textarea')].slice(0, 30).map(e => ({
-    tag: e.tagName, type: e.type || '', name: e.name || '', id: e.id || '', text: clip(e.innerText || e.placeholder || e.value, 80)
-  }));
-  return {title: document.title, url: location.href, headings, links, controls, text: clip(document.body ? document.body.innerText : '', %d)};
-})()`, maxChars)
+	script := buildDOMSnapshotScript(sel, maxChars)
 	res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
 	if err != nil {
 		return nil, err
 	}
-	return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "snapshot": extractValue(res)}, projectID), nil
+	return buildDOMSnapshotResponse("cdp", target.ID, projectID, extractValue(res)), nil
 }
 
 func (c *Client) callClick(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {

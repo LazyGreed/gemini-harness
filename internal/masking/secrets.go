@@ -42,10 +42,11 @@ func NewSecretVault() *SecretVault {
 }
 
 type secretRule struct {
-	kind     string
-	re       *regexp.Regexp
-	group    int // 0 = full match, >0 = capture group to replace
-	validate func(string) bool
+	kind           string
+	re             *regexp.Regexp
+	group          int // 0 = full match, >0 = capture group to replace
+	validate       func(string) bool
+	validateBounds func(input string, start, end int) bool
 }
 
 var (
@@ -120,9 +121,10 @@ var (
 			validate: isLikelyRealSecret,
 		},
 		{
-			kind:     "CARD",
-			re:       regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`),
-			validate: isValidLuhnCard,
+			kind:           "CARD",
+			re:             regexp.MustCompile(`\b(?:\d{4}(?: \d{4}){3}|\d{4}(?:-\d{4}){3}|\d{13,19})\b`),
+			validate:       isValidLuhnCard,
+			validateBounds: hasNonDecimalCardBounds,
 		},
 	}
 
@@ -235,6 +237,29 @@ func isValidLuhnCard(raw string) bool {
 	return sum%10 == 0
 }
 
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+// hasNonDecimalCardBounds rejects card candidates bounded by decimal points
+// (e.g. 0.4532015112830366 or 4532015112830366.5) or embedded inside longer
+// hyphenated numeric identifiers (e.g. 12-4532-0151-1283-0366).
+func hasNonDecimalCardBounds(s string, start, end int) bool {
+	if start > 0 && s[start-1] == '.' {
+		return false
+	}
+	if end < len(s) && s[end] == '.' && end+1 < len(s) && isASCIIDigit(s[end+1]) {
+		return false
+	}
+	if start >= 2 && s[start-1] == '-' && isASCIIDigit(s[start-2]) {
+		return false
+	}
+	if end+1 < len(s) && s[end] == '-' && isASCIIDigit(s[end+1]) {
+		return false
+	}
+	return true
+}
+
 func (v *SecretVault) tokenFor(kind, secret string) string {
 	v.mu.RLock()
 	if tok, ok := v.valToToken[secret]; ok {
@@ -270,16 +295,46 @@ func (v *SecretVault) MaskString(input string) (string, int) {
 	total := 0
 	for _, rule := range secretRules {
 		if rule.group == 0 {
-			out = rule.re.ReplaceAllStringFunc(out, func(match string) string {
+			if rule.validateBounds == nil {
+				out = rule.re.ReplaceAllStringFunc(out, func(match string) string {
+					if strings.HasPrefix(match, "{{") && strings.HasSuffix(match, "}}") {
+						return match
+					}
+					if rule.validate != nil && !rule.validate(match) {
+						return match
+					}
+					total++
+					return v.tokenFor(rule.kind, match)
+				})
+				continue
+			}
+			locs := rule.re.FindAllStringIndex(out, -1)
+			if len(locs) == 0 {
+				continue
+			}
+			var b strings.Builder
+			last := 0
+			for _, loc := range locs {
+				gs, ge := loc[0], loc[1]
+				match := out[gs:ge]
 				if strings.HasPrefix(match, "{{") && strings.HasSuffix(match, "}}") {
-					return match
+					continue
+				}
+				if !rule.validateBounds(out, gs, ge) {
+					continue
 				}
 				if rule.validate != nil && !rule.validate(match) {
-					return match
+					continue
 				}
+				b.WriteString(out[last:gs])
+				b.WriteString(v.tokenFor(rule.kind, match))
+				last = ge
 				total++
-				return v.tokenFor(rule.kind, match)
-			})
+			}
+			if last > 0 {
+				b.WriteString(out[last:])
+				out = b.String()
+			}
 			continue
 		}
 		locs := rule.re.FindAllStringSubmatchIndex(out, -1)

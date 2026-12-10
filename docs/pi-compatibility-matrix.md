@@ -132,3 +132,12 @@ dependencies.
   `tool_result` redaction, hot reload, `VerifyPackageCompat` capability audits,
   and Tier 3 graceful rejection with no Pi CLI or inference installed.
 - Local checks: `go vet ./internal/piext/... ./test/piext/...` and `go test -race ./test/piext/...`.
+
+## Focused Pi Support Policy (Gemini Web Sole-Model Scope)
+
+Because Gemini Web is the sole orchestrating model in Gemini Harness, Pi package support is deliberately focused on **Skills (`SKILL.md`)** and **stateless Tool / Command packages**:
+
+- **Auto-skipped by default (`status: "skipped"`):** Agent-loop, TUI-only, and subagent packages (for example packages registering `Agent` / `subagent` loops or interactive TUI widget/editor components) are automatically classified and skipped during reload instead of loading and advertising broken tools.
+- **Explicit opt-in:** Set `AllowUnsupportedPackages: true` or list specific package names in `AllowAutoSkipped` to force-load a skipped package for debugging.
+- **Headless `ctx.ui` guard:** Tool execution always injects a non-null headless `ctx.ui` stub returning safe defaults or a typed `UNSUPPORTED_IN_HEADLESS` error so tools never throw an uncaught `TypeError` when touching `ctx.ui`.
+- **Catalog description cap:** `describe()` and `describe(compact=true)` truncate Pi tool summaries to `<= 160` characters so multi-package catalogs remain compact (`< 10 KB`); full tool documentation is returned on `describe(name="pi:<tool>")`.

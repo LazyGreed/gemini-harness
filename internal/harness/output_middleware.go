@@ -71,7 +71,7 @@ var (
 // a context_id handle with zero LLM/model calls.
 func (app *Application) postProcessOutput(ctx context.Context, opName string, _ map[string]any, res any) any {
 	applySecretMask := func(v any) any {
-		if opName == "describe" || app.secretVault == nil || !app.Config().EnableSecretMasking {
+		if opName == "describe" || app.secretVault == nil || !app.SecretMaskingEnabled() {
 			return v
 		}
 		masked, _ := app.secretVault.MaskValue(v)

@@ -252,9 +252,9 @@ func parseBlockScalar(lines []string, start int, spec blockScalarSpec) (string, 
 	}
 }
 
-func parseFrontmatter(b []byte, path string) (SkillFrontmatter, error) {
+func parseFrontmatterWithWarnings(b []byte, path string) (SkillFrontmatter, []string, error) {
 	if !utf8.Valid(b) {
-		return SkillFrontmatter{}, fmt.Errorf("expected UTF-8 text: %s", path)
+		return SkillFrontmatter{}, nil, fmt.Errorf("expected UTF-8 text: %s", path)
 	}
 	if len(b) > 8192 {
 		b = b[:8192]
@@ -262,18 +262,26 @@ func parseFrontmatter(b []byte, path string) (SkillFrontmatter, error) {
 	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
 	var meta SkillFrontmatter
 	if len(lines) == 0 || lines[0] != "---" {
-		return meta, nil
+		return meta, []string{fmt.Sprintf("missing_frontmatter: %s lacks leading --- YAML frontmatter block", path)}, nil
 	}
+	var warnings []string
 	for i := 1; i < len(lines); i++ {
 		line := lines[i]
 		if line == "---" {
-			return meta, nil
+			if strings.TrimSpace(meta.Name) == "" {
+				warnings = append(warnings, fmt.Sprintf("missing_frontmatter_name: %s frontmatter missing required field 'name'", path))
+			}
+			if strings.TrimSpace(meta.Description) == "" {
+				warnings = append(warnings, fmt.Sprintf("missing_frontmatter_description: %s frontmatter missing required field 'description'", path))
+			}
+			return meta, warnings, nil
 		}
-		if len(line) == 0 || line[0] == ' ' || line[0] == '\t' {
+		if len(line) == 0 || line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(line, "#") {
 			continue
 		}
 		key, value, found := strings.Cut(line, ":")
 		if !found {
+			warnings = append(warnings, fmt.Sprintf("malformed_frontmatter: %s line %d is not a valid key: value entry", path, i+1))
 			continue
 		}
 		rawVal := strings.TrimSpace(value)
@@ -292,15 +300,26 @@ func parseFrontmatter(b []byte, path string) (SkillFrontmatter, error) {
 			meta.Description = parsed
 		}
 	}
-	return SkillFrontmatter{}, errors.New("skill frontmatter exceeds discovery bounds or has no closing delimiter")
+	errMsg := "unclosed_frontmatter: skill frontmatter exceeds discovery bounds or has no closing delimiter"
+	return SkillFrontmatter{}, []string{fmt.Sprintf("unclosed_frontmatter: %s exceeds discovery bounds or has no closing --- delimiter", path)}, errors.New(errMsg)
+}
+
+func parseFrontmatter(b []byte, path string) (SkillFrontmatter, error) {
+	meta, _, err := parseFrontmatterWithWarnings(b, path)
+	return meta, err
+}
+
+func (ws workspaceService) frontmatterWithWarnings(path string) (SkillFrontmatter, []string, error) {
+	b, err := ws.m.store.readBound(path, maxContextFile)
+	if err != nil {
+		return SkillFrontmatter{}, nil, err
+	}
+	return parseFrontmatterWithWarnings(b, path)
 }
 
 func (ws workspaceService) frontmatter(path string) (SkillFrontmatter, error) {
-	b, err := ws.m.store.readBound(path, maxContextFile)
-	if err != nil {
-		return SkillFrontmatter{}, err
-	}
-	return parseFrontmatter(b, path)
+	meta, _, err := ws.frontmatterWithWarnings(path)
+	return meta, err
 }
 
 func noSymlinksInRoot(root *os.Root, rel string) error {
@@ -414,24 +433,24 @@ func resolveExternalSkillDir(entryPath string) (string, error) {
 	return resolved, nil
 }
 
-func loadExternalSkillMetadata(dir, dirName, scope, source string) (SkillSummary, error) {
+func loadExternalSkillMetadata(dir, dirName, scope, source string) (SkillSummary, []string, error) {
 	skillMD := filepath.Join(dir, "SKILL.md")
 	resolvedDir, resolveErr := resolveExternalSkillDir(dir)
 	if resolveErr != nil {
-		return SkillSummary{}, resolveErr
+		return SkillSummary{}, nil, resolveErr
 	}
 	rootFS, openErr := safefs.OpenRoot(resolvedDir)
 	if openErr != nil {
-		return SkillSummary{}, fmt.Errorf("open skill directory %s: %w", dir, openErr)
+		return SkillSummary{}, nil, fmt.Errorf("open skill directory %s: %w", dir, openErr)
 	}
 	defer rootFS.Close()
 	b, readErr := readFileInExternalRoot(rootFS, resolvedDir, "SKILL.md")
 	if readErr != nil {
-		return SkillSummary{}, readErr
+		return SkillSummary{}, nil, readErr
 	}
-	meta, err := parseFrontmatter(b, skillMD)
+	meta, warnings, err := parseFrontmatterWithWarnings(b, skillMD)
 	if err != nil {
-		return SkillSummary{}, err
+		return SkillSummary{}, warnings, err
 	}
 	display := meta.Name
 	if display == "" {
@@ -446,18 +465,18 @@ func loadExternalSkillMetadata(dir, dirName, scope, source string) (SkillSummary
 		Source:      source,
 		Path:        skillMD,
 		Frontmatter: &fm,
-	}, nil
+	}, warnings, nil
 }
 
-func (ws workspaceService) loadSkillMetadata(sr skillRoot, name string) (SkillSummary, error) {
+func (ws workspaceService) loadSkillMetadata(sr skillRoot, name string) (SkillSummary, []string, error) {
 	dir := filepath.Join(sr.dir, name)
 	if sr.external {
 		return loadExternalSkillMetadata(dir, name, sr.scope, sr.source)
 	}
 	skillMD := filepath.Join(dir, "SKILL.md")
-	meta, err := ws.frontmatter(skillMD)
+	meta, warnings, err := ws.frontmatterWithWarnings(skillMD)
 	if err != nil {
-		return SkillSummary{}, err
+		return SkillSummary{}, warnings, err
 	}
 	display := meta.Name
 	if display == "" {
@@ -472,7 +491,7 @@ func (ws workspaceService) loadSkillMetadata(sr skillRoot, name string) (SkillSu
 		Source:      sr.source,
 		Path:        skillMD,
 		Frontmatter: &fm,
-	}, nil
+	}, warnings, nil
 }
 
 func (ws workspaceService) listRootEntries(sr skillRoot) ([]os.DirEntry, error) {
@@ -524,7 +543,7 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 		if !ValidID(name) {
 			continue
 		}
-		meta, loadErr := loadExternalSkillMetadata(pkg.Dir, name, "package", pkg.Source)
+		meta, metaWarnings, loadErr := loadExternalSkillMetadata(pkg.Dir, name, "package", pkg.Source)
 		if errors.Is(loadErr, os.ErrNotExist) {
 			continue
 		}
@@ -540,6 +559,7 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 			warnings = append(warnings, fmt.Sprintf("skipping invalid skill %q (%s): %v", name, skillPath, loadErr))
 			continue
 		}
+		warnings = append(warnings, metaWarnings...)
 		items[name] = meta
 	}
 
@@ -557,7 +577,7 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 			if !ValidID(name) || !ws.isSkillDirEntry(sr, entry) {
 				continue
 			}
-			meta, err := ws.loadSkillMetadata(sr, name)
+			meta, metaWarnings, err := ws.loadSkillMetadata(sr, name)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -573,6 +593,7 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 				warnings = append(warnings, fmt.Sprintf("skipping invalid skill %q (%s): %v", name, skillPath, err))
 				continue
 			}
+			warnings = append(warnings, metaWarnings...)
 			if sr.scope == "workspace" {
 				workspaceNames[name] = true
 			}
@@ -614,7 +635,7 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 }
 
 func readExternalSkillDir(dir, dirName, scope, source, act, file string) (SkillDetail, bool, error) {
-	meta, err := loadExternalSkillMetadata(dir, dirName, scope, source)
+	meta, metaWarnings, err := loadExternalSkillMetadata(dir, dirName, scope, source)
 	if errors.Is(err, os.ErrNotExist) {
 		return SkillDetail{}, false, nil
 	}
@@ -662,6 +683,7 @@ func readExternalSkillDir(dir, dirName, scope, source, act, file string) (SkillD
 		Frontmatter: fm,
 		Content:     string(b),
 		References:  refs,
+		Warnings:    metaWarnings,
 	}, true, nil
 }
 
@@ -670,7 +692,7 @@ func (ws workspaceService) readSkillFromRoot(sr skillRoot, name, act, file strin
 	if sr.external {
 		return readExternalSkillDir(dir, name, sr.scope, sr.source, act, file)
 	}
-	meta, err := ws.loadSkillMetadata(sr, name)
+	meta, metaWarnings, err := ws.loadSkillMetadata(sr, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return SkillDetail{}, false, nil
 	}
@@ -706,6 +728,7 @@ func (ws workspaceService) readSkillFromRoot(sr skillRoot, name, act, file strin
 		Frontmatter: fm,
 		Content:     content,
 		References:  refs,
+		Warnings:    metaWarnings,
 	}, true, nil
 }
 

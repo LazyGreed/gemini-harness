@@ -641,56 +641,87 @@ const noopTheme = new Proxy({
   },
 });
 
-const headlessUI = {
-  notify(message, type) {
-    return rpc('notify', {
-      message: String(message == null ? '' : message),
-      type: type ? String(type) : undefined,
-    }).catch(() => ({ ok: false }));
-  },
-  async confirm() {
-    warn('ui.confirm', 3, 'interactive UI unavailable in headless mode');
-    return false;
-  },
-  async select() {
-    warn('ui.select', 3, 'interactive UI unavailable in headless mode');
-    return undefined;
-  },
-  async input() {
-    warn('ui.input', 3, 'interactive UI unavailable in headless mode');
-    return undefined;
-  },
-  async editor() {
-    warn('ui.editor', 3, 'interactive UI unavailable in headless mode');
-    return undefined;
-  },
-  async custom() {
-    warn('ui.custom', 3, 'interactive UI unavailable in headless mode');
-    return undefined;
-  },
-  setStatus() {},
-  setWidget() {},
-  setWorkingMessage() {},
-  setTitle() {},
-  setFooter() {},
-  setHeader() {},
-  setEditorText() {},
-  getEditorText() { return ''; },
-  pasteToEditor() {},
-  addAutocompleteProvider() {},
-  setEditorComponent() {},
-  getEditorComponent() { return undefined; },
-  setToolsExpanded() {},
-  getToolsExpanded() { return false; },
-  onTerminalInput() { return () => {}; },
-  rerenderMessage() {},
-  refreshTranscript() {},
-  getLinkClicksAvailable() { return false; },
-  theme: noopTheme,
-  getAllThemes() { return Promise.resolve([]); },
-  getTheme() { return Promise.resolve(undefined); },
-  setTheme() { return Promise.resolve({ success: false, error: 'UI not available' }); },
-};
+class HeadlessUnsupportedError extends Error {
+  constructor(surface, detail) {
+    const msg = detail
+      ? 'UNSUPPORTED_IN_HEADLESS: ' + surface + ' (' + detail + ')'
+      : 'UNSUPPORTED_IN_HEADLESS: ' + surface + ' is unavailable in headless mode';
+    super(msg);
+    this.name = 'HeadlessUnsupportedError';
+    this.code = 'UNSUPPORTED_IN_HEADLESS';
+    this.surface = surface;
+  }
+}
+
+function createHeadlessUI(overrides) {
+  const base = Object.assign({
+    hasUI: false,
+    isHeadless: true,
+    notify(message, type) {
+      return rpc('notify', {
+        message: String(message == null ? '' : message),
+        type: type ? String(type) : undefined,
+      }).catch(() => ({ ok: false }));
+    },
+    async confirm() {
+      warn('ui.confirm', 3, 'UNSUPPORTED_IN_HEADLESS: interactive UI unavailable in headless mode');
+      return false;
+    },
+    async select() {
+      warn('ui.select', 3, 'UNSUPPORTED_IN_HEADLESS: interactive UI unavailable in headless mode');
+      return undefined;
+    },
+    async input() {
+      warn('ui.input', 3, 'UNSUPPORTED_IN_HEADLESS: interactive UI unavailable in headless mode');
+      return undefined;
+    },
+    async editor() {
+      warn('ui.editor', 3, 'UNSUPPORTED_IN_HEADLESS: interactive UI unavailable in headless mode');
+      return undefined;
+    },
+    async custom() {
+      warn('ui.custom', 3, 'UNSUPPORTED_IN_HEADLESS: interactive UI unavailable in headless mode');
+      return undefined;
+    },
+    setStatus() {},
+    setWidget() {},
+    setWorkingMessage() {},
+    setTitle() {},
+    setFooter() {},
+    setHeader() {},
+    setEditorText() {},
+    getEditorText() { return ''; },
+    pasteToEditor() {},
+    addAutocompleteProvider() {},
+    setEditorComponent() {},
+    getEditorComponent() { return undefined; },
+    setToolsExpanded() {},
+    getToolsExpanded() { return false; },
+    onTerminalInput() { return () => {}; },
+    rerenderMessage() {},
+    refreshTranscript() {},
+    getLinkClicksAvailable() { return false; },
+    theme: noopTheme,
+    getAllThemes() { return Promise.resolve([]); },
+    getTheme() { return Promise.resolve(undefined); },
+    setTheme() { return Promise.resolve({ success: false, error: 'UNSUPPORTED_IN_HEADLESS: UI not available' }); },
+  }, overrides || {});
+  return new Proxy(base, {
+    get(obj, prop) {
+      if (prop in obj) return obj[prop];
+      if (typeof prop === 'symbol' || prop === 'then' || prop === 'toJSON') return undefined;
+      if (typeof prop === 'string') {
+        return () => {
+          warn('ui.' + prop, 3, 'UNSUPPORTED_IN_HEADLESS: ui.' + prop + ' is unavailable in headless mode');
+          return undefined;
+        };
+      }
+      return undefined;
+    },
+  });
+}
+
+const headlessUI = createHeadlessUI();
 
 const flags = new Map();
 const target = {
@@ -991,12 +1022,12 @@ function abortController() {
 }
 
 function baseContext(controller, extra) {
-  return Object.assign({
+  const ctx = Object.assign({
     cwd: WORKSPACE,
     pi: api,
     signal: controller.signal,
     hasUI: false,
-    ui: api.ui,
+    ui: createHeadlessUI(),
     isProjectTrusted() { return true; },
     isIdle() { return true; },
     hasPendingMessages() { return false; },
@@ -1017,6 +1048,31 @@ function baseContext(controller, extra) {
       appendCustomEntry() { return null; },
     },
   }, extra || {});
+  if (!ctx.ui || typeof ctx.ui !== 'object') {
+    ctx.ui = createHeadlessUI();
+  }
+  return ctx;
+}
+
+function parseParamNames(fn) {
+  try {
+    const src = Function.prototype.toString.call(fn).replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    const m = src.match(/^[^(]*\(([^)]*)\)/);
+    if (!m) return [];
+    const inner = m[1].trim();
+    if (!inner) return [];
+    return inner.split(',').map((part) => part.trim().replace(/^\.\.\./, '').split('=')[0].split(':')[0].trim());
+  } catch (_) {
+    return [];
+  }
+}
+
+function isUIContextTypeError(err) {
+  if (!(err instanceof TypeError)) return false;
+  const msg = String(err.message || '');
+  return /\b(?:ui|ctx|theme|setStatus|setWidget|notify|confirm|select|input|custom|editor)\b/i.test(msg) ||
+    /Cannot read propert/i.test(msg) ||
+    /undefined is not an object/i.test(msg);
 }
 
 async function invokeTool(payload) {
@@ -1024,6 +1080,7 @@ async function invokeTool(payload) {
   const tool = tools.get(name);
   if (!tool) throw new Error('unknown tool: ' + name);
   const args = payload.args && typeof payload.args === 'object' ? payload.args : {};
+  const callId = payload.callId || ('call-' + Date.now());
   const controller = abortController();
   const updates = [];
   const onUpdate = (update) => {
@@ -1034,12 +1091,91 @@ async function invokeTool(payload) {
       catch (err) { warn('tool_execution_update', 0, String(err && err.message || err)); }
     }
   };
-  const context = baseContext(controller, { onUpdate, callId: payload.callId || '' });
-  let result;
-  if (tool.arity >= 2) {
-    result = await tool.execute(payload.callId || ('call-' + Date.now()), args, controller.signal, onUpdate, context);
+  const toolUI = createHeadlessUI();
+  const context = baseContext(controller, { ui: toolUI, onUpdate, callId });
+
+  const params = parseParamNames(tool.execute);
+  const arity = tool.arity;
+  const callFive = () => tool.execute(callId, args, controller.signal, onUpdate, context);
+  const callFour = () => tool.execute(callId, args, onUpdate, context);
+  const callThree = () => tool.execute(callId, args, context);
+  const callTwo = () => tool.execute(args, context);
+
+  let primary = callFive;
+  let fallbacks = [];
+  if (arity >= 5) {
+    primary = callFive;
+    fallbacks = [callFour, callTwo];
+  } else if (arity === 4) {
+    const p3 = (params[2] || '').toLowerCase();
+    const p4 = (params[3] || '').toLowerCase();
+    if ((p4.includes('ctx') || p4.includes('context')) && !p3.includes('sig') && !p3.includes('abort')) {
+      primary = callFour;
+      fallbacks = [callFive, callTwo];
+    } else {
+      primary = callFive;
+      fallbacks = [callFour, callTwo];
+    }
+  } else if (arity === 3) {
+    const p3 = (params[2] || '').toLowerCase();
+    if (p3.includes('ctx') || p3.includes('context')) {
+      primary = callThree;
+      fallbacks = [callFive, callTwo];
+    } else {
+      primary = callFive;
+      fallbacks = [callThree, callTwo];
+    }
+  } else if (arity === 2) {
+    const p1 = (params[0] || '').toLowerCase();
+    const p2 = (params[1] || '').toLowerCase();
+    if (p2.includes('ctx') || p2.includes('context')) {
+      primary = callTwo;
+      fallbacks = [callFive];
+    } else if (/^(?:_?id|callid|toolcallid|_)$/.test(p1)) {
+      primary = callFive;
+      fallbacks = [callTwo];
+    } else {
+      primary = callTwo;
+      fallbacks = [callFive];
+    }
   } else {
-    result = await tool.execute(args, context);
+    primary = callTwo;
+    fallbacks = [callFive];
+  }
+
+  let result;
+  let lastErr = null;
+  try {
+    result = await primary();
+  } catch (err) {
+    lastErr = err;
+    if (err instanceof HeadlessUnsupportedError) {
+      throw err;
+    }
+    if (updates.length === 0 && isUIContextTypeError(err)) {
+      let recovered = false;
+      for (const alt of fallbacks) {
+        try {
+          result = await alt();
+          recovered = true;
+          lastErr = null;
+          break;
+        } catch (altErr) {
+          lastErr = altErr;
+          if (altErr instanceof HeadlessUnsupportedError) {
+            throw altErr;
+          }
+        }
+      }
+      if (!recovered && lastErr) {
+        if (isUIContextTypeError(lastErr)) {
+          throw new HeadlessUnsupportedError('ctx.ui', String(lastErr.message || lastErr));
+        }
+        throw lastErr;
+      }
+    } else {
+      throw err;
+    }
   }
   return { result, updates };
 }
@@ -1081,7 +1217,7 @@ async function invokeCommand(payload) {
   const controller = abortController();
   const notifications = [];
   const baseUI = api.ui;
-  const cmdUI = Object.assign({}, baseUI, {
+  const cmdUI = createHeadlessUI({
     notify(message, type) {
       notifications.push({ message: String(message == null ? '' : message), type: type ? String(type) : 'info' });
       return baseUI.notify(message, type);

@@ -616,16 +616,12 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 			return nil, err
 		}
 		sel := strings.TrimSpace(argutil.Str(args, "selector", ""))
-		expr := "document.documentElement ? document.documentElement.outerHTML : ''"
-		if sel != "" {
-			selJSON, _ := json.Marshal(sel)
-			expr = fmt.Sprintf("(() => { const el = document.querySelector(%s); return el ? el.outerHTML : null; })()", string(selJSON))
-		}
-		val, err := sess.eval(ctx, ctxID, expr)
+		maxChars := domSnapshotMaxChars(args)
+		val, err := sess.eval(ctx, ctxID, buildDOMSnapshotScript(sel, maxChars))
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "html": val}, nil
+		return buildDOMSnapshotResponse("bidi", ctxID, "", val), nil
 	case "accessibility_snapshot":
 		ctxID, err := sess.ensureContext(ctx, targetID)
 		if err != nil {

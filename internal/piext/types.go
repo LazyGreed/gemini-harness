@@ -5,7 +5,9 @@ package piext
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -19,6 +21,13 @@ const (
 	StatusError = "error"
 	// StatusIncompatible indicates an extension requires unsupported Tier-3 Pi surfaces.
 	StatusIncompatible = "incompatible"
+	// StatusSkipped indicates an extension was auto-skipped by default policy
+	// (for example, agent-loop, TUI, or subagent packages).
+	StatusSkipped = "skipped"
+
+	// MaxCatalogDescriptionChars is the maximum rune length of Pi tool and command
+	// summaries surfaced in catalog/status listings.
+	MaxCatalogDescriptionChars = 160
 
 	// TokenHeader is the HTTP header carrying the per-sidecar bearer token.
 	TokenHeader = "X-Piext-Token"
@@ -27,6 +36,74 @@ const (
 // ErrTier3 reports a deliberately unsupported Pi surface. Extensions remain
 // loaded; the call is rejected cleanly.
 var ErrTier3 = errors.New("pi extension surface is unsupported (tier 3)")
+
+// ErrUnsupportedInHeadless reports that a Pi tool or command required an
+// interactive UI surface unavailable in headless mode.
+var ErrUnsupportedInHeadless = errors.New("UNSUPPORTED_IN_HEADLESS")
+
+// HeadlessUnsupportedError is a typed error returned when a Pi extension
+// accesses an unsupported headless UI surface instead of throwing an uncaught TypeError.
+type HeadlessUnsupportedError struct {
+	Code    string `json:"code"`
+	Surface string `json:"surface,omitempty"`
+	Message string `json:"message"`
+}
+
+func (e *HeadlessUnsupportedError) Error() string {
+	if e == nil {
+		return ErrUnsupportedInHeadless.Error()
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Surface != "" {
+		return "UNSUPPORTED_IN_HEADLESS: " + e.Surface
+	}
+	return ErrUnsupportedInHeadless.Error()
+}
+
+func (e *HeadlessUnsupportedError) Unwrap() error {
+	return ErrUnsupportedInHeadless
+}
+
+// PackageCategory classifies a Pi package or extension under the narrowed
+// Gemini Harness Pi compatibility policy (Skills + stateless Tool/Command packages).
+type PackageCategory string
+
+const (
+	// CategorySupported represents Skills and stateless Tool/Command packages.
+	CategorySupported PackageCategory = "stateless_tool_or_skill"
+	// CategoryAgentLoop represents agent-loop, inference, provider, or compaction packages.
+	CategoryAgentLoop PackageCategory = "agent_loop"
+	// CategoryTUI represents interactive TUI, widget, statusline, or overlay packages.
+	CategoryTUI PackageCategory = "tui"
+	// CategorySubagent represents subagent or multi-agent runner packages.
+	CategorySubagent PackageCategory = "subagent"
+)
+
+// PackageClassification records whether a Pi package/extension is supported or
+// auto-skipped by default.
+type PackageClassification struct {
+	Category PackageCategory `json:"category"`
+	AutoSkip bool            `json:"auto_skip"`
+	Reason   string          `json:"reason,omitempty"`
+	Signals  []string        `json:"signals,omitempty"`
+}
+
+// TruncateDescription normalizes whitespace and caps desc to at most maxChars
+// runes, appending "..." when truncated.
+func TruncateDescription(desc string, maxChars int) string {
+	normalized := strings.Join(strings.Fields(strings.TrimSpace(desc)), " ")
+	if maxChars <= 0 || utf8.RuneCountInString(normalized) <= maxChars {
+		return normalized
+	}
+	runes := []rune(normalized)
+	if maxChars <= 3 {
+		return string(runes[:maxChars])
+	}
+	cut := strings.TrimRight(string(runes[:maxChars-3]), " ,;:-")
+	return cut + "..."
+}
 
 // Tier3Hooks are agent-loop, inference, and compaction hooks that the harness
 // cannot faithfully emulate. They are rejected during registration and when
@@ -90,6 +167,12 @@ type Config struct {
 	// PermissionOverrides maps an extension name or entry path to an explicit
 	// permission set. It takes precedence over manifest permissions.
 	PermissionOverrides map[string]Permissions
+	// AllowUnsupportedPackages disables default auto-skip for agent-loop, TUI,
+	// and subagent Pi packages when explicitly opted in.
+	AllowUnsupportedPackages bool
+	// AllowAutoSkipped lists specific extension or package names explicitly
+	// opted in despite matching an auto-skip category.
+	AllowAutoSkipped []string
 	// Logf receives lifecycle and warning logs. Optional.
 	Logf func(format string, args ...any)
 }
@@ -140,6 +223,8 @@ type ExtensionStatus struct {
 	Path        string             `json:"path"`
 	Source      string             `json:"source"`
 	Status      string             `json:"status"`
+	Category    string             `json:"category,omitempty"`
+	SkipReason  string             `json:"skip_reason,omitempty"`
 	Error       string             `json:"error,omitempty"`
 	Permissions Permissions        `json:"rpc_permissions"`
 	Confinement RuntimeConfinement `json:"confinement"`

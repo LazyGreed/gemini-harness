@@ -10,7 +10,7 @@ Configuration MUST have a single source of truth in Go (`internal/config/schema.
 ## Non-Negotiable Invariants
 
 1. **Schema-driven Settings UI (zero drift)**:
-   - Every supported `config.toml` key (currently **32** canonical keys) MUST be registered in `internal/config/schema.go` with type, default, description, constraints, env var, and `live_reloadable` flag.
+   - Every supported `config.toml` key (currently **26** active host-mode Settings keys, plus 6 legacy desktop keys hidden when desktop mode is disabled) MUST be registered in `internal/config/schema.go` with type, default, description, constraints, env var, and `live_reloadable` flag.
    - The Control Center Settings page MUST render directly from `/api/settings` schema metadata—never hardcode parallel key lists in HTML/JS.
 2. **Strict provenance & non-pollution**:
    - Settings responses MUST distinguish `default`, `persisted`, `env`, and `cli` effective values.
@@ -33,4 +33,5 @@ Configuration MUST have a single source of truth in Go (`internal/config/schema.
 ## Verification Contracts
 
 - `test/config/schema_settings_test.go`: canonical key count, provenance, validation, atomic save.
-- `test/dashboard/control_center_v031_test.go`: 6-page endpoints, 32 keys, 422/409/403/200 enforcement, Emergency Stop & `resume_admission`.
+- `test/dashboard/control_center_v031_test.go`: 6-page endpoints, 26 keys, 422/409/403/200 enforcement, Emergency Stop & `resume_admission`.
+- `internal/harness/settings_reload_and_estop_test.go`: live-reload of `enable_secret_masking` via `POST /api/settings/save` without restart, plus Emergency Stop & `resume_admission` regression.

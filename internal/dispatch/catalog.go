@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/cua"
@@ -70,6 +71,68 @@ func (op Operation) HideFromDescribe() bool { return op.hideFromDescribe }
 
 // HideFromTools reports whether op is hidden from MCP tools/list.
 func (op Operation) HideFromTools() bool { return op.hideFromTools }
+
+// MaxPiSummaryChars is the maximum rune length for Pi tool and command
+// descriptions surfaced in catalog listings (describe() and describe(compact=true)).
+const MaxPiSummaryChars = 160
+
+// TruncatePiDescription normalizes whitespace and caps a Pi tool/command
+// description at <= MaxPiSummaryChars runes for catalog listings.
+func TruncatePiDescription(desc string) string {
+	normalized := strings.Join(strings.Fields(strings.TrimSpace(desc)), " ")
+	if utf8.RuneCountInString(normalized) <= MaxPiSummaryChars {
+		return normalized
+	}
+	runes := []rune(normalized)
+	cut := strings.TrimRight(string(runes[:MaxPiSummaryChars-3]), " ,;:-")
+	return cut + "..."
+}
+
+// PiSummaryEntry describes a Pi tool or command for catalog listing summaries.
+type PiSummaryEntry struct {
+	Name        string
+	Description string
+}
+
+// BuildPiDescribeExtra builds the truncated pi_extensions payload merged into
+// describe() and describe(compact=true) catalog listings, capping every summary
+// at <= MaxPiSummaryChars runes.
+func BuildPiDescribeExtra(tools, commands []PiSummaryEntry) map[string]any {
+	toolItems := make([]map[string]string, 0, len(tools))
+	for _, t := range tools {
+		name := t.Name
+		if !strings.HasPrefix(name, "pi:") {
+			name = "pi:" + name
+		}
+		toolItems = append(toolItems, map[string]string{
+			"name":        name,
+			"description": TruncatePiDescription(t.Description),
+		})
+	}
+	cmdItems := make([]map[string]string, 0, len(commands))
+	for _, c := range commands {
+		cmdItems = append(cmdItems, map[string]string{
+			"name":        c.Name,
+			"description": TruncatePiDescription(c.Description),
+		})
+	}
+	if len(toolItems) == 0 && len(cmdItems) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"pi_extensions": map[string]any{
+			"tools":    toolItems,
+			"commands": cmdItems,
+		},
+	}
+}
+
+// NewPiToolSummaryOperation constructs a catalog-listing Operation for a Pi tool
+// whose Description is capped at <= MaxPiSummaryChars runes. Full untruncated
+// descriptions are served via NewPiToolOperation on describe(name="pi:<tool>").
+func NewPiToolSummaryOperation(name, description string, inputSchema map[string]any) Operation {
+	return NewPiToolOperation(name, TruncatePiDescription(description), inputSchema)
+}
 
 // NewPiToolOperation constructs an Operation descriptor for a dynamically registered Pi extension tool.
 func NewPiToolOperation(name, description string, inputSchema map[string]any) Operation {

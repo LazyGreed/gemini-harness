@@ -90,11 +90,48 @@ async function handleRPC(method, params) {
     case "dom_snapshot": {
       const tabId = await resolveTabId(params);
       const sel = String(params.selector || "").trim();
-      const code = sel
-        ? `(() => { const el = document.querySelector(${JSON.stringify(sel)}); return el ? el.outerHTML : null; })()`
-        : `document.documentElement ? document.documentElement.outerHTML : ""`;
-      const html = await execInTab(tabId, code);
-      return { target_id: String(tabId), html };
+      const rawMax = Number(params.max_chars);
+      const maxChars = Number.isFinite(rawMax) && rawMax > 0
+        ? Math.min(32000, Math.max(500, Math.trunc(rawMax)))
+        : 8000;
+      const code = `(() => {
+        const clip = (s, n) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim().slice(0, n);
+        const sel = ${JSON.stringify(sel)};
+        const title = String(document.title || '');
+        const url = String((typeof location !== 'undefined' && location && location.href) ? location.href : '');
+        const root = sel ? document.querySelector(sel) : document;
+        if (!root) {
+          return { title, url, text: '', controls: [], headings: [], links: [] };
+        }
+        const headings = [...root.querySelectorAll('h1,h2,h3')].slice(0, 20).map(e => ({
+          tag: String(e.tagName || ''),
+          text: clip(e.innerText || e.textContent, 120)
+        }));
+        const links = [...root.querySelectorAll('a[href]')].slice(0, 30).map(e => ({
+          text: clip(e.innerText || e.textContent, 80),
+          href: String(e.getAttribute('href') || '')
+        }));
+        const controls = [...root.querySelectorAll('button,input,select,textarea')].slice(0, 30).map(e => ({
+          tag: String(e.tagName || ''),
+          type: String(e.type || ''),
+          name: String(e.name || ''),
+          id: String(e.id || ''),
+          text: clip(e.innerText || e.textContent || e.placeholder || e.value, 80)
+        }));
+        const textRoot = sel ? root : (document.body || document.documentElement);
+        const text = clip(textRoot ? (textRoot.innerText || textRoot.textContent) : '', ${maxChars});
+        return { title, url, text, controls, headings, links };
+      })()`;
+      const raw = await execInTab(tabId, code);
+      const snapshot = {
+        title: raw && typeof raw.title === "string" ? raw.title : "",
+        url: raw && typeof raw.url === "string" ? raw.url : "",
+        text: raw && typeof raw.text === "string" ? raw.text : "",
+        controls: raw && Array.isArray(raw.controls) ? raw.controls : [],
+        headings: raw && Array.isArray(raw.headings) ? raw.headings : [],
+        links: raw && Array.isArray(raw.links) ? raw.links : [],
+      };
+      return { target_id: String(tabId), snapshot };
     }
     case "accessibility_snapshot": {
       const tabId = await resolveTabId(params);

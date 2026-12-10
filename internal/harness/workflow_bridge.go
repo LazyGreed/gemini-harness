@@ -172,14 +172,14 @@ func (app *Application) bootstrapPiSummary(full bool) map[string]any {
 	if len(st.Tools) > 0 {
 		tools := make([]map[string]string, 0, len(st.Tools))
 		for _, t := range st.Tools {
-			tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+			tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": dispatch.TruncatePiDescription(t.Description)})
 		}
 		pi["tools"] = tools
 	}
 	if len(st.Commands) > 0 {
 		cmds := make([]map[string]string, 0, len(st.Commands))
 		for _, c := range st.Commands {
-			cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+			cmds = append(cmds, map[string]string{"name": c.Name, "description": dispatch.TruncatePiDescription(c.Description)})
 		}
 		pi["commands"] = cmds
 	}

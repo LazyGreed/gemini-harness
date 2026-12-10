@@ -455,6 +455,67 @@ type ContextDocument struct {
 	Content string `json:"content"`
 }
 
+// EffectiveContext holds resolved guidance documents together with their
+// deterministic precedence order (AGENTS.md > GEMINI.md > CLAUDE.md) and
+// precedence-ordered merged content.
+type EffectiveContext struct {
+	PrecedenceOrder []string
+	Documents       map[string]ContextDocument
+	MergedContent   string
+}
+
+func (ec EffectiveContext) MarshalJSON() ([]byte, error) {
+	order := ec.PrecedenceOrder
+	if len(order) == 0 {
+		order = slices.Clone(guidanceFilenames)
+	}
+	out := make(map[string]any, len(ec.Documents)+2)
+	out["precedence_order"] = order
+	for _, name := range order {
+		if doc, ok := ec.Documents[name]; ok {
+			out[name] = doc
+		}
+	}
+	for name, doc := range ec.Documents {
+		if _, exists := out[name]; !exists {
+			out[name] = doc
+		}
+	}
+	if ec.MergedContent != "" {
+		out["merged_content"] = ec.MergedContent
+	}
+	return json.Marshal(out)
+}
+
+func (ec *EffectiveContext) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	ec.PrecedenceOrder = nil
+	ec.Documents = map[string]ContextDocument{}
+	ec.MergedContent = ""
+	for k, v := range raw {
+		switch k {
+		case "precedence_order":
+			if err := json.Unmarshal(v, &ec.PrecedenceOrder); err != nil {
+				return err
+			}
+		case "merged_content":
+			if err := json.Unmarshal(v, &ec.MergedContent); err != nil {
+				return err
+			}
+		default:
+			var doc ContextDocument
+			if err := json.Unmarshal(v, &doc); err != nil {
+				return err
+			}
+			ec.Documents[k] = doc
+		}
+	}
+	return nil
+}
+
 type ActiveTaskSummary struct {
 	TaskID    string `json:"task_id"`
 	SessionID string `json:"session_id"`
@@ -483,7 +544,7 @@ type BootstrapReport struct {
 	WorkspaceRoot     string                     `json:"workspace_root"`
 	ProjectID         string                     `json:"project_id"`
 	ProjectDir        string                     `json:"project_dir"`
-	EffectiveContext  map[string]ContextDocument `json:"effective_context"`
+	EffectiveContext  EffectiveContext           `json:"effective_context"`
 	NestedGuidance    []NestedGuidanceDocument   `json:"nested_guidance,omitempty"`
 	PathGuidance      []NestedGuidanceDocument   `json:"path_guidance,omitempty"`
 	State             BootstrapStateSummary      `json:"state"`
@@ -537,6 +598,7 @@ type SkillDetail struct {
 	Frontmatter SkillFrontmatter `json:"frontmatter"`
 	Content     string           `json:"content"`
 	References  []string         `json:"references,omitempty"`
+	Warnings    []string         `json:"warnings,omitempty"`
 }
 
 type SkillRemovalResult struct {
@@ -552,6 +614,7 @@ type SkillInstallResult struct {
 	Path        string           `json:"path"`
 	Frontmatter SkillFrontmatter `json:"frontmatter"`
 	Files       []string         `json:"files"`
+	Warnings    []string         `json:"warnings,omitempty"`
 }
 
 type PlanListReport struct {

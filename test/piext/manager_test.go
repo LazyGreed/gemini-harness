@@ -137,7 +137,17 @@ export default function (pi: any) {
 }
 `)
 	perms := piext.Permissions{FS: true, ToolOverride: true}
-	m := newTestManager(t, workspace, home, perms)
+	m, err := piext.New(piext.Config{
+		WorkspaceRoot:            workspace,
+		HomeDir:                  home,
+		DefaultPermissions:       &perms,
+		AllowUnsupportedPackages: true,
+		Logf:                     t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
 	if err := m.Reload(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +253,17 @@ export default function (pi) {
 	}
 	writeVersion("v1")
 	perms := piext.Permissions{FS: true, ToolOverride: true}
-	m := newTestManager(t, workspace, home, perms)
+	m, err := piext.New(piext.Config{
+		WorkspaceRoot:            workspace,
+		HomeDir:                  home,
+		DefaultPermissions:       &perms,
+		AllowUnsupportedPackages: true,
+		Logf:                     t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
 	if err := m.Reload(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +299,17 @@ export default function (pi) {
 }
 `)
 	perms := piext.Permissions{FS: true, ToolOverride: true}
-	m := newTestManager(t, workspace, home, perms)
+	m, err := piext.New(piext.Config{
+		WorkspaceRoot:            workspace,
+		HomeDir:                  home,
+		DefaultPermissions:       &perms,
+		AllowUnsupportedPackages: true,
+		Logf:                     t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
 	if err := m.Reload(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +327,7 @@ export default function (pi) {
 		t.Fatalf("expected Tier 3 warnings, got %+v", status.Extensions[0].Warnings)
 	}
 
-	_, err := m.RunHook(context.Background(), "context", nil)
+	_, err = m.RunHook(context.Background(), "context", nil)
 	if !errors.Is(err, piext.ErrTier3) {
 		t.Fatalf("expected ErrTier3 from RunHook, got %v", err)
 	}

@@ -230,6 +230,23 @@ func (m *Manager) Reload(ctx context.Context) error {
 			Warnings:    dedupeHookWarnings(permWarnings),
 			LoadedAt:    time.Now(),
 		}
+		cls := ClassifyExtension(ext)
+		status.Category = string(cls.Category)
+		if cls.AutoSkip && !m.isAutoSkipOverridden(ext.Name) {
+			status.Status = StatusSkipped
+			status.SkipReason = cls.Reason
+			warn := HookWarning{
+				Extension: ext.Name,
+				Event:     "auto_skip",
+				Tier:      3,
+				Message:   cls.Reason,
+			}
+			status.Warnings = dedupeHookWarnings(append(status.Warnings, warn))
+			discoveryWarnings = append(discoveryWarnings, warn)
+			m.logf("[piext:%s] auto-skipped (%s): %s", ext.Name, cls.Category, cls.Reason)
+			statuses = append(statuses, status)
+			continue
+		}
 		side, startErr := m.startSidecar(ctx, ext, perms, i)
 		if startErr != nil {
 			var incompatErr *tier3IncompatibleError
@@ -973,4 +990,36 @@ func applyToolResultReplacement(current, replacement any, fromContent bool) any 
 		}
 	}
 	return replacement
+}
+
+func (m *Manager) isAutoSkipOverridden(extName string) bool {
+	if m.cfg.AllowUnsupportedPackages {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(extName))
+	for _, allowed := range m.cfg.AllowAutoSkipped {
+		a := strings.ToLower(strings.TrimSpace(allowed))
+		if a == "*" || (a != "" && a == target) {
+			return true
+		}
+	}
+	return false
+}
+
+func wrapHeadlessError(toolName string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *HeadlessUnsupportedError
+	if errors.As(err, &existing) {
+		return err
+	}
+	if strings.Contains(err.Error(), "UNSUPPORTED_IN_HEADLESS") {
+		return &HeadlessUnsupportedError{
+			Code:    "UNSUPPORTED_IN_HEADLESS",
+			Surface: toolName,
+			Message: err.Error(),
+		}
+	}
+	return err
 }

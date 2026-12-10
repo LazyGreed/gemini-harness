@@ -36,7 +36,6 @@ const (
 	rpcTokenEnv        = "CODEMODE_RPC_TOKEN"
 	swarmToolName      = "swarm_manage"
 	swarmActionSpawn   = "spawn"
-	swarmActionSwarm   = "swarm"
 	pipelinePrevHeader = `\n\nPrevious step output:\n`
 )
 
@@ -460,7 +459,6 @@ var harnessReplacer = strings.NewReplacer(
 	"__RPC_TOKEN_HEADER__", rpcTokenHeader,
 	"__SWARM_TOOL__", swarmToolName,
 	"__SWARM_SPAWN__", swarmActionSpawn,
-	"__SWARM_PARALLEL__", swarmActionSwarm,
 	"__PIPELINE_PREV_HEADER__", pipelinePrevHeader,
 )
 
@@ -503,7 +501,17 @@ async function swarmCall(action, payload) {
   return tools.__SWARM_TOOL__({ action, wait: true, ...(payload || {}) });
 }
 async function agent(spec) { return swarmCall("__SWARM_SPAWN__", spec); }
-async function parallel(specs, group_id = "") { return swarmCall("__SWARM_PARALLEL__", { group_id, agents: specs || [] }); }
+async function parallel(tasks) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  return Promise.all(list.map((item) => {
+    if (typeof item === "function") return Promise.resolve().then(() => item());
+    if (item && typeof item.then === "function") return item;
+    if (item && typeof item === "object" && (typeof item.tool === "string" || typeof item.name === "string")) {
+      return rpc({ action: "call", name: item.tool || item.name, args: item.args || {} });
+    }
+    return Promise.resolve(item);
+  }));
+}
 async function pipeline(steps) {
   const results = [];
   let prev = "";
@@ -556,7 +564,7 @@ async function selectFields(value, fields) {
 `
 
 const pyHarnessTemplate = `
-import json, os, sys, urllib.request
+import concurrent.futures, json, os, sys, urllib.request
 
 RPC_URL = os.environ["__RPC_URL_ENV__"]
 RPC_TOKEN = os.environ["__RPC_TOKEN_ENV__"]
@@ -601,8 +609,21 @@ def agent(spec=None, **kwargs):
     merged.update(kwargs)
     return _swarm_call("__SWARM_SPAWN__", merged)
 
-def parallel(specs, group_id=""):
-    return _swarm_call("__SWARM_PARALLEL__", {"group_id": group_id, "agents": list(specs or [])})
+def parallel(tasks, max_workers=None):
+    items = list(tasks or [])
+    if not items:
+        return []
+    def _run(item):
+        if callable(item):
+            return item()
+        if isinstance(item, dict) and (isinstance(item.get("tool"), str) or isinstance(item.get("name"), str)):
+            name = item.get("tool") or item.get("name")
+            return _rpc({"action": "call", "name": name, "args": item.get("args") or {}})
+        return item
+    workers = max_workers if isinstance(max_workers, int) and max_workers > 0 else min(len(items), 16)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_run, item) for item in items]
+        return [f.result() for f in futs]
 
 def pipeline(steps):
     results = []

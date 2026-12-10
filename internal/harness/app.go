@@ -76,6 +76,7 @@ type Application struct {
 	receipts       *receipts.Builder
 	idempotency    *idempotency.Store
 	secretVault    *masking.SecretVault
+	secretMasking  atomic.Bool
 	dispatch       *dispatch.Dispatcher
 	gateway        *gateway.Server
 	started        time.Time
@@ -101,6 +102,7 @@ func New(cfg config.Config, noDesktop bool) (_ *Application, err error) {
 		version: release.Version,
 		started: time.Now(),
 	}
+	app.secretMasking.Store(cfg.EnableSecretMasking)
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, app.Close())
@@ -123,7 +125,9 @@ func New(cfg config.Config, noDesktop bool) (_ *Application, err error) {
 
 // NewWorkflowTestApp creates a lightweight Application for testing RunWorkflow deadlines in isolation.
 func NewWorkflowTestApp(cfg config.Config) *Application {
-	return &Application{cfg: cfg, version: release.Version}
+	app := &Application{cfg: cfg, version: release.Version}
+	app.secretMasking.Store(cfg.EnableSecretMasking)
+	return app
 }
 
 func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) error {
@@ -295,7 +299,7 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	}, audit.NewForConfig(cfg), app.Stop)
 	app.dispatch.SetIdempotency(app.idempotency)
 	app.dispatch.SetProjectRouter(func(ctx context.Context, opName string, args map[string]any) (map[string]any, error) {
-		if app.secretVault != nil && app.Config().EnableSecretMasking && args != nil {
+		if app.secretVault != nil && app.SecretMaskingEnabled() && args != nil {
 			if unmasked, ok := app.secretVault.UnmaskValue(args).(map[string]any); ok {
 				args = unmasked
 			}
@@ -355,11 +359,11 @@ func (app *Application) wirePiExtHooks() {
 		st := app.piext.Status()
 		tools := make([]map[string]string, 0, len(st.Tools))
 		for _, t := range st.Tools {
-			tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": t.Description})
+			tools = append(tools, map[string]string{"name": "pi:" + t.Name, "description": dispatch.TruncatePiDescription(t.Description)})
 		}
 		cmds := make([]map[string]string, 0, len(st.Commands))
 		for _, c := range st.Commands {
-			cmds = append(cmds, map[string]string{"name": c.Name, "description": c.Description})
+			cmds = append(cmds, map[string]string{"name": c.Name, "description": dispatch.TruncatePiDescription(c.Description)})
 		}
 		if len(tools) == 0 && len(cmds) == 0 {
 			return nil
@@ -397,6 +401,11 @@ func (app *Application) Config() config.Config {
 	app.cfgMu.RLock()
 	defer app.cfgMu.RUnlock()
 	return app.cfg
+}
+
+// SecretMaskingEnabled reports whether reversible rule-based secret masking is currently enabled.
+func (app *Application) SecretMaskingEnabled() bool {
+	return app.secretMasking.Load()
 }
 
 // SetConfigPath sets the TOML path used for live reload and policy persistence.
@@ -549,6 +558,10 @@ func (app *Application) Stop() {
 
 // UpdatePolicy validates and applies live execution policy changes without restarting.
 func (app *Application) UpdatePolicy(allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error {
+	return app.updatePolicy(allowNetwork, allowGPU, allowGit, nil, cdpURL, persist)
+}
+
+func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, enableSecretMasking *bool, cdpURL string, persist bool) error {
 	trimmedCDPURL := strings.TrimSpace(cdpURL)
 	if trimmedCDPURL != "" {
 		if err := cdp.ValidateLoopbackURL(trimmedCDPURL); err != nil {
@@ -567,6 +580,10 @@ func (app *Application) UpdatePolicy(allowNetwork, allowGPU, allowGit bool, cdpU
 	app.cfg.AllowNetwork = allowNetwork
 	app.cfg.AllowGPU = allowGPU
 	app.cfg.AllowGit = allowGit
+	if enableSecretMasking != nil {
+		app.cfg.EnableSecretMasking = *enableSecretMasking
+		app.secretMasking.Store(*enableSecretMasking)
+	}
 	if trimmedCDPURL != "" {
 		app.cfg.CDPURL = strings.TrimRight(trimmedCDPURL, "/")
 	}
@@ -656,7 +673,7 @@ func (app *Application) SaveSettings(expectedRevision string, patch map[string]a
 	}
 	if len(res.LiveChanged) > 0 {
 		eff := res.Effective
-		if applyErr := app.UpdatePolicy(eff.AllowNetwork, eff.AllowGPU, eff.AllowGit, eff.CDPURL, false); applyErr != nil {
+		if applyErr := app.updatePolicy(eff.AllowNetwork, eff.AllowGPU, eff.AllowGit, &eff.EnableSecretMasking, eff.CDPURL, false); applyErr != nil {
 			if prevExisted {
 				_ = os.WriteFile(cfgPath, prevBytes, prevMode)
 			} else {
@@ -700,7 +717,7 @@ func (app *Application) ReloadConfig() error {
 		}
 		return err
 	}
-	if err := app.UpdatePolicy(next.AllowNetwork, next.AllowGPU, next.AllowGit, next.CDPURL, false); err != nil {
+	if err := app.updatePolicy(next.AllowNetwork, next.AllowGPU, next.AllowGit, &next.EnableSecretMasking, next.CDPURL, false); err != nil {
 		return err
 	}
 	if app.dispatch != nil {

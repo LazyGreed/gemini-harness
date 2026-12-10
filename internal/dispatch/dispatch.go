@@ -313,10 +313,14 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 			items = append(items, item.DescriptionSummary(true))
 			continue
 		}
+		desc := item.Description
+		if strings.HasPrefix(item.Name, "pi:") {
+			desc = TruncatePiDescription(desc)
+		}
 		if compact {
 			items = append(items, Operation{
 				Name:        item.Name,
-				Description: item.Description,
+				Description: desc,
 				ReadOnly:    item.ReadOnly,
 			})
 			continue
@@ -324,7 +328,7 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 		// Concise default discovery entry: name, description, read_only, and action map (schemas load on demand via name=...).
 		concise := Operation{
 			Name:        item.Name,
-			Description: item.Description,
+			Description: desc,
 			ReadOnly:    item.ReadOnly,
 		}
 		if len(item.Actions) > 0 {
@@ -345,6 +349,10 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 		}
 		if includeExtra {
 			for k, v := range d.describeExtra() {
+				if k == "pi_tools" || k == "pi_commands" {
+					resp[k] = truncatePiExtraEntries(v, compact)
+					continue
+				}
 				resp[k] = v
 			}
 		}
@@ -889,4 +897,48 @@ func decodeArgumentJSON(input string) (any, error) {
 		return nil, fmt.Errorf("exceeds %d bytes", MaxArgumentJSON)
 	}
 	return gateway.DecodeJSON(strings.NewReader(input), 32)
+}
+
+func truncatePiExtraEntries(raw any, compact bool) any {
+	maxChars := MaxPiSummaryChars
+	if compact {
+		maxChars = 48
+	}
+	switch entries := raw.(type) {
+	case []map[string]string:
+		out := make([]map[string]string, len(entries))
+		for i, e := range entries {
+			c := make(map[string]string, len(e))
+			for k, v := range e {
+				if k == "description" {
+					c[k] = truncatePiDescriptionLimit(v, maxChars)
+				} else {
+					c[k] = v
+				}
+			}
+			out[i] = c
+		}
+		return out
+	case []PiSummaryEntry:
+		out := make([]PiSummaryEntry, len(entries))
+		for i, e := range entries {
+			e.Description = truncatePiDescriptionLimit(e.Description, maxChars)
+			out[i] = e
+		}
+		return out
+	default:
+		return raw
+	}
+}
+
+func truncatePiDescriptionLimit(desc string, maxChars int) string {
+	s := TruncatePiDescription(desc)
+	runes := []rune(s)
+	if maxChars > 0 && len(runes) > maxChars {
+		if maxChars <= 3 {
+			return string(runes[:maxChars])
+		}
+		return strings.TrimSpace(string(runes[:maxChars-3])) + "..."
+	}
+	return s
 }

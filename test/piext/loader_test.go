@@ -365,6 +365,10 @@ func TestHostInstalledPiPackagesLoadCleanly(t *testing.T) {
 		t.Fatalf("expected %d loaded host packages, got %d: %+v", len(targets), len(st.Extensions), st.Extensions)
 	}
 	for _, ext := range st.Extensions {
+		if ext.Status == piext.StatusSkipped {
+			t.Logf("SKIPPED %s (%s): %s", ext.Name, ext.Category, ext.SkipReason)
+			continue
+		}
 		if ext.Status != piext.StatusLoaded {
 			t.Fatalf("real Pi package %s failed to load: %s", ext.Name, ext.Error)
 		}
@@ -389,11 +393,23 @@ func TestHostInstalledPiPackagesLoadCleanly(t *testing.T) {
 		}
 		t.Logf("lsp_diagnostics non-UI error without ruff: %v", err)
 	}
-	if _, err := m.CallTool(context.Background(), "recall", map[string]any{"query": "test"}); err != nil {
-		t.Fatalf("CallTool recall failed: %v", err)
+	hasTool := func(name string) bool {
+		for _, tl := range st.Tools {
+			if tl.Name == name {
+				return true
+			}
+		}
+		return false
 	}
-	if _, err := m.CallTool(context.Background(), "get_search_content", map[string]any{"responseId": "nonexistent"}); err != nil {
-		t.Fatalf("CallTool get_search_content failed: %v", err)
+	if hasTool("recall") {
+		if _, err := m.CallTool(context.Background(), "recall", map[string]any{"query": "test"}); err != nil {
+			t.Fatalf("CallTool recall failed: %v", err)
+		}
+	}
+	if hasTool("get_search_content") {
+		if _, err := m.CallTool(context.Background(), "get_search_content", map[string]any{"responseId": "nonexistent"}); err != nil {
+			t.Fatalf("CallTool get_search_content failed: %v", err)
+		}
 	}
 
 	// Also verify Node 26 fallback loads all 3 real Pi packages cleanly.
@@ -414,6 +430,9 @@ func TestHostInstalledPiPackagesLoadCleanly(t *testing.T) {
 		}
 		nodeSt := mNode.Status()
 		for _, ext := range nodeSt.Extensions {
+			if ext.Status == piext.StatusSkipped {
+				continue
+			}
 			if ext.Status != piext.StatusLoaded {
 				t.Fatalf("real Pi package %s failed under Node fallback: %s", ext.Name, ext.Error)
 			}

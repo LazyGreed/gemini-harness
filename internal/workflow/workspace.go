@@ -160,7 +160,7 @@ func (ws workspaceService) installSkill(args map[string]any, dir, name string) (
 	if src == "." || within(dir, src) || within(src, dir) {
 		return SkillInstallResult{}, errors.New("skill source overlaps destination or workspace root")
 	}
-	meta, err := ws.frontmatter(filepath.Join(src, "SKILL.md"))
+	meta, metaWarnings, err := ws.frontmatterWithWarnings(filepath.Join(src, "SKILL.md"))
 	if err != nil {
 		return SkillInstallResult{}, err
 	}
@@ -201,5 +201,5 @@ func (ws workspaceService) installSkill(args map[string]any, dir, name string) (
 	if err := ws.m.store.files.Rename(stage, dir); err != nil {
 		return SkillInstallResult{}, err
 	}
-	return SkillInstallResult{Action: "install_local", Name: name, Path: dir, Frontmatter: meta, Files: files}, nil
+	return SkillInstallResult{Action: "install_local", Name: name, Path: dir, Frontmatter: meta, Files: files, Warnings: metaWarnings}, nil
 }

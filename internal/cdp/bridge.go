@@ -336,6 +336,31 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 		return map[string]any{"ok": true, "protocol": "bridge", "target_id": shot.TabID, "path": outPath, "bytes": len(rawBytes)}, nil
 	}
 
+	if action == "dom_snapshot" {
+		params["max_chars"] = domSnapshotMaxChars(args)
+		var res map[string]any
+		if err := c.bridge.Call(ctx, action, params, &res); err != nil {
+			return nil, err
+		}
+		resolvedTargetID := targetID
+		if res != nil {
+			if tid := strings.TrimSpace(snapshotString(res["target_id"])); tid != "" {
+				resolvedTargetID = tid
+			}
+		}
+		var rawSnap any
+		if res != nil {
+			if s, ok := res["snapshot"]; ok && s != nil {
+				rawSnap = s
+			} else if _, hasTitle := res["title"]; hasTitle {
+				rawSnap = res
+			} else if _, hasText := res["text"]; hasText {
+				rawSnap = res
+			}
+		}
+		return buildDOMSnapshotResponse("bridge", resolvedTargetID, "", rawSnap), nil
+	}
+
 	var res map[string]any
 	if err := c.bridge.Call(ctx, action, params, &res); err != nil {
 		return nil, err

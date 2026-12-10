@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -84,12 +85,15 @@ text(f"{len(found)}:{r1['echoed']}")
 
 func TestCodemodeHostModeAndStdinAndPyHelpers(t *testing.T) {
 	root := t.TempDir()
+	var swarmMu sync.Mutex
 	var swarmCalls []map[string]any
 	runner := codemode.New(
 		root,
 		func(_ context.Context, name string, args map[string]any) (any, error) {
 			if name == "swarm_manage" {
+				swarmMu.Lock()
 				swarmCalls = append(swarmCalls, args)
+				swarmMu.Unlock()
 				switch args["action"] {
 				case "spawn":
 					return map[string]any{"ok": true, "output": "out:" + args["prompt"].(string)}, nil
@@ -132,12 +136,12 @@ func TestCodemodeHostModeAndStdinAndPyHelpers(t *testing.T) {
 			"language": "python",
 			"code": `
 a = agent({"role": "felix", "prompt": "step0"})
-p = parallel([{"role": "vera", "prompt": "p1"}, {"role": "nora", "prompt": "p2"}], group_id="grp_py")
+p = parallel([lambda: agent({"role": "vera", "prompt": "p1"}), lambda: agent({"role": "nora", "prompt": "p2"})])
 pipe = pipeline([
     {"role": "felix", "prompt": "first"},
     {"role": "vera", "prompt": "second"},
 ])
-text({"a": a["output"], "p": p["count"], "pipe_len": len(pipe), "pipe2": pipe[1]["output"]})
+text({"a": a["output"], "p": len(p), "pipe_len": len(pipe), "pipe2": pipe[1]["output"]})
 `,
 		})
 		if err != nil {
@@ -225,7 +229,7 @@ const pipe = await pipeline([
   { role: "felix", prompt: "first" },
   { role: "vera", prompt: "second" },
 ]);
-text({ a: a.output, p: p.count, pipe_len: pipe.length, pipe2: pipe[1].output, all: ALL_TOOLS.length });
+text({ a: a.output, p: p.length, pipe_len: pipe.length, pipe2: pipe[1].output, all: ALL_TOOLS.length });
 `,
 	})
 	if err != nil {

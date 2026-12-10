@@ -28,3 +28,11 @@ Pi package compatibility and skills discovery MUST be implemented generically ag
 
 - `test/piext`: Tier-1 tools/commands/exec, manifest discovery, sidecar lifecycle, permission non-escalation.
 - `test/workflow`: `workspace_bootstrap` returns discovered skills matching `skill_manage`.
+
+## Scope Narrowing Update: Skills + Stateless Tools & Auto-Skip Policy
+
+With Gemini Web as the sole model, Gemini Harness narrows default Pi extension loading to **Skills (`SKILL.md`)** and **stateless Tool / Command packages**:
+
+1. **Automatic classification & skip (`internal/piext/classify.go`):** Packages identified as `agent_loop`, `tui`, or `subagent` are recorded with `status: "skipped"`, `category`, and `skip_reason` instead of spawning sidecars and advertising non-functional tools.
+2. **Non-null headless `ctx.ui` stub (`internal/piext/harness.go`):** All tool invocations receive a non-null headless `ctx.ui` proxy returning safe headless defaults or a typed `UNSUPPORTED_IN_HEADLESS` error rather than throwing uncaught `TypeError` exceptions.
+3. **Compact catalog descriptions (`internal/dispatch/catalog.go`, `dispatch.go`):** Pi tool summaries are capped at `<= 160` characters in `describe()` and `describe(compact=true)`, reserving full tool documentation for `describe(name="pi:<tool>")`.

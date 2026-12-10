@@ -34,28 +34,43 @@ var ignoredGuidanceDirs = map[string]bool{
 	"out":          true,
 }
 
-func (ws workspaceService) loadEffectiveContext(root string) (map[string]ContextDocument, error) {
-	effective := map[string]ContextDocument{}
-	for _, name := range guidanceFilenames {
+func (ws workspaceService) loadEffectiveContext(root string) (EffectiveContext, error) {
+	order := slices.Clone(guidanceFilenames)
+	docs := map[string]ContextDocument{}
+	for _, name := range order {
 		s, exists, err := ws.contextFile(name)
 		if err != nil {
-			return nil, fmt.Errorf("read workspace %s: %w", name, err)
+			return EffectiveContext{}, fmt.Errorf("read workspace %s: %w", name, err)
 		}
 		if exists {
-			effective[name] = ContextDocument{Source: "root", Content: s}
+			docs[name] = ContextDocument{Source: "root", Content: s}
 		}
 		if root == "." {
 			continue
 		}
 		s, exists, err = ws.contextFile(filepath.Join(root, name))
 		if err != nil {
-			return nil, fmt.Errorf("read project %s: %w", name, err)
+			return EffectiveContext{}, fmt.Errorf("read project %s: %w", name, err)
 		}
 		if exists {
-			effective[name] = ContextDocument{Source: "project", Content: s}
+			docs[name] = ContextDocument{Source: "project", Content: s}
 		}
 	}
-	return effective, nil
+	var mergedParts []string
+	for _, name := range order {
+		doc, ok := docs[name]
+		if !ok {
+			continue
+		}
+		if trimmed := strings.TrimSpace(doc.Content); trimmed != "" {
+			mergedParts = append(mergedParts, fmt.Sprintf("<!-- %s (%s) -->\n%s", name, doc.Source, trimmed))
+		}
+	}
+	return EffectiveContext{
+		PrecedenceOrder: order,
+		Documents:       docs,
+		MergedContent:   strings.Join(mergedParts, "\n\n"),
+	}, nil
 }
 
 func (ws workspaceService) registeredProjectRoots(excludeRoot string) map[string]bool {

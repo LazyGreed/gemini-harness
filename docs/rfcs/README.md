@@ -8,7 +8,7 @@ These RFCs define the **non-negotiable architectural invariants** of `gemini-har
 |---|---|---|---|
 | [RFC-0001](./RFC-0001-pure-host-execution-and-security-boundary.md) | Pure Host Execution & Security Boundary | Accepted | Host mode, no path confinement, `.harness/private`, read-only CLI, default rule-based secret masking |
 | [RFC-0002](./RFC-0002-compact-mcp-gateway-and-operation-catalog.md) | Compact MCP Gateway & Operation Catalog | Accepted | 6-tool MCP surface, lean ~34-op catalog, `project_id` scoping, removed subsystems |
-| [RFC-0003](./RFC-0003-canonical-configuration-and-control-center.md) | Canonical Configuration & Embedded Control Center | Accepted | 32-key Go config schema, provenance, atomic live/restart updates, 6-page embedded UI |
+| [RFC-0003](./RFC-0003-canonical-configuration-and-control-center.md) | Canonical Configuration & Embedded Control Center | Accepted | 26-key Go config schema, provenance, atomic live/restart updates, 6-page embedded UI |
 | [RFC-0004](./RFC-0004-general-pi-extension-and-skills-compatibility.md) | General Pi Extension & Skills Compatibility | Accepted | Generic Pi SDK shim (no package-specific hacks), unified skills discovery |
 | [RFC-0005](./RFC-0005-multi-backend-browser-automation.md) | Multi-Backend Browser Automation | Accepted | Unified `browser_cdp` across Chromium CDP, LibreWolf/Firefox BiDi, and WebExtension Bridge |
 | [RFC-0006](./RFC-0006-zero-bloat-dependencies-and-reliability.md) | Zero-Bloat Dependencies & Runtime Reliability | Accepted | Stdlib-first Go runtime, process-group jobs, LSP probing, idempotency |
