@@ -78,7 +78,7 @@ func TestContextModeCrossPrincipalIsolation(t *testing.T) {
 
 	// Principal A also triggers auto-indexed output via shell_exec.
 	largeA, text, isErr := callAsPrincipal(t, app, "acct-a", "act", "shell_exec", map[string]any{
-		"command": `i=1; while [ "$i" -le 180 ]; do echo "acct-a-shell-secret-line-$i payload-xyz-secret"; i=$((i+1)); done`,
+		"command": `i=1; while [ "$i" -le 320 ]; do echo "acct-a-shell-secret-line-$i payload-xyz-secret"; i=$((i+1)); done`,
 	})
 	if isErr {
 		t.Fatalf("acct-a shell_exec failed: %s", text)

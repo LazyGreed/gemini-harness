@@ -173,6 +173,7 @@ func terminal(r *Record, status JobStatus, code *int, message string) {
 func (r *Record) view() map[string]any {
 	out := map[string]any{
 		"id":            r.ID,
+		"job_id":        r.ID,
 		"name":          r.Name,
 		"command":       r.Command,
 		"cwd":           r.CWD,
@@ -257,6 +258,7 @@ func (r *Record) view() map[string]any {
 func (r *Record) listView(now time.Time, includeCommand bool) map[string]any {
 	out := map[string]any{
 		"id":         r.ID,
+		"job_id":     r.ID,
 		"status":     string(r.Status),
 		"created_at": r.CreatedAt.UTC().Format(time.RFC3339),
 	}

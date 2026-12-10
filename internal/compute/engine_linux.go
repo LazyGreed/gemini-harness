@@ -133,7 +133,7 @@ func newEngine(cfg Config, scoped bool) (*Engine, error) {
 		return nil, err
 	}
 	if cfg.MaxTimeoutSec <= 0 {
-		cfg.MaxTimeoutSec = 1800
+		cfg.MaxTimeoutSec = 14400
 	}
 	cfg.MaxTimeoutSec = min(cfg.MaxTimeoutSec, int(math.MaxInt64/int64(time.Second)))
 	if cfg.DefaultTimeoutSec <= 0 {

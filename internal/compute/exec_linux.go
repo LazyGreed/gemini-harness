@@ -127,7 +127,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string)
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = cmdDir
-	env := os.Environ()
+	env := defaultCommandEnv(os.Environ())
 	if request.EnvProfile != "" {
 		profile, err := e.loadProfile(request.EnvProfile)
 		if err != nil {
@@ -190,6 +190,67 @@ func (e *Engine) loadProfile(name string) (map[string]string, error) {
 		}
 	}
 	return profile, nil
+}
+
+func defaultCommandEnv(base []string) []string {
+	home, _ := os.UserHomeDir()
+	pathCandidates := []string{"/opt/cuda/bin", "/usr/local/cuda/bin"}
+	if home != "" {
+		pathCandidates = append(pathCandidates,
+			filepath.Join(home, "miniforge3", "bin"),
+			filepath.Join(home, "mambaforge", "bin"),
+			filepath.Join(home, "miniconda3", "bin"),
+			filepath.Join(home, "anaconda3", "bin"),
+		)
+	}
+	pathCandidates = append(pathCandidates, "/opt/conda/bin", "/opt/miniconda3/bin")
+	ldCandidates := []string{"/opt/cuda/lib64", "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"}
+
+	out := append([]string(nil), base...)
+	out = appendEnvDirs(out, "PATH", pathCandidates)
+	out = appendEnvDirs(out, "LD_LIBRARY_PATH", ldCandidates)
+	return out
+}
+
+func appendEnvDirs(env []string, key string, candidates []string) []string {
+	prefix := key + "="
+	idx := -1
+	current := ""
+	for i, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			idx = i
+			current = strings.TrimPrefix(entry, prefix)
+			break
+		}
+	}
+	seen := make(map[string]bool)
+	var parts []string
+	for _, p := range strings.Split(current, string(os.PathListSeparator)) {
+		if p != "" {
+			seen[p] = true
+			parts = append(parts, p)
+		}
+	}
+	added := false
+	for _, dir := range candidates {
+		if dir == "" || seen[dir] {
+			continue
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			seen[dir] = true
+			parts = append(parts, dir)
+			added = true
+		}
+	}
+	if !added {
+		return env
+	}
+	val := prefix + strings.Join(parts, string(os.PathListSeparator))
+	if idx >= 0 {
+		env[idx] = val
+		return env
+	}
+	return append(env, val)
 }
 
 func reservedEnv(key string) bool {

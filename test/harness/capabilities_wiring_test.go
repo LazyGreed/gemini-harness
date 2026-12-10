@@ -30,7 +30,7 @@ func TestDeterministicOutputMiddlewareMaskingAndIndexing(t *testing.T) {
 
 	// 2. Oversized command output is indexed locally in contextmode and returns a bounded excerpt + context_id.
 	large := v020Call(t, app, "act", "shell_exec", map[string]any{
-		"command": `i=1; while [ "$i" -le 180 ]; do echo "build-log-line-$i payload-alpha-beta-gamma-needle-$i"; i=$((i+1)); done`,
+		"command": `i=1; while [ "$i" -le 280 ]; do echo "build-log-line-$i payload-alpha-beta-gamma-needle-$i"; i=$((i+1)); done`,
 	})
 	ctxID, _ := large["context_id"].(string)
 	if ctxID == "" || large["context_indexed"] != true {
@@ -44,7 +44,7 @@ func TestDeterministicOutputMiddlewareMaskingAndIndexing(t *testing.T) {
 	// 3. Query and read_range retrieve the full indexed output locally.
 	qRes := v020Call(t, app, "inspect", "context_mode", map[string]any{
 		"action":    "query",
-		"query":     "needle-175",
+		"query":     "needle-275",
 		"entry_ids": []any{ctxID},
 	})
 	if qRes["ok"] != true {
@@ -53,12 +53,12 @@ func TestDeterministicOutputMiddlewareMaskingAndIndexing(t *testing.T) {
 	rRes := v020Call(t, app, "inspect", "context_mode", map[string]any{
 		"action":     "read_range",
 		"entry_id":   ctxID,
-		"start_line": 170,
-		"end_line":   180,
+		"start_line": 270,
+		"end_line":   280,
 	})
 	rangeContent, _ := rRes["content"].(string)
-	if !strings.Contains(rangeContent, "needle-175") {
-		t.Fatalf("expected line range to contain needle-175, got %q", rangeContent)
+	if !strings.Contains(rangeContent, "needle-275") {
+		t.Fatalf("expected line range to contain needle-275, got %q", rangeContent)
 	}
 }
 

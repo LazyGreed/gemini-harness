@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	defaultOutputIndexThreshold = 4096
-	defaultOutputExcerptBytes   = 2048
+	defaultOutputIndexThreshold = 12288
+	defaultOutputExcerptBytes   = 4096
 	execSpillFilePrefix         = "gemini-harness-spill-"
 )
 
@@ -271,8 +271,8 @@ func readExecSpillFile(path string) (*execSpillPayload, error) {
 
 func (app *Application) outputIndexThreshold() int {
 	cfg := app.Config()
-	if cfg.MaxOutputChars > 0 && cfg.MaxOutputChars/2 < defaultOutputIndexThreshold {
-		return max(512, cfg.MaxOutputChars/2)
+	if cfg.MaxOutputChars > 0 && cfg.MaxOutputChars < defaultOutputIndexThreshold {
+		return max(512, cfg.MaxOutputChars)
 	}
 	return defaultOutputIndexThreshold
 }
