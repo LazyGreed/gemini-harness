@@ -17,6 +17,8 @@ const (
 	StatusLoaded = "loaded"
 	// StatusError indicates an extension failed to load or exceeded its restart budget.
 	StatusError = "error"
+	// StatusIncompatible indicates an extension requires unsupported Tier-3 Pi surfaces.
+	StatusIncompatible = "incompatible"
 
 	// TokenHeader is the HTTP header carrying the per-sidecar bearer token.
 	TokenHeader = "X-Piext-Token"

@@ -49,6 +49,8 @@ type TestRunResult struct {
 var (
 	goFailRe          = regexp.MustCompile(`^---\s+FAIL:\s+(\S+)`)
 	goPassRe          = regexp.MustCompile(`^---\s+PASS:\s+(\S+)`)
+	goPkgPassRe       = regexp.MustCompile(`^ok\s+(\S+)`)
+	goPkgFailRe       = regexp.MustCompile(`^FAIL\s+(\S+)`)
 	pytestFailRe      = regexp.MustCompile(`^FAILED\s+(\S+)`)
 	pytestPassCountRe = regexp.MustCompile(`\b(\d+)\s+passed\b`)
 	pytestFailCountRe = regexp.MustCompile(`\b(\d+)\s+(?:failed|errors?)\b`)
@@ -350,6 +352,11 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 	unittestFailed := 0
 	summaryPassed := 0
 	summaryFailed := 0
+	goVerbosePassed := 0
+	goVerboseFailed := 0
+	goPkgPassed := 0
+	goPkgFailed := 0
+	var goPkgFailedNames []string
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		switch runner {
@@ -359,6 +366,11 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 			} else if m := goFailRe.FindStringSubmatch(line); len(m) == 2 {
 				failed++
 				failedTests = append(failedTests, m[1])
+			} else if m := goPkgPassRe.FindStringSubmatch(line); len(m) == 2 {
+				goPkgPassed++
+			} else if m := goPkgFailRe.FindStringSubmatch(line); len(m) == 2 {
+				goPkgFailed++
+				goPkgFailedNames = append(goPkgFailedNames, m[1])
 			}
 		case "pytest":
 			if m := pytestFailRe.FindStringSubmatch(line); len(m) == 2 {
@@ -397,6 +409,17 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 				failedTests = append(failedTests, m[1])
 			}
 		default: // npm, custom
+			if m := goPassRe.FindStringSubmatch(line); len(m) == 2 {
+				goVerbosePassed++
+			} else if m := goFailRe.FindStringSubmatch(line); len(m) == 2 {
+				goVerboseFailed++
+				failedTests = append(failedTests, m[1])
+			} else if m := goPkgPassRe.FindStringSubmatch(line); len(m) == 2 {
+				goPkgPassed++
+			} else if m := goPkgFailRe.FindStringSubmatch(line); len(m) == 2 {
+				goPkgFailed++
+				goPkgFailedNames = append(goPkgFailedNames, m[1])
+			}
 			if unittestPassRe.MatchString(line) {
 				unittestPassed++
 			} else if m := unittestFailRe.FindStringSubmatch(line); len(m) == 2 {
@@ -445,9 +468,25 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 			}
 		}
 	}
+	if runner == "go" {
+		if passed == 0 && goPkgPassed > 0 {
+			passed = goPkgPassed
+		}
+		if failed == 0 && goPkgFailed > 0 {
+			failed = goPkgFailed
+			failedTests = append(failedTests, goPkgFailedNames...)
+		}
+	}
 	if runner != "go" && runner != "pytest" && runner != "unittest" && runner != "cargo" {
-		passed = max(unittestPassed, summaryPassed)
-		failed = max(unittestFailed, summaryFailed)
+		passed = max(unittestPassed, max(summaryPassed, goVerbosePassed))
+		failed = max(unittestFailed, max(summaryFailed, goVerboseFailed))
+		if passed == 0 && goPkgPassed > 0 {
+			passed = goPkgPassed
+		}
+		if failed == 0 && goPkgFailed > 0 {
+			failed = goPkgFailed
+			failedTests = append(failedTests, goPkgFailedNames...)
+		}
 	}
 	if runner == "unittest" && summaryFailed > failed {
 		failed = summaryFailed

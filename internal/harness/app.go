@@ -66,9 +66,10 @@ type Application struct {
 	contextmode    *contextmode.Store
 	masking        *masking.RuleSet
 	artifacts      *artifacts.Store
-	semantic       *semantic.Index
-	semanticMu     sync.Mutex
-	semanticReady  bool
+	semantic         *semantic.Index
+	externalSemantic map[string]*semantic.Index
+	semanticMu       sync.Mutex
+	semanticReady    bool
 	machines       *routing.MachineRegistry
 	machineExec    *routing.MachineExecutor
 	adaptive       *adaptive.Planner

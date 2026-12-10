@@ -226,7 +226,7 @@ func (w *wsConn) readText() ([]byte, error) {
 	}
 }
 
-const wsGUID = "258EAFA5-E914-47CE-95CA-C5AB0DC85B11"
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 // acceptWS upgrades an incoming HTTP/1.1 request to an RFC 6455 server WebSocket.
 func acceptWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {

@@ -85,6 +85,30 @@ var (
 			group: 1,
 		},
 		{
+			kind:     "TOKEN",
+			re:       regexp.MustCompile(`(?i)[?&](?:token|access_token|auth_token)=([^&#\s"'<>]{8,})`),
+			group:    1,
+			validate: isLikelyRealSecret,
+		},
+		{
+			kind:     "API_KEY",
+			re:       regexp.MustCompile(`(?i)[?&](?:api_key|apikey)=([^&#\s"'<>]{8,})`),
+			group:    1,
+			validate: isLikelyRealSecret,
+		},
+		{
+			kind:     "API_KEY",
+			re:       regexp.MustCompile(`(?i)[?&]key=([^&#\s"'<>]{12,})`),
+			group:    1,
+			validate: isLikelyRealSecret,
+		},
+		{
+			kind:     "SECRET",
+			re:       regexp.MustCompile(`(?i)[?&]secret=([^&#\s"'<>]{8,})`),
+			group:    1,
+			validate: isLikelyRealSecret,
+		},
+		{
 			kind:  "DB_PASS",
 			re:    regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]+:([^@\s/]{4,})@`),
 			group: 1,

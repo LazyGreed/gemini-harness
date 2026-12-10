@@ -97,8 +97,8 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 	if err := json.Unmarshal(setResp.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if int(snap["key_count"].(float64)) != 32 {
-		t.Fatalf("expected 32 keys in /api/settings, got %v", snap["key_count"])
+	if int(snap["key_count"].(float64)) != 26 {
+		t.Fatalf("expected 26 active host-mode keys in /api/settings, got %v", snap["key_count"])
 	}
 	rev := snap["revision"].(string)
 

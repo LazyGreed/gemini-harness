@@ -252,17 +252,26 @@ func readManifest(dir, source string) ([]DiscoveredExtension, error) {
 	}
 	out := []DiscoveredExtension{}
 	for _, entry := range entries {
-		resolved, err := resolvePackageEntry(dir, entry)
+		resolvedList, err := resolvePackageEntries(dir, entry)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, DiscoveredExtension{
-			Name:        name,
-			Path:        resolved,
-			Source:      source,
-			PackageName: manifest.Name,
-			Permissions: manifest.Pi.Permissions,
-		})
+		for _, resolved := range resolvedList {
+			extName := name
+			if len(resolvedList) > 1 {
+				sub := sanitizeName(filepath.Base(filepath.Dir(resolved)))
+				if sub != "" && sub != name {
+					extName = name + "-" + sub
+				}
+			}
+			out = append(out, DiscoveredExtension{
+				Name:        extName,
+				Path:        resolved,
+				Source:      source,
+				PackageName: manifest.Name,
+				Permissions: manifest.Pi.Permissions,
+			})
+		}
 	}
 	if len(out) == 0 {
 		return nil, errors.New("package manifest declares no extensions")
@@ -271,28 +280,41 @@ func readManifest(dir, source string) ([]DiscoveredExtension, error) {
 }
 
 func resolvePackageEntry(dir, entry string) (string, error) {
+	list, err := resolvePackageEntries(dir, entry)
+	if err != nil {
+		return "", err
+	}
+	return list[0], nil
+}
+
+func resolvePackageEntries(dir, entry string) ([]string, error) {
 	entry = strings.TrimSpace(entry)
 	if entry == "" {
-		return "", errors.New("empty extension entry")
+		return nil, errors.New("empty extension entry")
 	}
 	candidate := filepath.Join(dir, filepath.FromSlash(entry))
 	absolute, err := filepath.Abs(candidate)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	base, err := filepath.Abs(dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if !withinRoot(base, absolute) {
-		return "", fmt.Errorf("extension entry escapes package directory: %s", entry)
+		return nil, fmt.Errorf("extension entry escapes package directory: %s", entry)
 	}
+	indexNames := []string{"index.js", "index.mjs", "index.cjs", "index.ts", "index.mts", "index.cts"}
 	info, err := os.Stat(absolute)
 	if err == nil && info.IsDir() {
-		for _, index := range []string{"index.js", "index.mjs", "index.cjs", "index.ts", "index.mts", "index.cts"} {
+		for _, index := range indexNames {
 			indexPath := filepath.Join(absolute, index)
 			if fi, err := os.Stat(indexPath); err == nil && fi.Mode().IsRegular() {
-				return confinedEntry(base, indexPath)
+				confined, err := confinedEntry(base, indexPath)
+				if err != nil {
+					return nil, err
+				}
+				return []string{confined}, nil
 			}
 		}
 		if entries, readErr := os.ReadDir(absolute); readErr == nil {
@@ -306,23 +328,61 @@ func resolvePackageEntry(dir, entry string) (string, error) {
 				}
 				for _, ext := range []string{".ts", ".js", ".mts", ".mjs", ".cts", ".cjs"} {
 					if strings.HasSuffix(n, ext) {
-						return confinedEntry(base, filepath.Join(absolute, n))
+						confined, err := confinedEntry(base, filepath.Join(absolute, n))
+						if err != nil {
+							return nil, err
+						}
+						return []string{confined}, nil
 					}
 				}
 			}
+			// Scan nested subdirectories (e.g. ./extensions/<name>/index.{ts,js}).
+			var nested []string
+			for _, de := range entries {
+				if !de.IsDir() {
+					continue
+				}
+				subName := de.Name()
+				if strings.HasPrefix(subName, ".") || subName == "node_modules" {
+					continue
+				}
+				subDir := filepath.Join(absolute, subName)
+				for _, index := range indexNames {
+					indexPath := filepath.Join(subDir, index)
+					if fi, err := os.Stat(indexPath); err == nil && fi.Mode().IsRegular() {
+						confined, cErr := confinedEntry(base, indexPath)
+						if cErr != nil {
+							return nil, cErr
+						}
+						nested = append(nested, confined)
+						break
+					}
+				}
+			}
+			if len(nested) > 0 {
+				return nested, nil
+			}
 		}
-		return "", fmt.Errorf("extension directory has no index entry: %s", entry)
+		return nil, fmt.Errorf("extension directory has no index entry: %s", entry)
 	}
 	if err == nil && info.Mode().IsRegular() {
-		return confinedEntry(base, absolute)
+		confined, err := confinedEntry(base, absolute)
+		if err != nil {
+			return nil, err
+		}
+		return []string{confined}, nil
 	}
 	for _, suffix := range []string{".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"} {
 		withSuffix := absolute + suffix
 		if fi, err := os.Stat(withSuffix); err == nil && fi.Mode().IsRegular() {
-			return confinedEntry(base, withSuffix)
+			confined, err := confinedEntry(base, withSuffix)
+			if err != nil {
+				return nil, err
+			}
+			return []string{confined}, nil
 		}
 	}
-	return "", fmt.Errorf("extension entry not found: %s", entry)
+	return nil, fmt.Errorf("extension entry not found: %s", entry)
 }
 
 // confinedEntry rejects symlinks that escape the package directory.

@@ -340,7 +340,7 @@ func collectCompatEntrypoints(absDir string, hasManifest bool, manifest *compatM
 	var entrypoints []string
 	if len(rawEntries) > 0 {
 		for _, raw := range rawEntries {
-			resolved, err := resolvePackageEntry(absDir, raw)
+			resolvedList, err := resolvePackageEntries(absDir, raw)
 			if err != nil {
 				acc.add(CapabilityCheck{
 					Category: "entrypoint",
@@ -350,23 +350,25 @@ func collectCompatEntrypoints(absDir string, hasManifest bool, manifest *compatM
 				})
 				continue
 			}
-			rel, _ := filepath.Rel(absDir, resolved)
-			if rel == "" {
-				rel = resolved
+			for _, resolved := range resolvedList {
+				rel, _ := filepath.Rel(absDir, resolved)
+				if rel == "" {
+					rel = resolved
+				}
+				rel = filepath.ToSlash(rel)
+				if seen[resolved] {
+					continue
+				}
+				seen[resolved] = true
+				entrypoints = append(entrypoints, resolved)
+				acc.add(CapabilityCheck{
+					Category: "entrypoint",
+					Name:     rel,
+					Status:   CapabilitySupported,
+					Tier:     1,
+					Reason:   "entrypoint resolved and confined within package directory",
+				})
 			}
-			rel = filepath.ToSlash(rel)
-			if seen[resolved] {
-				continue
-			}
-			seen[resolved] = true
-			entrypoints = append(entrypoints, resolved)
-			acc.add(CapabilityCheck{
-				Category: "entrypoint",
-				Name:     rel,
-				Status:   CapabilitySupported,
-				Tier:     1,
-				Reason:   "entrypoint resolved and confined within package directory",
-			})
 		}
 		return entrypoints
 	}

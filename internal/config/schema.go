@@ -241,36 +241,42 @@ var canonicalFieldMeta = map[string]fieldMeta{
 		Type:        "bool",
 	},
 	"desktop_display": {
-		Group: "desktop", Label: "Desktop display",
-		Description: "X11 display identifier used by the desktop driver.",
+		Group: "desktop", Label: "Desktop display (legacy)",
+		Description: "Legacy X11 display identifier used by the optional desktop driver.",
 		Type:        "string",
+		Deprecated:  true,
 		Placeholder: ":99",
 	},
 	"desktop_resolution": {
-		Group: "desktop", Label: "Desktop resolution",
-		Description: "Virtual desktop screen resolution (WxH).",
+		Group: "desktop", Label: "Desktop resolution (legacy)",
+		Description: "Legacy virtual desktop screen resolution (WxH).",
 		Type:        "string",
+		Deprecated:  true,
 		Placeholder: "1280x800",
 	},
 	"cua_image_mode": {
-		Group: "desktop", Label: "CUA image mode",
-		Description: "How desktop screenshots are returned to MCP clients.",
+		Group: "desktop", Label: "CUA image mode (legacy)",
+		Description: "Legacy desktop screenshot encoding returned to MCP clients.",
 		Type:        "enum", Options: []string{"multimodal", "text_only"},
+		Deprecated:  true,
 	},
 	"cua_jpeg_quality": {
-		Group: "desktop", Label: "CUA JPEG quality",
-		Description: "JPEG compression quality for desktop screenshots (1-100).",
+		Group: "desktop", Label: "CUA JPEG quality (legacy)",
+		Description: "Legacy JPEG compression quality for desktop screenshots (1-100).",
 		Type:        "int", Min: intPtr(1), Max: intPtr(100),
+		Deprecated:  true,
 	},
 	"cua_max_image_width": {
-		Group: "desktop", Label: "CUA max image width",
-		Description: "Maximum pixel width for scaled desktop screenshots.",
+		Group: "desktop", Label: "CUA max image width (legacy)",
+		Description: "Legacy maximum pixel width for scaled desktop screenshots.",
 		Type:        "int", Min: intPtr(1), Max: intPtr(7680), Unit: "px",
+		Deprecated:  true,
 	},
 	"cua_socket_path": {
-		Group: "desktop", Label: "CUA socket path",
-		Description: "Optional Unix socket path for the CUA desktop driver.",
+		Group: "desktop", Label: "CUA socket path (legacy)",
+		Description: "Legacy Unix socket path for the optional CUA desktop driver.",
 		Type:        "string",
+		Deprecated:  true,
 		Placeholder: ".harness/cua.sock",
 	},
 
@@ -615,6 +621,8 @@ func BuildSnapshot(prov Provenance, liveEffective Config, launchScope map[string
 	specs := Schema()
 	fields := make([]FieldView, 0, len(specs))
 	var pendingRestart []string
+	desktopUnused := liveEffective.DisableDesktop && prov.Persisted.DisableDesktop
+	visibleGroups := make(map[string]bool, len(SettingsGroups))
 
 	for _, spec := range specs {
 		defVal := defMap[spec.Key]
@@ -634,12 +642,19 @@ func BuildSnapshot(prov Provenance, liveEffective Config, launchScope map[string
 			source = SourceCLI
 		}
 
+		// Hide the 6 legacy desktop/CUA keys when desktop mode is unused and the key is not overridden or customized.
+		if desktopUnused && spec.Group == "desktop" && spec.Deprecated &&
+			!envOverridden && !cliOverridden && valuesEqual(effVal, defVal) && valuesEqual(persVal, defVal) {
+			continue
+		}
+
 		// A key has a pending restart when persisted != live effective AND it is not masked by env/CLI.
 		pending := !spec.LiveReloadable && !envOverridden && !cliOverridden && !valuesEqual(persVal, effVal)
 		if pending {
 			pendingRestart = append(pendingRestart, spec.Key)
 		}
 
+		visibleGroups[spec.Group] = true
 		fields = append(fields, FieldView{
 			FieldSpec:          spec,
 			PersistedValue:     persVal,
@@ -654,11 +669,18 @@ func BuildSnapshot(prov Provenance, liveEffective Config, launchScope map[string
 		})
 	}
 
+	groups := make([]GroupSpec, 0, len(SettingsGroups))
+	for _, g := range SettingsGroups {
+		if visibleGroups[g.ID] {
+			groups = append(groups, g)
+		}
+	}
+
 	return SettingsSnapshot{
 		ConfigPath:         prov.ConfigPath,
 		FileExists:         prov.FileExists,
 		Revision:           prov.Revision,
-		Groups:             SettingsGroups,
+		Groups:             groups,
 		Fields:             fields,
 		KeyCount:           len(fields),
 		PendingRestartKeys: pendingRestart,

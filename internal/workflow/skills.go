@@ -62,11 +62,12 @@ func (ws workspaceService) userHome() string {
 func (ws workspaceService) skillRoots(root string) []skillRoot {
 	roots := make([]skillRoot, 0, 7)
 	if root != "." {
+		ext := filepath.IsAbs(root) || !filepath.IsLocal(root)
 		roots = append(roots,
-			skillRoot{dir: filepath.Join(root, "skills"), scope: "project", source: "project_skills"},
-			skillRoot{dir: filepath.Join(root, ".pi", "skills"), scope: "project", source: "project_pi_skills"},
-			skillRoot{dir: filepath.Join(root, ".agents", "skills"), scope: "project", source: "project_agents_skills"},
-			skillRoot{dir: filepath.Join(root, ".claude", "skills"), scope: "project", source: "project_claude_skills"},
+			skillRoot{dir: filepath.Join(root, "skills"), scope: "project", source: "project_skills", external: ext},
+			skillRoot{dir: filepath.Join(root, ".pi", "skills"), scope: "project", source: "project_pi_skills", external: ext},
+			skillRoot{dir: filepath.Join(root, ".agents", "skills"), scope: "project", source: "project_agents_skills", external: ext},
+			skillRoot{dir: filepath.Join(root, ".claude", "skills"), scope: "project", source: "project_claude_skills", external: ext},
 		)
 	}
 	roots = append(roots,

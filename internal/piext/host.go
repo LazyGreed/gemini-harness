@@ -30,6 +30,7 @@ const (
 	maxExecOutput           = 1 << 20
 	maxLogLines             = 400
 	readyPrefix             = "PIEXT_READY "
+	incompatiblePrefix      = "PIEXT_INCOMPATIBLE "
 	hostScriptName          = "host.cjs"
 	shimScriptName          = "shim.mjs"
 	tuiShimScriptName       = "tui-shim.mjs"
@@ -56,6 +57,24 @@ type sidecar struct {
 	gen        uint64
 	mu         sync.Mutex
 	closed     bool
+}
+
+type incompatibleInfo struct {
+	Tier   int    `json:"tier"`
+	Module string `json:"module,omitempty"`
+	Export string `json:"export,omitempty"`
+	Reason string `json:"reason"`
+}
+
+type tier3IncompatibleError struct {
+	Info incompatibleInfo
+}
+
+func (e *tier3IncompatibleError) Error() string {
+	if e.Info.Reason != "" {
+		return e.Info.Reason
+	}
+	return ErrTier3.Error()
 }
 
 type readyInfo struct {
@@ -174,6 +193,16 @@ func (m *Manager) startSidecar(ctx context.Context, ext DiscoveredExtension, per
 			if !ok {
 				lines = nil
 				continue
+			}
+			if strings.HasPrefix(line, incompatiblePrefix) {
+				var info incompatibleInfo
+				_ = json.Unmarshal([]byte(strings.TrimPrefix(line, incompatiblePrefix)), &info)
+				if info.Tier == 0 {
+					info.Tier = 3
+				}
+				s.shutdown()
+				m.unbindToken(s.token)
+				return nil, &tier3IncompatibleError{Info: info}
 			}
 			if !strings.HasPrefix(line, readyPrefix) {
 				continue

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"log"
 	"math"
@@ -220,6 +221,92 @@ func (app *Application) ensureSemanticIndex(ctx context.Context) error {
 	return nil
 }
 
+func (app *Application) resolveExternalSemanticRoot(absPath string) string {
+	clean := filepath.Clean(absPath)
+	info, err := os.Stat(clean)
+	if err == nil && info.IsDir() {
+		return clean
+	}
+	dir := filepath.Dir(clean)
+	cur := dir
+	for {
+		for _, marker := range []string{".git", "go.mod", "package.json", "pyproject.toml", "Cargo.toml"} {
+			if _, err := os.Stat(filepath.Join(cur, marker)); err == nil {
+				return cur
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return dir
+}
+
+func (app *Application) semanticIndexForPath(ctx context.Context, rawPath string, forceRefresh bool) (*semantic.Index, string, string, *semantic.IndexStats, error) {
+	wsRoot := filepath.Clean(app.Config().WorkspaceRoot)
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed != "" && filepath.IsAbs(trimmed) {
+		clean := filepath.Clean(trimmed)
+		rel, relErr := filepath.Rel(wsRoot, clean)
+		outsideWS := relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+		if outsideWS {
+			extRoot := app.resolveExternalSemanticRoot(clean)
+			app.semanticMu.Lock()
+			if app.externalSemantic == nil {
+				app.externalSemantic = make(map[string]*semantic.Index)
+			}
+			idx := app.externalSemantic[extRoot]
+			created := false
+			if idx == nil {
+				var err error
+				idx, err = semantic.NewIndex(semantic.IndexOptions{Root: extRoot})
+				if err != nil {
+					app.semanticMu.Unlock()
+					return nil, "", "", nil, fmt.Errorf("semantic_nav external index %s: %w", extRoot, err)
+				}
+				app.externalSemantic[extRoot] = idx
+				created = true
+			}
+			var statsPtr *semantic.IndexStats
+			if created || forceRefresh {
+				stats, err := idx.Refresh(ctx)
+				if err != nil {
+					if created {
+						delete(app.externalSemantic, extRoot)
+					}
+					app.semanticMu.Unlock()
+					return nil, "", "", nil, fmt.Errorf("semantic_nav external index refresh %s: %w", extRoot, err)
+				}
+				statsPtr = &stats
+			}
+			app.semanticMu.Unlock()
+			relFilter := "."
+			if r, err := filepath.Rel(extRoot, clean); err == nil {
+				relFilter = filepath.ToSlash(filepath.Clean(r))
+			}
+			return idx, extRoot, relFilter, statsPtr, nil
+		}
+	}
+	if forceRefresh {
+		app.semanticMu.Lock()
+		stats, err := app.semantic.Refresh(ctx)
+		if err == nil {
+			app.semanticReady = true
+		}
+		app.semanticMu.Unlock()
+		if err != nil {
+			return nil, "", "", nil, fmt.Errorf("semantic_nav refresh: %w", err)
+		}
+		return app.semantic, wsRoot, trimmed, &stats, nil
+	}
+	if err := app.ensureSemanticIndex(ctx); err != nil {
+		return nil, "", "", nil, err
+	}
+	return app.semantic, wsRoot, trimmed, nil, nil
+}
+
 func (app *Application) callSemantic(ctx context.Context, name string, args map[string]any) (any, error) {
 	if name != "semantic_nav" {
 		return nil, fmt.Errorf("unknown semantic tool %q", name)
@@ -228,19 +315,22 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 		return nil, errors.New("semantic index is unavailable")
 	}
 	action := argutil.Str(args, "action", "symbols")
+	rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
 	if action == "refresh" {
-		app.semanticMu.Lock()
-		stats, err := app.semantic.Refresh(ctx)
-		if err == nil {
-			app.semanticReady = true
-		}
-		app.semanticMu.Unlock()
+		_, root, _, stats, err := app.semanticIndexForPath(ctx, rawPath, true)
 		if err != nil {
-			return nil, fmt.Errorf("semantic_nav refresh: %w", err)
+			return nil, err
 		}
-		return map[string]any{"ok": true, "stats": stats}, nil
+		return map[string]any{"ok": true, "root": root, "stats": stats}, nil
 	}
-	if err := app.ensureSemanticIndex(ctx); err != nil {
+	probePath := rawPath
+	if probePath == "" && action == "affected_files" {
+		if changed := routing.StringValues(args["changed_paths"]); len(changed) > 0 {
+			probePath = strings.TrimSpace(changed[0])
+		}
+	}
+	idx, indexRoot, resolvedFilter, autoStats, err := app.semanticIndexForPath(ctx, probePath, false)
+	if err != nil {
 		return nil, err
 	}
 	limit := argutil.Int(args, "limit", 50, 1, 500)
@@ -248,16 +338,16 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 	case "symbols":
 		query := argutil.Str(args, "query", "")
 		kind := semantic.SymbolKind(strings.TrimSpace(argutil.Str(args, "kind", "")))
-		pathFilter := strings.TrimSpace(argutil.Str(args, "path", ""))
+		pathFilter := resolvedFilter
 		fetchLimit := limit
-		if pathFilter != "" {
+		if pathFilter != "" && pathFilter != "." {
 			fetchLimit = 500
 		}
-		syms := app.semantic.Symbols(query, kind, fetchLimit)
+		syms := idx.Symbols(query, kind, fetchLimit)
 		if pathFilter != "" {
 			cleanFilter := filepath.ToSlash(filepath.Clean(pathFilter))
 			if filepath.IsAbs(cleanFilter) {
-				if rel, err := filepath.Rel(app.Config().WorkspaceRoot, cleanFilter); err == nil {
+				if rel, err := filepath.Rel(indexRoot, cleanFilter); err == nil {
 					cleanFilter = filepath.ToSlash(filepath.Clean(rel))
 				}
 			}
@@ -279,7 +369,12 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 				syms = syms[:limit]
 			}
 		}
-		return map[string]any{"ok": true, "symbols": syms, "count": len(syms)}, nil
+		resp := map[string]any{"ok": true, "symbols": syms, "count": len(syms)}
+		if autoStats != nil {
+			resp["auto_indexed"] = true
+			resp["indexed_root"] = indexRoot
+		}
+		return resp, nil
 	case "references":
 		sym := strings.TrimSpace(argutil.Str(args, "symbol", ""))
 		if sym == "" {
@@ -288,14 +383,19 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 		if sym == "" {
 			return nil, errors.New("semantic_nav references: symbol is required")
 		}
-		refs := app.semantic.References(sym, limit)
-		return map[string]any{"ok": true, "symbol": sym, "references": refs, "count": len(refs)}, nil
+		refs := idx.References(sym, limit)
+		resp := map[string]any{"ok": true, "symbol": sym, "references": refs, "count": len(refs)}
+		if autoStats != nil {
+			resp["auto_indexed"] = true
+			resp["indexed_root"] = indexRoot
+		}
+		return resp, nil
 	case "dependencies":
-		target := strings.TrimSpace(argutil.Str(args, "path", ""))
+		target := resolvedFilter
 		if target == "" {
 			return nil, errors.New("semantic_nav dependencies: path is required")
 		}
-		imports, dependents := app.semantic.Dependencies(target)
+		imports, dependents := idx.Dependencies(target)
 		return map[string]any{
 			"ok":         true,
 			"path":       target,
@@ -305,14 +405,22 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 	case "affected_files":
 		changed := routing.StringValues(args["changed_paths"])
 		if len(changed) == 0 {
-			if p := strings.TrimSpace(argutil.Str(args, "path", "")); p != "" {
-				changed = []string{p}
+			if resolvedFilter != "" && resolvedFilter != "." {
+				changed = []string{resolvedFilter}
+			}
+		} else {
+			for i, c := range changed {
+				if filepath.IsAbs(c) {
+					if rel, err := filepath.Rel(indexRoot, c); err == nil {
+						changed[i] = filepath.ToSlash(filepath.Clean(rel))
+					}
+				}
 			}
 		}
 		if len(changed) == 0 {
 			return nil, errors.New("semantic_nav affected_files: changed_paths or path is required")
 		}
-		affected := app.semantic.AffectedFiles(changed)
+		affected := idx.AffectedFiles(changed)
 		return map[string]any{"ok": true, "affected": affected}, nil
 	default:
 		return nil, fmt.Errorf("unknown semantic_nav action %q", action)

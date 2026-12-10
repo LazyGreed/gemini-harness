@@ -77,8 +77,16 @@ func TestSettingsProvenanceEnvCLINeverPersistedAndTriState(t *testing.T) {
 		t.Fatalf("LoadWithProvenance: %v", err)
 	}
 	snap := config.BuildSnapshot(prov, prov.Effective, nil)
-	if snap.KeyCount != 32 {
-		t.Fatalf("expected 32 fields in snapshot, got %d", snap.KeyCount)
+	if snap.KeyCount != 26 {
+		t.Fatalf("expected 26 active host-mode fields in snapshot (6 legacy desktop keys hidden), got %d", snap.KeyCount)
+	}
+	// Enabling desktop mode should reveal all 32 keys.
+	provDesktop := prov
+	provDesktop.Persisted.DisableDesktop = false
+	provDesktop.Effective.DisableDesktop = false
+	desktopSnap := config.BuildSnapshot(provDesktop, provDesktop.Effective, nil)
+	if desktopSnap.KeyCount != 32 {
+		t.Fatalf("expected 32 fields when desktop mode is enabled, got %d", desktopSnap.KeyCount)
 	}
 
 	byKey := map[string]config.FieldView{}

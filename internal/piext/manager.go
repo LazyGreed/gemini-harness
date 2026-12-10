@@ -232,6 +232,22 @@ func (m *Manager) Reload(ctx context.Context) error {
 		}
 		side, startErr := m.startSidecar(ctx, ext, perms, i)
 		if startErr != nil {
+			var incompatErr *tier3IncompatibleError
+			if errors.As(startErr, &incompatErr) {
+				status.Status = StatusIncompatible
+				status.Error = incompatErr.Error()
+				warn := HookWarning{
+					Extension: ext.Name,
+					Event:     "compatibility",
+					Tier:      incompatErr.Info.Tier,
+					Message:   incompatErr.Error(),
+				}
+				status.Warnings = dedupeHookWarnings(append(status.Warnings, warn))
+				discoveryWarnings = append(discoveryWarnings, warn)
+				m.logf("[piext:%s] tier-%d incompatible: %s", ext.Name, incompatErr.Info.Tier, incompatErr.Error())
+				statuses = append(statuses, status)
+				continue
+			}
 			status.Status = StatusError
 			status.Error = startErr.Error()
 			discoveryWarnings = append(discoveryWarnings, HookWarning{

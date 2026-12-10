@@ -739,9 +739,16 @@ func (d *Dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeDashJSON(w http.ResponseWriter, status int, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		body = []byte(`{"ok":false,"error":"internal JSON encoding error"}`)
+		status = http.StatusInternalServerError
+	}
+	body = append(body, '\n')
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	_, _ = w.Write(body)
 }
 
 func hasForwardingHeaders(headers http.Header) bool {

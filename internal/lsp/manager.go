@@ -346,7 +346,11 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		}
 		return map[string]any{"ok": true, "language": c.spec.Language, "symbols": res}, nil
 	case "diagnostics":
-		diags := c.diagnosticsAfter(ctx, sync, 600*time.Millisecond)
+		wait := 1500 * time.Millisecond
+		if sync.Since == 0 {
+			wait = 5 * time.Second
+		}
+		diags := c.diagnosticsAfter(ctx, sync, wait)
 		return map[string]any{"ok": true, "language": c.spec.Language, "uri": uri, "diagnostics": diags}, nil
 	case "rename":
 		newName := strings.TrimSpace(argutil.Str(args, "new_name", ""))

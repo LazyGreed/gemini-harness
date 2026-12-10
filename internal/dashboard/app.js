@@ -15,6 +15,10 @@
     jobLogCursor: null,
     jobLogAutoTail: false,
     jobLogTimer: null,
+    jobLogAbort: null,
+    jobLogReqSeq: 0,
+    jobLogHasNetworkError: false,
+    unloading: false,
     settingsSnapshot: null,
     settingsDraft: {},
     settingsErrors: {},
@@ -44,18 +48,46 @@
   function statusPillClass(status) {
     const s = String(status || "").toLowerCase();
     if (["running", "succeeded", "ok", "connected", "ready", "listening", "clean"].includes(s)) return "pill-ok";
-    if (["queued", "warning", "dirty", "pending", "stale", "reconnecting"].includes(s)) return "pill-warn";
+    if (["queued", "warning", "dirty", "pending", "stale", "reconnecting", "incompatible"].includes(s)) return "pill-warn";
     if (["failed", "error", "danger", "unreachable", "stopped", "cancelled", "killed"].includes(s)) return "pill-danger";
     return "pill-muted";
   }
 
-  async function apiGet(url) {
-    const res = await fetch(url, { headers: { Accept: "application/json" } });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || "Request failed (" + res.status + ")");
+  function isNetworkFetchError(err) {
+    if (!err || err.name === "AbortError") return false;
+    return err instanceof TypeError || /NetworkError|Failed to fetch|Load failed/i.test(String(err.message || ""));
+  }
+
+  async function apiGet(url, opts) {
+    const signal = opts && opts.signal;
+    const retries = opts && typeof opts.retries === "number" ? opts.retries : 2;
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(url, {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          credentials: "same-origin",
+          signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || "Request failed (" + res.status + ")");
+        }
+        return data;
+      } catch (err) {
+        if ((signal && signal.aborted) || err.name === "AbortError" || state.unloading) {
+          throw err;
+        }
+        lastErr = err;
+        if (attempt < retries && isNetworkFetchError(err)) {
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
     }
-    return data;
+    throw lastErr;
   }
 
   async function apiPost(url, body) {
@@ -88,6 +120,9 @@
   /* ---------------- Navigation & Keyboard ---------------- */
   function setPage(page, pushHash) {
     if (!PAGES.includes(page)) page = "overview";
+    if (state.page === "jobs" && page !== "jobs" && state.jobLogAutoTail) {
+      toggleJobAutoTail(false);
+    }
     state.page = page;
     for (const p of PAGES) {
       const sec = $("page-" + p);
@@ -136,8 +171,12 @@
   }
 
   function applySSEState(s) {
+    const wasDisconnected = !state.sseConnected;
     state.lastSSE = Date.now();
     state.sseConnected = true;
+    if (wasDisconnected && state.page === "jobs" && state.selectedJobId && state.jobLogHasNetworkError) {
+      fetchJobLog(false);
+    }
     state.stopped = Boolean(s.stopped);
     state.stopping = Boolean(s.stopping);
 
@@ -380,15 +419,25 @@
   }
 
   async function fetchJobLog(incremental) {
-    if (!state.selectedJobId) return;
+    if (!state.selectedJobId || state.unloading) return;
+    if (incremental && (state.page !== "jobs" || document.hidden)) return;
     const errBox = $("job-log-error");
     const outBox = $("job-log-output");
-    let url = "/api/job/log?id=" + encodeURIComponent(state.selectedJobId) + "&tail_lines=200";
+    if (state.jobLogAbort) {
+      try { state.jobLogAbort.abort(); } catch (_) {}
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.jobLogAbort = controller;
+    const reqSeq = ++state.jobLogReqSeq;
+    const requestedJobId = state.selectedJobId;
+    let url = "/api/job/log?id=" + encodeURIComponent(requestedJobId) + "&tail_lines=200";
     if (incremental && state.jobLogCursor != null) {
       url += "&cursor=" + encodeURIComponent(String(state.jobLogCursor));
     }
     try {
-      const d = await apiGet(url);
+      const d = await apiGet(url, { signal: controller ? controller.signal : undefined, retries: 2 });
+      if (reqSeq !== state.jobLogReqSeq || requestedJobId !== state.selectedJobId) return;
+      state.jobLogHasNetworkError = false;
       errBox.classList.add("hidden");
       const status = d.status || "unknown";
       $("job-log-title").textContent = (d.name || state.selectedJobId) + " (" + status + ")";
@@ -428,6 +477,12 @@
         toggleJobAutoTail(false);
       }
     } catch (err) {
+      if (state.unloading || reqSeq !== state.jobLogReqSeq || (err && err.name === "AbortError")) {
+        return;
+      }
+      if (isNetworkFetchError(err)) {
+        state.jobLogHasNetworkError = true;
+      }
       errBox.textContent = "Log retrieval failed: " + err.message;
       errBox.classList.remove("hidden");
     }
@@ -973,6 +1028,8 @@
       }
     });
 
+    window.addEventListener("beforeunload", () => { state.unloading = true; });
+    window.addEventListener("pagehide", () => { state.unloading = true; });
     window.addEventListener("hashchange", () => {
       const h = location.hash.replace(/^#/, "");
       if (PAGES.includes(h) && h !== state.page) setPage(h, false);

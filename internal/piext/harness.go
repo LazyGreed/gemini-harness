@@ -301,6 +301,66 @@ export class Spacer {
   render() { return Array(Math.max(0, Number(this.lines) || 0)).fill(''); }
   invalidate() {}
 }
+export class ScrollView {
+  constructor(...args) { this.children = []; this.scrollOffset = 0; this.args = args; }
+  addChild(child) { this.children.push(child); }
+  removeChild(child) { this.children = this.children.filter((c) => c !== child); }
+  clear() { this.children = []; }
+  scrollTo(offset = 0) { this.scrollOffset = Math.max(0, Number(offset) || 0); }
+  scrollBy(delta = 0) { this.scrollOffset = Math.max(0, this.scrollOffset + (Number(delta) || 0)); }
+  getScrollOffset() { return this.scrollOffset; }
+  render() { return []; }
+  handleInput() {}
+  invalidate() {}
+}
+export class TruncatedText extends Text {
+  render() { return this.text ? [this.text.split('\n')[0]] : []; }
+}
+export class Loader {
+  constructor(...args) { this.args = args; }
+  start() {}
+  stop() {}
+  setMessage() {}
+  render() { return []; }
+  invalidate() {}
+}
+export class CancellableLoader extends Loader {
+  cancel() {}
+}
+export class Image {
+  constructor(...args) { this.args = args; }
+  render() { return []; }
+  invalidate() {}
+}
+export class ProcessTerminal {
+  constructor() { this.columns = 80; this.rows = 24; }
+  start() {}
+  stop() {}
+  write() {}
+}
+export class TUI {
+  constructor(terminal) { this.terminal = terminal || new ProcessTerminal(); this.children = []; }
+  addChild(child) { this.children.push(child); }
+  removeChild(child) { this.children = this.children.filter((c) => c !== child); }
+  requestRender() {}
+  start() {}
+  stop() {}
+}
+export const Key = new Proxy({
+  up: 'up', down: 'down', left: 'left', right: 'right',
+  enter: 'enter', return: 'return', escape: 'escape', tab: 'tab',
+  space: 'space', backspace: 'backspace', delete: 'delete',
+  home: 'home', end: 'end', pageUp: 'pageUp', pageDown: 'pageDown',
+  ctrl: (k) => 'ctrl+' + String(k || ''),
+  alt: (k) => 'alt+' + String(k || ''),
+  shift: (k) => 'shift+' + String(k || ''),
+  ctrlShift: (k) => 'ctrl+shift+' + String(k || ''),
+}, {
+  get(target, prop) {
+    if (prop in target) return target[prop];
+    return typeof prop === 'string' ? prop : '';
+  },
+});
 export default {
   stripTerminalSequences,
   visibleWidth,
@@ -312,6 +372,7 @@ export default {
   fuzzyMatch,
   fuzzyFilter,
   Text,
+  TruncatedText,
   Box,
   Container,
   Markdown,
@@ -320,6 +381,13 @@ export default {
   Editor,
   Input,
   Spacer,
+  ScrollView,
+  Loader,
+  CancellableLoader,
+  Image,
+  ProcessTerminal,
+  TUI,
+  Key,
 };
 `
 
@@ -1184,10 +1252,39 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+function classifyPeerIncompatibility(err) {
+  const msg = String(err && err.message || err || '');
+  const bunMatch = msg.match(/Export named ['"]([^'"]+)['"] not found in module ['"](@(?:earendil-works|mariozechner)\/pi-[^'"]+)['"]/);
+  if (bunMatch) {
+    return {
+      tier: 3,
+      export: bunMatch[1],
+      module: bunMatch[2],
+      reason: 'requires Tier-3 Pi API export "' + bunMatch[1] + '" from ' + bunMatch[2] + ' (unsupported in headless harness)',
+    };
+  }
+  const nodeMatch = msg.match(/The requested module ['"](@(?:earendil-works|mariozechner)\/pi-[^'"]+)['"] does not provide an export named ['"]([^'"]+)['"]/);
+  if (nodeMatch) {
+    return {
+      tier: 3,
+      export: nodeMatch[2],
+      module: nodeMatch[1],
+      reason: 'requires Tier-3 Pi API export "' + nodeMatch[2] + '" from ' + nodeMatch[1] + ' (unsupported in headless harness)',
+    };
+  }
+  return null;
+}
+
 async function main() {
   let exported;
   try { exported = await loadExtension(ENTRY); }
   catch (err) {
+    const incompat = classifyPeerIncompatibility(err);
+    if (incompat) {
+      process.stdout.write('PIEXT_INCOMPATIBLE ' + JSON.stringify(incompat) + '\n');
+      process.exit(0);
+      return;
+    }
     process.stderr.write('failed to load extension: ' + String(err && err.stack || err) + '\n');
     process.exit(1);
     return;
