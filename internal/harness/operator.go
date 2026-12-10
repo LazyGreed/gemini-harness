@@ -101,10 +101,24 @@ func credentialSummary(creds map[string]string, reveal bool) map[string]any {
 	return selected
 }
 
-// ShowCredentials prints operator credential metadata (redacting secrets unless reveal is true).
+// HasCredentials reports whether an initialized workspace already has persisted OAuth credentials on disk.
+func HasCredentials(workspaceRoot string) bool {
+	for _, rel := range []string{
+		filepath.Join(".harness", "private", "go-oauth", "credentials.json"),
+		filepath.Join(".harness", "private", "auth-credentials.json"),
+	} {
+		if info, err := os.Stat(filepath.Join(workspaceRoot, rel)); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+// ShowCredentials prints existing operator credential metadata (redacting secrets unless reveal is true).
+// It never creates .harness directories, default config files, or fresh credentials.
 func ShowCredentials(cfg config.Config, reveal bool, out io.Writer) error {
-	if err := config.EnsureStateDir(cfg); err != nil {
-		return err
+	if !HasCredentials(cfg.WorkspaceRoot) {
+		return fmt.Errorf("no initialized credentials found under %s (run from an initialized workspace, pass --workspace-root DIR, or run 'gemini-harness init' first)", cfg.WorkspaceRoot)
 	}
 	creds, err := operatorCredentials(cfg)
 	if err != nil {

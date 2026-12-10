@@ -154,10 +154,16 @@ func Load(workspace, configPath string, env func(string) string) (Config, string
 
 func defaultWorkspace(cwd string) string {
 	for path := cwd; ; path = filepath.Dir(path) {
-		for _, marker := range []string{filepath.Join(".harness", "config.toml"), ".git"} {
-			if _, err := os.Stat(filepath.Join(path, marker)); err == nil {
-				return path
-			}
+		if _, err := os.Stat(filepath.Join(path, ".harness", "config.toml")); err == nil {
+			return path
+		}
+		if filepath.Dir(path) == path {
+			break
+		}
+	}
+	for path := cwd; ; path = filepath.Dir(path) {
+		if _, err := os.Stat(filepath.Join(path, ".git")); err == nil {
+			return path
 		}
 		if filepath.Dir(path) == path {
 			return cwd

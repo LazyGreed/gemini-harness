@@ -248,6 +248,16 @@ func runWorkspaceCommand(ctx context.Context, command string, rest []string, wor
 		rest = rest[1:]
 		reveal := flags.Bool("reveal", false, "print operator secrets")
 		apply = func(cfg config.Config, _ string) (int, error) {
+			if workspace == "" && configPath == "" && strings.TrimSpace(os.Getenv("GEMINI_HARNESS_WORKSPACE_ROOT")) == "" && !harness.HasCredentials(cfg.WorkspaceRoot) {
+				if home, err := os.UserHomeDir(); err == nil && home != "" {
+					hostWS := filepath.Join(home, "gemini-workspace")
+					if harness.HasCredentials(hostWS) {
+						if hostCfg, _, err := config.Load(hostWS, "", os.Getenv); err == nil {
+							cfg = hostCfg
+						}
+					}
+				}
+			}
 			return harness.CommandResult(harness.ShowCredentials(cfg, *reveal, stdout))
 		}
 	case "doctor":
