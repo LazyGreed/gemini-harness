@@ -76,6 +76,20 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 		}
 		defer app.projectImport.RUnlock()
 	}
+	if name == "code_run" {
+		if argutil.Bool(args, "background", false) {
+			return app.callCodeRunBackground(ctx, args)
+		}
+		if _, hasBG := args["background"]; hasBG {
+			clean := make(map[string]any, len(args))
+			for k, v := range args {
+				if k != "background" {
+					clean[k] = v
+				}
+			}
+			args = clean
+		}
+	}
 	wantDiag := argutil.Bool(args, "diagnostics", false)
 	forwardArgs := args
 	if _, hasDiag := args["diagnostics"]; hasDiag && (name == "file_write" || name == "file_edit" || name == "apply_patch") {
@@ -268,6 +282,56 @@ func EditedPaths(name string, args, res map[string]any, limit int) []string {
 		return out
 	}
 	return nil
+}
+
+func (app *Application) callCodeRunBackground(ctx context.Context, args map[string]any) (any, error) {
+	lang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "python")))
+	source := argutil.Str(args, "code", argutil.Str(args, "script", argutil.Str(args, "command", "")))
+	if strings.TrimSpace(source) == "" {
+		return nil, errors.New("code must not be empty")
+	}
+	cmdStr, err := codeRunShellCommand(lang, source)
+	if err != nil {
+		return nil, err
+	}
+	cfg := app.Config()
+	jobArgs := map[string]any{
+		"command":   cmdStr,
+		"cwd":       argutil.Str(args, "cwd", "."),
+		"allow_gpu": cfg.AllowGPU,
+	}
+	if timeout, ok := args["timeout_sec"]; ok && timeout != nil {
+		jobArgs["timeout_sec"] = timeout
+	}
+	res, err := app.callJobs(ctx, "job_start", jobArgs)
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := res.(map[string]any); ok {
+		m["ok"] = true
+		m["background"] = true
+	}
+	return res, nil
+}
+
+func codeRunShellCommand(lang, source string) (string, error) {
+	q := "'" + strings.ReplaceAll(source, "'", `'\''`) + "'"
+	switch lang {
+	case "", "sh", "shell", "shellscript", "shell-script", "posix-sh":
+		return source, nil
+	case "bash":
+		return "/bin/bash --noprofile --norc -c " + q, nil
+	case "python", "python3", "py":
+		return "python3 -c " + q, nil
+	case "javascript", "js", "node", "nodejs":
+		return "node -e " + q, nil
+	case "ruby", "perl":
+		return lang + " -e " + q, nil
+	case "lua":
+		return "lua -e " + q, nil
+	default:
+		return "", errors.New("unsupported code language")
+	}
 }
 
 func (app *Application) callJobs(ctx context.Context, name string, args map[string]any) (any, error) {

@@ -40,6 +40,13 @@ func TestDeterministicOutputMiddlewareMaskingAndIndexing(t *testing.T) {
 	if len(excerpt) > cfg.MaxOutputChars {
 		t.Fatalf("expected bounded excerpt <= %d bytes, got %d", cfg.MaxOutputChars, len(excerpt))
 	}
+	if !strings.Contains(excerpt, "build-log-line-1 ") || !strings.Contains(excerpt, "needle-280") || !strings.Contains(excerpt, "... [truncated ") {
+		t.Fatalf("expected head+tail excerpt preserving start and end, got %q", excerpt)
+	}
+	hint, _ := large["context_hint"].(string)
+	if !strings.Contains(hint, `inspect(name="context_mode"`) {
+		t.Fatalf("expected compact context_hint to reference inspect(name=\"context_mode\", ...), got %q", hint)
+	}
 
 	// 3. Query and read_range retrieve the full indexed output locally.
 	qRes := v020Call(t, app, "inspect", "context_mode", map[string]any{
@@ -405,5 +412,75 @@ func TestMachineRouteAdaptivePiCompatAndReceipts(t *testing.T) {
 	}
 	if cmRes == nil {
 		t.Fatal("expected non-nil codemode plan result")
+	}
+}
+
+func TestCodeRunBackgroundAndSync(t *testing.T) {
+	cfg := config.Default()
+	cfg.DisableDesktop = true
+	app := runtimeFixture(t, cfg)
+
+	// 1. Default synchronous code_run still executes directly and strips background=false.
+	var syncRes map[string]any
+	text, failed := schemaCall(t, app, "code_run", map[string]any{
+		"language":   "bash",
+		"code":       "echo sync-ok",
+		"background": false,
+	}, &syncRes)
+	if failed {
+		t.Fatalf("sync code_run failed: %s", text)
+	}
+	if syncRes["ok"] != true || !strings.Contains(syncRes["stdout"].(string), "sync-ok") {
+		t.Fatalf("unexpected sync code_run result: %+v", syncRes)
+	}
+
+	// 2. background=true launches a managed background job and returns job_id immediately.
+	for _, tc := range []struct {
+		name     string
+		language string
+		code     string
+		want     string
+	}{
+		{name: "bash", language: "bash", code: "echo bg-bash-ok", want: "bg-bash-ok"},
+		{name: "python", language: "python3", code: "print('bg-py-ok')", want: "bg-py-ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bgRes map[string]any
+			text, failed := schemaCall(t, app, "code_run", map[string]any{
+				"language":   tc.language,
+				"code":       tc.code,
+				"background": true,
+			}, &bgRes)
+			if failed {
+				t.Fatalf("background code_run (%s) failed: %s", tc.name, text)
+			}
+			jobID, _ := bgRes["job_id"].(string)
+			if bgRes["ok"] != true || bgRes["background"] != true || jobID == "" || bgRes["id"] != jobID {
+				t.Fatalf("expected ok=true, background=true, matching id/job_id, got %+v", bgRes)
+			}
+
+			waitRes := v020Call(t, app, "act", "job_control", map[string]any{
+				"action":   "wait",
+				"job_id":   jobID,
+				"wait_sec": 30,
+			})
+			if waitRes["status"] != "completed" {
+				t.Fatalf("expected background code_run job to complete, got %+v", waitRes)
+			}
+			prog := v020Call(t, app, "inspect", "job_inspect", map[string]any{
+				"mode":   "progress",
+				"job_id": jobID,
+			})
+			tailLines, _ := prog["tail_lines"].([]any)
+			joined := make([]string, 0, len(tailLines))
+			for _, line := range tailLines {
+				if s, ok := line.(string); ok {
+					joined = append(joined, s)
+				}
+			}
+			if !strings.Contains(strings.Join(joined, "\n"), tc.want) {
+				t.Fatalf("expected tail_lines to contain %q, got %v (%+v)", tc.want, tailLines, prog)
+			}
+		})
 	}
 }

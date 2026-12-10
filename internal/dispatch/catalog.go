@@ -474,8 +474,8 @@ func ReadFileSignature() Operation {
 
 // CodeSignature returns the code_run published tool signature.
 func CodeSignature() Operation {
-	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed.", false,
-		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"))
+	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed. Set background=true for long-running commands (>45s) to launch a managed background job and return job_id immediately.", false,
+		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"), defaulted("background", false))
 }
 
 // SortedOperations returns all operations in catalog sorted by Name.

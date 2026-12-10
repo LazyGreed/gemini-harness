@@ -4,14 +4,16 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/contextmode"
-	"github.com/LazyGreed/gemini-harness/internal/masking"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -174,10 +176,11 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 			fieldExcerptLimit = len(rawText)
 		}
 		excerpt := text
-		if app.masking != nil {
-			excerpt = app.masking.MaskWithOptions(text, masking.MaskOptions{MaxBytes: fieldExcerptLimit}).Masked
-		} else if len(excerpt) > fieldExcerptLimit {
-			excerpt = excerpt[:fieldExcerptLimit]
+		if app.masking != nil && !maskableFields[field] {
+			excerpt = app.masking.Mask(text).Masked
+		}
+		if len(excerpt) > fieldExcerptLimit {
+			excerpt = headTailExcerpt(excerpt, fieldExcerptLimit)
 		}
 		dst := ensureCopy()
 		dst[field] = excerpt
@@ -198,7 +201,7 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 		dst["context_indexed"] = true
 		dst["context_bytes"] = firstEntry.ContentBytes
 		dst["context_lines"] = firstEntry.LineCount
-		dst["context_hint"] = formatContextHint(outputTruncated, len(contextIDs) > 1)
+		dst["context_hint"] = formatContextHint(outputTruncated, len(contextIDs) > 1, app.Config().ToolMode != "legacy")
 	}
 
 	if spill != nil && spilledFieldsNeeded > 0 && spilledFieldsIndexed == spilledFieldsNeeded {
@@ -239,17 +242,57 @@ func fieldOrderPriority(field string) int {
 	}
 }
 
-func formatContextHint(truncated, multiField bool) string {
+func headTailExcerpt(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes < 96 {
+		return safefs.TruncateUTF8(s, maxBytes)
+	}
+	headBudget := maxBytes * 3 / 10
+	head := safefs.TruncateUTF8(s, headBudget)
+	placeholder := fmt.Sprintf("\n... [truncated %d bytes] ...\n", len(s))
+	tailBudget := maxBytes - len(head) - len(placeholder)
+	if tailBudget <= 0 {
+		return safefs.TruncateUTF8(s, maxBytes)
+	}
+	tailStart := len(s) - tailBudget
+	if tailStart < len(head) {
+		tailStart = len(head)
+	}
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	omitted := tailStart - len(head)
+	if omitted <= 0 {
+		return safefs.TruncateUTF8(s, maxBytes)
+	}
+	marker := fmt.Sprintf("\n... [truncated %d bytes] ...\n", omitted)
+	for len(head)+len(marker)+len(s[tailStart:]) > maxBytes && tailStart < len(s) {
+		tailStart++
+		for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+			tailStart++
+		}
+		marker = fmt.Sprintf("\n... [truncated %d bytes] ...\n", tailStart-len(head))
+	}
+	return head + marker + s[tailStart:]
+}
+
+func formatContextHint(truncated, multiField, compact bool) string {
+	how := `context_mode(action=query|read_range, entry_id=...)`
+	if compact {
+		how = `inspect(name="context_mode", args={"action":"query"|"read_range", "entry_id":"..."})`
+	}
 	if truncated {
 		if multiField {
-			return "Output exceeded capture cap and was truncated; captured prefixes indexed locally (see context_ids). Use context_mode(action=query|read_range, entry_id=...) to inspect."
+			return "Output exceeded capture cap and was truncated; captured prefixes indexed locally (see context_ids). Use " + how + " to inspect."
 		}
-		return "Output exceeded capture cap and was truncated; captured prefix indexed locally. Use context_mode(action=query|read_range, entry_id=...) to inspect."
+		return "Output exceeded capture cap and was truncated; captured prefix indexed locally. Use " + how + " to inspect."
 	}
 	if multiField {
-		return "Full output indexed locally across multiple fields (see context_ids); use context_mode(action=query|read_range, entry_id=...) to inspect."
+		return "Full output indexed locally across multiple fields (see context_ids); use " + how + " to inspect."
 	}
-	return "Full output indexed locally; use context_mode(action=query|read_range, entry_id=...) to inspect."
+	return "Full output indexed locally; use " + how + " to inspect."
 }
 
 func isManagedSpillFile(path string) bool {

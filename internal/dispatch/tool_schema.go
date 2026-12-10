@@ -414,6 +414,17 @@ func (op Operation) OutputSchema() json.RawMessage {
 			"properties":           fields,
 			"required":             []string{"allow_gpu", "allow_network", "cwd", "duration_sec", "exit_code", "ok", "stdout"},
 			"additionalProperties": false,
+		}, {
+			"type": "object",
+			"properties": SchemaFields{
+				"ok":         SchemaFields{"type": "boolean"},
+				"background": SchemaFields{"const": true},
+				"id":         SchemaFields{"type": "string"},
+				"job_id":     SchemaFields{"type": "string"},
+				"status":     SchemaFields{"type": "string"},
+			},
+			"required":             []string{"ok", "background", "id", "job_id", "status"},
+			"additionalProperties": true,
 		}}
 	}
 	if len(variants) != 0 {
