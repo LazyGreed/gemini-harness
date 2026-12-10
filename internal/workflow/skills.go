@@ -705,6 +705,10 @@ func (ws workspaceService) readSkillFromRoot(sr skillRoot, name, act, file strin
 }
 
 func (ws workspaceService) manageSkill(args map[string]any) (any, error) {
+	act := actionArg(args, "read")
+	if act == "list" {
+		return ws.listSkills(args)
+	}
 	name := argutil.Str(args, "name", "")
 	if !ValidID(name) {
 		return nil, errors.New("invalid skill name")
@@ -714,7 +718,6 @@ func (ws workspaceService) manageSkill(args map[string]any) (any, error) {
 		return nil, err
 	}
 	dir := filepath.Join(root, "skills", name)
-	act := actionArg(args, "read")
 	switch act {
 	case "read", "read_file":
 		file := "SKILL.md"

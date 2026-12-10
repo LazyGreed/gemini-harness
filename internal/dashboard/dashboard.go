@@ -1,5 +1,5 @@
 // Package dashboard serves the loopback Control Center HTML UI, SSE telemetry stream,
-// and CSRF-protected live policy/control actions.
+// and CSRF-protected live policy/control/settings endpoints.
 package dashboard
 
 import (
@@ -10,20 +10,27 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 )
 
 //go:embed template.html
 var dashboardHTML string
+
+//go:embed styles.css
+var dashboardCSS []byte
 
 //go:embed app.js
 var dashboardJS []byte
@@ -61,7 +68,14 @@ type Job struct {
 	PID    int    `json:"pid"`
 }
 
-// Data holds the rendered snapshot state for the Control Center page.
+// JobLogRequest carries query parameters for /api/job/log.
+type JobLogRequest struct {
+	JobID     string
+	Cursor    *int64
+	TailLines int
+}
+
+// Data holds the initial SSR snapshot state for the Control Center shell.
 type Data struct {
 	Version, WorkspaceRoot, CDPURL, GPUState, Token        string
 	AllowGit, AllowNetwork, AllowGPU, HasActions           bool
@@ -74,15 +88,32 @@ type Data struct {
 	GPU                                                    []Metric
 }
 
-// Actions configures optional live control endpoints on the dashboard.
+// Actions configures live control, telemetry, and settings endpoints on the dashboard.
 type Actions struct {
 	UpdatePolicy   func(allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error
 	ReloadConfig   func() error
 	JobControl     func(ctx context.Context, jobID, action string) (any, error)
 	JobLog         func(ctx context.Context, jobID string) (any, error)
+	JobLogEx       func(ctx context.Context, req JobLogRequest) (any, error)
 	ProjectRefresh func(ctx context.Context, projectID string) (any, error)
+	ProjectUpsert  func(ctx context.Context, payload map[string]any) (any, error)
+	ProjectDelete  func(ctx context.Context, projectID string) (any, error)
 	PiExtReload    func(ctx context.Context) (any, error)
+	PiExtCompat    func(ctx context.Context, targetPath string) (any, error)
 	LightState     func() map[string]any
+
+	// Rich 6-page Control Center data providers.
+	Overview    func(ctx context.Context) (any, error)
+	Projects    func(ctx context.Context) (any, error)
+	Jobs        func(ctx context.Context, statusFilter, projectID string, limit int) (any, error)
+	Extensions  func(ctx context.Context) (any, error)
+	Connections func(ctx context.Context) (any, error)
+
+	// Canonical Settings management.
+	SettingsSnapshot func() (config.SettingsSnapshot, error)
+	SettingsPreview  func(revision string, patch map[string]any) (config.PatchResult, error)
+	SettingsSave     func(revision string, patch map[string]any) (config.PatchResult, error)
+	SettingsReset    func(revision string) (config.PatchResult, error)
 }
 
 // Controller decouples the dashboard emergency-stop UI from dispatcher internals.
@@ -121,7 +152,7 @@ func NewWithActions(host string, controller Controller, snapshot func(context.Co
 	}, nil
 }
 
-// Token returns the per-instance CSRF token required by dashboard POST forms.
+// Token returns the per-instance CSRF token required by dashboard POST requests.
 func (d *Dashboard) Token() string {
 	return d.token
 }
@@ -141,10 +172,11 @@ func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
+
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || !net.ParseIP(peer).IsLoopback() || r.Host != d.host || hasForwardingHeaders(r.Header) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
@@ -156,10 +188,16 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
+
 	switch r.URL.Path {
 	case "/":
 		if requireMethod(w, r, http.MethodGet) {
 			d.show(w, r)
+		}
+	case "/styles.css":
+		if requireMethod(w, r, http.MethodGet) {
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			_, _ = w.Write(dashboardCSS)
 		}
 	case "/app.js":
 		if requireMethod(w, r, http.MethodGet) {
@@ -167,40 +205,352 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(dashboardJS)
 		}
 	case "/emergency-stop":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
+		d.handleEmergencyStop(w, r, sameOrigin)
+	case "/api/events":
+		if requireMethod(w, r, http.MethodGet) {
+			d.streamEvents(w, r)
 		}
-		if !d.validCSRF(w, r, sameOrigin, 1024, true) {
+	case "/api/overview":
+		d.handleGET(w, r, func(ctx context.Context) (any, error) {
+			if d.actions != nil && d.actions.Overview != nil {
+				return d.actions.Overview(ctx)
+			}
+			return d.fallbackOverview(ctx), nil
+		})
+	case "/api/projects":
+		d.handleGET(w, r, func(ctx context.Context) (any, error) {
+			if d.actions != nil && d.actions.Projects != nil {
+				return d.actions.Projects(ctx)
+			}
+			snap := d.snapshot(ctx)
+			return map[string]any{"projects": snap.Projects}, nil
+		})
+	case "/api/projects/upsert":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.ProjectUpsert == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "project management unavailable"}
+			}
+			res, err := d.actions.ProjectUpsert(ctx, body)
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/projects/delete":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.ProjectDelete == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "project deletion unavailable"}
+			}
+			id, _ := body["project_id"].(string)
+			res, err := d.actions.ProjectDelete(ctx, strings.TrimSpace(id))
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/projects/refresh":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.ProjectRefresh == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "project refresh unavailable"}
+			}
+			id, _ := body["project_id"].(string)
+			res, err := d.actions.ProjectRefresh(ctx, strings.TrimSpace(id))
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/jobs":
+		d.handleGET(w, r, func(ctx context.Context) (any, error) {
+			q := r.URL.Query()
+			limit := 50
+			if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+				if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+					limit = n
+				}
+			}
+			if d.actions != nil && d.actions.Jobs != nil {
+				return d.actions.Jobs(ctx, strings.TrimSpace(q.Get("status")), strings.TrimSpace(q.Get("project_id")), limit)
+			}
+			snap := d.snapshot(ctx)
+			return map[string]any{"jobs": snap.Jobs}, nil
+		})
+	case "/api/job/log":
+		d.handleJobLog(w, r)
+	case "/api/jobs/control":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.JobControl == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "job control unavailable"}
+			}
+			jobID, _ := body["job_id"].(string)
+			action, _ := body["action"].(string)
+			res, err := d.actions.JobControl(ctx, strings.TrimSpace(jobID), strings.TrimSpace(action))
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/extensions":
+		d.handleGET(w, r, func(ctx context.Context) (any, error) {
+			if d.actions != nil && d.actions.Extensions != nil {
+				return d.actions.Extensions(ctx)
+			}
+			snap := d.snapshot(ctx)
+			return map[string]any{"enabled": snap.PiExtensionsEnabled, "pi": snap.PiExt}, nil
+		})
+	case "/api/extensions/compat":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.PiExtCompat == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "compatibility check unavailable"}
+			}
+			target, _ := body["path"].(string)
+			res, err := d.actions.PiExtCompat(ctx, strings.TrimSpace(target))
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/extensions/reload":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, _ map[string]any) (int, any) {
+			if d.actions == nil || d.actions.PiExtReload == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "pi extensions reload unavailable"}
+			}
+			res, err := d.actions.PiExtReload(ctx)
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, res
+		})
+	case "/api/connections":
+		d.handleGET(w, r, func(ctx context.Context) (any, error) {
+			if d.actions != nil && d.actions.Connections != nil {
+				return d.actions.Connections(ctx)
+			}
+			return map[string]any{"ok": true, "connections": []any{}}, nil
+		})
+	case "/api/settings":
+		d.handleGET(w, r, func(_ context.Context) (any, error) {
+			if d.actions == nil || d.actions.SettingsSnapshot == nil {
+				return nil, errors.New("settings unavailable")
+			}
+			return d.actions.SettingsSnapshot()
+		})
+	case "/api/settings/preview":
+		d.handleJSONPost(w, r, sameOrigin, func(_ context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.SettingsPreview == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "settings preview unavailable"}
+			}
+			rev, _ := body["revision"].(string)
+			patch, _ := body["patch"].(map[string]any)
+			if patch == nil {
+				patch = map[string]any{}
+			}
+			res, err := d.actions.SettingsPreview(rev, patch)
+			if errors.Is(err, config.ErrRevisionConflict) {
+				return http.StatusConflict, map[string]any{"ok": false, "conflict": true, "error": err.Error()}
+			}
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": res.Valid, "result": res}
+		})
+	case "/api/settings/save":
+		d.handleJSONPost(w, r, sameOrigin, func(_ context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.SettingsSave == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "settings save unavailable"}
+			}
+			rev, _ := body["revision"].(string)
+			patch, _ := body["patch"].(map[string]any)
+			if patch == nil {
+				patch = map[string]any{}
+			}
+			res, err := d.actions.SettingsSave(rev, patch)
+			if errors.Is(err, config.ErrRevisionConflict) {
+				return http.StatusConflict, map[string]any{"ok": false, "conflict": true, "error": err.Error()}
+			}
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "result": res}
+			}
+			if !res.Valid {
+				return http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": res.Validation.Error().Error(), "result": res}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/settings/reset":
+		d.handleJSONPost(w, r, sameOrigin, func(_ context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.SettingsReset == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "settings reset unavailable"}
+			}
+			rev, _ := body["revision"].(string)
+			res, err := d.actions.SettingsReset(rev)
+			if errors.Is(err, config.ErrRevisionConflict) {
+				return http.StatusConflict, map[string]any{"ok": false, "conflict": true, "error": err.Error()}
+			}
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": res.Valid, "result": res}
+		})
+	case "/api/settings/reload":
+		d.handleJSONPost(w, r, sameOrigin, func(_ context.Context, _ map[string]any) (int, any) {
+			if d.actions == nil || d.actions.ReloadConfig == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "config reload unavailable"}
+			}
+			if err := d.actions.ReloadConfig(); err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			var snap any
+			if d.actions.SettingsSnapshot != nil {
+				if s, err := d.actions.SettingsSnapshot(); err == nil {
+					snap = s
+				}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "snapshot": snap}
+		})
+	case "/action/policy", "/action/reload", "/action/job/control", "/action/project/refresh", "/action/piext/reload":
+		d.handleAction(w, r, sameOrigin)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (d *Dashboard) handleEmergencyStop(w http.ResponseWriter, r *http.Request, sameOrigin bool) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if kind == "application/json" {
+		if !sameOrigin || !d.validHeaderCSRF(r) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
 		if d.controller != nil {
 			d.controller.EmergencyStop()
 		}
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-	case "/api/job/log":
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		if d.actions == nil || d.actions.JobLog == nil {
-			writeDashJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "jobs unavailable"})
-			return
-		}
-		res, err := d.actions.JobLog(r.Context(), strings.TrimSpace(r.URL.Query().Get("id")))
-		if err != nil {
-			writeDashJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeDashJSON(w, http.StatusOK, res)
-	case "/api/events":
-		if requireMethod(w, r, http.MethodGet) {
-			d.streamEvents(w, r)
-		}
-	case "/action/policy", "/action/reload", "/action/job/control", "/action/project/refresh", "/action/piext/reload":
-		d.handleAction(w, r, sameOrigin)
-	default:
-		http.NotFound(w, r)
+		writeDashJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"stopped": d.controller != nil && d.controller.IsStopped(),
+		})
+		return
 	}
+	if !d.validCSRF(w, r, sameOrigin, 1024, true) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	if d.controller != nil {
+		d.controller.EmergencyStop()
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (d *Dashboard) handleJobLog(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if d.actions == nil || (d.actions.JobLog == nil && d.actions.JobLogEx == nil) {
+		writeDashJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "jobs unavailable"})
+		return
+	}
+	q := r.URL.Query()
+	jobID := strings.TrimSpace(q.Get("id"))
+	if jobID == "" {
+		writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "job id is required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	var (
+		res any
+		err error
+	)
+	if d.actions.JobLogEx != nil {
+		req := JobLogRequest{JobID: jobID, TailLines: 200}
+		if rawTail := strings.TrimSpace(q.Get("tail_lines")); rawTail != "" {
+			n, convErr := strconv.Atoi(rawTail)
+			if convErr != nil || n < 0 || n > 200 {
+				writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "tail_lines must be between 0 and 200"})
+				return
+			}
+			req.TailLines = n
+		}
+		if rawCursor := strings.TrimSpace(q.Get("cursor")); rawCursor != "" {
+			c, convErr := strconv.ParseInt(rawCursor, 10, 64)
+			if convErr != nil || c < 0 {
+				writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "cursor must be a non-negative integer"})
+				return
+			}
+			req.Cursor = &c
+		}
+		res, err = d.actions.JobLogEx(ctx, req)
+	} else {
+		res, err = d.actions.JobLog(ctx, jobID)
+	}
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(strings.ToLower(err.Error()), "not found") || strings.Contains(strings.ToLower(err.Error()), "unknown job") {
+			status = http.StatusNotFound
+		}
+		writeDashJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeDashJSON(w, http.StatusOK, res)
+}
+
+func (d *Dashboard) handleGET(w http.ResponseWriter, r *http.Request, fn func(context.Context) (any, error)) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	res, err := fn(ctx)
+	if err != nil {
+		writeDashJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeDashJSON(w, http.StatusOK, res)
+}
+
+func (d *Dashboard) handleJSONPost(w http.ResponseWriter, r *http.Request, sameOrigin bool, fn func(context.Context, map[string]any) (int, any)) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if !sameOrigin || !d.validHeaderCSRF(r) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if kind != "application/json" && kind != "" {
+		writeDashJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "Content-Type must be application/json"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "failed to read request body"})
+		return
+	}
+	body := map[string]any{}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&body); err != nil {
+			writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON payload"})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	status, payload := fn(ctx, body)
+	writeDashJSON(w, status, payload)
+}
+
+func (d *Dashboard) validHeaderCSRF(r *http.Request) bool {
+	tok := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+	if tok == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(d.token)) == 1
 }
 
 func (d *Dashboard) validCSRF(w http.ResponseWriter, r *http.Request, sameOrigin bool, maxBytes int64, exclusive bool) bool {
@@ -256,7 +606,7 @@ func (d *Dashboard) dispatchAction(ctx context.Context, r *http.Request) (any, e
 		if d.actions.UpdatePolicy == nil {
 			return nil, fmt.Errorf("policy update unavailable")
 		}
-		on := func(k string) bool { v := r.PostForm.Get(k); return v == "1" || v == "on" }
+		on := func(k string) bool { v := r.PostForm.Get(k); return v == "1" || v == "on" || v == "true" }
 		persist := on("persist")
 		err := d.actions.UpdatePolicy(on("allow_network"), on("allow_gpu"), on("allow_git"), strings.TrimSpace(r.PostForm.Get("cdp_url")), persist)
 		return map[string]any{"ok": err == nil, "runtime": "native", "persisted": persist}, err
@@ -283,6 +633,27 @@ func (d *Dashboard) dispatchAction(ctx context.Context, r *http.Request) (any, e
 		return d.actions.PiExtReload(ctx)
 	default:
 		return nil, fmt.Errorf("unknown action")
+	}
+}
+
+func (d *Dashboard) fallbackOverview(ctx context.Context) map[string]any {
+	snap := d.snapshot(ctx)
+	return map[string]any{
+		"version":               snap.Version,
+		"runtime":               "native",
+		"workspace_root":        snap.WorkspaceRoot,
+		"uptime_sec":            snap.UptimeSec,
+		"stopped":               d.controller != nil && d.controller.IsStopped(),
+		"jobs_stop_failed":      snap.JobsStopFailed,
+		"allow_git":             snap.AllowGit,
+		"allow_network":         snap.AllowNetwork,
+		"allow_gpu":             snap.AllowGPU,
+		"cdp_url":               snap.CDPURL,
+		"pi_extensions_enabled": snap.PiExtensionsEnabled,
+		"projects":              snap.Projects,
+		"jobs":                  snap.Jobs,
+		"gpu":                   snap.GPU,
+		"gpu_state":             snap.GPUState,
 	}
 }
 
@@ -316,11 +687,13 @@ func (d *Dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			state = map[string]any{
 				"runtime":      "native",
+				"version":      snap.Version,
 				"uptime_sec":   snap.UptimeSec,
 				"jobs_running": runningJobs,
 				"stopped":      d.controller != nil && d.controller.IsStopped(),
 			}
 		}
+		state["ts"] = time.Now().UTC().Format(time.RFC3339)
 		payload, err := json.Marshal(state)
 		if err != nil {
 			return false

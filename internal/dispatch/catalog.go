@@ -178,6 +178,15 @@ func signature(backend, name, description string, readOnly bool, args ...arg) Op
 	return Operation{Name: name, Description: description, ReadOnly: readOnly, Arguments: properties, backend: backend}
 }
 
+func deprecatedAlias(op Operation, replacement string) Operation {
+	op.hideFromDescribe = true
+	op.hideFromTools = true
+	if replacement != "" && !strings.Contains(op.Description, "Deprecated") {
+		op.Description = fmt.Sprintf("Deprecated alias for %s. %s", replacement, op.Description)
+	}
+	return op
+}
+
 func actions(op Operation, reads, writes string) Operation {
 	op.Actions = make(map[string]bool)
 	for _, name := range strings.Fields(reads) {
@@ -236,33 +245,33 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		signature("handoff", "session_handoff", "Build a compact one-shot session handoff snapshot (projects, tasks, git status/diff stat, running jobs, active PTYs, checkpoints, Pi extensions, LSP, CDP) for fresh-chat continuity.", true, s("repo_path"), s("project_id")),
 		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
 		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id"), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),
-		signature("devtools", "multi_edit", "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)),
+		deprecatedAlias(signature("devtools", "multi_edit", "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)), "file_edit(edits=...)"),
 		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", "."), s("project_id"), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "custom"), s("command"), s("target"), s("filter"), d("timeout_sec", 120)),
 		signature("devtools", "web_fetch", "Fetch an HTTP(S) URL (including local loopback dev servers) and return readable stripped text or pretty JSON.", true, r("url"), d("max_chars", 12000), d("timeout_sec", 15)),
 		signature("devtools", "monitor", "Wait until a condition is met (http, tcp, file, log regex, or pid exit) with bounded polling and early return on match.", true, r("kind").choices("", "http", "tcp", "file", "log", "pid"), r("target"), s("project_id"), s("pattern"), d("status_code", 0), d("invert", false), d("from_start", false), d("on_change", false), d("timeout_sec", 20), d("interval_ms", 250)),
 		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id"), d("start_line", 1), i("end_line"), i("max_lines")),
-		signature("compute", "file_search", "Find matching lines in files relative to the workspace.", true, r("pattern"), d("path", "."), s("project_id"), d("regex", false), s("glob"), d("max_results", 50)),
+		signature("compute", "file_search", "Search workspace files and symbols (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds).", true, s("pattern"), s("query"), d("path", "."), s("project_id"), d("mode", "text").choices("", "text", "auto", "go"), d("regex", false), optional("case_sensitive", "boolean"), s("glob"), csvArray("kinds", 0), csvArray("extensions", 0), d("max_results", 50)),
 		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id"), d("max_depth", 3), d("max_entries", 200)),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
-		signature("jobs", "job_inspect", "List recent jobs or read a job's status, log tail and metrics.", true, s("job_id"), d("tail_lines", 80), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), s("project_id")),
-		signature("jobs", "job_progress", "Read a compact, low-token progress snapshot for one job (status, elapsed_sec, process-group RSS, cached GPU VRAM/util, latest metrics, and last N log lines).", true, r("job_id"), d("tail_lines", 15), d("include_gpu", true), s("project_id")),
+		signature("jobs", "job_inspect", "List recent jobs or inspect one job (status, cursor logs, metrics; use mode=progress for compact RSS/GPU/tail polling).", true, s("job_id"), d("mode", "full").choices("", "full", "progress"), i("tail_lines"), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), d("include_gpu", true), s("project_id")),
+		deprecatedAlias(signature("jobs", "job_progress", "Read a compact, low-token progress snapshot for one job (status, elapsed_sec, process-group RSS, cached GPU VRAM/util, latest metrics, and last N log lines).", true, r("job_id"), d("tail_lines", 15), d("include_gpu", true), s("project_id")), "job_inspect(mode=progress)"),
 		actions(signature("locks", "resource_lock", "Acquire, renew, release, or inspect lightweight advisory resource leases (e.g. gpu, git, build, port:8091) to coordinate concurrent subagents and jobs.", false,
 			d("action", "status"), s("resource"), s("holder"), s("owner_job_id"), d("ttl_sec", 600), s("note"), d("force", false), s("project_id")),
 			"status list", "acquire renew release"),
-		signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")),
-		actions(signature("workflow", "skill_manage", "Read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
-			d("action", "read"), s("name"), s("source"), s("project_id"), s("path")), "read read_file", "install_local install_git remove"),
+		deprecatedAlias(signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")), "skill_manage(action=list)"),
+		actions(signature("workflow", "skill_manage", "List workspace skills and project overrides, read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
+			d("action", "read"), s("name"), s("source"), s("project_id"), s("path")), "list read read_file", "install_local install_git remove"),
 		signature("compute", "file_write", "Write a file atomically with an optional expected SHA-256, execution receipt, and optional inline LSP diagnostics.", false,
 			r("path"), r("content"), s("project_id"), s("expected_sha256"), d("create_parents", true), d("diagnostics", false)),
-		signature("compute", "file_edit", "Replace exact text in a file with an optional expected SHA-256, execution receipt, and optional inline LSP diagnostics.", false,
-			r("path"), r("old_text"), r("new_text"), s("project_id"), d("replace_all", false), s("expected_sha256"), d("diagnostics", false)),
+		signature("compute", "file_edit", "Apply single or multi-file exact-text edits atomically with optional expected SHA-256, dry_run preview, rollback reporting, execution receipt, and inline LSP diagnostics.", false,
+			s("path"), s("old_text"), s("new_text"), array("edits", "object", 0, 64), s("project_id"), d("replace_all", false), s("expected_sha256"), d("dry_run", false), d("diagnostics", false)),
 		signature("compute", "shell_exec", "Run a foreground shell command directly on the native Linux host.", false,
 			r("command"), d("cwd", "."), s("project_id"), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("credential_profile").described(profileDescription)),
 		signature("jobs", "job_start", "Start a native Linux background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate.", false,
 			r("command"), d("cwd", "."), s("name"), s("dedupe_key"), d("allow_gpu", false), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id")),
 		actions(signature("jobs", "job_control", "Stop, kill, wait for a background job, or resume job admission.", false,
 			s("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill resume_admission"),
-		signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")),
+		deprecatedAlias(signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")), "job_control(action=stop)"),
 		actions(signature("workflow", "project_manage", "List, get, add, refresh, or delete workspace project registrations. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url and omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name. Refresh requires project_id on a GitHub-imported project and fast-forwards a clean checkout from origin. Delete requires project_id and preserves checkout files and task history.", false,
 			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert delete refresh"),
 		actions(signature("workflow", "task_manage", "Manage workspace tasks, checkpoints, and worker sessions.", false,
@@ -293,8 +302,8 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		actions(signature("lsp", "lsp_query", "Query or refactor via any local language server (auto-detects gopls, ruff, rust-analyzer, tsserver, clangd, or pass server_cmd for any installed LSP).", false,
 			d("action", "servers"), s("path"), s("project_id"), s("language"), s("server_cmd"), s("root"), s("query"), s("new_name"), d("line", 1), d("character", 1)),
 			"servers definition references hover symbols diagnostics", "rename format stop"),
-		signature("search", "symbol_search", "Search workspace symbols and text with Go AST indexing, ripgrep, or a bounded native walker.", true,
-			r("query"), d("regex", false), d("case_sensitive", false), d("mode", "auto").choices("", "auto", "go", "text"), csvArray("kinds", 0), csvArray("extensions", 0), d("path", "."), s("project_id"), d("max_results", 100)),
+		deprecatedAlias(signature("search", "symbol_search", "Search workspace symbols and text with Go AST indexing, ripgrep, or a bounded native walker.", true,
+			r("query"), d("regex", false), d("case_sensitive", false), d("mode", "auto").choices("", "auto", "go", "text"), csvArray("kinds", 0), csvArray("extensions", 0), d("path", "."), s("project_id"), d("max_results", 100)), "file_search(mode=auto|go)"),
 		actions(signature("gitops", "git_ops", "Inspect or update a workspace Git checkout with bounded, workspace-confined commands.", false,
 			d("action", "status"), d("repo_path", "."), s("project_id"), csvArray("paths", 0), d("staged", false), s("ref"), d("context", 3), d("stat", false), i("max_count"),
 			d("branch_action", "list").choices("", "list", "create", "delete"), s("name"), s("start"), s("message"), d("amend", false), d("allow_empty", false), d("no_verify", false),
@@ -315,8 +324,8 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		actions(signature("piext", "pi_extensions", "Inspect, verify package compatibility, install/update/remove packages (npm, git, local), or invoke native Pi extension tools and commands.", false,
 			d("action", "status"), s("name"), s("source"), s("path"), optional("args", "object").withAlias("args_json", true)),
 			"status pkg_list compat", "reload call_tool call_command pkg_install pkg_remove pkg_update"),
-		signature("pi_compat", "pi_compat", "Verify Pi extension package compatibility against the native Linux runtime without launching sidecars.", true,
-			r("path")),
+		deprecatedAlias(signature("pi_compat", "pi_compat", "Verify Pi extension package compatibility against the native Linux runtime without launching sidecars.", true,
+			r("path")), "pi_extensions(action=compat)"),
 		actions(signature("contextmode", "context_mode", "Index, query (deterministic BM25 + exact-match), read line ranges, list, get, or delete large local tool outputs without model calls.", false,
 			d("action", "list"), s("entry_id"), s("source"), s("content"), optional("metadata", "object"), s("query"), csvArray("entry_ids", 0), s("source_prefix"), i("max_hits"), i("max_bytes"), i("context_lines"), i("start_line"), i("end_line")),
 			"query read_range list get", "index delete"),
@@ -354,6 +363,18 @@ func PruneDisabledOperations(ops []Operation, cfg config.Config) []Operation {
 			continue
 		}
 		if !cfg.EnablePiExtensions && op.backend == "piext" {
+			if op.Name == "pi_extensions" {
+				// Keep status and compat available even when the Pi extension runtime is disabled.
+				pruned := op
+				pruned.Description = "Inspect Pi extension status or verify package compatibility (runtime disabled; enable_pi_extensions=true enables package install and tool invocation)."
+				pruned.Actions = map[string]bool{"status": true, "compat": true}
+				pruned.Arguments = maps.Clone(op.Arguments)
+				if actArg, ok := pruned.Arguments["action"]; ok {
+					actArg.Enum = []string{"compat", "status"}
+					pruned.Arguments["action"] = actArg
+				}
+				filtered = append(filtered, pruned)
+			}
 			continue
 		}
 		if !cfg.WorkflowV2Enabled() && isWorkflowV2Operation(op.Name) {
@@ -369,7 +390,7 @@ func ToolSignatures(mode string, catalog map[string]Operation) []Operation {
 	compact := []Operation{
 		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args", "object").withAlias("args_json", true)),
 		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments. Pass idempotency_key to safely deduplicate retries. To register a public GitHub repository, call project_manage with action upsert and repo_url.", false, required("name", "string"), optional("args", "object").withAlias("args_json", true), optional("idempotency_key", "string")),
-		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification. Use query to filter or compact=true for minimal name+description entries.", true, optional("name", "string"), optional("query", "string"), defaulted("compact", false), defaulted("include_schemas", false)),
+		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification. Use query for ranked intent discovery, name (and optional action) for focused schemas, or include_schemas=true for all schemas.", true, optional("name", "string"), optional("action", "string"), optional("query", "string"), defaulted("compact", false), defaulted("include_schemas", false)),
 		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. Results retain input order.", true, array("calls", "object", 1, MaxBatchCalls).withAlias("calls_json", true)),
 		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read.", false,
 			array("calls", "object", 1, MaxBatchCalls).withAlias("calls_json", true), defaulted("parallel", false), optional("stop_on_error", "boolean")),

@@ -63,6 +63,7 @@ type Query struct {
 	Mode          string
 	Kinds         []string
 	Extensions    []string
+	Glob          string
 	Path          string
 	MaxResults    int
 }
@@ -161,18 +162,30 @@ func NewWithOptions(workspaceRoot string, opts Options) (*Searcher, error) {
 // Root returns the canonical workspace root.
 func (s *Searcher) Root() string { return s.root }
 
-// Call dispatches the symbol_search tool action.
+// Call dispatches symbol_search and consolidated file_search queries.
 func (s *Searcher) Call(ctx context.Context, name string, args map[string]any) (any, error) {
-	if name != "symbol_search" {
+	if name != "symbol_search" && name != "file_search" {
 		return nil, fmt.Errorf("unknown search tool %q", name)
 	}
+	text := argutil.Str(args, "query", argutil.Str(args, "pattern", argutil.Str(args, "text", "")))
+	defaultMode := ModeAuto
+	defaultCase := false
+	if name == "file_search" && argutil.Str(args, "query", "") == "" && len(stringList(args["kinds"])) == 0 {
+		defaultMode = ModeText
+		defaultCase = true
+	}
+	caseSensitive := defaultCase
+	if _, hasCS := args["case_sensitive"]; hasCS {
+		caseSensitive = argutil.Bool(args, "case_sensitive", defaultCase)
+	}
 	query := Query{
-		Text:          argutil.Str(args, "query", argutil.Str(args, "text", "")),
+		Text:          text,
 		Regex:         argutil.Bool(args, "regex", false),
-		CaseSensitive: argutil.Bool(args, "case_sensitive", false),
-		Mode:          argutil.Str(args, "mode", ModeAuto),
+		CaseSensitive: caseSensitive,
+		Mode:          argutil.Str(args, "mode", defaultMode),
 		Kinds:         stringList(args["kinds"]),
 		Extensions:    stringList(args["extensions"]),
+		Glob:          argutil.Str(args, "glob", ""),
 		Path:          argutil.Str(args, "path", ""),
 		MaxResults:    argutil.Int(args, "max_results", 0, 0, maxResultsLimit),
 	}
@@ -394,7 +407,7 @@ func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bo
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if !strings.EqualFold(filepath.Ext(path), ".go") || !matchesExtension(path, q.Extensions) {
+		if !strings.EqualFold(filepath.Ext(path), ".go") || !matchesExtension(path, q.Extensions) || !matchesGlob(path, s.root, q.Glob) {
 			return nil
 		}
 		files++
@@ -560,6 +573,9 @@ func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, re *regexp.Regexp
 	for _, ext := range q.Extensions {
 		args = append(args, "--glob", "*"+ext)
 	}
+	if strings.TrimSpace(q.Glob) != "" {
+		args = append(args, "--glob", strings.TrimSpace(q.Glob))
+	}
 	args = append(args, "-e", q.Text, "--")
 	if relPath == "" || relPath == "." {
 		args = append(args, ".")
@@ -703,7 +719,7 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if !matchesExtension(path, q.Extensions) {
+		if !matchesExtension(path, q.Extensions) || !matchesGlob(path, s.root, q.Glob) {
 			return nil
 		}
 		files++
@@ -800,4 +816,36 @@ func sortMatches(matches []Match) {
 		}
 		return matches[i].Symbol < matches[j].Symbol
 	})
+}
+
+func matchesGlob(absPath, root, glob string) bool {
+	glob = strings.TrimSpace(glob)
+	if glob == "" {
+		return true
+	}
+	rel := absPath
+	if r, err := filepath.Rel(root, absPath); err == nil {
+		rel = filepath.ToSlash(r)
+	}
+	if !strings.ContainsRune(glob, '/') {
+		ok, _ := filepath.Match(glob, filepath.Base(rel))
+		return ok
+	}
+	parts := strings.Split(rel, "/")
+	positions := make([]bool, len(parts)+1)
+	positions[0] = true
+	for pattern := range strings.SplitSeq(filepath.ToSlash(glob), "/") {
+		if pattern == "**" {
+			for i := 1; i < len(positions); i++ {
+				positions[i] = positions[i] || positions[i-1]
+			}
+			continue
+		}
+		for i := len(parts); i > 0; i-- {
+			matched, _ := filepath.Match(pattern, parts[i-1])
+			positions[i] = positions[i-1] && matched
+		}
+		positions[0] = false
+	}
+	return positions[len(parts)]
 }

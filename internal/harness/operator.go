@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -595,7 +596,7 @@ func (app *Application) DashboardData(ctx context.Context) dashboard.Data {
 		sessions.State += " No task sessions yet."
 	}
 	data.Sections = append(data.Sections, sessions, listSection("Tasks", "No tasks yet.", taskRows, taskErr, "title"))
-	jobList, jobErr := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0})
+	jobList, _ := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0})
 	jobRows := routing.FirstRows(jobList, "jobs", 20)
 	for _, row := range jobRows {
 		pid := 0
@@ -609,24 +610,19 @@ func (app *Application) DashboardData(ctx context.Context) dashboard.Data {
 			PID:    pid,
 		})
 	}
-	jobSection := listSection("Jobs", "No jobs yet.", jobRows, jobErr, "name")
 	if snapshot, ok := jobList.(map[string]any); ok {
 		if admission, ok := snapshot["admission"].(map[string]any); ok {
 			stopError, _ := admission["error"].(string)
 			data.JobsStopFailed = data.JobsStopFailed || stopError != ""
-			if admission["accepting"] == false {
-				jobSection.State = "Job admission is paused. After inspecting jobs, restart with gemini-harness serve --reset-job-stop to resume admission."
-			}
 		}
 	}
-	data.Sections = append(data.Sections, jobSection)
 	data.Sections = append(data.Sections, app.permissionSection())
 	gpu, gpuErr := app.jobs.Call(ctx, "gpu_status", nil)
 	data.GPU, data.GPUState = gpuMetrics(gpu, gpuErr)
 	return data
 }
 
-// DashboardActions returns the live control callbacks exposed on the dashboard.
+// DashboardActions returns the live control, telemetry, and settings callbacks exposed on the dashboard.
 func (app *Application) DashboardActions() *dashboard.Actions {
 	return &dashboard.Actions{
 		UpdatePolicy: app.UpdatePolicy,
@@ -635,41 +631,518 @@ func (app *Application) DashboardActions() *dashboard.Actions {
 			return app.jobs.Call(ctx, "job_control", map[string]any{"job_id": jobID, "action": action})
 		},
 		JobLog: func(ctx context.Context, jobID string) (any, error) {
-			return app.jobs.Call(ctx, "job_inspect", map[string]any{"job_id": jobID, "tail_lines": 120})
+			return app.jobs.Call(ctx, "job_inspect", map[string]any{"job_id": jobID, "tail_lines": 200})
+		},
+		JobLogEx: func(ctx context.Context, req dashboard.JobLogRequest) (any, error) {
+			args := map[string]any{
+				"job_id":     req.JobID,
+				"tail_lines": req.TailLines,
+			}
+			if req.Cursor != nil {
+				args["cursor"] = *req.Cursor
+			}
+			return app.jobs.Call(ctx, "job_inspect", args)
 		},
 		ProjectRefresh: func(ctx context.Context, projectID string) (any, error) {
 			return app.CallWorkflow(ctx, "project_manage", map[string]any{"action": "refresh", "project_id": projectID})
 		},
+		ProjectUpsert: func(ctx context.Context, payload map[string]any) (any, error) {
+			args := map[string]any{"action": "upsert"}
+			for _, k := range []string{"project_id", "name", "root_path", "repo_url"} {
+				if v, ok := payload[k].(string); ok && strings.TrimSpace(v) != "" {
+					args[k] = strings.TrimSpace(v)
+				}
+			}
+			return app.CallWorkflow(ctx, "project_manage", args)
+		},
+		ProjectDelete: func(ctx context.Context, projectID string) (any, error) {
+			return app.CallWorkflow(ctx, "project_manage", map[string]any{"action": "delete", "project_id": projectID})
+		},
 		PiExtReload: func(ctx context.Context) (any, error) {
 			if app.piext == nil {
-				return nil, errors.New("pi extensions are disabled; set enable_pi_extensions = true in config.toml")
+				return nil, errors.New("pi extensions are disabled; enable enable_pi_extensions in Settings and restart")
 			}
 			if err := app.piext.Reload(ctx); err != nil {
 				return nil, err
 			}
 			return map[string]any{"ok": true, "status": app.piext.Status()}, nil
 		},
-		LightState: app.dashboardLightState,
+		PiExtCompat: func(ctx context.Context, targetPath string) (any, error) {
+			if strings.TrimSpace(targetPath) == "" {
+				targetPath = app.Config().WorkspaceRoot
+			}
+			args := map[string]any{"action": "compat", "path": targetPath}
+			return app.CallPiExt(ctx, "pi_extensions", args)
+		},
+		LightState:       app.dashboardLightState,
+		Overview:         app.dashboardOverview,
+		Projects:         app.dashboardProjects,
+		Jobs:             app.dashboardJobs,
+		Extensions:       app.dashboardExtensions,
+		Connections:      app.dashboardConnections,
+		SettingsSnapshot: app.SettingsSnapshot,
+		SettingsPreview:  app.PreviewSettings,
+		SettingsSave:     app.SaveSettings,
+		SettingsReset:    app.ResetSettings,
 	}
 }
 
 func (app *Application) dashboardLightState() map[string]any {
-	jobsRunning := 0
+	cfg := app.Config()
+	app.cfgMu.RLock()
+	ver := app.version
+	app.cfgMu.RUnlock()
+	jobsRunning, jobsQueued := 0, 0
+	admissionAccepting := true
 	if app.jobs != nil {
 		if jobList, err := app.jobs.Call(context.Background(), "job_inspect", map[string]any{"tail_lines": 0}); err == nil {
-			for _, row := range routing.FirstRows(jobList, "jobs", 30) {
-				if row["status"] == "running" {
+			for _, row := range routing.FirstRows(jobList, "jobs", 50) {
+				switch row["status"] {
+				case "running":
 					jobsRunning++
+				case "queued":
+					jobsQueued++
+				}
+			}
+			if snap, ok := jobList.(map[string]any); ok {
+				if adm, ok := snap["admission"].(map[string]any); ok {
+					if acc, ok := adm["accepting"].(bool); ok {
+						admissionAccepting = acc
+					}
 				}
 			}
 		}
 	}
-	return map[string]any{
-		"runtime":      "native",
-		"uptime_sec":   int(time.Since(app.started).Seconds()),
-		"jobs_running": jobsRunning,
-		"stopped":      app.dispatch != nil && app.dispatch.IsStopped(),
+	stopped := app.dispatch != nil && app.dispatch.IsStopped()
+	stopping := false
+	if stopped && app.dispatch != nil {
+		select {
+		case <-app.dispatch.StoppedChan():
+		default:
+			stopping = true
+		}
 	}
+	return map[string]any{
+		"runtime":             "native",
+		"version":             strings.TrimPrefix(ver, "v"),
+		"uptime_sec":          int(time.Since(app.started).Seconds()),
+		"jobs_running":        jobsRunning,
+		"jobs_queued":         jobsQueued,
+		"stopped":             stopped,
+		"stopping":            stopping,
+		"admission_accepting": admissionAccepting,
+		"allow_git":           cfg.AllowGit,
+		"allow_network":       cfg.AllowNetwork,
+		"allow_gpu":           cfg.AllowGPU,
+		"cdp_url":             cfg.CDPURL,
+	}
+}
+
+func (app *Application) dashboardOverview(ctx context.Context) (any, error) {
+	cfg := app.Config()
+	app.cfgMu.RLock()
+	ver := app.version
+	app.cfgMu.RUnlock()
+
+	health, _ := app.Health(ctx)
+	telemetryRaw, telErr := app.jobs.Call(ctx, "gpu_status", nil)
+	var telMap map[string]any
+	if m, ok := telemetryRaw.(map[string]any); ok {
+		telMap = m
+	}
+	load1, load5, load15, hasLoad := readLoadAvg()
+
+	jobRaw, jobErr := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0, "limit": 20})
+	jobRows := routing.FirstRows(jobRaw, "jobs", 20)
+	var admission map[string]any
+	if jm, ok := jobRaw.(map[string]any); ok {
+		if a, ok := jm["admission"].(map[string]any); ok {
+			admission = a
+		}
+	}
+
+	projRaw, projErr := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
+	projRows := routing.FirstRows(projRaw, "projects", 30)
+
+	diagnostics := make([]map[string]any, 0, 8)
+	if app.dispatch != nil && app.dispatch.IsStopped() {
+		diagnostics = append(diagnostics, map[string]any{
+			"level":  "danger",
+			"title":  "Emergency stop is active",
+			"detail": "Mutating operations and new jobs are halted. Inspect running state and restart the daemon when ready to recover.",
+			"action": "jobs",
+		})
+	}
+	if admission != nil && admission["accepting"] == false {
+		detail := "Job admission is paused after a stop or admission block."
+		if msg, _ := admission["error"].(string); msg != "" {
+			detail = msg
+		}
+		diagnostics = append(diagnostics, map[string]any{
+			"level":  "warning",
+			"title":  "Job admission paused",
+			"detail": detail,
+			"action": "jobs",
+		})
+	}
+	if telErr != nil {
+		diagnostics = append(diagnostics, map[string]any{
+			"level":  "warning",
+			"title":  "Telemetry collector error",
+			"detail": telErr.Error(),
+		})
+	}
+	if jobErr != nil {
+		diagnostics = append(diagnostics, map[string]any{
+			"level":  "warning",
+			"title":  "Job manager unavailable",
+			"detail": jobErr.Error(),
+		})
+	}
+	if projErr != nil {
+		diagnostics = append(diagnostics, map[string]any{
+			"level":  "warning",
+			"title":  "Project registry unavailable",
+			"detail": projErr.Error(),
+		})
+	}
+	if app.piext != nil {
+		st := app.piext.Status()
+		var extErrs []string
+		for _, e := range st.Extensions {
+			if e.Error != "" {
+				extErrs = append(extErrs, e.Name+": "+e.Error)
+			}
+		}
+		if len(extErrs) > 0 {
+			diagnostics = append(diagnostics, map[string]any{
+				"level":  "warning",
+				"title":  fmt.Sprintf("%d Pi extension load error(s)", len(extErrs)),
+				"detail": extErrs[0],
+				"action": "extensions",
+			})
+		} else if len(st.Warnings) > 0 {
+			diagnostics = append(diagnostics, map[string]any{
+				"level":  "warning",
+				"title":  fmt.Sprintf("%d Pi extension warning(s)", len(st.Warnings)),
+				"detail": st.Warnings[0].Message,
+				"action": "extensions",
+			})
+		}
+	}
+	if len(diagnostics) == 0 {
+		diagnostics = append(diagnostics, map[string]any{
+			"level":  "ok",
+			"title":  "All monitored subsystems nominal",
+			"detail": fmt.Sprintf("Native Linux runtime active · %d registered project(s) · %d recent job(s).", len(projRows), len(jobRows)),
+		})
+	}
+
+	hostTelemetry := map[string]any{}
+	if telMap != nil {
+		if h, ok := telMap["host"].(map[string]any); ok {
+			for k, v := range h {
+				hostTelemetry[k] = v
+			}
+		}
+	}
+	if hasLoad {
+		hostTelemetry["load_1m"] = load1
+		hostTelemetry["load_5m"] = load5
+		hostTelemetry["load_15m"] = load15
+	}
+
+	return map[string]any{
+		"ok":             true,
+		"version":        strings.TrimPrefix(ver, "v"),
+		"runtime":        "native",
+		"workspace_root": cfg.WorkspaceRoot,
+		"uptime_sec":     int(time.Since(app.started).Seconds()),
+		"health":         health,
+		"policy": map[string]any{
+			"allow_git":     cfg.AllowGit,
+			"allow_network": cfg.AllowNetwork,
+			"allow_gpu":     cfg.AllowGPU,
+			"cdp_url":       cfg.CDPURL,
+		},
+		"host":        hostTelemetry,
+		"gpu":         telMap,
+		"jobs":        jobRows,
+		"admission":   admission,
+		"projects":    projRows,
+		"diagnostics": diagnostics,
+	}, nil
+}
+
+func (app *Application) dashboardProjects(ctx context.Context) (any, error) {
+	projRaw, err := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"})
+	if err != nil {
+		return nil, err
+	}
+	rows := routing.FirstRows(projRaw, "projects", 50)
+	jobRaw, _ := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0, "limit": 50})
+	allJobs := routing.FirstRows(jobRaw, "jobs", 50)
+
+	enriched := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		item := map[string]any{}
+		for k, v := range row {
+			item[k] = v
+		}
+		rootPath, _ := row["root_path"].(string)
+		projectID, _ := row["project_id"].(string)
+		item["git"] = probeGitProject(ctx, rootPath)
+		pJobs := make([]map[string]any, 0)
+		for _, j := range allJobs {
+			if jpid, _ := j["project_id"].(string); jpid != "" && jpid == projectID {
+				pJobs = append(pJobs, j)
+			}
+		}
+		item["jobs"] = pJobs
+		enriched = append(enriched, item)
+	}
+	return map[string]any{
+		"ok":             true,
+		"workspace_root": app.Config().WorkspaceRoot,
+		"projects":       enriched,
+	}, nil
+}
+
+func (app *Application) dashboardJobs(ctx context.Context, statusFilter, projectID string, limit int) (any, error) {
+	args := map[string]any{"tail_lines": 0, "limit": limit}
+	if statusFilter != "" && statusFilter != "all" {
+		args["status"] = statusFilter
+	}
+	if projectID != "" {
+		args["project_id"] = projectID
+	}
+	raw, err := app.jobs.Call(ctx, "job_inspect", args)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"ok": true}
+	if m, ok := raw.(map[string]any); ok {
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func (app *Application) dashboardExtensions(ctx context.Context) (any, error) {
+	cfg := app.Config()
+	var piStatus piext.Status
+	if app.piext != nil {
+		piStatus = app.piext.Status()
+	} else {
+		piStatus = piext.Status{
+			RuntimeMode: "disabled",
+		}
+	}
+	var skills any
+	var skillsErr string
+	if res, err := app.CallWorkflow(ctx, "skill_manage", map[string]any{"action": "list"}); err == nil {
+		skills = res
+	} else {
+		skillsErr = err.Error()
+	}
+	return map[string]any{
+		"ok":           true,
+		"enabled":      app.piext != nil,
+		"config_paths": cfg.PiExtensionPaths,
+		"pi":           piStatus,
+		"skills":       skills,
+		"skills_error": skillsErr,
+	}, nil
+}
+
+func (app *Application) dashboardConnections(ctx context.Context) (any, error) {
+	cfg := app.Config()
+	mcpURL := fmt.Sprintf("http://%s:%d/mcp", cfg.Host, cfg.Port)
+	if cfg.PublicURL != "" {
+		mcpURL = strings.TrimRight(cfg.PublicURL, "/") + "/mcp"
+	}
+	cdpProbe := probeCDP(ctx, cfg.CDPURL)
+	desktopStatus := map[string]any{
+		"enabled": !cfg.DisableDesktop && app.desktop != nil,
+		"display": cfg.DesktopDisplay,
+		"status":  "disabled",
+	}
+	if app.desktop != nil {
+		if st, err := app.desktop.Call(ctx, "desktop_manage", map[string]any{"action": "status"}); err == nil {
+			desktopStatus["status"] = "ready"
+			desktopStatus["details"] = st
+		} else {
+			desktopStatus["status"] = "error"
+			desktopStatus["error"] = err.Error()
+		}
+	}
+	ptyActive := 0
+	if app.pty != nil {
+		for _, s := range app.pty.Snapshot() {
+			if s.Running {
+				ptyActive++
+			}
+		}
+	}
+	lspRunning := 0
+	if app.lsp != nil {
+		for _, s := range app.lsp.Snapshot() {
+			if s.Running {
+				lspRunning++
+			}
+		}
+	}
+	return map[string]any{
+		"ok": true,
+		"mcp": map[string]any{
+			"endpoint":          mcpURL,
+			"bind":              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+			"public_url":        cfg.PublicURL,
+			"tool_mode":         cfg.ToolMode,
+			"structured_output": cfg.StructuredOutput,
+			"trust_cloudflare":  cfg.TrustCloudflare,
+			"status":            "listening",
+		},
+		"oauth": map[string]any{
+			"required":             true,
+			"static_redirect_uris": cfg.StaticRedirectURIs,
+			"metadata_paths": []string{
+				"/.well-known/oauth-protected-resource",
+				"/.well-known/oauth-authorization-server",
+				GoogleConnectedAppsPath,
+			},
+			"identity_boundary": "Chats sharing an OAuth connection share its authenticated workspace identity.",
+		},
+		"cdp":     cdpProbe,
+		"desktop": desktopStatus,
+		"sessions": map[string]any{
+			"pty_active":  ptyActive,
+			"lsp_running": lspRunning,
+		},
+	}, nil
+}
+
+func readLoadAvg() (float64, float64, float64, bool) {
+	raw, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) < 3 {
+		return 0, 0, 0, false
+	}
+	l1, err1 := strconv.ParseFloat(fields[0], 64)
+	l5, err2 := strconv.ParseFloat(fields[1], 64)
+	l15, err3 := strconv.ParseFloat(fields[2], 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
+	}
+	return l1, l5, l15, true
+}
+
+func probeCDP(ctx context.Context, cdpURL string) map[string]any {
+	out := map[string]any{
+		"url":       cdpURL,
+		"reachable": false,
+		"status":    "unconfigured",
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(cdpURL), "/")
+	if trimmed == "" {
+		return out
+	}
+	started := time.Now()
+	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, trimmed+"/json/version", nil)
+	if err != nil {
+		out["status"] = "invalid_url"
+		out["error"] = err.Error()
+		return out
+	}
+	resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Do(req)
+	out["latency_ms"] = time.Since(started).Milliseconds()
+	if err != nil {
+		out["status"] = "unreachable"
+		out["error"] = err.Error()
+		return out
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		out["status"] = "error"
+		out["http_status"] = resp.StatusCode
+		return out
+	}
+	var meta map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&meta); err == nil {
+		out["browser"] = meta["Browser"]
+		out["protocol_version"] = meta["Protocol-Version"]
+	}
+	out["reachable"] = true
+	out["status"] = "connected"
+	return out
+}
+
+func probeGitProject(ctx context.Context, rootPath string) map[string]any {
+	out := map[string]any{"is_git": false}
+	if strings.TrimSpace(rootPath) == "" {
+		return out
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	run := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(gitCtx, "git", append([]string{"-C", rootPath}, args...)...)
+		var stdout bytes.Buffer
+		cmd.Stdout = &stdout
+		if err := cmd.Run(); err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(stdout.String()), nil
+	}
+	branch, err := run("rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return out
+	}
+	out["is_git"] = true
+	out["branch"] = branch
+	if head, err := run("rev-parse", "--short", "HEAD"); err == nil {
+		out["commit"] = head
+	}
+	if porcelain, err := run("status", "--porcelain"); err == nil {
+		if porcelain == "" {
+			out["dirty"] = false
+			out["changed_files"] = 0
+		} else {
+			lines := strings.Split(porcelain, "\n")
+			out["dirty"] = true
+			out["changed_files"] = len(lines)
+		}
+	}
+	if wtRaw, err := run("worktree", "list", "--porcelain"); err == nil && wtRaw != "" {
+		worktrees := make([]map[string]string, 0)
+		var cur map[string]string
+		for _, line := range strings.Split(wtRaw, "\n") {
+			if strings.HasPrefix(line, "worktree ") {
+				if cur != nil {
+					worktrees = append(worktrees, cur)
+				}
+				cur = map[string]string{"path": strings.TrimPrefix(line, "worktree ")}
+			} else if cur != nil && strings.HasPrefix(line, "branch ") {
+				cur["branch"] = strings.TrimPrefix(strings.TrimPrefix(line, "branch "), "refs/heads/")
+			} else if cur != nil && strings.HasPrefix(line, "HEAD ") {
+				h := strings.TrimPrefix(line, "HEAD ")
+				if len(h) > 7 {
+					h = h[:7]
+				}
+				cur["head"] = h
+			}
+		}
+		if cur != nil {
+			worktrees = append(worktrees, cur)
+		}
+		out["worktrees"] = worktrees
+	}
+	return out
 }
 
 func (app *Application) permissionSection() dashboard.Section {

@@ -465,6 +465,9 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	case "job_start":
 		return m.start(ctx, owner, args)
 	case "job_inspect":
+		if mode, _ := args["mode"].(string); strings.EqualFold(strings.TrimSpace(mode), "progress") {
+			return m.progress(ctx, owner, args)
+		}
 		return m.inspect(ctx, owner, args)
 	case "job_progress":
 		return m.progress(ctx, owner, args)

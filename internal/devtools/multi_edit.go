@@ -14,10 +14,11 @@ import (
 
 // EditSpec describes one exact-text replacement inside a workspace file.
 type EditSpec struct {
-	Path       string `json:"path"`
-	OldText    string `json:"old_text"`
-	NewText    string `json:"new_text"`
-	ReplaceAll bool   `json:"replace_all"`
+	Path           string `json:"path"`
+	OldText        string `json:"old_text"`
+	NewText        string `json:"new_text"`
+	ReplaceAll     bool   `json:"replace_all"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
 }
 
 // MultiEditFileResult reports the outcome for one modified file.
@@ -75,6 +76,13 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 			raw, err := safefs.ReadFileNoFollow(abs, 0)
 			if err != nil {
 				return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %w", i+1, ed.Path, err)
+			}
+			if exp := strings.TrimSpace(ed.ExpectedSHA256); exp != "" {
+				sum := sha256.Sum256(raw)
+				actual := hex.EncodeToString(sum[:])
+				if !strings.EqualFold(actual, exp) {
+					return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): optimistic lock failed: file SHA-256 changed", i+1, ed.Path)
+				}
 			}
 			plan = &editFilePlan{rel: ed.Path, abs: abs, mode: info.Mode().Perm(), updated: string(raw)}
 			plans[abs] = plan

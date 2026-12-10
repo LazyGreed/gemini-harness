@@ -235,7 +235,7 @@ func runWorkspaceCommand(ctx context.Context, command string, rest []string, wor
 			return harness.InitWorkspace(cfg, path, *overwrite, stdout)
 		}
 	case "serve":
-		apply = configureServeCommand(ctx, flags, info, stdout)
+		apply = configureServeCommand(ctx, flags, workspace, info, stdout)
 	case "auth":
 		flags.Usage = func() { fmt.Fprintln(stderr, "Usage: gemini-harness auth show [--reveal]") }
 		if len(rest) == 0 || rest[0] != "show" {
@@ -290,7 +290,7 @@ func runWorkspaceCommand(ctx context.Context, command string, rest []string, wor
 	return apply(cfg, path)
 }
 
-func configureServeCommand(ctx context.Context, flags *flag.FlagSet, info BuildInfo, stdout io.Writer) func(config.Config, string) (int, error) {
+func configureServeCommand(ctx context.Context, flags *flag.FlagSet, workspaceFlag string, info BuildInfo, stdout io.Writer) func(config.Config, string) (int, error) {
 	host := flags.String("host", "", "MCP bind host")
 	port := flags.Int("port", 0, "MCP bind port")
 	dashboardPort := flags.Int("dashboard-port", -1, "dashboard port on 127.0.0.1 (0 selects a free port)")
@@ -310,14 +310,24 @@ func configureServeCommand(ctx context.Context, flags *flag.FlagSet, info BuildI
 		}
 		cfg.UnixSocket = strings.TrimSpace(*unixSocket)
 		cfg.TrustedProxy = *trustedProxy
+		cliOverrides := make(map[string]config.CLIOverride)
+		if workspaceFlag != "" {
+			cliOverrides["workspace_root"] = config.CLIOverride{Flag: "--workspace-root", Value: cfg.WorkspaceRoot}
+		}
 		if *host != "" {
 			cfg.Host = *host
+			cliOverrides["host"] = config.CLIOverride{Flag: "--host", Value: *host}
 		}
 		if *port != 0 {
 			cfg.Port = *port
+			cliOverrides["port"] = config.CLIOverride{Flag: "--port", Value: *port}
 		}
 		if *dashboardPort != -1 {
 			cfg.DashboardPort = *dashboardPort
+			cliOverrides["dashboard_port"] = config.CLIOverride{Flag: "--dashboard-port", Value: *dashboardPort}
+		}
+		if *noDesktop {
+			cliOverrides["disable_desktop"] = config.CLIOverride{Flag: "--no-desktop", Value: true}
 		}
 		if err := cfg.Validate(); err != nil {
 			return 2, err
@@ -334,7 +344,7 @@ func configureServeCommand(ctx context.Context, flags *flag.FlagSet, info BuildI
 		if ready != nil {
 			defer ready.Close()
 		}
-		return harness.CommandResult(harness.Serve(ctx, cfg, configFile, info.Version, *noDesktop, *resetJobStop, *logLevel, stdout, ready))
+		return harness.CommandResult(harness.ServeWithOverrides(ctx, cfg, configFile, info.Version, *noDesktop, *resetJobStop, *logLevel, cliOverrides, stdout, ready))
 	}
 }
 

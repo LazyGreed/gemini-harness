@@ -265,7 +265,7 @@ func readOnlyAfterStop(name string, args map[string]any) bool {
 	case "recovery_ledger":
 		return actionArg(args, "status") == "status"
 	case "skill_manage":
-		return slices.Contains([]string{"read", "read_file"}, actionArg(args, "read"))
+		return slices.Contains([]string{"list", "read", "read_file"}, actionArg(args, "read"))
 	case "workspace_bootstrap", "skill_list":
 		return true
 	default:

@@ -1,67 +1,61 @@
-# Copy settings to .harness/config.toml or let gemini-harness init create it.
-# Nonempty GEMINI_HARNESS_<KEY_UPPER> values override TOML settings.
-# An explicit --workspace-root takes precedence over workspace_root.
+# Gemini Harness v0.3.1 — Canonical Configuration Example (31 TOML Keys)
+# Copy to .harness/config.toml or manage all keys via the Control Center Settings page.
+# Precedence: CLI flags > GEMINI_HARNESS_<KEY_UPPER> env vars > config.toml > defaults.
+# Env and CLI overrides are shown as provenance badges in Settings and are never inadvertently persisted.
+
+# --- Execution Policy (Live-reloadable without restart) ---
+allow_git = false
+allow_network = false
+allow_gpu = true
+# Loopback HTTP/WS origin for browser_cdp automation. Nonempty loopback updates apply live.
+cdp_url = "http://127.0.0.1:9222"
+
+# --- Workspace ---
 # workspace_root = "/absolute/path/to/workspace"
+# repository_roots = []
 
-# Keep the MCP listener on loopback for private use and for a local tunnel.
-# --local-only skips cloudflared. GEMINI_HARNESS_HOST still overrides host.
-host = "127.0.0.1"
-port = 8765
-# For a tunnel, use its HTTPS origin without /mcp. Set the tunnel UUID,
-# credential path, and ingress in .harness/private/cloudflared-config.yml.
-public_url = "http://127.0.0.1:8765"
-# Use the Cloudflare visitor IP for per-address limits on dynamic client
-# registration, authorization requests, and consent submissions. Requires a
-# nonlocal HTTPS issuer and a loopback bind. Enable only if your own tunnel
-# is the sole remote route and local access to the listener is trusted.
-trust_cloudflare = false
-# Optional exact registered Google redirect URIs for manual OAuth client setup.
-# static_redirect_uris = []
-# The legacy tunnel_name setting does not select a tunnel for gemini-harness.
-# The UUID in cloudflared-config.yml selects it.
-
-# The dashboard always binds to 127.0.0.1. Zero selects a free port.
-dashboard_port = 8766
-# compact advertises dispatch tools, legacy advertises direct names, and
-# antigravity adds the read_file alias to the compact catalog.
-tool_mode = "compact"
-
-# Native Linux runtime (v0.3.0 Neon architecture).
-# Commands execute directly on the Linux host under process-group lifecycle
-# management (Setpgid), path confinement (safefs/hostpath, .harness protected),
-# emergency stop, and 0600 JSONL audit logging.
+# --- Compute & Jobs ---
 default_timeout_sec = 60
 max_timeout_sec = 1800
 max_output_chars = 12000
-allow_gpu = true
-# Workspace networking policy flag (live-reloadable via SIGHUP or config_reload).
-allow_network = false
-# Allow Git metadata access for compute commands (live-reloadable via SIGHUP or config_reload).
-allow_git = false
-
-# Background job admission limits.
 max_running_jobs = 16
 max_queued_jobs = 64
 
-# Optional workspace-relative repository roots for multi-project discovery.
-# repository_roots = []
-
-# Disable native Xvfb and Cua Driver when using host Chrome CDP (browser_cdp) exclusively.
-disable_desktop = false
+# --- Tools & Extensions ---
+# compact (6 top-level tools), legacy (direct tool names), or antigravity (compact + read_file).
+tool_mode = "compact"
+# Emit structuredContent alongside JSON text blocks when enabled.
+structured_output = false
+# Optional tri-state Workflow V2 flag (comment out for default/unset, or set true/false).
+# enable_workflow_v2 = false
 # Load Pi packages/extensions in native Node/Bun sidecars (pi_extensions).
 enable_pi_extensions = false
 # Extra extension files or directories (workspace-relative or absolute).
 # pi_extension_paths = []
-# Native Xvfb and Cua Driver settings. text_only archives JPEG evidence without
-# image data in the desktop result. multimodal enables image data in the backend.
+
+# --- Gateway & OAuth ---
+host = "127.0.0.1"
+port = 8765
+public_url = "http://127.0.0.1:8765"
+# Loopback-only Control Center port (0 selects an ephemeral port).
+dashboard_port = 8766
+# static_redirect_uris = []
+# Requires loopback host and nonlocal HTTPS public_url.
+trust_cloudflare = false
+
+# --- Desktop & CUA ---
+disable_desktop = false
 desktop_display = ":99"
 desktop_resolution = "1280x800"
+# text_only or multimodal
 cua_image_mode = "multimodal"
 cua_jpeg_quality = 75
 cua_max_image_width = 1280
 # cua_socket_path = ".harness/private/desktop-go-ipc/cua.sock"
-# Host Chrome/Chromium remote debugging endpoint (loopback only) for browser_cdp.
-cdp_url = "http://127.0.0.1:9222"
 
-# Rotate the Go tool audit log at this size in bytes.
+# --- Audit & Retention ---
 audit_max_bytes = 10485760
+
+# --- Compatibility (Deprecated, Read-Only) ---
+# tunnel_name is deprecated and ignored by runtime; configure tunnel UUID in .harness/private/cloudflared-config.yml.
+# tunnel_name = ""

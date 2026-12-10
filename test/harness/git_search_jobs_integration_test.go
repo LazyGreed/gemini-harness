@@ -54,11 +54,15 @@ func TestGitSearchJobsAndPiExtIntegration(t *testing.T) {
 			t.Fatalf("job_inspect project_id must be an optional string: %+v", project)
 		}
 
-		if _, ok := app.Dispatch().CatalogOperation("pi_extensions"); ok {
-			t.Fatal("pi_extensions must be pruned while enable_pi_extensions is false")
+		piOp, ok := app.Dispatch().CatalogOperation("pi_extensions")
+		if !ok {
+			t.Fatal("pi_extensions must stay registered for compat/status while enable_pi_extensions is false")
 		}
-		if _, err := app.Dispatch().Call(context.Background(), "inspect", map[string]any{"name": "pi_extensions"}); err == nil {
-			t.Fatal("disabled pi_extensions must not be callable")
+		if len(piOp.Actions) != 2 || !piOp.Actions["compat"] || !piOp.Actions["status"] {
+			t.Fatalf("disabled pi_extensions must expose only compat and status actions, got %+v", piOp.Actions)
+		}
+		if _, err := app.Dispatch().Call(context.Background(), "act", map[string]any{"name": "pi_extensions", "args": map[string]any{"action": "reload"}}); err == nil {
+			t.Fatal("disabled pi_extensions must reject runtime-only reload action")
 		}
 	})
 

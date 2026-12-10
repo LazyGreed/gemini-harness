@@ -103,7 +103,12 @@ func LocalURL(cfg config.Config) string {
 }
 
 // Serve starts the MCP gateway and loopback dashboard HTTP servers until ctx is canceled or an HTTP error occurs.
-func Serve(ctx context.Context, cfg config.Config, configPath, version string, noDesktop, resetJobStop bool, level string, out io.Writer, ready *os.File) (err error) {
+func Serve(ctx context.Context, cfg config.Config, configPath, version string, noDesktop, resetJobStop bool, level string, out io.Writer, ready *os.File) error {
+	return ServeWithOverrides(ctx, cfg, configPath, version, noDesktop, resetJobStop, level, nil, out, ready)
+}
+
+// ServeWithOverrides starts the MCP gateway and loopback dashboard HTTP servers while recording startup CLI overrides.
+func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, version string, noDesktop, resetJobStop bool, level string, cliOverrides map[string]config.CLIOverride, out io.Writer, ready *os.File) (err error) {
 	gatewayListener, cleanupSocket, err := listenMCP(cfg)
 	if err != nil {
 		return err
@@ -127,6 +132,7 @@ func Serve(ctx context.Context, cfg config.Config, configPath, version string, n
 		return err
 	}
 	app.SetConfigPath(configPath)
+	app.SetCLIOverrides(cliOverrides)
 	if version != "" {
 		app.SetVersion(version)
 	}

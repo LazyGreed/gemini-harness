@@ -50,6 +50,7 @@ type Application struct {
 	cfgMu          sync.RWMutex
 	cfg            config.Config
 	configPath     string
+	cliOverrides   map[string]config.CLIOverride
 	version        string
 	compute        *compute.Engine
 	desktop        *desktop.Manager
@@ -405,6 +406,28 @@ func (app *Application) SetConfigPath(path string) {
 	app.configPath = path
 }
 
+// SetCLIOverrides records startup CLI flag overrides for settings provenance tracking.
+func (app *Application) SetCLIOverrides(overrides map[string]config.CLIOverride) {
+	app.cfgMu.Lock()
+	defer app.cfgMu.Unlock()
+	if len(overrides) == 0 {
+		app.cliOverrides = nil
+		return
+	}
+	cp := make(map[string]config.CLIOverride, len(overrides))
+	for k, v := range overrides {
+		cp[k] = v
+	}
+	app.cliOverrides = cp
+}
+
+// ConfigPath returns the active config.toml path.
+func (app *Application) ConfigPath() string {
+	app.cfgMu.RLock()
+	defer app.cfgMu.RUnlock()
+	return app.configPath
+}
+
 // SetVersion sets the version string displayed in the Control Center dashboard.
 func (app *Application) SetVersion(version string) {
 	app.cfgMu.Lock()
@@ -549,16 +572,119 @@ func (app *Application) UpdatePolicy(allowNetwork, allowGPU, allowGit bool, cdpU
 	}
 	cfgSnapshot := app.cfg
 	cfgPath := app.configPath
+	cliOv := app.cliOverrides
 	app.cfgMu.Unlock()
 	if persist && cfgPath != "" {
-		if err := config.Write(cfgSnapshot, cfgPath, true); err != nil {
+		patch := map[string]any{
+			"allow_network": allowNetwork,
+			"allow_gpu":     allowGPU,
+			"allow_git":     allowGit,
+		}
+		if trimmedCDPURL != "" {
+			patch["cdp_url"] = strings.TrimRight(trimmedCDPURL, "/")
+		}
+		res, err := config.ApplyPatch(cfgSnapshot.WorkspaceRoot, cfgPath, "", patch, os.Getenv, cliOv, false)
+		if err != nil {
 			return fmt.Errorf("save config.toml: %w", err)
+		}
+		if !res.Valid {
+			return fmt.Errorf("save config.toml: %w", res.Validation.Error())
 		}
 	}
 	if app.dispatch != nil {
 		app.dispatch.Record("policy_update", "", true, time.Now())
 	}
 	return nil
+}
+
+// SettingsSnapshot returns canonical schema metadata, effective/persisted/default values,
+// env/CLI override provenance, and read-only launch/external scope details.
+func (app *Application) SettingsSnapshot() (config.SettingsSnapshot, error) {
+	app.cfgMu.RLock()
+	cur := app.cfg
+	cfgPath := app.configPath
+	cliOv := app.cliOverrides
+	app.cfgMu.RUnlock()
+	prov, err := config.LoadWithProvenance(cur.WorkspaceRoot, cfgPath, os.Getenv, cliOv)
+	if err != nil {
+		return config.SettingsSnapshot{}, err
+	}
+	launchScope := map[string]any{
+		"config_path":   prov.ConfigPath,
+		"unix_socket":   cur.UnixSocket,
+		"trusted_proxy": cur.TrustedProxy,
+		"tunnel_cli":    "gemini-harness start --tunnel ...",
+		"hub_cli":       "gemini-harness hub --config /etc/gemini-harness/hub.toml",
+		"service_cli":   "gemini-harness install-system",
+	}
+	return config.BuildSnapshot(prov, cur, launchScope), nil
+}
+
+// PreviewSettings validates a partial configuration patch and computes its diff without writing.
+func (app *Application) PreviewSettings(expectedRevision string, patch map[string]any) (config.PatchResult, error) {
+	app.cfgMu.RLock()
+	cur := app.cfg
+	cfgPath := app.configPath
+	cliOv := app.cliOverrides
+	app.cfgMu.RUnlock()
+	return config.ApplyPatch(cur.WorkspaceRoot, cfgPath, expectedRevision, patch, os.Getenv, cliOv, true)
+}
+
+// SaveSettings validates and atomically persists a partial configuration patch to config.toml.
+// Live-reloadable policy changes are applied immediately; if live apply fails, config.toml is rolled back.
+func (app *Application) SaveSettings(expectedRevision string, patch map[string]any) (config.PatchResult, error) {
+	app.cfgMu.RLock()
+	cur := app.cfg
+	cfgPath := app.configPath
+	cliOv := app.cliOverrides
+	app.cfgMu.RUnlock()
+	if cfgPath == "" {
+		cfgPath = filepath.Join(cur.WorkspaceRoot, ".harness", "config.toml")
+	}
+	prevBytes, prevErr := os.ReadFile(cfgPath)
+	prevExisted := prevErr == nil
+	var prevMode os.FileMode = 0o600
+	if info, sErr := os.Stat(cfgPath); sErr == nil {
+		prevMode = info.Mode().Perm()
+	}
+	res, err := config.ApplyPatch(cur.WorkspaceRoot, cfgPath, expectedRevision, patch, os.Getenv, cliOv, false)
+	if err != nil || !res.Valid {
+		if app.dispatch != nil {
+			app.dispatch.Record("settings_save_error", "", false, time.Now())
+		}
+		return res, err
+	}
+	if len(res.LiveChanged) > 0 {
+		eff := res.Effective
+		if applyErr := app.UpdatePolicy(eff.AllowNetwork, eff.AllowGPU, eff.AllowGit, eff.CDPURL, false); applyErr != nil {
+			if prevExisted {
+				_ = os.WriteFile(cfgPath, prevBytes, prevMode)
+			} else {
+				_ = os.Remove(cfgPath)
+			}
+			if app.dispatch != nil {
+				app.dispatch.Record("settings_save_rollback", "", false, time.Now())
+			}
+			return res, fmt.Errorf("live policy apply failed (rolled back config.toml): %w", applyErr)
+		}
+	}
+	if app.dispatch != nil {
+		app.dispatch.Record("settings_save", "", true, time.Now())
+	}
+	return res, nil
+}
+
+// ResetSettings resets all editable configuration keys (except workspace_root and deprecated read-only fields) to defaults.
+func (app *Application) ResetSettings(expectedRevision string) (config.PatchResult, error) {
+	def := config.ConfigMap(config.Default())
+	patch := make(map[string]any, len(def))
+	for _, spec := range config.Schema() {
+		if spec.ReadOnly || spec.Key == "workspace_root" {
+			continue
+		}
+		patch[spec.Key] = def[spec.Key]
+	}
+	return app.SaveSettings(expectedRevision, patch)
 }
 
 // ReloadConfig reloads config.toml and applies updated policy flags live.

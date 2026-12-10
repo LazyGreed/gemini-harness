@@ -1,35 +1,994 @@
-(function() {
-  const drawer = document.getElementById("job-log-drawer"), title = document.getElementById("job-log-title"), out = document.getElementById("job-log-output"), closeBtn = document.getElementById("job-log-close");
-  if (closeBtn && drawer) closeBtn.addEventListener("click", () => { drawer.style.display = "none"; });
-  document.querySelectorAll(".js-job-log").forEach(btn => btn.addEventListener("click", async () => {
-    if (!drawer || !out) return;
-    const id = btn.dataset.id;
-    drawer.style.display = "";
-    if (title) title.textContent = "Job Log · " + id;
-    out.textContent = "Loading...";
-    try {
-      const res = await fetch("/api/job/log?id=" + encodeURIComponent(id), { credentials: "same-origin" });
-      const data = await res.json();
-      const tail = data.log_tail || data.output || JSON.stringify(data, null, 2);
-      out.textContent = typeof tail === "string" ? tail : JSON.stringify(tail, null, 2);
-      out.scrollTop = out.scrollHeight;
-    } catch (err) { out.textContent = "Failed to load log: " + err; }
-  }));
+/* Gemini Harness v0.3.1 Control Center — Minimal Vanilla JS */
+(function () {
+  "use strict";
 
-  const sse = document.getElementById("sse-pill"), up = document.getElementById("pill-uptime");
-  if (window.EventSource && sse) {
+  const CSRF = document.body.dataset.csrf || "";
+  const PAGES = ["overview", "projects", "jobs", "extensions", "connections", "settings"];
+
+  const state = {
+    page: "overview",
+    lastSSE: Date.now(),
+    sseConnected: false,
+    stopped: document.body.dataset.stopped === "true",
+    stopping: document.body.dataset.stopping === "true",
+    selectedJobId: null,
+    jobLogCursor: null,
+    jobLogAutoTail: false,
+    jobLogTimer: null,
+    settingsSnapshot: null,
+    settingsDraft: {},
+    settingsErrors: {},
+    settingsSearch: "",
+    lastKey: null,
+    lastKeyAt: 0,
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(val) {
+    return String(val == null ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtUptime(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    if (sec < 60) return sec + "s";
+    if (sec < 3600) return Math.floor(sec / 60) + "m " + (sec % 60) + "s";
+    return Math.floor(sec / 3600) + "h " + Math.floor((sec % 3600) / 60) + "m";
+  }
+
+  function statusPillClass(status) {
+    const s = String(status || "").toLowerCase();
+    if (["running", "succeeded", "ok", "connected", "ready", "listening", "clean"].includes(s)) return "pill-ok";
+    if (["queued", "warning", "dirty", "pending", "stale", "reconnecting"].includes(s)) return "pill-warn";
+    if (["failed", "error", "danger", "unreachable", "stopped", "cancelled", "killed"].includes(s)) return "pill-danger";
+    return "pill-muted";
+  }
+
+  async function apiGet(url) {
+    const res = await fetch(url, { headers: { Accept: "application/json" } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Request failed (" + res.status + ")");
+    }
+    return data;
+  }
+
+  async function apiPost(url, body) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-CSRF-Token": CSRF,
+      },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  function showGlobalBanner(kind, html) {
+    const el = $("global-banner");
+    const txt = $("global-banner-text");
+    if (!el || !txt) return;
+    el.className = "banner banner-" + kind;
+    txt.innerHTML = html;
+  }
+
+  function hideGlobalBanner() {
+    const el = $("global-banner");
+    if (el) el.classList.add("hidden");
+  }
+
+  /* ---------------- Navigation & Keyboard ---------------- */
+  function setPage(page, pushHash) {
+    if (!PAGES.includes(page)) page = "overview";
+    state.page = page;
+    for (const p of PAGES) {
+      const sec = $("page-" + p);
+      if (sec) sec.classList.toggle("active", p === page);
+    }
+    document.querySelectorAll(".nav-btn[data-nav]").forEach((btn) => {
+      if (btn.dataset.nav === page) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
+    });
+    if (pushHash !== false && location.hash !== "#" + page) {
+      history.replaceState(null, "", "#" + page);
+    }
+    loadPage(page);
+  }
+
+  function loadPage(page) {
+    if (page === "overview") loadOverview();
+    else if (page === "projects") loadProjects();
+    else if (page === "jobs") loadJobs();
+    else if (page === "extensions") loadExtensions();
+    else if (page === "connections") loadConnections();
+    else if (page === "settings") loadSettings();
+  }
+
+  /* ---------------- SSE & Runtime State ---------------- */
+  function setSSEStatus(kind, label) {
+    const pill = $("sse-pill");
+    const dot = $("sse-dot");
+    const lbl = $("sse-label");
+    if (!pill || !dot || !lbl) return;
+    pill.className = "pill " + (kind === "ok" ? "pill-ok" : kind === "danger" ? "pill-danger" : kind === "warn" ? "pill-warn" : "pill-muted");
+    dot.className = "status-dot " + (kind === "ok" ? "" : kind);
+    lbl.textContent = label;
+  }
+
+  function updateSidebarPolicy(s) {
+    const setBadge = (id, on) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = on ? "On" : "Off";
+      el.className = "pill " + (on ? "pill-ok" : "pill-muted");
+    };
+    if (typeof s.allow_git === "boolean") setBadge("side-git", s.allow_git);
+    if (typeof s.allow_network === "boolean") setBadge("side-net", s.allow_network);
+    if (typeof s.allow_gpu === "boolean") setBadge("side-gpu", s.allow_gpu);
+  }
+
+  function applySSEState(s) {
+    state.lastSSE = Date.now();
+    state.sseConnected = true;
+    state.stopped = Boolean(s.stopped);
+    state.stopping = Boolean(s.stopping);
+
+    if ($("uptime-pill") && typeof s.uptime_sec === "number") {
+      $("uptime-pill").textContent = "Up " + fmtUptime(s.uptime_sec);
+    }
+    if ($("nav-jobs-count") && typeof s.jobs_running === "number") {
+      $("nav-jobs-count").textContent = String(s.jobs_running + (s.jobs_queued || 0));
+    }
+    updateSidebarPolicy(s);
+
+    const estopBtn = $("btn-emergency-stop");
+    if (state.stopping) {
+      setSSEStatus("danger", "Stopping runtime…");
+      if (estopBtn) { estopBtn.disabled = true; estopBtn.textContent = "Stopping…"; }
+    } else if (state.stopped) {
+      setSSEStatus("danger", "Emergency stopped");
+      if (estopBtn) { estopBtn.disabled = true; estopBtn.textContent = "Stopped"; }
+      showGlobalBanner("danger", "<strong>Emergency stop active.</strong> Mutating operations and new jobs are halted. Restart with <code>gemini-harness serve --reset-job-stop</code> to recover.");
+    } else {
+      setSSEStatus("ok", "Runtime online");
+      if (estopBtn) { estopBtn.disabled = false; estopBtn.textContent = "Emergency stop"; }
+    }
+  }
+
+  function connectSSE() {
+    if (typeof EventSource === "undefined") {
+      setSSEStatus("muted", "SSE unavailable");
+      return;
+    }
     const es = new EventSource("/api/events");
-    es.addEventListener("state", (e) => {
+    es.addEventListener("state", (ev) => {
       try {
-        const s = JSON.parse(e.data);
-        sse.textContent = "LIVE · " + (s.jobs_running || 0) + " jobs";
-        sse.className = "pill ok";
-        if (up && typeof s.uptime_sec === "number") {
-          const t = s.uptime_sec;
-          up.textContent = t < 60 ? "UP: " + t + "s" : t < 3600 ? "UP: " + Math.floor(t/60) + "m " + (t%60) + "s" : "UP: " + Math.floor(t/3600) + "h " + Math.floor((t%3600)/60) + "m";
-        }
+        applySSEState(JSON.parse(ev.data));
       } catch (_) {}
     });
-    es.onerror = () => { sse.textContent = "SSE: reconnecting"; sse.className = "pill warn"; };
+    es.onerror = () => {
+      state.sseConnected = false;
+      if (es.readyState === EventSource.CLOSED) {
+        setSSEStatus("danger", "Disconnected");
+      } else {
+        setSSEStatus("warn", "Reconnecting…");
+      }
+    };
+    setInterval(() => {
+      if (state.sseConnected && Date.now() - state.lastSSE > 10000) {
+        setSSEStatus("warn", "Stale telemetry");
+      }
+    }, 4000);
+  }
+
+  /* ---------------- 1. OVERVIEW ---------------- */
+  function renderMeter(label, value, max, text) {
+    const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
+    const cls = pct >= 90 ? "danger" : pct >= 75 ? "warn" : "";
+    return '<div class="meter-row">' +
+      '<div class="meter-meta"><span>' + esc(label) + '</span><span class="mono">' + esc(text) + '</span></div>' +
+      '<div class="meter-track"><div class="meter-fill ' + cls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+      '</div>';
+  }
+
+  async function loadOverview() {
+    try {
+      const d = await apiGet("/api/overview");
+      const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+      const projects = Array.isArray(d.projects) ? d.projects : [];
+      const running = jobs.filter((j) => j.status === "running").length;
+      const queued = jobs.filter((j) => j.status === "queued").length;
+      if ($("nav-projects-count")) $("nav-projects-count").textContent = String(projects.length);
+      if ($("nav-jobs-count")) $("nav-jobs-count").textContent = String(running + queued);
+
+      const host = d.host || {};
+      const memTotal = Number(host.mem_total_mb) || 0;
+      const memAvail = Number(host.mem_available_mb != null ? host.mem_available_mb : host.mem_free_mb) || 0;
+      const memUsed = Math.max(0, memTotal - memAvail);
+      const loadStr = host.load_1m != null ? Number(host.load_1m).toFixed(2) + " / " + Number(host.load_5m).toFixed(2) : "—";
+
+      const kpis = $("overview-kpis");
+      if (kpis) {
+        kpis.innerHTML =
+          '<div class="panel"><div class="kpi-label">Runtime</div><div class="kpi-value">' + (d.health && d.health.emergency_stop ? "Stopped" : "Online") + '</div><div class="kpi-sub">Native Linux · Up ' + esc(fmtUptime(d.uptime_sec)) + '</div></div>' +
+          '<div class="panel"><div class="kpi-label">Jobs</div><div class="kpi-value">' + running + ' running</div><div class="kpi-sub">' + queued + ' queued · ' + jobs.length + ' recent</div></div>' +
+          '<div class="panel"><div class="kpi-label">Host CPU / RAM</div><div class="kpi-value">' + esc(host.cpu_count || "?") + ' cores</div><div class="kpi-sub">Load ' + esc(loadStr) + (memTotal ? ' · ' + Math.round(memUsed / 1024 * 10) / 10 + '/' + Math.round(memTotal / 1024 * 10) / 10 + ' GiB' : '') + '</div></div>' +
+          '<div class="panel"><div class="kpi-label">Projects</div><div class="kpi-value">' + projects.length + '</div><div class="kpi-sub truncate" title="' + esc(d.workspace_root) + '">' + esc(d.workspace_root) + '</div></div>';
+      }
+
+      let telHTML = "";
+      if (host.cpu_count) {
+        telHTML += '<div class="muted" style="margin-bottom:6px;">CPU cores: <strong class="mono">' + esc(host.cpu_count) + '</strong> · Load avg (1m/5m/15m): <strong class="mono">' +
+          (host.load_1m != null ? [host.load_1m, host.load_5m, host.load_15m].map((n) => Number(n).toFixed(2)).join(" / ") : "unavailable") + '</strong></div>';
+      }
+      if (memTotal > 0) {
+        telHTML += renderMeter("Host RAM", memUsed, memTotal, Math.round(memUsed) + " / " + Math.round(memTotal) + " MiB");
+      }
+      if (host.disk_total_gb > 0) {
+        telHTML += renderMeter("Workspace Disk", Number(host.disk_used_gb) || 0, Number(host.disk_total_gb), (Number(host.disk_used_gb) || 0).toFixed(1) + " / " + Number(host.disk_total_gb).toFixed(1) + " GB");
+      }
+      const gpuData = d.gpu || {};
+      const gpus = Array.isArray(gpuData.gpus) ? gpuData.gpus : [];
+      if (gpus.length > 0) {
+        for (const g of gpus) {
+          const name = g.name || "GPU";
+          if (g.utilization_gpu_pct != null) {
+            telHTML += renderMeter(name + " util", Number(g.utilization_gpu_pct), 100, g.utilization_gpu_pct + "%" + (g.temperature_c != null ? " · " + g.temperature_c + "°C" : ""));
+          }
+          if (g.memory_total_mb > 0 && g.memory_used_mb != null) {
+            telHTML += renderMeter(name + " VRAM", Number(g.memory_used_mb), Number(g.memory_total_mb), g.memory_used_mb + " / " + g.memory_total_mb + " MiB");
+          }
+        }
+        $("ov-tel-status").textContent = gpus.length + " GPU(s)";
+        $("ov-tel-status").className = "pill pill-ok";
+      } else {
+        telHTML += '<p class="muted" style="margin-top:10px;">GPU: ' + esc(gpuData.gpu_error || "No NVIDIA GPU detected or GPU telemetry unavailable.") + '</p>';
+        $("ov-tel-status").textContent = "Host only";
+        $("ov-tel-status").className = "pill pill-muted";
+      }
+      $("overview-telemetry").innerHTML = telHTML || '<div class="empty-state">Telemetry unavailable.</div>';
+
+      const diags = Array.isArray(d.diagnostics) ? d.diagnostics : [];
+      $("overview-diagnostics").innerHTML = diags.map((item) => {
+        const lvl = item.level || "ok";
+        const btn = item.action ? '<button type="button" class="btn btn-sm" data-nav="' + esc(item.action) + '">Inspect</button>' : "";
+        return '<div class="diag-item ' + esc(lvl) + '"><div><strong>' + esc(item.title) + '</strong><div class="muted">' + esc(item.detail) + '</div></div>' + btn + '</div>';
+      }).join("") || '<div class="empty-state">No diagnostics reported.</div>';
+
+      $("overview-jobs").innerHTML = jobs.length === 0
+        ? '<div class="empty-state">No jobs recorded yet.</div>'
+        : '<table class="data-table"><thead><tr><th>Job</th><th>Status</th><th>Exit</th></tr></thead><tbody>' +
+          jobs.slice(0, 8).map((j) =>
+            '<tr class="selectable" data-open-job="' + esc(j.id) + '"><td><div><strong>' + esc(j.name || j.id) + '</strong></div><div class="mono muted">' + esc(j.id) + '</div></td>' +
+            '<td><span class="pill ' + statusPillClass(j.status) + '">' + esc(j.status) + '</span></td>' +
+            '<td class="mono">' + (j.exit_code != null ? esc(j.exit_code) : "—") + '</td></tr>'
+          ).join("") + '</tbody></table>';
+
+      $("overview-projects").innerHTML = projects.length === 0
+        ? '<div class="empty-state">No projects registered.</div>'
+        : '<table class="data-table"><thead><tr><th>Project</th><th>Root</th></tr></thead><tbody>' +
+          projects.slice(0, 8).map((p) =>
+            '<tr><td><strong>' + esc(p.name || p.project_id) + '</strong></td><td class="mono truncate" title="' + esc(p.root_path) + '">' + esc(p.root_path) + '</td></tr>'
+          ).join("") + '</tbody></table>';
+    } catch (err) {
+      $("overview-diagnostics").innerHTML = '<div class="diag-item danger"><div><strong>Failed to load overview</strong><div class="muted">' + esc(err.message) + '</div></div></div>';
+    }
+  }
+
+  /* ---------------- 2. PROJECTS ---------------- */
+  async function loadProjects() {
+    const wrap = $("projects-list");
+    try {
+      const d = await apiGet("/api/projects");
+      const projects = Array.isArray(d.projects) ? d.projects : [];
+      if ($("projects-count-pill")) $("projects-count-pill").textContent = String(projects.length);
+      if ($("nav-projects-count")) $("nav-projects-count").textContent = String(projects.length);
+
+      if (projects.length === 0) {
+        wrap.innerHTML = '<div class="empty-state">No repositories registered yet. Use the form above to register a workspace project.</div>';
+        return;
+      }
+      wrap.innerHTML = '<table class="data-table"><thead><tr><th>Project</th><th>Git &amp; Branch</th><th>Worktrees</th><th>Jobs</th><th>Actions</th></tr></thead><tbody>' +
+        projects.map((p) => {
+          const g = p.git || {};
+          const gitCell = g.is_git
+            ? '<div><span class="mono">' + esc(g.branch || "HEAD") + '</span> <span class="muted mono">' + esc(g.commit || "") + '</span></div>' +
+              '<div><span class="pill ' + (g.dirty ? "pill-warn" : "pill-ok") + '">' + (g.dirty ? (g.changed_files + " modified") : "clean") + '</span></div>'
+            : '<span class="pill pill-muted">Non-Git</span>';
+          const wts = Array.isArray(g.worktrees) ? g.worktrees : [];
+          const wtCell = wts.length > 0
+            ? '<span class="mono">' + wts.length + '</span> <span class="muted">' + esc(wts.map((w) => w.branch || "detached").slice(0, 3).join(", ")) + '</span>'
+            : '<span class="muted">—</span>';
+          const pJobs = Array.isArray(p.jobs) ? p.jobs : [];
+          const running = pJobs.filter((j) => j.status === "running").length;
+          return '<tr>' +
+            '<td><div><strong>' + esc(p.name || p.project_id) + '</strong></div><div class="mono muted">' + esc(p.root_path) + '</div></td>' +
+            '<td>' + gitCell + '</td>' +
+            '<td>' + wtCell + '</td>' +
+            '<td class="mono">' + running + ' active / ' + pJobs.length + ' total</td>' +
+            '<td><div class="toolbar">' +
+              '<button type="button" class="btn btn-sm" data-proj-refresh="' + esc(p.project_id) + '">Refresh</button>' +
+              '<button type="button" class="btn btn-danger btn-sm" data-proj-delete="' + esc(p.project_id) + '">Remove</button>' +
+            '</div></td></tr>';
+        }).join("") + '</tbody></table>';
+    } catch (err) {
+      wrap.innerHTML = '<div class="diag-item danger"><div><strong>Failed to load projects</strong><div class="muted">' + esc(err.message) + '</div></div></div>';
+    }
+  }
+
+  /* ---------------- 3. JOBS & FIXED CURSOR LOGS ---------------- */
+  async function loadJobs() {
+    const wrap = $("jobs-table-wrap");
+    const status = $("jobs-status-filter") ? $("jobs-status-filter").value : "all";
+    try {
+      const d = await apiGet("/api/jobs?status=" + encodeURIComponent(status) + "&limit=100");
+      const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+      if ($("jobs-total-pill")) $("jobs-total-pill").textContent = String(jobs.length);
+
+      const adm = d.admission || {};
+      const admBanner = $("jobs-admission-banner");
+      if (admBanner) {
+        if (adm.accepting === false) {
+          admBanner.classList.remove("hidden");
+          $("jobs-admission-text").textContent = "Job admission paused: " + (adm.error || "Inspect jobs and resume admission when ready.");
+        } else {
+          admBanner.classList.add("hidden");
+        }
+      }
+
+      if (jobs.length === 0) {
+        wrap.innerHTML = '<div class="empty-state">No jobs match the current filter.</div>';
+        return;
+      }
+      wrap.innerHTML = '<table class="data-table"><thead><tr><th>Job</th><th>Status</th><th>PID</th><th>Exit</th></tr></thead><tbody>' +
+        jobs.map((j) => {
+          const sel = j.id === state.selectedJobId ? " selected" : "";
+          return '<tr class="selectable' + sel + '" data-select-job="' + esc(j.id) + '" data-job-status="' + esc(j.status) + '">' +
+            '<td><div><strong>' + esc(j.name || j.id) + '</strong></div><div class="mono muted">' + esc(j.id) + '</div></td>' +
+            '<td><span class="pill ' + statusPillClass(j.status) + '">' + esc(j.status) + '</span></td>' +
+            '<td class="mono">' + (j.pid || "—") + '</td>' +
+            '<td class="mono">' + (j.exit_code != null ? esc(j.exit_code) : "—") + '</td></tr>';
+        }).join("") + '</tbody></table>';
+
+      if (!state.selectedJobId && jobs.length > 0) {
+        selectJob(jobs[0].id);
+      }
+    } catch (err) {
+      wrap.innerHTML = '<div class="diag-item danger"><div><strong>Failed to load jobs</strong><div class="muted">' + esc(err.message) + '</div></div></div>';
+    }
+  }
+
+  function selectJob(jobID) {
+    state.selectedJobId = jobID;
+    state.jobLogCursor = null;
+    $("job-log-output").textContent = "Loading log for " + jobID + "…";
+    $("job-log-error").classList.add("hidden");
+    $("btn-job-log-refresh").disabled = false;
+    $("btn-job-log-tail").disabled = false;
+    document.querySelectorAll("tr[data-select-job]").forEach((tr) => {
+      tr.classList.toggle("selected", tr.dataset.selectJob === jobID);
+    });
+    fetchJobLog(false);
+  }
+
+  async function fetchJobLog(incremental) {
+    if (!state.selectedJobId) return;
+    const errBox = $("job-log-error");
+    const outBox = $("job-log-output");
+    let url = "/api/job/log?id=" + encodeURIComponent(state.selectedJobId) + "&tail_lines=200";
+    if (incremental && state.jobLogCursor != null) {
+      url += "&cursor=" + encodeURIComponent(String(state.jobLogCursor));
+    }
+    try {
+      const d = await apiGet(url);
+      errBox.classList.add("hidden");
+      const status = d.status || "unknown";
+      $("job-log-title").textContent = (d.name || state.selectedJobId) + " (" + status + ")";
+      const exitPart = d.exit_code != null ? " · exit " + d.exit_code : "";
+      const sizePart = d.log_size != null ? " · " + d.log_size + " bytes" : "";
+      const truncPart = d.truncated ? " · truncated" : "";
+      $("job-log-meta").textContent = state.selectedJobId + exitPart + sizePart + truncPart;
+
+      const active = status === "running" || status === "queued";
+      $("btn-job-stop").disabled = !active;
+
+      const metricsEl = $("job-log-metrics");
+      const m = d.metrics || {};
+      const keys = Object.keys(m);
+      metricsEl.innerHTML = keys.length > 0
+        ? keys.slice(0, 8).map((k) => '<span class="pill mono" style="margin-right:6px;">' + esc(k) + "=" + esc(m[k]) + '</span>').join("")
+        : "";
+
+      const chunk = typeof d.tail === "string"
+        ? d.tail
+        : (Array.isArray(d.tail_lines) ? d.tail_lines.join("\n") : "");
+
+      if (incremental && state.jobLogCursor != null) {
+        if (chunk) {
+          outBox.textContent = (outBox.textContent === "(no output yet)" ? "" : outBox.textContent + "\n") + chunk;
+          outBox.scrollTop = outBox.scrollHeight;
+        }
+      } else {
+        outBox.textContent = chunk || "(no output yet)";
+        outBox.scrollTop = outBox.scrollHeight;
+      }
+
+      if (typeof d.next_cursor === "number") {
+        state.jobLogCursor = d.next_cursor;
+      }
+      if (!active && state.jobLogAutoTail) {
+        toggleJobAutoTail(false);
+      }
+    } catch (err) {
+      errBox.textContent = "Log retrieval failed: " + err.message;
+      errBox.classList.remove("hidden");
+    }
+  }
+
+  function toggleJobAutoTail(force) {
+    const next = typeof force === "boolean" ? force : !state.jobLogAutoTail;
+    state.jobLogAutoTail = next;
+    $("btn-job-log-tail").textContent = "Auto-tail: " + (next ? "On" : "Off");
+    if (state.jobLogTimer) {
+      clearInterval(state.jobLogTimer);
+      state.jobLogTimer = null;
+    }
+    if (next) {
+      state.jobLogTimer = setInterval(() => fetchJobLog(true), 2000);
+    }
+  }
+
+  /* ---------------- 4. EXTENSIONS ---------------- */
+  async function loadExtensions() {
+    try {
+      const d = await apiGet("/api/extensions");
+      const pi = d.pi || {};
+      const pill = $("ext-status-pill");
+      pill.textContent = d.enabled ? "Enabled" : "Disabled";
+      pill.className = "pill " + (d.enabled ? "pill-ok" : "pill-muted");
+      $("btn-ext-reload").disabled = !d.enabled;
+
+      const exts = Array.isArray(pi.extensions) ? pi.extensions : [];
+      const errs = Array.isArray(pi.errors) ? pi.errors : [];
+      let sumHTML = '<div class="muted" style="margin-bottom:8px;">Configured paths: <span class="mono">' +
+        esc((d.config_paths || []).join(", ") || "(default discovery)") + '</span></div>';
+      if (!d.enabled) {
+        sumHTML += '<div class="empty-state">Pi extension runtime is disabled. Enable <code>enable_pi_extensions</code> in Settings and restart to load extensions. Compatibility checks remain available on the right.</div>';
+      } else if (exts.length === 0) {
+        sumHTML += '<div class="empty-state">Pi extension runtime is enabled, but no extensions were discovered.</div>';
+      } else {
+        sumHTML += '<table class="data-table"><thead><tr><th>Extension</th><th>Path</th></tr></thead><tbody>' +
+          exts.map((e) => '<tr><td><strong>' + esc(e.name || e.id || "extension") + '</strong></td><td class="mono muted">' + esc(e.path || "") + '</td></tr>').join("") +
+          '</tbody></table>';
+      }
+      if (errs.length > 0) {
+        sumHTML += '<div class="diag-list" style="margin-top:10px;">' + errs.map((e) => '<div class="diag-item danger"><span class="mono">' + esc(e) + '</span></div>').join("") + '</div>';
+      }
+      $("ext-summary").innerHTML = sumHTML;
+
+      const tools = Array.isArray(pi.tools) ? pi.tools : [];
+      const cmds = Array.isArray(pi.commands) ? pi.commands : [];
+      const hooks = Array.isArray(pi.hooks) ? pi.hooks : [];
+      let capHTML = '<div style="margin-bottom:10px;"><span class="pill pill-muted">Tools: ' + tools.length + '</span> <span class="pill pill-muted">Commands: ' + cmds.length + '</span> <span class="pill pill-muted">Hooks: ' + hooks.length + '</span></div>';
+      if (tools.length + cmds.length + hooks.length === 0) {
+        capHTML += '<div class="empty-state">No registered Pi tools, commands, or hooks.</div>';
+      } else {
+        capHTML += '<table class="data-table"><thead><tr><th>Type</th><th>Name</th><th>Detail</th></tr></thead><tbody>' +
+          tools.map((t) => '<tr><td><span class="pill pill-ok">Tool</span></td><td class="mono">pi:' + esc(t.name) + '</td><td class="muted">' + esc(t.description || "") + '</td></tr>').join("") +
+          cmds.map((c) => '<tr><td><span class="pill pill-muted">Command</span></td><td class="mono">' + esc(c.name) + '</td><td class="muted">' + esc(c.description || "") + '</td></tr>').join("") +
+          hooks.map((h) => '<tr><td><span class="pill pill-warn">Hook</span></td><td class="mono">' + esc(h.event || h.name || h) + '</td><td class="muted">' + esc(h.extension || "") + '</td></tr>').join("") +
+          '</tbody></table>';
+      }
+      $("ext-capabilities").innerHTML = capHTML;
+
+      const skillsObj = d.skills || {};
+      const skills = Array.isArray(skillsObj.skills) ? skillsObj.skills : [];
+      if (d.skills_error) {
+        $("ext-skills").innerHTML = '<div class="diag-item warning"><div><strong>Skills unavailable</strong><div class="muted">' + esc(d.skills_error) + '</div></div></div>';
+      } else if (skills.length === 0) {
+        $("ext-skills").innerHTML = '<div class="empty-state">No workspace skills installed.</div>';
+      } else {
+        $("ext-skills").innerHTML = '<table class="data-table"><thead><tr><th>Skill</th><th>Scope</th><th>Description</th></tr></thead><tbody>' +
+          skills.map((s) => '<tr><td class="mono"><strong>' + esc(s.name) + '</strong></td><td><span class="pill pill-muted">' + esc(s.scope || s.source || "workspace") + '</span></td><td class="muted">' + esc(s.description || "") + '</td></tr>').join("") +
+          '</tbody></table>';
+      }
+    } catch (err) {
+      $("ext-summary").innerHTML = '<div class="diag-item danger"><div><strong>Failed to load extensions</strong><div class="muted">' + esc(err.message) + '</div></div></div>';
+    }
+  }
+
+  /* ---------------- 5. CONNECTIONS ---------------- */
+  async function loadConnections() {
+    const grid = $("connections-grid");
+    try {
+      const d = await apiGet("/api/connections");
+      const mcp = d.mcp || {};
+      const oauth = d.oauth || {};
+      const cdp = d.cdp || {};
+      const desk = d.desktop || {};
+      const sess = d.sessions || {};
+
+      grid.innerHTML =
+        '<div class="panel"><div class="panel-header"><h2>MCP Gateway</h2><span class="pill ' + statusPillClass(mcp.status) + '">' + esc(mcp.status || "unknown") + '</span></div>' +
+          '<table class="data-table"><tbody>' +
+          '<tr><td class="muted">Endpoint</td><td class="mono">' + esc(mcp.endpoint) + '</td></tr>' +
+          '<tr><td class="muted">Bind</td><td class="mono">' + esc(mcp.bind) + '</td></tr>' +
+          '<tr><td class="muted">Tool mode</td><td class="mono">' + esc(mcp.tool_mode) + ' (structured: ' + esc(mcp.structured_output) + ')</td></tr>' +
+          '<tr><td class="muted">Cloudflare proxy</td><td class="mono">' + (mcp.trust_cloudflare ? "Trusted" : "Direct") + '</td></tr>' +
+          '</tbody></table></div>' +
+
+        '<div class="panel"><div class="panel-header"><h2>OAuth &amp; Identity</h2><span class="pill pill-ok">Required</span></div>' +
+          '<p class="muted" style="margin:0 0 8px;">' + esc(oauth.identity_boundary || "") + '</p>' +
+          '<table class="data-table"><tbody>' +
+          '<tr><td class="muted">Redirect URIs</td><td class="mono">' + esc((oauth.static_redirect_uris || []).join(", ") || "(dynamic / default)") + '</td></tr>' +
+          '<tr><td class="muted">Discovery</td><td class="mono">' + esc((oauth.metadata_paths || []).join(", ")) + '</td></tr>' +
+          '</tbody></table></div>' +
+
+        '<div class="panel"><div class="panel-header"><h2>Chrome DevTools (CDP)</h2><span class="pill ' + statusPillClass(cdp.status) + '">' + esc(cdp.status || "unknown") + '</span></div>' +
+          '<table class="data-table"><tbody>' +
+          '<tr><td class="muted">Loopback URL</td><td class="mono">' + esc(cdp.url || "(not configured)") + '</td></tr>' +
+          '<tr><td class="muted">Probe</td><td class="mono">' + (cdp.reachable ? "Connected (" + cdp.latency_ms + "ms)" : esc(cdp.error || "Not reachable")) + '</td></tr>' +
+          (cdp.browser ? '<tr><td class="muted">Browser</td><td class="mono">' + esc(cdp.browser) + '</td></tr>' : '') +
+          '</tbody></table></div>' +
+
+        '<div class="panel"><div class="panel-header"><h2>Desktop, PTY &amp; LSP</h2><span class="pill ' + statusPillClass(desk.status) + '">Desktop: ' + esc(desk.status) + '</span></div>' +
+          '<table class="data-table"><tbody>' +
+          '<tr><td class="muted">Desktop display</td><td class="mono">' + esc(desk.display || "—") + '</td></tr>' +
+          '<tr><td class="muted">Active PTY sessions</td><td class="mono">' + esc(sess.pty_active || 0) + '</td></tr>' +
+          '<tr><td class="muted">Running LSP servers</td><td class="mono">' + esc(sess.lsp_running || 0) + '</td></tr>' +
+          '</tbody></table></div>';
+    } catch (err) {
+      grid.innerHTML = '<div class="panel"><div class="diag-item danger"><div><strong>Failed to probe connections</strong><div class="muted">' + esc(err.message) + '</div></div></div></div>';
+    }
+  }
+
+  /* ---------------- 6. SETTINGS (CANONICAL 31-KEY SCHEMA) ---------------- */
+  function valuesEqual(a, b) {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function showSettingsBanner(kind, text) {
+    const el = $("settings-banner");
+    if (!el) return;
+    el.className = "banner banner-" + kind;
+    el.textContent = text;
+  }
+
+  function hideSettingsBanner() {
+    const el = $("settings-banner");
+    if (el) el.classList.add("hidden");
+  }
+
+  function updateSettingsToolbar() {
+    const dirtyCount = Object.keys(state.settingsDraft).length;
+    const pill = $("settings-dirty-pill");
+    if (pill) {
+      pill.textContent = dirtyCount === 0 ? "No unsaved changes" : dirtyCount + " unsaved change(s)";
+      pill.className = "pill " + (dirtyCount === 0 ? "pill-muted" : "pill-warn");
+    }
+    $("btn-settings-discard").disabled = dirtyCount === 0;
+    $("btn-settings-review").disabled = dirtyCount === 0;
+  }
+
+  function renderFieldInput(f, curVal) {
+    const disabled = f.read_only ? " disabled" : "";
+    const id = "cfg-" + f.key;
+    if (f.type === "bool") {
+      return '<label class="toggle-row" for="' + esc(id) + '"><input type="checkbox" id="' + esc(id) + '" data-cfg-key="' + esc(f.key) + '"' + (curVal ? " checked" : "") + disabled + '><span>' + (curVal ? "Enabled" : "Disabled") + '</span></label>';
+    }
+    if (f.type === "tri_bool") {
+      const v = curVal === null || curVal === undefined ? "unset" : (curVal ? "true" : "false");
+      return '<select id="' + esc(id) + '" class="select" data-cfg-key="' + esc(f.key) + '" data-cfg-type="tri_bool"' + disabled + '>' +
+        '<option value="unset"' + (v === "unset" ? " selected" : "") + '>Default / Unset</option>' +
+        '<option value="true"' + (v === "true" ? " selected" : "") + '>Enabled (true)</option>' +
+        '<option value="false"' + (v === "false" ? " selected" : "") + '>Disabled (false)</option>' +
+        '</select>';
+    }
+    if (f.type === "enum" && Array.isArray(f.options)) {
+      return '<select id="' + esc(id) + '" class="select" data-cfg-key="' + esc(f.key) + '" data-cfg-type="enum"' + disabled + '>' +
+        f.options.map((opt) => '<option value="' + esc(opt) + '"' + (String(curVal) === opt ? " selected" : "") + '>' + esc(opt) + '</option>').join("") +
+        '</select>';
+    }
+    if (f.type === "string_list") {
+      const text = Array.isArray(curVal) ? curVal.join("\n") : "";
+      return '<textarea id="' + esc(id) + '" class="textarea mono" data-cfg-key="' + esc(f.key) + '" data-cfg-type="string_list" placeholder="' + esc(f.placeholder || "One entry per line") + '"' + disabled + '>' + esc(text) + '</textarea>';
+    }
+    if (f.type === "int") {
+      const minAttr = f.min != null ? ' min="' + esc(f.min) + '"' : "";
+      const maxAttr = f.max != null ? ' max="' + esc(f.max) + '"' : "";
+      return '<input type="number" id="' + esc(id) + '" class="input mono" data-cfg-key="' + esc(f.key) + '" data-cfg-type="int" value="' + esc(curVal) + '"' + minAttr + maxAttr + disabled + '>';
+    }
+    return '<input type="text" id="' + esc(id) + '" class="input mono" data-cfg-key="' + esc(f.key) + '" data-cfg-type="string" value="' + esc(curVal == null ? "" : curVal) + '" placeholder="' + esc(f.placeholder || "") + '"' + disabled + '>';
+  }
+
+  function renderSettings() {
+    const snap = state.settingsSnapshot;
+    const container = $("settings-groups");
+    if (!snap || !container) return;
+
+    $("settings-rev-pill").textContent = "Rev " + (snap.revision || "absent");
+    const q = state.settingsSearch.trim().toLowerCase();
+
+    const byGroup = {};
+    for (const f of snap.fields || []) {
+      if (!byGroup[f.group]) byGroup[f.group] = [];
+      byGroup[f.group].push(f);
+    }
+
+    let html = "";
+    for (const g of snap.groups || []) {
+      const fields = (byGroup[g.id] || []).filter((f) => {
+        if (!q) return true;
+        return (f.key + " " + f.label + " " + f.description + " " + (f.env_var || "")).toLowerCase().includes(q);
+      });
+      if (fields.length === 0) continue;
+      html += '<section class="panel settings-group">' +
+        '<div class="panel-header"><div><h2>' + esc(g.title) + '</h2><p class="muted" style="margin:2px 0 0;">' + esc(g.description) + '</p></div>' +
+        (g.live ? '<span class="pill pill-ok">Live reloadable</span>' : '<span class="pill pill-muted">Restart required</span>') +
+        '</div><div class="settings-fields">' +
+        fields.map((f) => {
+          const hasDraft = Object.prototype.hasOwnProperty.call(state.settingsDraft, f.key);
+          const curVal = hasDraft ? state.settingsDraft[f.key] : f.persisted_value;
+          const errMsg = state.settingsErrors[f.key] || "";
+          const tags = [];
+          tags.push('<span class="pill ' + (f.live_reloadable ? "pill-ok" : "pill-muted") + '">' + (f.live_reloadable ? "Live" : "Restart") + '</span>');
+          if (f.overridden_by_cli) tags.push('<span class="pill pill-warn" title="CLI override active; saved value will not overwrite CLI flag">CLI: ' + esc(f.cli_flag) + '</span>');
+          else if (f.overridden_by_env) tags.push('<span class="pill pill-warn" title="Environment override active; never inadvertently persisted">Env: ' + esc(f.env_var) + '</span>');
+          else if (f.in_file) tags.push('<span class="pill pill-muted">File</span>');
+          else tags.push('<span class="pill pill-muted">Default</span>');
+          if (f.pending_restart) tags.push('<span class="pill pill-warn">Pending restart</span>');
+          if (f.deprecated) tags.push('<span class="pill pill-danger">Deprecated · Read-only</span>');
+
+          const effDiff = !valuesEqual(f.effective_value, f.persisted_value)
+            ? '<div class="field-meta">Effective: ' + esc(JSON.stringify(f.effective_value)) + ' · Persisted: ' + esc(JSON.stringify(f.persisted_value)) + '</div>'
+            : '<div class="field-meta">Key: ' + esc(f.key) + ' · Env: ' + esc(f.env_var) + ' · Default: ' + esc(JSON.stringify(f.default)) + '</div>';
+
+          return '<div class="field-card' + (hasDraft ? " dirty" : "") + (errMsg ? " invalid" : "") + '" data-field-card="' + esc(f.key) + '">' +
+            '<div class="field-top"><label class="field-label" for="cfg-' + esc(f.key) + '">' + esc(f.label) + '</label><div class="field-tags">' + tags.join("") + '</div></div>' +
+            '<p class="field-desc">' + esc(f.description) + '</p>' +
+            renderFieldInput(f, curVal) +
+            effDiff +
+            (errMsg ? '<div class="field-err">' + esc(errMsg) + '</div>' : '') +
+            '</div>';
+        }).join("") +
+        '</div></section>';
+    }
+    container.innerHTML = html || '<div class="empty-state">No settings match "' + esc(state.settingsSearch) + '".</div>';
+
+    const scope = snap.launch_scope || {};
+    const scopeEl = $("settings-launch-scope");
+    if (scopeEl) {
+      scopeEl.innerHTML = '<table class="data-table"><tbody>' +
+        Object.keys(scope).map((k) => '<tr><td class="mono muted">' + esc(k) + '</td><td class="mono">' + esc(scope[k] === "" ? "(unset)" : scope[k]) + '</td></tr>').join("") +
+        '</tbody></table>';
+    }
+    updateSettingsToolbar();
+  }
+
+  async function loadSettings() {
+    try {
+      const snap = await apiGet("/api/settings");
+      state.settingsSnapshot = snap;
+      state.settingsDraft = {};
+      state.settingsErrors = {};
+      hideSettingsBanner();
+      renderSettings();
+    } catch (err) {
+      showSettingsBanner("danger", "Failed to load settings: " + err.message);
+    }
+  }
+
+  function onSettingsInput(ev) {
+    const el = ev.target;
+    const key = el.dataset && el.dataset.cfgKey;
+    if (!key || !state.settingsSnapshot) return;
+    const field = (state.settingsSnapshot.fields || []).find((f) => f.key === key);
+    if (!field || field.read_only) return;
+
+    let val;
+    if (el.type === "checkbox") {
+      val = el.checked;
+      const span = el.parentElement && el.parentElement.querySelector("span");
+      if (span) span.textContent = val ? "Enabled" : "Disabled";
+    } else if (el.dataset.cfgType === "tri_bool") {
+      val = el.value === "unset" ? null : el.value === "true";
+    } else if (el.dataset.cfgType === "int") {
+      val = el.value === "" ? "" : Number(el.value);
+    } else if (el.dataset.cfgType === "string_list") {
+      val = el.value.split("\n").map((s) => s.trim()).filter(Boolean);
+    } else {
+      val = el.value;
+    }
+
+    if (valuesEqual(val, field.persisted_value)) {
+      delete state.settingsDraft[key];
+    } else {
+      state.settingsDraft[key] = val;
+    }
+    delete state.settingsErrors[key];
+    const card = el.closest("[data-field-card]");
+    if (card) {
+      card.classList.toggle("dirty", Object.prototype.hasOwnProperty.call(state.settingsDraft, key));
+      card.classList.remove("invalid");
+    }
+    updateSettingsToolbar();
+  }
+
+  async function openSettingsReview() {
+    const modal = $("modal-settings-save");
+    const body = $("modal-save-body");
+    const confirmBtn = $("btn-confirm-settings-save");
+    if (!modal || !state.settingsSnapshot) return;
+
+    body.innerHTML = '<p class="muted">Validating changes against canonical schema…</p>';
+    confirmBtn.disabled = true;
+    modal.showModal();
+
+    const resp = await apiPost("/api/settings/preview", {
+      revision: state.settingsSnapshot.revision,
+      patch: state.settingsDraft,
+    });
+    if (resp.status === 409) {
+      body.innerHTML = '<div class="diag-item danger"><div><strong>Conflict detected</strong><div class="muted">' + esc(resp.data.error) + '</div></div></div>';
+      return;
+    }
+    const res = resp.data.result || {};
+    const val = res.validation || {};
+    state.settingsErrors = val.field_errors || {};
+
+    if (!res.valid) {
+      renderSettings();
+      let errHTML = '<div class="diag-item danger" style="margin-bottom:10px;"><div><strong>Validation failed</strong></div></div>';
+      for (const [k, msg] of Object.entries(state.settingsErrors)) {
+        errHTML += '<div class="diff-row"><strong class="mono">' + esc(k) + '</strong>: ' + esc(msg) + '</div>';
+      }
+      for (const ce of val.cross_errors || []) {
+        errHTML += '<div class="diff-row">' + esc(ce) + '</div>';
+      }
+      body.innerHTML = errHTML;
+      return;
+    }
+
+    const changes = res.changes || [];
+    if (changes.length === 0) {
+      body.innerHTML = '<p class="muted">No persisted value changes detected.</p>';
+      return;
+    }
+    let html = "";
+    if ((res.live_changed || []).length > 0) {
+      html += '<div class="diag-item ok" style="margin-bottom:8px;"><div><strong>Applies live immediately:</strong> <span class="mono">' + esc(res.live_changed.join(", ")) + '</span></div></div>';
+    }
+    if ((res.restart_required || []).length > 0) {
+      html += '<div class="diag-item warning" style="margin-bottom:8px;"><div><strong>Requires manual daemon restart:</strong> <span class="mono">' + esc(res.restart_required.join(", ")) + '</span> (runtime will never auto-restart)</div></div>';
+    }
+    html += '<div class="diff-list">' + changes.map((c) =>
+      '<div class="diff-row"><div><strong class="mono">' + esc(c.key) + '</strong> ' +
+      (c.live_reloadable ? '<span class="pill pill-ok">Live</span>' : '<span class="pill pill-muted">Restart</span>') +
+      (c.masked_by_env ? ' <span class="pill pill-warn">Masked by Env</span>' : '') +
+      (c.masked_by_cli ? ' <span class="pill pill-warn">Masked by CLI</span>' : '') +
+      '</div><div class="mono muted" style="margin-top:4px;">' + esc(JSON.stringify(c.old_value)) + ' → <strong>' + esc(JSON.stringify(c.new_value)) + '</strong></div></div>'
+    ).join("") + '</div>';
+    body.innerHTML = html;
+    confirmBtn.disabled = false;
+  }
+
+  async function confirmSettingsSave() {
+    const modal = $("modal-settings-save");
+    const confirmBtn = $("btn-confirm-settings-save");
+    confirmBtn.disabled = true;
+    const resp = await apiPost("/api/settings/save", {
+      revision: state.settingsSnapshot.revision,
+      patch: state.settingsDraft,
+    });
+    modal.close();
+    if (!resp.ok) {
+      showSettingsBanner("danger", "Save failed: " + (resp.data.error || "Unknown error"));
+      if (resp.status === 409) loadSettings();
+      return;
+    }
+    const res = resp.data.result || {};
+    await loadSettings();
+    const parts = ["Configuration saved atomically."];
+    if ((res.live_changed || []).length) parts.push("Live applied: " + res.live_changed.join(", ") + ".");
+    if ((res.restart_required || []).length) parts.push("Restart required for: " + res.restart_required.join(", ") + ".");
+    showSettingsBanner((res.restart_required || []).length ? "warn" : "ok", parts.join(" "));
+  }
+
+  /* ---------------- Event Wiring ---------------- */
+  function bindEvents() {
+    document.addEventListener("click", async (ev) => {
+      const nav = ev.target.closest("[data-nav]");
+      if (nav) {
+        ev.preventDefault();
+        setPage(nav.dataset.nav);
+        return;
+      }
+      const closeModal = ev.target.closest("[data-close-modal]");
+      if (closeModal) {
+        const dlg = $(closeModal.dataset.closeModal);
+        if (dlg) dlg.close();
+        return;
+      }
+      const openJob = ev.target.closest("[data-open-job]");
+      if (openJob) {
+        state.selectedJobId = openJob.dataset.openJob;
+        setPage("jobs");
+        selectJob(state.selectedJobId);
+        return;
+      }
+      const selJob = ev.target.closest("[data-select-job]");
+      if (selJob) {
+        selectJob(selJob.dataset.selectJob);
+        return;
+      }
+      const projRef = ev.target.closest("[data-proj-refresh]");
+      if (projRef) {
+        projRef.disabled = true;
+        await apiPost("/api/projects/refresh", { project_id: projRef.dataset.projRefresh });
+        loadProjects();
+        return;
+      }
+      const projDel = ev.target.closest("[data-proj-delete]");
+      if (projDel) {
+        if (!confirm("Remove project registration " + projDel.dataset.projDelete + "? (Files on disk are not deleted.)")) return;
+        await apiPost("/api/projects/delete", { project_id: projDel.dataset.projDelete });
+        loadProjects();
+      }
+    });
+
+    $("global-banner-dismiss").addEventListener("click", hideGlobalBanner);
+    $("btn-overview-refresh").addEventListener("click", loadOverview);
+    $("btn-projects-refresh").addEventListener("click", loadProjects);
+    $("btn-jobs-refresh").addEventListener("click", loadJobs);
+    $("jobs-status-filter").addEventListener("change", loadJobs);
+    $("btn-job-log-refresh").addEventListener("click", () => fetchJobLog(true));
+    $("btn-job-log-tail").addEventListener("click", () => toggleJobAutoTail());
+    $("btn-job-stop").addEventListener("click", async () => {
+      if (!state.selectedJobId) return;
+      await apiPost("/api/jobs/control", { job_id: state.selectedJobId, action: "stop" });
+      loadJobs();
+      fetchJobLog(false);
+    });
+    $("btn-resume-admission").addEventListener("click", async () => {
+      const r = await apiPost("/api/jobs/control", { action: "resume_admission" });
+      if (!r.ok) showGlobalBanner("danger", esc(r.data.error || "Failed to resume admission"));
+      loadJobs();
+    });
+
+    $("form-project-upsert").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const msg = $("proj-form-msg");
+      const fd = new FormData(ev.target);
+      const payload = {
+        name: fd.get("name"),
+        root_path: fd.get("root_path"),
+        repo_url: fd.get("repo_url"),
+      };
+      msg.textContent = "Registering…";
+      const r = await apiPost("/api/projects/upsert", payload);
+      if (!r.ok) {
+        msg.textContent = "Error: " + (r.data.error || "failed");
+        return;
+      }
+      msg.textContent = "Project registered.";
+      ev.target.reset();
+      loadProjects();
+    });
+
+    $("btn-ext-refresh").addEventListener("click", loadExtensions);
+    $("btn-ext-reload").addEventListener("click", async () => {
+      const r = await apiPost("/api/extensions/reload", {});
+      if (!r.ok) showGlobalBanner("danger", "Reload failed: " + esc(r.data.error || "unknown error"));
+      loadExtensions();
+    });
+    $("form-ext-compat").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const resEl = $("ext-compat-result");
+      resEl.textContent = "Checking compatibility…";
+      const r = await apiPost("/api/extensions/compat", { path: $("ext-compat-path").value });
+      if (!r.ok) {
+        resEl.innerHTML = '<div class="diag-item danger">' + esc(r.data.error || "Check failed") + '</div>';
+        return;
+      }
+      resEl.innerHTML = '<pre class="log-box" style="min-height:120px; max-height:260px;">' + esc(JSON.stringify(r.data.result, null, 2)) + '</pre>';
+    });
+
+    $("btn-conn-refresh").addEventListener("click", loadConnections);
+
+    $("settings-search").addEventListener("input", (ev) => {
+      state.settingsSearch = ev.target.value;
+      renderSettings();
+    });
+    $("settings-groups").addEventListener("input", onSettingsInput);
+    $("settings-groups").addEventListener("change", onSettingsInput);
+    $("btn-settings-reload").addEventListener("click", async () => {
+      const r = await apiPost("/api/settings/reload", {});
+      if (!r.ok) showSettingsBanner("danger", "Reload failed: " + (r.data.error || "unknown error"));
+      else {
+        await loadSettings();
+        showSettingsBanner("ok", "Reloaded configuration from disk and re-applied live policy.");
+      }
+    });
+    $("btn-settings-discard").addEventListener("click", () => {
+      state.settingsDraft = {};
+      state.settingsErrors = {};
+      renderSettings();
+    });
+    $("btn-settings-reset").addEventListener("click", async () => {
+      if (!state.settingsSnapshot) return;
+      if (!confirm("Reset all editable settings (except workspace_root) to their canonical defaults?")) return;
+      const r = await apiPost("/api/settings/reset", { revision: state.settingsSnapshot.revision });
+      if (!r.ok) showSettingsBanner("danger", "Reset failed: " + (r.data.error || "unknown error"));
+      else {
+        await loadSettings();
+        showSettingsBanner("ok", "Settings reset to defaults.");
+      }
+    });
+    $("btn-settings-review").addEventListener("click", openSettingsReview);
+    $("btn-confirm-settings-save").addEventListener("click", confirmSettingsSave);
+
+    $("btn-emergency-stop").addEventListener("click", () => {
+      $("modal-estop").showModal();
+    });
+    $("btn-confirm-estop").addEventListener("click", async () => {
+      $("modal-estop").close();
+      const r = await apiPost("/emergency-stop", {});
+      if (r.ok) {
+        applySSEState({ stopped: true, stopping: false });
+      } else {
+        showGlobalBanner("danger", "Emergency stop failed.");
+      }
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      const tag = (ev.target && ev.target.tagName || "").toLowerCase();
+      const typing = tag === "input" || tag === "textarea" || tag === "select";
+      if (ev.key === "/" && !typing && state.page === "settings") {
+        ev.preventDefault();
+        $("settings-search").focus();
+        return;
+      }
+      if (typing) return;
+      const now = Date.now();
+      if (state.lastKey === "g" && now - state.lastKeyAt < 900) {
+        const map = { o: "overview", p: "projects", j: "jobs", e: "extensions", c: "connections", s: "settings" };
+        if (map[ev.key]) {
+          ev.preventDefault();
+          setPage(map[ev.key]);
+        }
+        state.lastKey = null;
+        return;
+      }
+      if (ev.key === "g") {
+        state.lastKey = "g";
+        state.lastKeyAt = now;
+      }
+    });
+
+    window.addEventListener("hashchange", () => {
+      const h = location.hash.replace(/^#/, "");
+      if (PAGES.includes(h) && h !== state.page) setPage(h, false);
+    });
+  }
+
+  function init() {
+    bindEvents();
+    connectSSE();
+    const initial = location.hash.replace(/^#/, "");
+    setPage(PAGES.includes(initial) ? initial : "overview", false);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
   }
 })();

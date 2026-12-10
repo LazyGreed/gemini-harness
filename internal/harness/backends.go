@@ -87,6 +87,57 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 		}
 	}
 	isEditOp := name == "file_write" || name == "file_edit" || name == "apply_patch"
+	if name == "file_search" {
+		mode := strings.ToLower(strings.TrimSpace(argutil.Str(forwardArgs, "mode", "")))
+		_, hasQuery := forwardArgs["query"]
+		_, hasKinds := forwardArgs["kinds"]
+		_, hasExts := forwardArgs["extensions"]
+		_, hasCS := forwardArgs["case_sensitive"]
+		if hasQuery || hasKinds || hasExts || hasCS || mode == "go" || mode == "auto" {
+			return app.search.Call(ctx, "file_search", forwardArgs)
+		}
+		// Strip mode="text" before forwarding to compute's file_search.
+		if _, hasMode := forwardArgs["mode"]; hasMode {
+			clean := make(map[string]any, len(forwardArgs))
+			for k, v := range forwardArgs {
+				if k != "mode" {
+					clean[k] = v
+				}
+			}
+			forwardArgs = clean
+		}
+		return app.compute.Call(ctx, name, forwardArgs)
+	}
+	if name == "file_edit" {
+		if _, hasEdits := args["edits"]; hasEdits {
+			return app.callMultiEdit(ctx, app.Config().WorkspaceRoot, app.ExecutionMode().IsHost(), args)
+		}
+		if argutil.Bool(args, "dry_run", false) {
+			singleEdit := map[string]any{
+				"path":            argutil.Str(args, "path", ""),
+				"old_text":        argutil.Str(args, "old_text", ""),
+				"new_text":        argutil.Str(args, "new_text", ""),
+				"replace_all":     argutil.Bool(args, "replace_all", false),
+				"expected_sha256": argutil.Str(args, "expected_sha256", ""),
+			}
+			synth := map[string]any{
+				"edits":       []any{singleEdit},
+				"dry_run":     true,
+				"diagnostics": wantDiag,
+			}
+			return app.callMultiEdit(ctx, app.Config().WorkspaceRoot, app.ExecutionMode().IsHost(), synth)
+		}
+		// Strip dry_run=false before forwarding to compute's file_edit.
+		if _, hasDry := forwardArgs["dry_run"]; hasDry {
+			clean := make(map[string]any, len(forwardArgs))
+			for k, v := range forwardArgs {
+				if k != "dry_run" {
+					clean[k] = v
+				}
+			}
+			forwardArgs = clean
+		}
+	}
 	if !isEditOp {
 		started := time.Now()
 		res, err := app.compute.Call(ctx, name, forwardArgs)
@@ -336,13 +387,41 @@ func (app *Application) processPiToolResult(ctx context.Context, tool string, ar
 
 // CallPiExt handles the pi_extensions multiplexed management and invocation operation.
 func (app *Application) CallPiExt(ctx context.Context, name string, args map[string]any) (any, error) {
-	if app.piext == nil {
-		return nil, errors.New("pi extensions are disabled; set enable_pi_extensions = true in config.toml")
-	}
 	if name != "pi_extensions" {
 		return nil, fmt.Errorf("unknown piext tool %q", name)
 	}
 	action, _ := args["action"].(string)
+	if action == "compat" {
+		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		if rawPath == "" {
+			rawPath = strings.TrimSpace(argutil.Str(args, "source", ""))
+		}
+		if rawPath == "" {
+			return nil, errors.New("pi_extensions: path or source is required for compat")
+		}
+		resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, true)
+		if err != nil {
+			return nil, fmt.Errorf("pi_extensions compat path: %w", err)
+		}
+		report, err := piext.VerifyPackageCompat(ctx, resolved)
+		if err != nil {
+			return nil, fmt.Errorf("pi_extensions compat: %w", err)
+		}
+		return map[string]any{"ok": true, "report": report}, nil
+	}
+	if app.piext == nil {
+		if action == "status" {
+			return map[string]any{
+				"ok":      true,
+				"enabled": false,
+				"status": map[string]any{
+					"enabled": false,
+					"loaded":  0,
+				},
+			}, nil
+		}
+		return nil, errors.New("pi extensions are disabled; set enable_pi_extensions = true in config.toml")
+	}
 	switch action {
 	case "status":
 		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
@@ -519,10 +598,11 @@ func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string,
 		path := argutil.Str(m, "path", "")
 		prePaths = append(prePaths, path)
 		specs = append(specs, devtools.EditSpec{
-			Path:       path,
-			OldText:    argutil.Str(m, "old_text", ""),
-			NewText:    argutil.Str(m, "new_text", ""),
-			ReplaceAll: argutil.Bool(m, "replace_all", false),
+			Path:           path,
+			OldText:        argutil.Str(m, "old_text", ""),
+			NewText:        argutil.Str(m, "new_text", ""),
+			ReplaceAll:     argutil.Bool(m, "replace_all", false),
+			ExpectedSHA256: argutil.Str(m, "expected_sha256", ""),
 		})
 	}
 	dryRun := argutil.Bool(args, "dry_run", false)

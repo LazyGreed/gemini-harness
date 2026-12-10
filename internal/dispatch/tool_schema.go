@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -23,6 +24,177 @@ func (op Operation) MarshalJSON() ([]byte, error) {
 		wire.Arguments = &op.Arguments
 	}
 	return json.Marshal(wire)
+}
+
+// ActionSummary returns a focused Operation description scoped to a single action on multiplexed operations.
+func (op Operation) ActionSummary(action string) (Operation, error) {
+	if len(op.Actions) == 0 {
+		return Operation{}, fmt.Errorf("%s does not support action-scoped schemas", op.Name)
+	}
+	readOnly, ok := op.Actions[action]
+	if !ok {
+		return Operation{}, fmt.Errorf("%s: unknown action %q (valid: %s)", op.Name, action, strings.Join(slices.Sorted(maps.Keys(op.Actions)), ", "))
+	}
+	out := op
+	out.ReadOnly = readOnly
+	out.Actions = map[string]bool{action: readOnly}
+	out.Arguments = nil
+	out.InputSchema = op.actionInputSchema(action)
+	return out, nil
+}
+
+type actionFieldSpec struct {
+	required string
+	optional string
+}
+
+var actionSchemasByOp = map[string]map[string]actionFieldSpec{
+	"job_control": {
+		"stop":             {"job_id", "wait_sec"},
+		"kill":             {"job_id", ""},
+		"wait":             {"job_id", "wait_sec"},
+		"resume_admission": {"", ""},
+	},
+	"skill_manage": {
+		"list":          {"", "project_id"},
+		"read":          {"name", "project_id"},
+		"read_file":     {"name path", "project_id"},
+		"install_local": {"name source", "project_id"},
+		"install_git":   {"name source", "project_id"},
+		"remove":        {"name", "project_id"},
+	},
+	"pi_extensions": {
+		"status":       {"", ""},
+		"reload":       {"", ""},
+		"pkg_list":     {"", ""},
+		"pkg_install":  {"source", "name"},
+		"pkg_remove":   {"name", ""},
+		"pkg_update":   {"", "name"},
+		"compat":       {"", "path source"},
+		"call_tool":    {"name", "args"},
+		"call_command": {"name", "args"},
+	},
+	"project_manage": {
+		"list":    {"", ""},
+		"get":     {"project_id", ""},
+		"upsert":  {"", "project_id name root_path repo_url description"},
+		"delete":  {"project_id", ""},
+		"refresh": {"project_id", ""},
+	},
+	"resource_lock": {
+		"status":  {"", "resource project_id"},
+		"list":    {"", "project_id"},
+		"acquire": {"resource", "holder owner_job_id ttl_sec note force project_id"},
+		"renew":   {"resource", "holder ttl_sec note project_id"},
+		"release": {"resource", "holder force project_id"},
+	},
+	"checkpoint_manage": {
+		"list":    {"", "project_id"},
+		"create":  {"", "label paths project_id"},
+		"restore": {"checkpoint_id", "project_id"},
+		"delete":  {"checkpoint_id", "project_id"},
+	},
+	"context_mode": {
+		"list":       {"", "source_prefix"},
+		"get":        {"entry_id", ""},
+		"index":      {"source content", "metadata"},
+		"query":      {"query", "entry_ids source_prefix max_hits max_bytes context_lines"},
+		"read_range": {"entry_id", "start_line end_line max_bytes"},
+		"delete":     {"entry_id", ""},
+	},
+	"git_ops": {
+		"status": {"", "repo_path project_id paths"},
+		"diff":   {"", "repo_path project_id paths staged ref context stat"},
+		"log":    {"", "repo_path project_id paths ref max_count"},
+		"branch": {"", "repo_path project_id branch_action name start"},
+		"commit": {"message", "repo_path project_id paths include_untracked amend allow_empty no_verify"},
+		"fetch":  {"", "repo_path project_id remote prune tags"},
+		"pull":   {"", "repo_path project_id remote name rebase"},
+		"push":   {"", "repo_path project_id remote refspecs set_upstream"},
+		"tag":    {"", "repo_path project_id tag_action name ref message"},
+		"stash":  {"", "repo_path project_id stash_action message stash_ref include_untracked"},
+	},
+	"artifact_manage": {
+		"list":   {"", "kind session_id name_prefix limit"},
+		"get":    {"artifact_id", ""},
+		"read":   {"artifact_id", "max_bytes"},
+		"put":    {"name", "kind mime_type content content_base64 labels session_id"},
+		"delete": {"artifact_id", ""},
+	},
+	"semantic_nav": {
+		"symbols":        {"", "query kind path limit"},
+		"references":     {"symbol", "path limit"},
+		"dependencies":   {"", "path limit"},
+		"affected_files": {"changed_paths", "limit"},
+		"refresh":        {"", ""},
+	},
+	"account_continuation": {
+		"list":    {"", "status project_id"},
+		"get":     {"continuation_id", ""},
+		"create":  {"source_account target_account summary", "project_id branch commit_sha open_tasks artifact_ids receipt_ids next_actions ttl_sec"},
+		"consume": {"continuation_id", "actor_account"},
+		"revoke":  {"continuation_id", "actor_account"},
+	},
+}
+
+func (op Operation) actionInputSchema(action string) json.RawMessage {
+	table, hasTable := actionSchemasByOp[op.Name]
+	if !hasTable {
+		return op.Schema()
+	}
+	spec, ok := table[action]
+	if !ok {
+		return op.Schema()
+	}
+	props := SchemaFields{
+		"action": SchemaFields{"type": "string", "const": action},
+	}
+	req := []string{"action"}
+	for _, key := range strings.Fields(spec.required) {
+		if a, exists := op.Arguments[key]; exists && !a.hidden {
+			props[key] = argumentSchemaField(a)
+			req = append(req, key)
+		}
+	}
+	for _, key := range strings.Fields(spec.optional) {
+		if a, exists := op.Arguments[key]; exists && !a.hidden {
+			props[key] = argumentSchemaField(a)
+		}
+	}
+	root := SchemaFields{
+		"type":                 "object",
+		"properties":           props,
+		"required":             req,
+		"additionalProperties": false,
+	}
+	return encodeSchema(root)
+}
+
+func argumentSchemaField(arg Argument) SchemaFields {
+	field := SchemaFields{"type": arg.Type}
+	if len(arg.Enum) > 0 && arg.enumAction == "" {
+		values := slices.Clone(arg.Enum)
+		if arg.blankDefault {
+			values = append(values, "")
+		}
+		field["enum"] = values
+	}
+	if arg.Description != "" {
+		field["description"] = arg.Description
+	}
+	if arg.Default != nil {
+		field["default"] = arg.Default
+	}
+	if arg.items != "" {
+		field["items"] = SchemaFields{"type": arg.items}
+	}
+	if arg.minItems > 0 {
+		field["minItems"] = arg.minItems
+	}
+	if arg.maxItems > 0 {
+		field["maxItems"] = arg.maxItems
+	}
+	return field
 }
 
 // DescriptionSummary returns a copy of op formatted either with full InputSchema or with Argument metadata.
@@ -201,11 +373,17 @@ func (op Operation) OutputSchema() json.RawMessage {
 			})
 		}
 		full := operationSchema("input_schema", "arguments")
-		compact := outputObject(SchemaFields{
-			"name":        SchemaFields{"type": "string"},
-			"description": SchemaFields{"type": "string"},
-			"read_only":   SchemaFields{"type": "boolean"},
-		})
+		compact := SchemaFields{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"name", "description", "read_only"},
+			"properties": SchemaFields{
+				"name":              SchemaFields{"type": "string"},
+				"description":       SchemaFields{"type": "string"},
+				"read_only":         SchemaFields{"type": "boolean"},
+				"actions_read_only": SchemaFields{"type": "object", "additionalProperties": SchemaFields{"type": "boolean"}},
+			},
+		}
 		variants = []SchemaFields{listed(operationSchema("arguments", "input_schema")), listed(full), full, listed(compact)}
 	case "batch", "batch_read":
 		item := SchemaFields{

@@ -254,11 +254,18 @@ func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) 
 }
 
 func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
+	actionFilter := strings.TrimSpace(argutil.Str(args, "action", ""))
 	if name, _ := args["name"].(string); name != "" {
 		if described, known := d.catalog[name]; known {
+			if actionFilter != "" {
+				return described.ActionSummary(actionFilter)
+			}
 			return described.DescriptionSummary(true), nil
 		}
 		if described, known := d.published[name]; known {
+			if actionFilter != "" {
+				return described.ActionSummary(actionFilter)
+			}
 			return described.DescriptionSummary(true), nil
 		}
 		if strings.HasPrefix(name, "pi:") && d.piextLookup != nil {
@@ -268,17 +275,42 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 		}
 		return nil, d.UnknownOperationError(name)
 	}
-	items := make([]Operation, 0, len(d.catalog))
 	includeSchemas := args["include_schemas"] == true
 	compact := args["compact"] == true
 	query := strings.ToLower(strings.TrimSpace(argutil.Str(args, "query", "")))
+
+	type scoredOp struct {
+		op    Operation
+		score int
+	}
+	candidates := make([]scoredOp, 0, len(d.catalog))
 	for _, item := range SortedOperations(d.catalog) {
 		if item.hideFromDescribe {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(item.Name), query) &&
-			!strings.Contains(strings.ToLower(item.Description), query) &&
-			!strings.Contains(strings.ToLower(item.backend), query) {
+		if query != "" {
+			score := scoreOperationIntent(item, query)
+			if score == 0 {
+				continue
+			}
+			candidates = append(candidates, scoredOp{op: item, score: score})
+		} else {
+			candidates = append(candidates, scoredOp{op: item, score: 1})
+		}
+	}
+	if query != "" {
+		sort.SliceStable(candidates, func(i, j int) bool {
+			if candidates[i].score != candidates[j].score {
+				return candidates[i].score > candidates[j].score
+			}
+			return candidates[i].op.Name < candidates[j].op.Name
+		})
+	}
+	items := make([]Operation, 0, len(candidates))
+	for _, c := range candidates {
+		item := c.op
+		if includeSchemas {
+			items = append(items, item.DescriptionSummary(true))
 			continue
 		}
 		if compact {
@@ -289,7 +321,16 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 			})
 			continue
 		}
-		items = append(items, item.DescriptionSummary(includeSchemas))
+		// Concise default discovery entry: name, description, read_only, and action map (schemas load on demand via name=...).
+		concise := Operation{
+			Name:        item.Name,
+			Description: item.Description,
+			ReadOnly:    item.ReadOnly,
+		}
+		if len(item.Actions) > 0 {
+			concise.Actions = item.Actions
+		}
+		items = append(items, concise)
 	}
 	resp := map[string]any{"ok": true, "operations": items}
 	if d.describeExtra != nil {
@@ -298,6 +339,124 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 		}
 	}
 	return resp, nil
+}
+
+var intentSynonyms = map[string][]string{
+	"stop":      {"cancel", "kill", "halt", "abort", "control"},
+	"cancel":    {"stop", "kill", "abort", "control"},
+	"kill":      {"stop", "cancel", "control"},
+	"edit":      {"modify", "replace", "patch", "write", "multi"},
+	"modify":    {"edit", "replace", "patch", "write"},
+	"replace":   {"edit", "patch"},
+	"search":    {"find", "grep", "symbol", "query", "lookup"},
+	"find":      {"search", "grep", "symbol", "tree"},
+	"grep":      {"search", "regex", "file_search"},
+	"symbol":    {"search", "file_search", "semantic", "lsp"},
+	"log":       {"tail", "progress", "inspect", "job"},
+	"logs":      {"tail", "progress", "inspect", "job"},
+	"progress":  {"job_inspect", "status", "tail", "metrics"},
+	"job":       {"jobs", "background", "start", "inspect", "control"},
+	"jobs":      {"job", "background", "start", "inspect", "control"},
+	"ext":       {"extension", "extensions", "pi", "compat", "plugin"},
+	"extension": {"extensions", "pi", "compat", "plugin"},
+	"plugin":    {"extension", "extensions", "pi"},
+	"compat":    {"compatibility", "pi_extensions", "verify"},
+	"skill":     {"skills", "skill_manage"},
+	"skills":    {"skill", "skill_manage"},
+	"git":       {"commit", "branch", "diff", "status", "push", "pull", "stash"},
+	"browser":   {"cdp", "chrome", "dom", "screenshot", "web"},
+	"web":       {"fetch", "http", "url", "browser", "cdp"},
+	"test":      {"tests", "pytest", "cargo", "npm", "go"},
+	"terminal":  {"pty", "shell", "exec", "repl"},
+	"shell":     {"exec", "command", "pty", "code"},
+	"lock":      {"lease", "mutex", "resource_lock"},
+	"gpu":       {"vram", "nvidia", "telemetry", "status"},
+}
+
+func scoreOperationIntent(op Operation, query string) int {
+	nameLower := strings.ToLower(op.Name)
+	descLower := strings.ToLower(op.Description)
+	backendLower := strings.ToLower(op.backend)
+
+	if nameLower == query {
+		return 100
+	}
+	score := 0
+	if strings.HasPrefix(nameLower, query) {
+		score += 70
+	} else if strings.Contains(nameLower, query) {
+		score += 50
+	}
+	if strings.Contains(descLower, query) {
+		score += 25
+	}
+	if backendLower == query {
+		score += 20
+	} else if strings.Contains(backendLower, query) {
+		score += 10
+	}
+
+	nameTokens := splitOpTokens(nameLower)
+	qTokens := splitOpTokens(query)
+	if len(qTokens) == 0 {
+		return score
+	}
+	for _, qt := range qTokens {
+		if qt == "" {
+			continue
+		}
+		matched := false
+		for _, nt := range nameTokens {
+			if nt == qt {
+				score += 40
+				matched = true
+				break
+			}
+			if strings.HasPrefix(nt, qt) || strings.HasPrefix(qt, nt) {
+				score += 24
+				matched = true
+				break
+			}
+		}
+		for act := range op.Actions {
+			actLower := strings.ToLower(act)
+			if actLower == qt {
+				score += 35
+				matched = true
+				break
+			}
+			if strings.Contains(actLower, qt) {
+				score += 18
+				matched = true
+				break
+			}
+		}
+		if !matched && strings.Contains(descLower, qt) {
+			score += 16
+			matched = true
+		}
+		if !matched && strings.Contains(backendLower, qt) {
+			score += 12
+			matched = true
+		}
+		if !matched {
+			for _, syn := range intentSynonyms[qt] {
+				if strings.Contains(nameLower, syn) {
+					score += 14
+					break
+				}
+				if _, ok := op.Actions[syn]; ok {
+					score += 12
+					break
+				}
+				if strings.Contains(descLower, syn) {
+					score += 8
+					break
+				}
+			}
+		}
+	}
+	return score
 }
 
 func (d *Dispatcher) executeIdempotent(ctx context.Context, rawKey string, call PreparedCall) (any, error) {

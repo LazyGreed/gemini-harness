@@ -65,8 +65,8 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 		t.Fatal("describe catalog changed when schemas were requested")
 	}
 	for i, op := range full.Operations {
-		if op.Name == "code_run" || op.Name == "cua_page" || op.Arguments != nil || brief.Operations[i].Arguments == nil || brief.Operations[i].InputSchema != nil {
-			t.Fatalf("invalid compact description for %s: %+v", op.Name, brief.Operations[i])
+		if op.Name == "code_run" || op.Name == "cua_page" || op.Arguments != nil || brief.Operations[i].Arguments != nil || brief.Operations[i].InputSchema != nil {
+			t.Fatalf("invalid concise description for %s: %+v", op.Name, brief.Operations[i])
 		}
 		if string(op.InputSchema) != string(directTools[op.Name]) {
 			t.Fatalf("%s describe and tools/list disagree", op.Name)
@@ -76,11 +76,11 @@ func TestRuntimeSchemaDiscovery(t *testing.T) {
 			action := schema["properties"].(map[string]any)["action"].(map[string]any)
 			want := slices.Sorted(maps.Keys(op.Actions))
 			got := action["enum"].([]any)
-			if len(want) != len(got) || action["default"] != brief.Operations[i].Arguments["action"].Default {
+			if len(want) != len(got) {
 				t.Fatalf("%s action schema did not match catalog: %v", op.Name, action)
 			}
-			for i, value := range want {
-				if value != got[i] {
+			for j, value := range want {
+				if value != got[j] {
 					t.Fatalf("%s action enum %v, want %v", op.Name, got, want)
 				}
 			}
@@ -581,7 +581,7 @@ func TestErrorHintsAndCatalog(t *testing.T) {
 	}
 
 	_, err = app.Dispatch().Prepare("job_cancel", nil)
-	if err == nil || !strings.Contains(err.Error(), `unknown operation "job_cancel"`) || !strings.Contains(err.Error(), "(did you mean:") || !strings.Contains(err.Error(), "job_stop") || !strings.Contains(err.Error(), "job_control") {
+	if err == nil || !strings.Contains(err.Error(), `unknown operation "job_cancel"`) || !strings.Contains(err.Error(), "(did you mean:") || !strings.Contains(err.Error(), "job_control") {
 		t.Fatalf("expected did-you-mean hint from Prepare, got: %v", err)
 	}
 	_, err = app.Dispatch().Call(context.Background(), "describe", map[string]any{"name": "job_cancel"})

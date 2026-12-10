@@ -1,155 +1,348 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="same-origin"><meta name="color-scheme" content="light dark">
-<title>Control Center · Gemini Harness</title>
-<style>
-:root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,monospace;--bg:#f5f5f0;--panel:#fff;--sub:#eef0ea;--ink:#1a211c;--muted:#4e5b52;--rule:#d8ddd5;--ctrl:#7e8a80;--ok:#1d5c42;--ok-bg:#e5f1eb;--warn:#9a5b13;--warn-bg:#fdf3e4;--bad:#9a2b25;--bad-bg:#fbeae7;--bad-ink:#fff;--term-bg:#111613;--term-ink:#dce8de;--gap:1rem;--pad:.85rem}
-@media(prefers-color-scheme:dark){:root{--bg:#121714;--panel:#1a211d;--sub:#222c26;--ink:#edf0ea;--muted:#aebbb0;--rule:#313d35;--ctrl:#66796b;--ok:#7fd4a4;--ok-bg:#1f3328;--warn:#f0b868;--warn-bg:#332717;--bad:#f29d94;--bad-bg:#382220;--bad-ink:#271210;--term-bg:#0b0f0d;--term-ink:#d5e6d8}}
-*,*::before,*::after{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);line-height:1.45;overflow-wrap:anywhere}
-h1,h2,p,ul,dl,dd,pre{margin:0}h1{font-size:1.55rem;font-weight:720}h2{font-size:.94rem;font-weight:680}code,pre,.mv{font-family:var(--mono)}a[href],button{cursor:pointer}
-.frame{max-inline-size:78rem;margin-inline:auto;padding-inline:clamp(1rem,3vw,2rem)}.top{background:var(--panel);border-block-start:3px solid var(--ok);border-block-end:1px solid var(--rule)}
-.top-in,.ov,.head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.55rem}.top-in{padding-block:.65rem}
-.brand{color:var(--ok);font-weight:740;display:flex;align-items:center;gap:.45rem}.pills,.btns,.checks{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}
-.pill{padding:.16rem .52rem;border-radius:999px;font-size:.75rem;font-weight:650;border:1px solid var(--rule);background:var(--sub);color:var(--muted)}
-.pill.ok{border-color:var(--ok);background:var(--ok-bg);color:var(--ok)}.pill.warn{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}.pill.bad{border-color:var(--bad);background:var(--bad-bg);color:var(--bad)}
-main{padding-block:1rem 2.25rem}.ov{margin-block-end:var(--gap)}.meta,.note,.sub{color:var(--muted);font-size:.82rem}.sub{display:block;font-size:.75rem}
-.btn{display:inline-flex;align-items:center;justify-content:center;min-block-size:2rem;padding:.25rem .7rem;border:1px solid var(--ctrl);border-radius:.35rem;background:var(--panel);color:var(--ink);font:inherit;font-size:.8rem;font-weight:620;text-decoration:none}
-.btn:hover{background:var(--ok-bg);border-color:var(--ok);color:var(--ok)}.btn.pri{background:var(--ok);border-color:var(--ok);color:var(--panel)}.btn.sm{min-block-size:1.7rem;padding:.15rem .48rem;font-size:.75rem}
-.btn.bad{border-color:var(--bad);color:var(--bad)}.btn.bad:hover{background:var(--bad-bg)}.btn.stop{background:var(--bad);border-color:var(--bad);color:var(--bad-ink)}
-.stop-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.75rem;padding:var(--pad);background:var(--panel);border:1px solid var(--rule);border-inline-start:4px solid var(--bad);border-radius:.45rem}
-.stop-bar.on{background:var(--bad-bg)}.stop-bar h2,.fail{color:var(--bad)}
-.g2{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:var(--gap);margin-block-start:var(--gap)}
-.panel{min-inline-size:0;border:1px solid var(--rule);border-radius:.45rem;background:var(--panel);font-size:.86rem;overflow:hidden}
-.head{padding:.6rem var(--pad);border-block-end:1px solid var(--rule);background:var(--sub)}.body{padding:var(--pad)}.note{padding:.6rem var(--pad)}
-.rows{padding:0;list-style:none}.rows>*{display:grid;gap:.2rem .65rem;padding:.5rem var(--pad);align-items:center}.rows>*+*{border-block-start:1px solid var(--rule)}
-.row{grid-template-columns:minmax(0,1fr) auto}.name,.perm dt{font-weight:620}.stat{color:var(--muted);font-size:.8rem;display:flex;align-items:center;gap:.35rem;justify-content:flex-end}
-.perm{grid-template-columns:min(6rem,32%) minmax(0,1fr)}.perm dd{color:var(--muted);font-size:.82rem}
-.pform{display:flex;flex-wrap:wrap;gap:.65rem .9rem;align-items:flex-end}.fld{display:flex;flex-direction:column;gap:.2rem;font-size:.76rem;color:var(--muted)}
-.fld input[type="text"],.fld select{padding:.35rem .55rem;border:1px solid var(--ctrl);border-radius:.3rem;background:var(--bg);color:var(--ink);font:inherit;font-size:.82rem}
-.checks label{display:inline-flex;align-items:center;gap:.3rem;font-size:.82rem;font-weight:560;cursor:pointer}
-.term{background:var(--term-bg);color:var(--term-ink);padding:.65rem;border-radius:.35rem;font-size:.76rem;line-height:1.4;max-block-size:15rem;min-block-size:5rem;overflow:auto;white-space:pre-wrap;word-break:break-word}
-.ml{display:flex;justify-content:space-between;gap:.5rem}.mv{color:var(--ok);font-size:.8rem}meter{display:block;inline-size:100%;block-size:.55rem}
-@media(min-width:52rem){.g2{grid-template-columns:repeat(2,minmax(0,1fr))}}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini Harness — Control Center</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
 </head>
-<body data-token="{{.Token}}">
-<header class="top"><div class="frame top-in">
-  <div class="brand"><span>Gemini Harness</span>{{if .Version}}<span class="pill">v{{.Version}}</span>{{end}}</div>
-  <div class="pills">
-    <span class="pill ok">RUNTIME: NATIVE LINUX</span>
-    {{if .AllowGit}}<span class="pill ok">GIT: ON</span>{{end}}{{if .AllowNetwork}}<span class="pill ok">NET: ON</span>{{end}}{{if .AllowGPU}}<span class="pill ok">GPU: ON</span>{{end}}
-    {{if .CDPURL}}<span class="pill">CDP: {{.CDPURL}}</span>{{end}}
-    {{if .UptimeSec}}<span class="pill" id="pill-uptime">UP: {{uptime .UptimeSec}}</span>{{end}}
-    <span class="pill" id="sse-pill">SSE: connecting</span>
-    {{if .Stopped}}<span class="pill bad">STOPPED</span>{{end}}
-  </div>
-</div></header>
-
-<main class="frame">
-  <div class="ov">
-    <div><h1>Control Center</h1>{{if .WorkspaceRoot}}<p class="meta"><code>{{.WorkspaceRoot}}</code></p>{{end}}</div>
-    <div class="btns">
-      {{if .HasActions}}<form method="post" action="/action/reload"><input type="hidden" name="token" value="{{.Token}}"><button class="btn" type="submit">Reload config.toml</button></form>{{end}}
-      <a class="btn" href="/">Refresh</a>
+<body data-csrf="{{.Token}}" data-has-actions="{{.HasActions}}" data-stopped="{{.Stopped}}" data-stopping="{{.Stopping}}" data-version="{{.Version}}">
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <a href="#overview" class="brand" data-nav="overview">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Gemini Harness</span>
+      </a>
+      <span class="pill mono">v{{.Version}}</span>
+      <span id="sse-pill" class="pill {{if .Stopped}}pill-danger{{else}}pill-ok{{end}}" role="status" aria-live="polite">
+        <span id="sse-dot" class="status-dot {{if .Stopped}}danger{{end}}" aria-hidden="true"></span>
+        <span id="sse-label">{{if .Stopping}}Stopping runtime…{{else if .Stopped}}Emergency stopped{{else}}Runtime online{{end}}</span>
+      </span>
+      <span class="pill pill-muted">Native Linux</span>
     </div>
-  </div>
-
-  <section class="stop-bar{{if .Stopped}} on{{end}}" aria-labelledby="es-h">
-    <div>
-      <h2 id="es-h">{{if .Stopped}}Emergency stop engaged{{else}}Emergency stop{{end}}</h2>
-      <p class="meta">{{if .Stopped}}{{if .Stopping}}Stopping active operations. {{end}}Mutating tools stay disabled until restart.{{else}}Cancel active compute, PTY terminals, jobs, and desktop actions immediately.{{end}}</p>
-      {{if .JobsStopFailed}}<p class="fail"><strong>Job cancellation failed.</strong> One or more jobs may still be running.</p>{{end}}
+    <div class="topbar-right">
+      <span id="uptime-pill" class="pill mono" title="Daemon uptime">Up {{uptime .UptimeSec}}</span>
+      <button id="btn-emergency-stop" type="button" class="btn btn-danger" {{if .Stopped}}disabled{{end}}>
+        {{if .Stopped}}Stopped{{else}}Emergency stop{{end}}
+      </button>
     </div>
-    {{if not .Stopped}}<form method="post" action="/emergency-stop"><input type="hidden" name="token" value="{{.Token}}"><button class="btn stop" type="submit">Engage emergency stop</button></form>{{end}}
-  </section>
+  </header>
 
-  {{if .HasActions}}
-  <section class="panel" style="margin-block-start:var(--gap)">
-    <div class="head"><h2>Live Execution Policy (Hot-Reload — No Restart)</h2><span class="pill">SIGHUP supported</span></div>
-    <div class="body"><form class="pform" method="post" action="/action/policy">
-      <input type="hidden" name="token" value="{{.Token}}">
-      <label class="fld" style="flex:1 1 13rem"><span>Chrome CDP URL (loopback)</span><input type="text" name="cdp_url" value="{{.CDPURL}}" placeholder="http://127.0.0.1:9222"></label>
-      <div class="checks">
-        <label><input type="checkbox" name="allow_git" value="1"{{if .AllowGit}} checked{{end}}> Allow Git</label>
-        <label><input type="checkbox" name="allow_network" value="1"{{if .AllowNetwork}} checked{{end}}> Allow Network</label>
-        <label><input type="checkbox" name="allow_gpu" value="1"{{if .AllowGPU}} checked{{end}}> Allow GPU</label>
-        <label><input type="checkbox" name="persist" value="1"> Save to config.toml</label>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Control Center navigation">
+      <nav>
+        <ul class="nav-list">
+          <li><button type="button" class="nav-btn" data-nav="overview" aria-current="page"><span>Overview</span></button></li>
+          <li><button type="button" class="nav-btn" data-nav="projects"><span>Projects</span><span id="nav-projects-count" class="nav-count">{{len .Projects}}</span></button></li>
+          <li><button type="button" class="nav-btn" data-nav="jobs"><span>Jobs</span><span id="nav-jobs-count" class="nav-count">{{len .Jobs}}</span></button></li>
+          <li><button type="button" class="nav-btn" data-nav="extensions"><span>Extensions</span></button></li>
+          <li><button type="button" class="nav-btn" data-nav="connections"><span>Connections</span></button></li>
+          <li><button type="button" class="nav-btn" data-nav="settings"><span>Settings</span></button></li>
+        </ul>
+      </nav>
+
+      <section class="sidebar-policy" aria-label="Live Execution Policy">
+        <h2>Live Execution Policy</h2>
+        <div class="policy-summary-list">
+          <div class="policy-row"><span>Git</span><span id="side-git" class="pill {{if .AllowGit}}pill-ok{{else}}pill-muted{{end}}">{{if .AllowGit}}On{{else}}Off{{end}}</span></div>
+          <div class="policy-row"><span>Network</span><span id="side-net" class="pill {{if .AllowNetwork}}pill-ok{{else}}pill-muted{{end}}">{{if .AllowNetwork}}On{{else}}Off{{end}}</span></div>
+          <div class="policy-row"><span>GPU</span><span id="side-gpu" class="pill {{if .AllowGPU}}pill-ok{{else}}pill-muted{{end}}">{{if .AllowGPU}}On{{else}}Off{{end}}</span></div>
+          <div class="policy-row"><span>Workspace</span><span class="mono truncate" title="{{.WorkspaceRoot}}">{{.WorkspaceRoot}}</span></div>
+        </div>
+      </section>
+    </aside>
+
+    <main id="main-content" class="main" tabindex="-1">
+      <div id="global-banner" class="banner {{if .Stopped}}banner-danger{{else}}hidden{{end}}" role="alert">
+        <div id="global-banner-text">
+          {{if .Stopped}}
+            <strong>Emergency stop engaged.</strong> All mutating operations and new jobs are halted.{{if .JobsStopFailed}} <strong>Job cancellation failed.</strong> Inspect active processes immediately.{{end}} Inspect state and restart the daemon with <code>gemini-harness serve --reset-job-stop</code> when ready to recover.
+          {{end}}
+        </div>
+        <div class="toolbar">
+          <button id="global-banner-dismiss" type="button" class="btn btn-sm">Dismiss</button>
+        </div>
       </div>
-      <button class="btn pri" type="submit">Apply Live</button>
-    </form></div>
-  </section>
-  {{end}}
 
-  {{if .PiExtensionsEnabled}}
-  <section class="panel" style="margin-block-start:var(--gap)">
-    <div class="head">
-      <h2>Pi Extensions ({{len .PiExt.Extensions}})</h2>
-      <div class="btns">
-        <span class="pill">{{.PiExt.ExecutionMode}} · {{.PiExt.Runtime}}</span>
-        {{if .HasActions}}<form method="post" action="/action/piext/reload"><input type="hidden" name="token" value="{{.Token}}"><button class="btn sm" type="submit">Reload</button></form>{{end}}
-      </div>
-    </div>
-    {{if .PiExt.Extensions}}<ul class="rows" role="list">{{range .PiExt.Extensions}}
-      <li class="row">
-        <div><span class="name">{{.Name}}</span><span class="sub">{{.Source}} · {{len .Tools}} tool(s) · {{len .Commands}} cmd(s){{if .Hooks}} · {{len .Hooks}} hook(s){{end}}</span></div>
-        <div class="stat"><span class="pill{{if eq .Status "loaded"}} ok{{else}} bad{{end}}">{{.Status}}</span></div>
-      </li>
-    {{end}}</ul>{{else}}<p class="note">No Pi extensions loaded.</p>{{end}}
-    {{if .PiExt.Warnings}}<p class="note">{{len .PiExt.Warnings}} warning(s) from discovery or registration.</p>{{end}}
-  </section>
-  {{end}}
-
-  <div class="g2">
-    <section class="panel">
-      <div class="head"><h2>Active Projects ({{len .Projects}})</h2></div>
-      {{if .Projects}}<ul class="rows" role="list">{{range .Projects}}
-        <li class="row">
-          <div><span class="name">{{.Name}}</span><span class="sub"><code>{{.RootPath}}</code>{{if .RepoURL}} · {{.RepoURL}}{{end}}</span></div>
-          <div class="stat">{{if and $.HasActions .RepoURL}}<form method="post" action="/action/project/refresh"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="project_id" value="{{.ID}}"><button class="btn sm" type="submit">Refresh</button></form>{{end}}</div>
-        </li>
-      {{end}}</ul>{{else}}<p class="note">No registered projects.</p>{{end}}
-    </section>
-
-    <section class="panel">
-      <div class="head"><h2>Jobs ({{len .Jobs}})</h2></div>
-      {{if .Jobs}}<ul class="rows" role="list">{{range .Jobs}}
-        <li class="row">
-          <div><span class="name">{{if .Name}}{{.Name}}{{else}}<code>{{.ID}}</code>{{end}}</span><span class="sub"><code>{{.ID}}</code>{{if .PID}} · PID {{.PID}}{{end}}</span></div>
-          <div class="stat">
-            <span class="pill{{if eq .Status "running"}} ok{{end}}">{{.Status}}</span>
-            {{if $.HasActions}}<button class="btn sm js-job-log" type="button" data-id="{{.ID}}">Log</button>{{end}}
-            {{if and $.HasActions (eq .Status "running")}}<form method="post" action="/action/job/control" style="display:inline"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="job_id" value="{{.ID}}"><input type="hidden" name="action" value="stop"><button class="btn sm bad" type="submit">Stop</button></form>{{end}}
+      <!-- 1. OVERVIEW -->
+      <section id="page-overview" class="page-panel active" aria-labelledby="heading-overview">
+        <div class="page-header">
+          <div>
+            <h1 id="heading-overview">Overview</h1>
+            <p class="page-subtitle">Runtime health, host CPU/RAM/GPU telemetry, active jobs, projects, and diagnostics.</p>
           </div>
-        </li>
-      {{end}}</ul>
-      {{if .HasActions}}<div class="body" id="job-log-drawer" style="display:none;border-block-start:1px solid var(--rule)">
-        <div class="head" style="padding:0 0 .4rem;background:none;border:0"><strong id="job-log-title" style="font-size:.82rem">Job Log</strong><button class="btn sm" id="job-log-close" type="button">Close</button></div>
-        <pre id="job-log-output" class="term"></pre>
-      </div>{{end}}
-      {{else}}<p class="note">No background jobs.</p>{{end}}
-    </section>
+          <div class="toolbar">
+            <button id="btn-overview-refresh" type="button" class="btn">Refresh</button>
+          </div>
+        </div>
+
+        <div id="overview-kpis" class="grid-4">
+          <div class="panel"><div class="kpi-label">Runtime</div><div class="kpi-value">{{if .Stopped}}Stopped{{else}}Online{{end}}</div><div class="kpi-sub">Native Linux · v{{.Version}}</div></div>
+          <div class="panel"><div class="kpi-label">Active Jobs</div><div class="kpi-value">{{len .Jobs}}</div><div class="kpi-sub">Tracked background jobs</div></div>
+          <div class="panel"><div class="kpi-label">Projects</div><div class="kpi-value">{{len .Projects}}</div><div class="kpi-sub">Registered workspaces</div></div>
+          <div class="panel"><div class="kpi-label">Telemetry</div><div class="kpi-value">Loading…</div><div class="kpi-sub">Host &amp; GPU collectors</div></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header"><h2>Host &amp; GPU telemetry</h2><span id="ov-tel-status" class="pill pill-muted">Live</span></div>
+            <div id="overview-telemetry"><p class="muted">Collecting host and GPU metrics…</p></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2>Actionable diagnostics</h2></div>
+            <div id="overview-diagnostics" class="diag-list">
+              {{range .Sections}}
+              <div class="diag-item"><div><strong>{{.Title}}</strong>{{if .State}}<div class="muted">{{.State}}</div>{{end}}{{range .Rows}}<div class="muted">{{.Title}}{{if .Detail}} — {{.Detail}}{{end}}</div>{{end}}</div></div>
+              {{else}}
+              <p class="muted">Checking subsystems…</p>
+              {{end}}
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Recent jobs</h2>
+              <button type="button" class="btn btn-sm" data-nav="jobs">Open Jobs</button>
+            </div>
+            <div id="overview-jobs" class="table-wrap"><p class="muted">Loading jobs…</p></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Registered projects</h2>
+              <button type="button" class="btn btn-sm" data-nav="projects">Open Projects</button>
+            </div>
+            <div id="overview-projects" class="table-wrap"><p class="muted">Loading projects…</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. PROJECTS -->
+      <section id="page-projects" class="page-panel" aria-labelledby="heading-projects">
+        <div class="page-header">
+          <div>
+            <h1 id="heading-projects">Projects</h1>
+            <p class="page-subtitle">Repository registration, live Git status, branches, worktrees, and project-scoped jobs.</p>
+          </div>
+          <div class="toolbar">
+            <button id="btn-projects-refresh" type="button" class="btn">Refresh all</button>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom: 16px;">
+          <div class="panel-header"><h2>Register project</h2></div>
+          <form id="form-project-upsert" class="grid-4" style="margin-bottom: 0; align-items: end;">
+            <div>
+              <label for="proj-name" class="kpi-label" style="display:block;">Name</label>
+              <input id="proj-name" name="name" class="input" placeholder="my-repo" required>
+            </div>
+            <div>
+              <label for="proj-root" class="kpi-label" style="display:block;">Root path (or relative)</label>
+              <input id="proj-root" name="root_path" class="input mono" placeholder="/path/or/subdir">
+            </div>
+            <div>
+              <label for="proj-repo" class="kpi-label" style="display:block;">Repo URL (optional)</label>
+              <input id="proj-repo" name="repo_url" class="input mono" placeholder="https://github.com/org/repo">
+            </div>
+            <div>
+              <button type="submit" class="btn btn-primary" style="width:100%;">Register / Update</button>
+            </div>
+          </form>
+          <p id="proj-form-msg" class="muted" style="margin:8px 0 0;"></p>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header"><h2>Registered repositories</h2><span id="projects-count-pill" class="pill pill-muted">0</span></div>
+          <div id="projects-list" class="table-wrap"><p class="muted">Loading projects…</p></div>
+        </div>
+      </section>
+
+      <!-- 3. JOBS -->
+      <section id="page-jobs" class="page-panel" aria-labelledby="heading-jobs">
+        <div class="page-header">
+          <div>
+            <h1 id="heading-jobs">Jobs</h1>
+            <p class="page-subtitle">Unified execution history, split-pane live cursor logs, exit codes, cancellation, and admission recovery.</p>
+          </div>
+          <div class="toolbar">
+            <label class="sr-only" for="jobs-status-filter">Filter jobs by status</label>
+            <select id="jobs-status-filter" class="select" style="width:auto;">
+              <option value="all">All statuses</option>
+              <option value="running">Running</option>
+              <option value="queued">Queued</option>
+              <option value="succeeded">Succeeded</option>
+              <option value="failed">Failed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+            <button id="btn-jobs-refresh" type="button" class="btn">Refresh</button>
+          </div>
+        </div>
+
+        <div id="jobs-admission-banner" class="banner banner-warn hidden" role="status">
+          <div id="jobs-admission-text">Job admission is paused.</div>
+          <button id="btn-resume-admission" type="button" class="btn btn-primary btn-sm">Resume admission</button>
+        </div>
+
+        <div class="jobs-split">
+          <div class="panel">
+            <div class="panel-header"><h2>Execution history</h2><span id="jobs-total-pill" class="pill pill-muted">0</span></div>
+            <div id="jobs-table-wrap" class="table-wrap"><p class="muted">Loading jobs…</p></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 id="job-log-title">Job inspector</h2>
+                <p id="job-log-meta" class="muted" style="margin:2px 0 0;">Select a job to inspect live cursor logs and metrics.</p>
+              </div>
+              <div class="toolbar">
+                <button id="btn-job-log-refresh" type="button" class="btn btn-sm" disabled>Poll</button>
+                <button id="btn-job-log-tail" type="button" class="btn btn-sm" disabled>Auto-tail: Off</button>
+                <button id="btn-job-stop" type="button" class="btn btn-danger btn-sm" disabled>Cancel job</button>
+              </div>
+            </div>
+            <div id="job-log-metrics" style="margin-bottom:10px;"></div>
+            <div id="job-log-error" class="banner banner-danger hidden" style="margin-bottom:10px;"></div>
+            <pre id="job-log-output" class="log-box" aria-live="polite">No job selected.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. EXTENSIONS -->
+      <section id="page-extensions" class="page-panel" aria-labelledby="heading-extensions">
+        <div class="page-header">
+          <div>
+            <h1 id="heading-extensions">Extensions</h1>
+            <p class="page-subtitle">Pi packages, registered tools, commands, hooks, skills, and compatibility diagnostics.</p>
+          </div>
+          <div class="toolbar">
+            {{if .PiExtensionsEnabled}}
+            <form method="post" action="/action/piext/reload" style="display:inline;">
+              <input type="hidden" name="token" value="{{.Token}}">
+              <button id="btn-ext-reload" type="submit" class="btn">Reload Pi Extensions</button>
+            </form>
+            {{else}}
+            <button id="btn-ext-reload" type="button" class="btn" disabled>Reload Pi Extensions</button>
+            {{end}}
+            <button id="btn-ext-refresh" type="button" class="btn">Refresh</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header"><h2>Pi Extensions</h2><span id="ext-status-pill" class="pill pill-muted">{{if .PiExtensionsEnabled}}Enabled{{else}}Disabled{{end}}</span></div>
+            <div id="ext-summary"><p class="muted">Loading extension status…</p></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2>Compatibility checker</h2></div>
+            <p class="muted" style="margin:0 0 10px;">Inspect a Pi package or extension directory even when the Pi extension runtime is disabled.</p>
+            <form id="form-ext-compat" style="display:flex; gap:8px; margin-bottom:10px;">
+              <label for="ext-compat-path" class="sr-only">Extension path</label>
+              <input id="ext-compat-path" class="input mono" placeholder="Relative or absolute path (leave blank for workspace scan)">
+              <button type="submit" class="btn btn-primary">Check</button>
+            </form>
+            <div id="ext-compat-result" class="muted">Run a compatibility check to see diagnostics.</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header"><h2>Registered tools, commands &amp; hooks</h2></div>
+            <div id="ext-capabilities"><p class="muted">Loading…</p></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2>Workspace skills</h2></div>
+            <div id="ext-skills"><p class="muted">Loading skills…</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. CONNECTIONS -->
+      <section id="page-connections" class="page-panel" aria-labelledby="heading-connections">
+        <div class="page-header">
+          <div>
+            <h1 id="heading-connections">Connections</h1>
+            <p class="page-subtitle">Live MCP gateway, OAuth identity boundaries, loopback CDP bridge, desktop, PTY, and LSP diagnostics.</p>
+          </div>
+          <div class="toolbar">
+            <button id="btn-conn-refresh" type="button" class="btn">Re-probe live</button>
+          </div>
+        </div>
+
+        <div id="connections-grid" class="grid-2">
+          <div class="panel"><p class="muted">Probing connections…</p></div>
+        </div>
+      </section>
+
+      <!-- 6. SETTINGS -->
+      <section id="page-settings" class="page-panel" aria-labelledby="heading-settings">
+        <div class="page-header">
+          <div>
+            <h1 id="heading-settings">Settings</h1>
+            <p class="page-subtitle">Complete schema-driven <code>config.toml</code> management with provenance, live reload, and atomic save.</p>
+          </div>
+          <div class="toolbar">
+            <button id="btn-settings-reload" type="button" class="btn">Reload from disk</button>
+            <button id="btn-settings-discard" type="button" class="btn" disabled>Discard changes</button>
+            <button id="btn-settings-reset" type="button" class="btn btn-danger">Reset to defaults</button>
+            <button id="btn-settings-review" type="button" class="btn btn-primary" disabled>Review &amp; Save</button>
+          </div>
+        </div>
+
+        <div class="settings-sticky-bar">
+          <input id="settings-search" type="search" class="input settings-search" placeholder="Filter keys, descriptions, or env vars (/)…" aria-label="Search settings">
+          <div class="toolbar">
+            <span id="settings-dirty-pill" class="pill pill-muted">No unsaved changes</span>
+            <span id="settings-rev-pill" class="pill mono">Rev —</span>
+          </div>
+        </div>
+
+        <div id="settings-banner" class="banner hidden" role="status"></div>
+        <div id="settings-groups"><p class="muted">Loading canonical configuration schema…</p></div>
+
+        <div class="panel" style="margin-top:20px;">
+          <div class="panel-header">
+            <h2>Launch, Tunnel &amp; Hub Scope</h2>
+            <span class="pill pill-muted">Read-only · Separate from config.toml</span>
+          </div>
+          <p class="muted" style="margin:0 0 10px;">Privileged daemon launch flags, Cloudflare tunnel bindings, and multi-host hub configuration are isolated from ordinary workspace settings.</p>
+          <div id="settings-launch-scope" class="table-wrap"><p class="muted">Loading…</p></div>
+        </div>
+      </section>
+    </main>
   </div>
 
-  <div class="g2">
-    <section class="panel">
-      <div class="head"><h2>Resources &amp; GPU Telemetry</h2></div>
-      {{if .GPUState}}<p class="note">{{.GPUState}}</p>{{end}}
-      {{if .GPU}}<ul class="rows" role="list">{{range $i, $m := .GPU}}
-        <li><div class="ml"><label for="gpu-{{$i}}">{{$m.Name}}</label><span class="mv">{{$m.Text}}</span></div><meter id="gpu-{{$i}}" min="0" max="{{$m.Max}}" value="{{$m.Value}}" aria-valuetext="{{$m.Text}}">{{$m.Text}}</meter></li>
-      {{end}}</ul>{{end}}
-    </section>
+  <!-- Emergency Stop Confirmation Modal -->
+  <dialog id="modal-estop" class="modal" aria-labelledby="modal-estop-title">
+    <div class="modal-head">
+      <h2 id="modal-estop-title">Activate Emergency Stop?</h2>
+      <button type="button" class="btn btn-sm" data-close-modal="modal-estop">Close</button>
+    </div>
+    <div class="modal-body">
+      <p style="margin-top:0;">This immediately halts active compute commands, PTY sessions, background jobs, and desktop operations. Mutating MCP operations will be blocked until the daemon is restarted.</p>
+      <p class="muted">Recovery command after inspecting state: <code>gemini-harness serve --reset-job-stop</code></p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close-modal="modal-estop">Cancel</button>
+      <button id="btn-confirm-estop" type="button" class="btn btn-danger">Confirm Emergency Stop</button>
+    </div>
+  </dialog>
 
-    {{range .Sections}}
-    <section class="panel">
-      <div class="head"><h2>{{.Title}}</h2></div>
-      {{if .State}}<p class="note">{{.State}}</p>{{end}}
-      {{if .Rows}}{{if eq .Title "Permissions"}}<dl class="rows">{{range .Rows}}<div class="perm"><dt>{{.Title}}</dt><dd>{{.Detail}}</dd></div>{{end}}</dl>{{else}}<ul class="rows" role="list">{{range .Rows}}<li class="row"><span class="name">{{.Title}}</span>{{if .Detail}}<span class="stat">{{.Detail}}</span>{{end}}</li>{{end}}</ul>{{end}}{{end}}
-    </section>
-    {{end}}
-  </div>
-</main>
-<script src="/app.js" defer></script>
+  <!-- Settings Diff Preview & Save Modal -->
+  <dialog id="modal-settings-save" class="modal" aria-labelledby="modal-save-title">
+    <div class="modal-head">
+      <h2 id="modal-save-title">Review Configuration Changes</h2>
+      <button type="button" class="btn btn-sm" data-close-modal="modal-settings-save">Close</button>
+    </div>
+    <div id="modal-save-body" class="modal-body">
+      <p class="muted">Validating changes…</p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close-modal="modal-settings-save">Cancel</button>
+      <button id="btn-confirm-settings-save" type="button" class="btn btn-primary">Save atomically</button>
+    </div>
+  </dialog>
 </body>
 </html>
