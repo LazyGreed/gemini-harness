@@ -244,6 +244,182 @@ func TestSkillListFaultTolerance(t *testing.T) {
 	}
 }
 
+func TestSkillFrontmatterBlockScalars(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, repo, _ := fixture(t)
+
+	projSkills := filepath.Join(repo, "skills")
+	userAgentsSkills := filepath.Join(home, ".agents", "skills")
+
+	cases := []struct {
+		dir      string
+		name     string
+		content  string
+		wantName string
+		wantDesc string
+	}{
+		{
+			dir:  projSkills,
+			name: "folded-clip",
+			content: "---\n" +
+				"name: folded-clip\n" +
+				"description: >\n" +
+				"  Write, revise, and validate papers.\n" +
+				"  Use for planning and audits.\n" +
+				"\n" +
+				"  Second paragraph here.\n" +
+				"license: MIT\n" +
+				"---\n# Body\n",
+			wantName: "folded-clip",
+			wantDesc: "Write, revise, and validate papers. Use for planning and audits.\nSecond paragraph here.\n",
+		},
+		{
+			dir:  projSkills,
+			name: "folded-strip",
+			content: "---\n" +
+				"name: folded-strip\n" +
+				"version: 1.0.0\n" +
+				"description: >-\n" +
+				"  Provides top-level guidance for CLI,\n" +
+				"  focusing on authentication and safety.\n" +
+				"\n" +
+				"category: workspace_productivity\n" +
+				"---\n# Body\n",
+			wantName: "folded-strip",
+			wantDesc: "Provides top-level guidance for CLI, focusing on authentication and safety.",
+		},
+		{
+			dir:  projSkills,
+			name: "folded-keep",
+			content: "---\n" +
+				"name: folded-keep\n" +
+				"description: >+\n" +
+				"  Folded line one\n" +
+				"  folded line two.\n" +
+				"\n" +
+				"---\n# Body\n",
+			wantName: "folded-keep",
+			wantDesc: "Folded line one folded line two.\n\n",
+		},
+		{
+			dir:  userAgentsSkills,
+			name: "literal-clip",
+			content: "---\n" +
+				"name: literal-clip\n" +
+				"description: |\n" +
+				"  Line one.\n" +
+				"  Line two: with colon.\n" +
+				"  Line three.\n" +
+				"---\n# Body\n",
+			wantName: "literal-clip",
+			wantDesc: "Line one.\nLine two: with colon.\nLine three.\n",
+		},
+		{
+			dir:  projSkills,
+			name: "literal-strip",
+			content: "---\n" +
+				"name: literal-strip\n" +
+				"description: |-\n" +
+				"  First literal line.\n" +
+				"  Second literal line.\n" +
+				"\n" +
+				"author: team\n" +
+				"---\n# Body\n",
+			wantName: "literal-strip",
+			wantDesc: "First literal line.\nSecond literal line.",
+		},
+		{
+			dir:  projSkills,
+			name: "literal-keep",
+			content: "---\n" +
+				"name: literal-keep\n" +
+				"description: |+\n" +
+				"  Keep line one.\n" +
+				"  Keep line two.\n" +
+				"\n" +
+				"\n" +
+				"---\n# Body\n",
+			wantName: "literal-keep",
+			wantDesc: "Keep line one.\nKeep line two.\n\n\n",
+		},
+		{
+			dir:  projSkills,
+			name: "quoted-marker",
+			content: "---\n" +
+				"name: \"quoted-marker\"\n" +
+				"description: \">-\"\n" +
+				"notes: |\n" +
+				"  description: decoy\n" +
+				"  name: decoy\n" +
+				"---\n# Body\n",
+			wantName: "quoted-marker",
+			wantDesc: ">-",
+		},
+		{
+			dir:  projSkills,
+			name: "indented-folded",
+			content: "---\n" +
+				"name: indented-folded\n" +
+				"description: >-2 # folded with explicit indent and comment\n" +
+				"  Line one\n" +
+				"    indented item\n" +
+				"  Line three\n" +
+				"---\n# Body\n",
+			wantName: "indented-folded",
+			wantDesc: "Line one\n  indented item\nLine three",
+		},
+	}
+
+	for _, tc := range cases {
+		testutil.WriteFile(t, filepath.Join(tc.dir, tc.name, "SKILL.md"), tc.content)
+	}
+
+	// Unclosed frontmatter using a block scalar must still isolate into warnings/invalid_skills.
+	testutil.WriteFile(t, filepath.Join(projSkills, "unclosed-block", "SKILL.md"),
+		"---\nname: unclosed-block\ndescription: >-\n  Missing closing delimiter\n  keeps going\n")
+
+	m := start(t, root, nil)
+	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
+
+	list := call(t, m, "skill_list", map[string]any{"project_id": "p"})
+	byDir := skillMapByDir(t, list)
+
+	for _, tc := range cases {
+		row, ok := byDir[tc.name]
+		if !ok {
+			t.Fatalf("missing skill %q in skill_list: %v", tc.name, byDir)
+		}
+		if gotName := strField(row, "name"); gotName != tc.wantName {
+			t.Fatalf("skill_list %q: name=%q, want %q", tc.name, gotName, tc.wantName)
+		}
+		if gotDesc := strField(row, "description"); gotDesc != tc.wantDesc {
+			t.Fatalf("skill_list %q: description=%q, want %q", tc.name, gotDesc, tc.wantDesc)
+		}
+
+		detail := call(t, m, "skill_manage", map[string]any{"action": "read", "project_id": "p", "name": tc.name})
+		if gotDesc := strField(detail, "description"); gotDesc != tc.wantDesc {
+			t.Fatalf("skill_manage(read) %q: description=%q, want %q", tc.name, gotDesc, tc.wantDesc)
+		}
+		fm := getRow(detail, "frontmatter")
+		if gotFMDesc := strField(fm, "description"); gotFMDesc != tc.wantDesc {
+			t.Fatalf("skill_manage(read) %q: frontmatter.description=%q, want %q", tc.name, gotFMDesc, tc.wantDesc)
+		}
+	}
+
+	invalidRaw, ok := list["invalid_skills"].([]any)
+	if !ok || len(invalidRaw) != 1 {
+		t.Fatalf("expected 1 invalid_skills entry for unclosed-block, got %v", list["invalid_skills"])
+	}
+	if got := strField(invalidRaw[0].(map[string]any), "dir_name"); got != "unclosed-block" {
+		t.Fatalf("expected invalid skill unclosed-block, got %q", got)
+	}
+	warnings, ok := list["warnings"].([]any)
+	if !ok || len(warnings) != 1 {
+		t.Fatalf("expected 1 warning for unclosed-block, got %v", list["warnings"])
+	}
+}
+
 func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	root, repo, _ := fixture(t)

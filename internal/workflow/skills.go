@@ -58,6 +58,172 @@ func (ws workspaceService) skillRoots(root string) []skillRoot {
 	return roots
 }
 
+type blockChomp int
+
+const (
+	chompClip blockChomp = iota
+	chompStrip
+	chompKeep
+)
+
+type blockScalarSpec struct {
+	folded bool
+	chomp  blockChomp
+	indent int
+}
+
+func parseBlockScalarHeader(raw string) (blockScalarSpec, bool) {
+	if len(raw) == 0 || (raw[0] != '>' && raw[0] != '|') {
+		return blockScalarSpec{}, false
+	}
+	spec := blockScalarSpec{folded: raw[0] == '>'}
+	rest := raw[1:]
+	hasChomp := false
+	hasIndent := false
+	idx := 0
+	for idx < len(rest) {
+		ch := rest[idx]
+		if ch == ' ' || ch == '\t' {
+			break
+		}
+		if (ch == '-' || ch == '+') && !hasChomp {
+			hasChomp = true
+			if ch == '-' {
+				spec.chomp = chompStrip
+			} else {
+				spec.chomp = chompKeep
+			}
+			idx++
+			continue
+		}
+		if ch >= '1' && ch <= '9' && !hasIndent {
+			hasIndent = true
+			spec.indent = int(ch - '0')
+			idx++
+			continue
+		}
+		return blockScalarSpec{}, false
+	}
+	tail := strings.TrimSpace(rest[idx:])
+	if tail != "" && tail[0] != '#' {
+		return blockScalarSpec{}, false
+	}
+	return spec, true
+}
+
+func leadingSpaces(s string) int {
+	n := 0
+	for n < len(s) && s[n] == ' ' {
+		n++
+	}
+	return n
+}
+
+func isMoreIndented(s string) bool {
+	return len(s) > 0 && (s[0] == ' ' || s[0] == '\t')
+}
+
+func foldBlockLines(lines []string) string {
+	var b strings.Builder
+	i := 0
+	for i < len(lines) && lines[i] == "" {
+		b.WriteByte('\n')
+		i++
+	}
+	for i < len(lines) {
+		line := lines[i]
+		b.WriteString(line)
+		i++
+		if i >= len(lines) {
+			break
+		}
+		emptyCount := 0
+		for i < len(lines) && lines[i] == "" {
+			emptyCount++
+			i++
+		}
+		if i >= len(lines) {
+			break
+		}
+		next := lines[i]
+		if isMoreIndented(line) || isMoreIndented(next) {
+			b.WriteByte('\n')
+			for range emptyCount {
+				b.WriteByte('\n')
+			}
+		} else if emptyCount > 0 {
+			for range emptyCount {
+				b.WriteByte('\n')
+			}
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	return b.String()
+}
+
+func parseBlockScalar(lines []string, start int, spec blockScalarSpec) (string, int) {
+	blockIndent := spec.indent
+	var rawLines []string
+	j := start
+	for j < len(lines) {
+		line := lines[j]
+		if line == "---" {
+			break
+		}
+		lead := leadingSpaces(line)
+		if lead == len(line) {
+			if blockIndent > 0 && len(line) > blockIndent {
+				rawLines = append(rawLines, line[blockIndent:])
+			} else {
+				rawLines = append(rawLines, "")
+			}
+			j++
+			continue
+		}
+		if blockIndent == 0 {
+			if lead == 0 {
+				break
+			}
+			blockIndent = lead
+		} else if lead < blockIndent {
+			break
+		}
+		rawLines = append(rawLines, line[blockIndent:])
+		j++
+	}
+
+	end := len(rawLines)
+	trailingEmpty := 0
+	for end > 0 && rawLines[end-1] == "" {
+		end--
+		trailingEmpty++
+	}
+	contentLines := rawLines[:end]
+	if len(contentLines) == 0 {
+		if spec.chomp == chompKeep {
+			return strings.Repeat("\n", trailingEmpty), j
+		}
+		return "", j
+	}
+
+	var body string
+	if spec.folded {
+		body = foldBlockLines(contentLines)
+	} else {
+		body = strings.Join(contentLines, "\n")
+	}
+
+	switch spec.chomp {
+	case chompStrip:
+		return body, j
+	case chompKeep:
+		return body + "\n" + strings.Repeat("\n", trailingEmpty), j
+	default:
+		return body + "\n", j
+	}
+}
+
 func parseFrontmatter(b []byte, path string) (SkillFrontmatter, error) {
 	if !utf8.Valid(b) {
 		return SkillFrontmatter{}, fmt.Errorf("expected UTF-8 text: %s", path)
@@ -70,20 +236,32 @@ func parseFrontmatter(b []byte, path string) (SkillFrontmatter, error) {
 	if len(lines) == 0 || lines[0] != "---" {
 		return meta, nil
 	}
-	for _, line := range lines[1:] {
+	for i := 1; i < len(lines); i++ {
+		line := lines[i]
 		if line == "---" {
 			return meta, nil
+		}
+		if len(line) == 0 || line[0] == ' ' || line[0] == '\t' {
+			continue
 		}
 		key, value, found := strings.Cut(line, ":")
 		if !found {
 			continue
 		}
-		trimmed := strings.Trim(strings.TrimSpace(value), "\"'")
+		rawVal := strings.TrimSpace(value)
+		var parsed string
+		if spec, isBlock := parseBlockScalarHeader(rawVal); isBlock {
+			var nextIdx int
+			parsed, nextIdx = parseBlockScalar(lines, i+1, spec)
+			i = nextIdx - 1
+		} else {
+			parsed = strings.Trim(rawVal, "\"'")
+		}
 		switch key {
 		case "name":
-			meta.Name = trimmed
+			meta.Name = parsed
 		case "description":
-			meta.Description = trimmed
+			meta.Description = parsed
 		}
 	}
 	return SkillFrontmatter{}, errors.New("skill frontmatter exceeds discovery bounds or has no closing delimiter")
