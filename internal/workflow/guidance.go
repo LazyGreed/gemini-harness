@@ -161,7 +161,15 @@ func (ws workspaceService) readDirBounded(path string, limit int) ([]os.DirEntry
 	if err := ws.m.store.noSymlinks(path); err != nil {
 		return nil, err
 	}
-	f, err := ws.m.store.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	var (
+		f   *os.File
+		err error
+	)
+	if filepath.IsAbs(path) {
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	} else {
+		f, err = ws.m.store.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +202,16 @@ func (ws workspaceService) guidanceForPath(root, targetPath string) ([]NestedGui
 	}
 
 	targetDir := rel
-	if fi, err := ws.m.store.files.Lstat(wsPath); err == nil {
+	var (
+		fi      os.FileInfo
+		statErr error
+	)
+	if filepath.IsAbs(wsPath) {
+		fi, statErr = os.Lstat(wsPath)
+	} else {
+		fi, statErr = ws.m.store.files.Lstat(wsPath)
+	}
+	if statErr == nil {
 		if !fi.IsDir() {
 			targetDir = filepath.Dir(rel)
 		}

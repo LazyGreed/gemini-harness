@@ -979,6 +979,27 @@ func (app *Application) dashboardConnections(ctx context.Context) (any, error) {
 		mcpURL = strings.TrimRight(cfg.PublicURL, "/") + "/mcp"
 	}
 	cdpProbe := probeCDP(ctx, cfg.CDPURL)
+	if app.cdp != nil {
+		snapCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		snap := app.cdp.Snapshot(snapCtx)
+		cancel()
+		if snap.Bridge != nil {
+			cdpProbe["bridge"] = snap.Bridge
+		}
+		if snap.Connected {
+			cdpProbe["reachable"] = true
+			cdpProbe["status"] = "connected"
+			if snap.Protocol != "" {
+				cdpProbe["protocol"] = snap.Protocol
+			}
+			if snap.Browser != "" {
+				cdpProbe["browser"] = snap.Browser
+			}
+			if snap.URL != "" {
+				cdpProbe["url"] = snap.URL
+			}
+		}
+	}
 	desktopStatus := map[string]any{
 		"enabled": !cfg.DisableDesktop && app.desktop != nil,
 		"display": cfg.DesktopDisplay,

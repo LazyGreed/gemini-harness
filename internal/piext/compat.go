@@ -564,6 +564,11 @@ func classifyHook(hook string, acc *checkAccumulator) {
 		})
 		return
 	}
+	switch hook {
+	case "data", "close", "error", "end", "exit", "finish", "drain", "readable", "open", "message", "connect", "disconnect", "timeout", "SIGINT", "SIGTERM":
+		// Standard Node EventEmitter/stream/process events, not Pi lifecycle hooks.
+		return
+	}
 	acc.add(CapabilityCheck{
 		Category: "hook",
 		Name:     hook,

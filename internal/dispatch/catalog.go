@@ -548,6 +548,20 @@ func (op Operation) bindSingleArgument(args, raw map[string]any, name string, va
 			return fmt.Errorf("%s: %s: %w", op.Name, name, err)
 		}
 	}
+	if op.Name == "pi_extensions" && name == "args" && spec.Type == "object" {
+		if rawStr, ok := value.(string); ok {
+			trimmed := strings.TrimSpace(rawStr)
+			if decoded, err := decodeArgumentJSON(trimmed); err == nil {
+				if m, ok := decoded.(map[string]any); ok {
+					value = m
+				} else {
+					value = map[string]any{"args": rawStr}
+				}
+			} else {
+				value = map[string]any{"args": rawStr}
+			}
+		}
+	}
 	checked, valid := cua.CheckedArgument(spec.Type, value)
 	if !valid {
 		return fmt.Errorf("%s: %s must be %s", op.Name, name, spec.Type)

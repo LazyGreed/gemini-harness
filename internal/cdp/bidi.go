@@ -537,6 +537,9 @@ func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, head
 	if c.bidiProfileDir != "" {
 		_ = os.RemoveAll(c.bidiProfileDir)
 	}
+	if c.bidiPrevURL == "" {
+		c.bidiPrevURL = c.cdpURL
+	}
 	c.bidi = sess
 	c.bidiCmd = cmd
 	c.bidiProfileDir = profileDir
@@ -763,9 +766,14 @@ func (c *Client) closeBiDi() {
 	sess := c.bidi
 	cmd := c.bidiCmd
 	prof := c.bidiProfileDir
+	prevURL := c.bidiPrevURL
 	c.bidi = nil
 	c.bidiCmd = nil
 	c.bidiProfileDir = ""
+	c.bidiPrevURL = ""
+	if prevURL != "" {
+		c.cdpURL = prevURL
+	}
 	c.mu.Unlock()
 	if sess != nil {
 		sess.close()
@@ -775,6 +783,11 @@ func (c *Client) closeBiDi() {
 		_, _ = cmd.Process.Wait()
 	}
 	if prof != "" {
-		_ = os.RemoveAll(prof)
+		for i := 0; i < 6; i++ {
+			if err := os.RemoveAll(prof); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 }

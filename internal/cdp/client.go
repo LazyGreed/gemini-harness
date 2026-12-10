@@ -87,6 +87,7 @@ type Client struct {
 	bidi            *bidiSession
 	bidiCmd         *exec.Cmd
 	bidiProfileDir  string
+	bidiPrevURL     string
 	bridge          *BridgeHub
 }
 
@@ -242,7 +243,7 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		return map[string]any{
 			"ok":            true,
 			"bridge":        st,
-			"extension_dir": filepath.Join(c.root, "extensions", "browser-bridge"),
+			"extension_dir": resolveExtensionDir(c.root),
 			"hint":          "Load extensions/browser-bridge as a temporary add-on in LibreWolf (about:debugging#/runtime/this-firefox) and paste the token from token_path.",
 		}, nil
 	}
@@ -751,4 +752,24 @@ func (c *Client) callSession(ctx context.Context, targetID, method string, param
 		res, err = sess.call(ctx, method, params)
 	}
 	return res, target, err
+}
+
+func resolveExtensionDir(workspaceRoot string) string {
+	candidates := []string{
+		filepath.Join(workspaceRoot, "extensions", "browser-bridge"),
+		filepath.Join(workspaceRoot, "gemini-harness", "extensions", "browser-bridge"),
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(dir, "extensions", "browser-bridge"),
+			filepath.Join(filepath.Dir(dir), "extensions", "browser-bridge"),
+		)
+	}
+	for _, cand := range candidates {
+		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
+			return cand
+		}
+	}
+	return candidates[0]
 }

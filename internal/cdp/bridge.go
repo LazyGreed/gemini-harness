@@ -307,13 +307,19 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 		if err := c.bridge.Call(ctx, "screenshot", params, &shot); err != nil {
 			return nil, err
 		}
-		b64 := shot.DataURL
+		b64 := strings.TrimSpace(shot.DataURL)
 		if idx := strings.Index(b64, ","); idx >= 0 {
-			b64 = b64[idx+1:]
+			b64 = strings.TrimSpace(b64[idx+1:])
+		}
+		if b64 == "" {
+			return nil, errors.New("bridge screenshot returned empty image data")
 		}
 		rawBytes, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
 			return nil, fmt.Errorf("decode bridge screenshot: %w", err)
+		}
+		if len(rawBytes) == 0 {
+			return nil, errors.New("bridge screenshot decoded to 0 bytes")
 		}
 		outPath := strings.TrimSpace(argutil.Str(args, "path", ""))
 		if outPath == "" {

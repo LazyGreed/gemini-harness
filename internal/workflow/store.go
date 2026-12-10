@@ -209,7 +209,10 @@ func (s *stateStore) readBound(name string, limit int) ([]byte, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("file exceeds %d bytes: %s", limit, name)
 	}
-	absPath := filepath.Join(s.root, name)
+	absPath := name
+	if !filepath.IsAbs(absPath) {
+		absPath = filepath.Join(s.root, name)
+	}
 	if limit == 0 {
 		data, err := safefs.ReadFileNoFollow(absPath, 1)
 		if err != nil {
@@ -297,7 +300,12 @@ func (s *stateStore) userDir(raw string, allowWorktree bool) (string, error) {
 	if err := s.noSymlinks(rel); err != nil {
 		return "", err
 	}
-	fi, err := s.files.Stat(rel)
+	var fi os.FileInfo
+	if filepath.IsAbs(rel) {
+		fi, err = os.Stat(rel)
+	} else {
+		fi, err = s.files.Stat(rel)
+	}
 	if err != nil {
 		return "", err
 	}

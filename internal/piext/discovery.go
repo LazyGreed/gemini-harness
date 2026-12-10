@@ -295,6 +295,22 @@ func resolvePackageEntry(dir, entry string) (string, error) {
 				return confinedEntry(base, indexPath)
 			}
 		}
+		if entries, readErr := os.ReadDir(absolute); readErr == nil {
+			for _, de := range entries {
+				if de.IsDir() {
+					continue
+				}
+				n := de.Name()
+				if strings.HasSuffix(n, ".test.ts") || strings.HasSuffix(n, ".spec.ts") || strings.HasSuffix(n, ".test.js") || strings.HasSuffix(n, ".d.ts") {
+					continue
+				}
+				for _, ext := range []string{".ts", ".js", ".mts", ".mjs", ".cts", ".cjs"} {
+					if strings.HasSuffix(n, ext) {
+						return confinedEntry(base, filepath.Join(absolute, n))
+					}
+				}
+			}
+		}
 		return "", fmt.Errorf("extension directory has no index entry: %s", entry)
 	}
 	if err == nil && info.Mode().IsRegular() {
