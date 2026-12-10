@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font-family: system-ui, sans-serif; width: 300px; margin: 0; padding: 12px; background: #0f172a; color: #e2e8f0; font-size: 13px; }
+    h3 { margin: 0 0 8px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; }
+    .pill { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .on { background: #14532d; color: #86efac; }
+    .off { background: #7f1d1d; color: #fca5a5; }
+    label { display: block; margin-top: 8px; font-size: 11px; color: #94a3b8; }
+    input { width: 100%; box-sizing: border-box; margin-top: 3px; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 12px; }
+    button { margin-top: 10px; width: 100%; padding: 7px; border: 0; border-radius: 6px; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; }
+    button:hover { background: #2563eb; }
+    .err { margin-top: 8px; color: #fca5a5; font-size: 11px; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <h3>Gemini Harness Bridge <span id="status" class="pill off">OFFLINE</span></h3>
+  <label>Loopback WebSocket URL
+    <input id="wsUrl" type="text" placeholder="ws://127.0.0.1:8766/ws/browser-bridge">
+  </label>
+  <label>Bridge Token (.harness/private/browser-bridge.token)
+    <input id="token" type="password" placeholder="Paste token">
+  </label>
+  <button id="save">Save &amp; Connect</button>
+  <div id="err" class="err"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

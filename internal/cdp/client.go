@@ -56,8 +56,10 @@ type Snapshot struct {
 	URL       string   `json:"url"`
 	Connected bool     `json:"connected"`
 	Browser   string   `json:"browser,omitempty"`
-	Targets   []Target `json:"targets,omitempty"`
-	Error     string   `json:"error,omitempty"`
+	Protocol  string        `json:"protocol,omitempty"`
+	Targets   []Target      `json:"targets,omitempty"`
+	Bridge    *BridgeStatus `json:"bridge,omitempty"`
+	Error     string        `json:"error,omitempty"`
 }
 
 // Client connects to a loopback Chrome/Chromium remote debugging endpoint and
@@ -82,6 +84,10 @@ type Client struct {
 	reaperStop      chan struct{}
 	reaperDone      chan struct{}
 	reaperWG        sync.WaitGroup
+	bidi            *bidiSession
+	bidiCmd         *exec.Cmd
+	bidiProfileDir  string
+	bridge          *BridgeHub
 }
 
 // SetHostMode registers a dynamic check for execution_mode == "host".
@@ -89,6 +95,19 @@ func (c *Client) SetHostMode(fn func() bool) {
 	c.mu.Lock()
 	c.hostMode = fn
 	c.mu.Unlock()
+}
+
+// BridgeHandler returns the loopback WebSocket handler for the browser-bridge extension.
+func (c *Client) BridgeHandler() http.Handler {
+	return c.bridge
+}
+
+// BridgeStatus returns the current WebExtension bridge status.
+func (c *Client) BridgeStatus() BridgeStatus {
+	if c.bridge == nil {
+		return BridgeStatus{WSPath: "/ws/browser-bridge"}
+	}
+	return c.bridge.Status()
 }
 
 // New creates a CDP client targeting cdpURL (defaults to http://127.0.0.1:9222).
@@ -108,6 +127,7 @@ func New(workspaceRoot, cdpURL string) (*Client, error) {
 		projectTargets:  make(map[string]string),
 		lastUsed:        time.Now(),
 		idleTimeout:     defaultIdleTimeout,
+		bridge:          newBridgeHub(workspaceRoot),
 	}, nil
 }
 
@@ -143,6 +163,10 @@ func (c *Client) SetURL(cdpURL string) error {
 	if browserToClose != nil {
 		browserToClose.close()
 	}
+	c.closeBiDi()
+	if c.bridge != nil {
+		c.bridge.Close()
+	}
 	return nil
 }
 
@@ -162,12 +186,36 @@ func ValidateLoopbackURL(raw string) error {
 func (c *Client) Snapshot(ctx context.Context) Snapshot {
 	base := c.URL()
 	snap := Snapshot{URL: base}
+	if c.bridge != nil {
+		bs := c.bridge.Status()
+		snap.Bridge = &bs
+	}
 	ver, err := c.fetchVersion(ctx, base)
 	if err != nil {
+		c.mu.RLock()
+		activeBiDi := c.bidi
+		c.mu.RUnlock()
+		if activeBiDi != nil && !activeBiDi.isClosed() {
+			snap.Connected = true
+			snap.Protocol = "bidi"
+			snap.Browser = strings.TrimSpace(activeBiDi.browserName + " " + activeBiDi.browserVersion)
+			if targets, tErr := activeBiDi.listTargets(ctx); tErr == nil {
+				snap.Targets = targets
+			}
+			return snap
+		}
+		if c.bridge != nil && c.bridge.Connected() {
+			snap.Connected = true
+			snap.Protocol = "bridge"
+			bs := c.bridge.Status()
+			snap.Browser = strings.TrimSpace(bs.Browser + " " + bs.Version)
+			return snap
+		}
 		snap.Error = err.Error()
 		return snap
 	}
 	snap.Connected = true
+	snap.Protocol = "cdp"
 	snap.Browser = ver["Browser"]
 	targets, err := c.listTargets(ctx, base)
 	if err != nil {
@@ -187,6 +235,62 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 	action := argutil.Str(args, "action", "targets")
 	projectID := strings.TrimSpace(argutil.Str(args, "project_id", ""))
 	targetID := strings.TrimSpace(argutil.Str(args, "target_id", ""))
+	backend := strings.ToLower(strings.TrimSpace(argutil.Str(args, "backend", "auto")))
+
+	if action == "bridge_status" {
+		st := c.BridgeStatus()
+		return map[string]any{
+			"ok":            true,
+			"bridge":        st,
+			"extension_dir": filepath.Join(c.root, "extensions", "browser-bridge"),
+			"hint":          "Load extensions/browser-bridge as a temporary add-on in LibreWolf (about:debugging#/runtime/this-firefox) and paste the token from token_path.",
+		}, nil
+	}
+
+	if action == "launch" {
+		browserPref := strings.ToLower(strings.TrimSpace(argutil.Str(args, "browser", "")))
+		if browserPref == "librewolf" || browserPref == "firefox" || backend == "bidi" {
+			headless := argutil.Bool(args, "headless", true)
+			return c.launchBiDiBrowser(ctx, browserPref, headless)
+		}
+	}
+
+	if backend == "bridge" || action == "close_tab" {
+		return c.callBridge(ctx, action, targetID, args)
+	}
+	if backend == "bidi" {
+		return c.callBiDi(ctx, action, targetID, args)
+	}
+	if backend == "auto" && action != "launch" && action != "dom_diff" && action != "capture_dom_snapshot" && action != "responsive_verify" {
+		c.mu.RLock()
+		activeBiDi := c.bidi
+		curURL := c.cdpURL
+		c.mu.RUnlock()
+		if activeBiDi != nil && !activeBiDi.isClosed() {
+			return c.callBiDi(ctx, action, targetID, args)
+		}
+		if strings.HasSuffix(curURL, "/session") {
+			return c.callBiDi(ctx, action, targetID, args)
+		}
+		if curURL != "" {
+			probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			_, cdpErr := c.fetchVersion(probeCtx, curURL)
+			cancel()
+			if cdpErr != nil {
+				if c.bridge != nil && c.bridge.Connected() {
+					return c.callBridge(ctx, action, targetID, args)
+				}
+				bidiCtx, bCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+				sess, bErr := c.ensureBiDiSession(bidiCtx)
+				bCancel()
+				if bErr == nil && sess != nil {
+					return c.callBiDi(ctx, action, targetID, args)
+				}
+			}
+		} else if c.bridge != nil && c.bridge.Connected() {
+			return c.callBridge(ctx, action, targetID, args)
+		}
+	}
 	switch action {
 	case "targets":
 		return c.callTargets(ctx, projectID)

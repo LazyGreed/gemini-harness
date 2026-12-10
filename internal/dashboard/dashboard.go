@@ -114,6 +114,8 @@ type Actions struct {
 	SettingsPreview  func(revision string, patch map[string]any) (config.PatchResult, error)
 	SettingsSave     func(revision string, patch map[string]any) (config.PatchResult, error)
 	SettingsReset    func(revision string) (config.PatchResult, error)
+	BrowserBridge       http.Handler
+	BrowserBridgeStatus func() any
 }
 
 // Controller decouples the dashboard emergency-stop UI from dispatcher internals.
@@ -182,6 +184,14 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
+	if r.URL.Path == "/ws/browser-bridge" {
+		if d.actions != nil && d.actions.BrowserBridge != nil {
+			d.actions.BrowserBridge.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "Browser bridge unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	origins := r.Header.Values("Origin")
 	sameOrigin := len(origins) == 1 && origins[0] == "http://"+d.host
 	if len(origins) != 0 && !sameOrigin {
@@ -210,6 +220,13 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if requireMethod(w, r, http.MethodGet) {
 			d.streamEvents(w, r)
 		}
+	case "/api/browser-bridge":
+		d.handleGET(w, r, func(_ context.Context) (any, error) {
+			if d.actions != nil && d.actions.BrowserBridgeStatus != nil {
+				return d.actions.BrowserBridgeStatus(), nil
+			}
+			return map[string]any{"connected": false}, nil
+		})
 	case "/api/overview":
 		d.handleGET(w, r, func(ctx context.Context) (any, error) {
 			if d.actions != nil && d.actions.Overview != nil {

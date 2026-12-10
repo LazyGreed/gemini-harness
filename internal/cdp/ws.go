@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -25,9 +27,10 @@ func ValidateLoopbackWSURL(raw string) error {
 
 // Minimal RFC 6455 client WebSocket over stdlib net.Dial (zero external deps).
 type wsConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
+	conn       net.Conn
+	br         *bufio.Reader
+	writeMu    sync.Mutex
+	serverMode bool
 }
 
 func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
@@ -120,24 +123,32 @@ func (w *wsConn) writeFrame(finOpcode byte, payload []byte) error {
 	n := len(payload)
 	frame := make([]byte, 0, 14+n)
 	frame = append(frame, finOpcode)
+	maskBit := byte(0x80)
+	if w.serverMode {
+		maskBit = 0
+	}
 	switch {
 	case n < 126:
-		frame = append(frame, byte(0x80|n))
+		frame = append(frame, maskBit|byte(n))
 	case n < 65536:
-		frame = append(frame, 0x80|126, byte(n>>8), byte(n))
+		frame = append(frame, maskBit|126, byte(n>>8), byte(n))
 	default:
-		frame = append(frame, 0x80|127)
+		frame = append(frame, maskBit|127)
 		var b [8]byte
 		binary.BigEndian.PutUint64(b[:], uint64(n))
 		frame = append(frame, b[:]...)
 	}
-	var mask [4]byte
-	if _, err := rand.Read(mask[:]); err != nil {
-		return fmt.Errorf("websocket mask generation failed: %w", err)
-	}
-	frame = append(frame, mask[:]...)
-	for i := 0; i < n; i++ {
-		frame = append(frame, payload[i]^mask[i%4])
+	if w.serverMode {
+		frame = append(frame, payload...)
+	} else {
+		var mask [4]byte
+		if _, err := rand.Read(mask[:]); err != nil {
+			return fmt.Errorf("websocket mask generation failed: %w", err)
+		}
+		frame = append(frame, mask[:]...)
+		for i := 0; i < n; i++ {
+			frame = append(frame, payload[i]^mask[i%4])
+		}
 	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
@@ -213,4 +224,41 @@ func (w *wsConn) readText() ([]byte, error) {
 			return full, nil
 		}
 	}
+}
+
+const wsGUID = "258EAFA5-E914-47CE-95CA-C5AB0DC85B11"
+
+// acceptWS upgrades an incoming HTTP/1.1 request to an RFC 6455 server WebSocket.
+func acceptWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+		!strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+		http.Error(w, "Expected WebSocket upgrade", http.StatusUpgradeRequired)
+		return nil, errors.New("missing websocket upgrade headers")
+	}
+	secKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if secKey == "" {
+		http.Error(w, "Missing Sec-WebSocket-Key", http.StatusBadRequest)
+		return nil, errors.New("missing Sec-WebSocket-Key")
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "WebSocket hijacking unsupported", http.StatusInternalServerError)
+		return nil, errors.New("response writer does not support hijacking")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, err
+	}
+	sum := sha1.Sum([]byte(secKey + wsGUID))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	resp := fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+	if _, err := rw.WriteString(resp); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := rw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &wsConn{conn: conn, br: rw.Reader, serverMode: true}, nil
 }
