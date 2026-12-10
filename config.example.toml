@@ -54,6 +54,7 @@ cua_max_image_width = 1280
 # cua_socket_path = ".harness/private/desktop-go-ipc/cua.sock"
 
 # --- Audit & Retention ---
+enable_secret_masking = true
 audit_max_bytes = 10485760
 
 # --- Compatibility (Deprecated, Read-Only) ---

@@ -61,7 +61,7 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 	// Workflow, jobs, bootstrap, handoff, skills, and browser_cdp handle project_id natively.
 	switch opName {
 	case "project_manage", "task_manage", "worker_manage", "workspace_bootstrap", "session_handoff",
-		"skill_list", "skill_manage", "job_inspect", "job_progress", "resource_lock", "browser_cdp":
+		"skill_list", "skill_manage", "job_inspect", "job_progress", "resource_lock", "browser_cdp", "codemode":
 		return args, nil
 	}
 
@@ -76,8 +76,28 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 	}
 
 	switch opName {
-	case "file_read", "file_search", "file_tree", "file_write", "file_edit", "repo_map", "symbol_search":
+	case "file_read", "file_search", "file_tree", "file_write", "repo_map", "symbol_search", "semantic_nav":
 		out["path"] = JoinProjectPath(projectRoot, argutil.Str(out, "path", ""))
+		delete(out, "project_id")
+	case "file_edit":
+		if rawEdits, ok := out["edits"].([]any); ok {
+			rewritten := make([]any, len(rawEdits))
+			for i, item := range rawEdits {
+				if m, ok := item.(map[string]any); ok {
+					cp := make(map[string]any, len(m))
+					for k, v := range m {
+						cp[k] = v
+					}
+					cp["path"] = JoinProjectPath(projectRoot, argutil.Str(cp, "path", ""))
+					rewritten[i] = cp
+				} else {
+					rewritten[i] = item
+				}
+			}
+			out["edits"] = rewritten
+		} else {
+			out["path"] = JoinProjectPath(projectRoot, argutil.Str(out, "path", ""))
+		}
 		delete(out, "project_id")
 	case "git_ops", "test_run":
 		out["repo_path"] = JoinProjectPath(projectRoot, argutil.Str(out, "repo_path", ""))

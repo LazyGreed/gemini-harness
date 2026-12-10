@@ -96,12 +96,23 @@ export const parseFrontmatter = (raw) => {
 };
 export class AgentSession {}
 export class SessionManager {
+  constructor(id = 'headless-session') { this._id = id; this._entries = []; this._name = ''; }
   static inMemory() { return new SessionManager(); }
   static create() { return new SessionManager(); }
-  getEntries() { return []; }
-  getBranch() { return []; }
-  getLeafId() { return null; }
+  static open() { return new SessionManager(); }
+  static continueRecent() { return new SessionManager(); }
+  getSessionId() { return this._id; }
+  getCwd() { return process.env.PIEXT_WORKSPACE || process.cwd(); }
+  getSessionDir() { return process.env.PIEXT_RUNTIME_DIR || ''; }
+  getHeader() { return { id: this._id, cwd: this.getCwd(), version: 1 }; }
+  getSessionName() { return this._name; }
+  getEntries() { return this._entries.slice(); }
+  getBranch() { return this._entries.slice(); }
+  getLeafId() { return this._entries.length ? this._entries[this._entries.length - 1].id || null : null; }
+  getLeafEntry() { return this._entries.length ? this._entries[this._entries.length - 1] : undefined; }
   getSessionFile() { return null; }
+  appendEntry(entry) { if (entry) this._entries.push(entry); return this.getLeafId(); }
+  appendCustomEntry(type, data) { const id = 'entry-' + (this._entries.length + 1); this._entries.push({ id, type: 'custom', customType: type, data }); return id; }
 }
 export class SettingsManager {
   static inMemory() { return new SettingsManager(); }
@@ -117,6 +128,28 @@ export const createMcpExtension = () => () => {};
 export const createToolSearchExtension = () => () => {};
 export const createCodingTools = () => [];
 export const createReadOnlyTools = () => [];
+class HeadlessComponent {
+  constructor(...args) { this._args = args; }
+  render() { return []; }
+  invalidate() {}
+  dispose() {}
+}
+export class ToolExecutionComponent extends HeadlessComponent {}
+export class AssistantMessageComponent extends HeadlessComponent {}
+export class UserMessageComponent extends HeadlessComponent {}
+export class CustomMessageComponent extends HeadlessComponent {}
+export class FooterComponent extends HeadlessComponent {}
+export class HeaderComponent extends HeadlessComponent {}
+export class StatusBarComponent extends HeadlessComponent {}
+export class BorderedLoader extends HeadlessComponent {}
+export class DynamicBorder extends HeadlessComponent {}
+export class Theme { fg(_k, t) { return String(t ?? ''); } bg(_k, t) { return String(t ?? ''); } bold(t) { return String(t ?? ''); } dim(t) { return String(t ?? ''); } }
+export const keyHint = (k, label) => String(label || k || '');
+export const formatToolCall = (name, args) => String(name || '') + '(' + JSON.stringify(args || {}) + ')';
+export const DEFAULT_MAX_BYTES = 50 * 1024;
+export const DEFAULT_MAX_LINES = 2000;
+export const truncateHead = (text, opts = {}) => ({ content: String(text || '').slice(0, opts.maxBytes || DEFAULT_MAX_BYTES), truncated: false });
+export const truncateTail = (text, opts = {}) => ({ content: String(text || '').slice(-(opts.maxBytes || DEFAULT_MAX_BYTES)), truncated: false });
 
 export default {
   CONFIG_DIR_NAME,
@@ -143,6 +176,22 @@ export default {
   SettingsManager,
   DefaultResourceLoader,
   DefaultPackageManager,
+  ToolExecutionComponent,
+  AssistantMessageComponent,
+  UserMessageComponent,
+  CustomMessageComponent,
+  FooterComponent,
+  HeaderComponent,
+  StatusBarComponent,
+  BorderedLoader,
+  DynamicBorder,
+  Theme,
+  keyHint,
+  formatToolCall,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_LINES,
+  truncateHead,
+  truncateTail,
   ProjectTrustStore,
   createAgentSession,
   createCodemodeExtension,
@@ -886,10 +935,18 @@ function baseContext(controller, extra) {
     model: null,
     modelRegistry: { getAvailable() { return []; }, find() { return null; } },
     sessionManager: {
+      getSessionId() { return 'headless-' + String(process.pid); },
+      getCwd() { return WORKSPACE; },
+      getSessionDir() { return RUNTIME_DIR; },
+      getHeader() { return { id: 'headless-' + String(process.pid), cwd: WORKSPACE, version: 1 }; },
+      getSessionName() { return ''; },
       getEntries() { return []; },
       getBranch() { return []; },
       getLeafId() { return null; },
+      getLeafEntry() { return undefined; },
       getSessionFile() { return null; },
+      appendEntry() { return null; },
+      appendCustomEntry() { return null; },
     },
   }, extra || {});
 }
@@ -919,16 +976,73 @@ async function invokeTool(payload) {
   return { result, updates };
 }
 
+function normalizeCommandArgs(raw) {
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw)) return raw.map((x) => String(x == null ? '' : x)).join(' ');
+  if (raw && typeof raw === 'object') {
+    if (typeof raw.args === 'string') return raw.args;
+    if (typeof raw.raw === 'string') return raw.raw;
+    if (typeof raw.input === 'string') return raw.input;
+    if (typeof raw.text === 'string') return raw.text;
+    const keys = Object.keys(raw);
+    if (keys.length === 0) return '';
+    return keys.map((k) => '--' + k + ' ' + String(raw[k] ?? '')).join(' ');
+  }
+  return '';
+}
+
+function resolveCommandArg(rawArgs) {
+  if (rawArgs === undefined || rawArgs === null) return '';
+  if (typeof rawArgs === 'string') return rawArgs;
+  if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    const keys = Object.keys(rawArgs);
+    if (keys.length === 0) return '';
+    if (keys.length === 1 && (keys[0] === 'args' || keys[0] === 'raw' || keys[0] === 'text') && typeof rawArgs[keys[0]] === 'string') {
+      return rawArgs[keys[0]];
+    }
+    return rawArgs;
+  }
+  return normalizeCommandArgs(rawArgs);
+}
+
 async function invokeCommand(payload) {
   const name = String(payload.name || '');
   const command = commands.get(name);
   if (!command) throw new Error('unknown command: ' + name);
-  const args = payload.args && typeof payload.args === 'object' ? payload.args : {};
+  const primaryArg = resolveCommandArg(payload.args);
   const controller = abortController();
-  const context = baseContext(controller);
-  if (command.arity >= 2) return await command.handler(args, context);
-  if (command.arity === 1) return await command.handler(args);
-  return await command.handler();
+  const notifications = [];
+  const baseUI = api.ui;
+  const cmdUI = Object.assign({}, baseUI, {
+    notify(message, type) {
+      notifications.push({ message: String(message == null ? '' : message), type: type ? String(type) : 'info' });
+      return baseUI.notify(message, type);
+    },
+  });
+  const context = baseContext(controller, { ui: cmdUI });
+  const runWith = async (argVal) => {
+    if (command.arity >= 2) return await command.handler(argVal, context);
+    if (command.arity === 1) return await command.handler(argVal);
+    return await command.handler();
+  };
+  let res;
+  try {
+    res = await runWith(primaryArg);
+  } catch (err) {
+    if (err instanceof TypeError && typeof primaryArg !== 'string') {
+      res = await runWith(normalizeCommandArgs(payload.args));
+    } else {
+      throw err;
+    }
+  }
+  if ((res === undefined || res === null) && notifications.length > 0) {
+    return {
+      ok: true,
+      message: notifications.map((n) => n.message).join('\n'),
+      notifications,
+    };
+  }
+  return res;
 }
 
 function extractContentText(content) {

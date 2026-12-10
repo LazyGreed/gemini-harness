@@ -11,7 +11,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/config"
 )
 
-func TestCanonicalSchemaCoversAll31TOMLKeys(t *testing.T) {
+func TestCanonicalSchemaCoversAll32TOMLKeys(t *testing.T) {
 	rt := reflect.TypeOf(config.Config{})
 	tomlKeys := make(map[string]bool)
 	for i := 0; i < rt.NumField(); i++ {
@@ -21,8 +21,8 @@ func TestCanonicalSchemaCoversAll31TOMLKeys(t *testing.T) {
 		}
 		tomlKeys[key] = true
 	}
-	if len(tomlKeys) != 31 {
-		t.Fatalf("expected 31 TOML keys on config.Config, got %d", len(tomlKeys))
+	if len(tomlKeys) != 32 {
+		t.Fatalf("expected 32 TOML keys on config.Config, got %d", len(tomlKeys))
 	}
 
 	schema := config.Schema()
@@ -77,8 +77,8 @@ func TestSettingsProvenanceEnvCLINeverPersistedAndTriState(t *testing.T) {
 		t.Fatalf("LoadWithProvenance: %v", err)
 	}
 	snap := config.BuildSnapshot(prov, prov.Effective, nil)
-	if snap.KeyCount != 31 {
-		t.Fatalf("expected 31 fields in snapshot, got %d", snap.KeyCount)
+	if snap.KeyCount != 32 {
+		t.Fatalf("expected 32 fields in snapshot, got %d", snap.KeyCount)
 	}
 
 	byKey := map[string]config.FieldView{}

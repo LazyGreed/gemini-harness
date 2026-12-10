@@ -163,11 +163,12 @@ func (m *Manager) Snapshot() []ServerStatus {
 			continue
 		}
 		path, err := exec.LookPath(spec.Binary)
+		avail := err == nil && probeLSPBinary(path)
 		installed[spec.Language] = ServerStatus{
 			Language:  spec.Language,
 			Binary:    spec.Binary,
 			Path:      path,
-			Available: err == nil,
+			Available: avail,
 		}
 	}
 	m.mu.Lock()
@@ -1035,4 +1036,28 @@ func (c *client) close() {
 func fileURI(abs string) string {
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
 	return u.String()
+}
+
+var lspProbeCache sync.Map
+
+func probeLSPBinary(path string) bool {
+	if path == "" {
+		return false
+	}
+	if cached, ok := lspProbeCache.Load(path); ok {
+		return cached.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	out, err := cmd.CombinedOutput()
+	ok := err == nil
+	if !ok {
+		lower := strings.ToLower(string(out))
+		if !strings.Contains(lower, "unknown binary") && !strings.Contains(lower, "not installed") && !strings.Contains(lower, "rustup component add") && len(out) > 0 {
+			ok = true
+		}
+	}
+	lspProbeCache.Store(path, ok)
+	return ok
 }

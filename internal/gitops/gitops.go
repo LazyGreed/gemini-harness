@@ -148,7 +148,11 @@ func (r *Repo) Status(ctx context.Context, opts StatusOptions) (StatusResult, er
 		return StatusResult{}, err
 	}
 	args := []string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"}
-	if len(specs) > 0 {
+	mergeInProgress := false
+	if _, _, err := r.runLine(ctx, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+		mergeInProgress = true
+	}
+	if len(specs) > 0 && !mergeInProgress {
 		args = append(args, "--")
 		args = append(args, specs...)
 	}

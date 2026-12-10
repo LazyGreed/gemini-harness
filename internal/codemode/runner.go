@@ -73,6 +73,7 @@ type callOptions struct {
 	maxOut     int
 	vars       map[string]any
 	selectCols []string
+	projectID  string
 }
 
 type rpcRequest struct {
@@ -124,7 +125,7 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	}
 	var callsUsed atomic.Int32
 	vars := NewVarStore(opts.vars)
-	rpcURL, shutdownBridge, err := r.startRPCBridge(runCtx, token, opts.maxCalls, &callsUsed, vars)
+	rpcURL, shutdownBridge, err := r.startRPCBridge(runCtx, token, opts.maxCalls, &callsUsed, vars, opts.projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +224,7 @@ func parseCallOptions(args map[string]any) (callOptions, error) {
 		maxOut:     argutil.Int(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput),
 		vars:       initialVars,
 		selectCols: selectCols,
+		projectID:  strings.TrimSpace(argutil.Str(args, "project_id", "")),
 	}
 	switch rawLang {
 	case "js", "javascript", "node", "bun":
@@ -256,14 +258,14 @@ func newRPCToken() (string, error) {
 	return hex.EncodeToString(tokBytes[:]), nil
 }
 
-func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls int, callsUsed *atomic.Int32, vars *VarStore) (string, func(), error) {
+func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls int, callsUsed *atomic.Int32, vars *VarStore, defaultProjectID string) (string, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", nil, fmt.Errorf("start codemode rpc bridge: %w", err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", func(w http.ResponseWriter, req *http.Request) {
-		r.handleRPC(runCtx, w, req, token, maxCalls, callsUsed, vars)
+		r.handleRPC(runCtx, w, req, token, maxCalls, callsUsed, vars, defaultProjectID)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
@@ -275,7 +277,7 @@ func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls i
 	return "http://" + ln.Addr().String() + "/rpc", shutdown, nil
 }
 
-func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *http.Request, token string, maxCalls int, callsUsed *atomic.Int32, vars *VarStore) {
+func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *http.Request, token string, maxCalls int, callsUsed *atomic.Int32, vars *VarStore, defaultProjectID string) {
 	if req.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(req.Header.Get(rpcTokenHeader)), []byte(token)) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -306,7 +308,16 @@ func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *h
 			writeRPC(w, false, nil, fmt.Sprintf("codemode max_tool_calls (%d) exceeded", maxCalls))
 			return
 		}
-		res, err := r.invoke(runCtx, body.Name, body.Args)
+		callArgs := body.Args
+		if defaultProjectID != "" {
+			if callArgs == nil {
+				callArgs = map[string]any{}
+			}
+			if _, hasPID := callArgs["project_id"]; !hasPID {
+				callArgs["project_id"] = defaultProjectID
+			}
+		}
+		res, err := r.invoke(runCtx, body.Name, callArgs)
 		if err != nil {
 			writeRPC(w, false, nil, err.Error())
 			return

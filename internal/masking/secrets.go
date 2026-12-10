@@ -1,0 +1,413 @@
+package masking
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// SecretMaskStats reports in-memory masking activity without ever exposing secret values.
+type SecretMaskStats struct {
+	VaultedSecrets int    `json:"vaulted_secrets"`
+	MaskedCount    uint64 `json:"masked_count"`
+	UnmaskedCount  uint64 `json:"unmasked_count"`
+}
+
+// SecretVault performs deterministic, reversible, in-memory rule-based masking of secrets
+// and checksum-validated sensitive tokens (inspired by yetone/magpie).
+// Values are held strictly in process memory and never persisted to disk.
+type SecretVault struct {
+	salt          []byte
+	mu            sync.RWMutex
+	valToToken    map[string]string
+	tokenToVal    map[string]string
+	maskedCount   atomic.Uint64
+	unmaskedCount atomic.Uint64
+}
+
+// NewSecretVault creates a fresh in-memory vault with an ephemeral random HMAC key.
+func NewSecretVault() *SecretVault {
+	salt := make([]byte, 32)
+	_, _ = rand.Read(salt)
+	return &SecretVault{
+		salt:       salt,
+		valToToken: make(map[string]string),
+		tokenToVal: make(map[string]string),
+	}
+}
+
+type secretRule struct {
+	kind     string
+	re       *regexp.Regexp
+	group    int // 0 = full match, >0 = capture group to replace
+	validate func(string) bool
+}
+
+var (
+	placeholderRE = regexp.MustCompile(`\{\{([A-Z_]+)_([0-9a-f]{8})\}\}`)
+
+	secretRules = []secretRule{
+		{
+			kind: "PRIVATE_KEY",
+			re:   regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+		},
+		{
+			kind: "API_KEY",
+			re: regexp.MustCompile(`\b(?:` +
+				`sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|` +
+				`rk_(?:live|test)_[A-Za-z0-9]{20,}|` +
+				`AIza[0-9A-Za-z_-]{35}|` +
+				`(?:AKIA|ASIA)[0-9A-Z]{16}|` +
+				`gh[pousr]_[A-Za-z0-9_]{30,}|` +
+				`github_pat_[A-Za-z0-9_]{22,}|` +
+				`glpat-[A-Za-z0-9_-]{20,}|` +
+				`xox[baprs]-[0-9A-Za-z-]{10,}|` +
+				`SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}|` +
+				`hf_[A-Za-z0-9]{20,}|` +
+				`npm_[A-Za-z0-9]{30,}|` +
+				`pypi-[A-Za-z0-9_-]{30,}|` +
+				`gmcp_[A-Za-z0-9_-]{20,}` +
+				`)\b`),
+		},
+		{
+			kind: "JWT",
+			re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+		},
+		{
+			kind:  "TOKEN",
+			re:    regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9._~+/-]{20,}=*)`),
+			group: 1,
+		},
+		{
+			kind:  "DB_PASS",
+			re:    regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@]+:([^@\s/]{4,})@`),
+			group: 1,
+		},
+		{
+			kind:     "SECRET",
+			re:       regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
+			group:    1,
+			validate: isLikelyRealSecret,
+		},
+		{
+			kind:     "CARD",
+			re:       regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`),
+			validate: isValidLuhnCard,
+		},
+	}
+
+	// skipMaskKeys are structural/protocol keys that must never be altered by secret masking.
+	skipMaskKeys = map[string]bool{
+		"ok":              true,
+		"exit_code":       true,
+		"job_id":          true,
+		"context_id":      true,
+		"project_id":      true,
+		"session_id":      true,
+		"sha256":          true,
+		"expected_sha256": true,
+		"before_sha256":   true,
+		"after_sha256":    true,
+		"action":          true,
+		"mode":            true,
+		"status":          true,
+		"kind":            true,
+		"tool":            true,
+		"name":            true,
+	}
+)
+
+func isLikelyRealSecret(val string) bool {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if lower == "" || strings.HasPrefix(lower, "{{") || strings.HasPrefix(lower, "<") || strings.HasPrefix(lower, "$") {
+		return false
+	}
+	for _, dummy := range []string{"changeme", "example", "placeholder", "your_", "your-", "replace_me", "redacted", "dummy", "test_secret", "xxxxxxxx"} {
+		if strings.Contains(lower, dummy) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidLuhnCard(raw string) bool {
+	digits := make([]int, 0, 19)
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= '0' && c <= '9' {
+			digits = append(digits, int(c-'0'))
+		} else if c != ' ' && c != '-' {
+			return false
+		}
+	}
+	if len(digits) < 13 || len(digits) > 19 {
+		return false
+	}
+	// Reject trivial all-same digits (e.g. 0000000000000000).
+	allSame := true
+	for _, d := range digits[1:] {
+		if d != digits[0] {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return false
+	}
+	sum := 0
+	alt := false
+	for i := len(digits) - 1; i >= 0; i-- {
+		d := digits[i]
+		if alt {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		alt = !alt
+	}
+	return sum%10 == 0
+}
+
+func (v *SecretVault) tokenFor(kind, secret string) string {
+	v.mu.RLock()
+	if tok, ok := v.valToToken[secret]; ok {
+		v.mu.RUnlock()
+		return tok
+	}
+	v.mu.RUnlock()
+
+	mac := hmac.New(sha256.New, v.salt)
+	_, _ = mac.Write([]byte(kind))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(secret))
+	sum := hex.EncodeToString(mac.Sum(nil))[:8]
+	tok := "{{" + kind + "_" + sum + "}}"
+
+	v.mu.Lock()
+	if existing, ok := v.valToToken[secret]; ok {
+		v.mu.Unlock()
+		return existing
+	}
+	v.valToToken[secret] = tok
+	v.tokenToVal[tok] = secret
+	v.mu.Unlock()
+	return tok
+}
+
+// MaskString replaces all rule-matched secrets in input with stable in-memory placeholders.
+func (v *SecretVault) MaskString(input string) (string, int) {
+	if v == nil || input == "" {
+		return input, 0
+	}
+	out := input
+	total := 0
+	for _, rule := range secretRules {
+		if rule.group == 0 {
+			out = rule.re.ReplaceAllStringFunc(out, func(match string) string {
+				if strings.HasPrefix(match, "{{") && strings.HasSuffix(match, "}}") {
+					return match
+				}
+				if rule.validate != nil && !rule.validate(match) {
+					return match
+				}
+				total++
+				return v.tokenFor(rule.kind, match)
+			})
+			continue
+		}
+		locs := rule.re.FindAllStringSubmatchIndex(out, -1)
+		if len(locs) == 0 {
+			continue
+		}
+		var b strings.Builder
+		last := 0
+		for _, loc := range locs {
+			gs, ge := loc[rule.group*2], loc[rule.group*2+1]
+			if gs < 0 || ge <= gs {
+				continue
+			}
+			secret := out[gs:ge]
+			if strings.HasPrefix(secret, "{{") && strings.HasSuffix(secret, "}}") {
+				continue
+			}
+			if rule.validate != nil && !rule.validate(secret) {
+				continue
+			}
+			b.WriteString(out[last:gs])
+			b.WriteString(v.tokenFor(rule.kind, secret))
+			last = ge
+			total++
+		}
+		if last > 0 {
+			b.WriteString(out[last:])
+			out = b.String()
+		}
+	}
+	if total > 0 {
+		v.maskedCount.Add(uint64(total))
+	}
+	return out, total
+}
+
+// UnmaskString restores any vaulted {{KIND_xxxxxxxx}} placeholders back to their original values.
+func (v *SecretVault) UnmaskString(input string) string {
+	if v == nil || input == "" || !strings.Contains(input, "{{") {
+		return input
+	}
+	restored := 0
+	out := placeholderRE.ReplaceAllStringFunc(input, func(tok string) string {
+		v.mu.RLock()
+		orig, ok := v.tokenToVal[tok]
+		v.mu.RUnlock()
+		if !ok {
+			return tok
+		}
+		restored++
+		return orig
+	})
+	if restored > 0 {
+		v.unmaskedCount.Add(uint64(restored))
+	}
+	return out
+}
+
+// MaskValue recursively masks string values in maps and slices while preserving structural keys.
+func (v *SecretVault) MaskValue(val any) (any, int) {
+	if v == nil || val == nil {
+		return val, 0
+	}
+	switch x := val.(type) {
+	case string:
+		return v.MaskString(x)
+	case map[string]any:
+		var out map[string]any
+		total := 0
+		for k, item := range x {
+			if skipMaskKeys[k] {
+				continue
+			}
+			masked, n := v.MaskValue(item)
+			if n > 0 {
+				if out == nil {
+					out = make(map[string]any, len(x))
+					for ck, cv := range x {
+						out[ck] = cv
+					}
+				}
+				out[k] = masked
+				total += n
+			}
+		}
+		if out != nil {
+			return out, total
+		}
+		return x, 0
+	case []any:
+		var out []any
+		total := 0
+		for i, item := range x {
+			masked, n := v.MaskValue(item)
+			if n > 0 {
+				if out == nil {
+					out = make([]any, len(x))
+					copy(out, x)
+				}
+				out[i] = masked
+				total += n
+			}
+		}
+		if out != nil {
+			return out, total
+		}
+		return x, 0
+	case []string:
+		var out []string
+		total := 0
+		for i, item := range x {
+			masked, n := v.MaskString(item)
+			if n > 0 {
+				if out == nil {
+					out = make([]string, len(x))
+					copy(out, x)
+				}
+				out[i] = masked
+				total += n
+			}
+		}
+		if out != nil {
+			return out, total
+		}
+		return x, 0
+	default:
+		return val, 0
+	}
+}
+
+// UnmaskValue recursively restores vaulted placeholders in incoming tool arguments.
+func (v *SecretVault) UnmaskValue(val any) any {
+	if v == nil || val == nil {
+		return val
+	}
+	switch x := val.(type) {
+	case string:
+		return v.UnmaskString(x)
+	case map[string]any:
+		var out map[string]any
+		for k, item := range x {
+			unmasked := v.UnmaskValue(item)
+			if sOrig, ok := item.(string); ok {
+				if sNew, ok2 := unmasked.(string); ok2 && sNew != sOrig {
+					if out == nil {
+						out = make(map[string]any, len(x))
+						for ck, cv := range x {
+							out[ck] = cv
+						}
+					}
+					out[k] = unmasked
+				}
+			} else if unmasked != nil {
+				if out == nil {
+					out = make(map[string]any, len(x))
+					for ck, cv := range x {
+						out[ck] = cv
+					}
+				}
+				out[k] = unmasked
+			}
+		}
+		if out != nil {
+			return out
+		}
+		return x
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = v.UnmaskValue(item)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+// Stats returns current masking counts (never secret values).
+func (v *SecretVault) Stats() SecretMaskStats {
+	if v == nil {
+		return SecretMaskStats{}
+	}
+	v.mu.RLock()
+	n := len(v.tokenToVal)
+	v.mu.RUnlock()
+	return SecretMaskStats{
+		VaultedSecrets: n,
+		MaskedCount:    v.maskedCount.Load(),
+		UnmaskedCount:  v.unmaskedCount.Load(),
+	}
+}

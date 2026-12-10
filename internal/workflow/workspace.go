@@ -85,8 +85,14 @@ func (ws workspaceService) bootstrap(args map[string]any) (BootstrapReport, erro
 	if len(projectRows) > 20 {
 		projectRows = projectRows[:20]
 	}
+	var discoveredSkills []SkillSummary
+	if skRep, skErr := ws.listSkills(map[string]any{"project_id": pid}); skErr == nil {
+		discoveredSkills = skRep.Skills
+	}
 	return BootstrapReport{
 		OK:               true,
+		Skills:           discoveredSkills,
+		SkillCount:       len(discoveredSkills),
 		WorkspaceRoot:    ws.m.store.root,
 		ProjectID:        pid,
 		ProjectDir:       root,

@@ -70,12 +70,19 @@ var (
 // are indexed locally in contextmode.Store, returning a bounded masked excerpt and
 // a context_id handle with zero LLM/model calls.
 func (app *Application) postProcessOutput(ctx context.Context, opName string, _ map[string]any, res any) any {
+	applySecretMask := func(v any) any {
+		if opName == "describe" || app.secretVault == nil || !app.Config().EnableSecretMasking {
+			return v
+		}
+		masked, _ := app.secretVault.MaskValue(v)
+		return masked
+	}
 	if skipPostProcessOps[opName] {
-		return res
+		return applySecretMask(res)
 	}
 	m, ok := res.(map[string]any)
 	if !ok || len(m) == 0 {
-		return res
+		return applySecretMask(res)
 	}
 	threshold := app.outputIndexThreshold()
 	excerptLimit := min(defaultOutputExcerptBytes, threshold)
@@ -201,9 +208,9 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 	}
 
 	if out != nil {
-		return out
+		return applySecretMask(out)
 	}
-	return res
+	return applySecretMask(res)
 }
 
 func orderedPostProcessFields(m map[string]any) []string {

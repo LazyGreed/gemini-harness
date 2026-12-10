@@ -334,8 +334,19 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 	}
 	resp := map[string]any{"ok": true, "operations": items}
 	if d.describeExtra != nil {
-		for k, v := range d.describeExtra() {
-			resp[k] = v
+		includeExtra := query == ""
+		if !includeExtra {
+			for _, kw := range []string{"pi", "ext", "extension", "command", "plugin", "skill", "package"} {
+				if strings.Contains(query, kw) {
+					includeExtra = true
+					break
+				}
+			}
+		}
+		if includeExtra {
+			for k, v := range d.describeExtra() {
+				resp[k] = v
+			}
 		}
 	}
 	return resp, nil

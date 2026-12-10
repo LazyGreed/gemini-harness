@@ -487,6 +487,8 @@ type BootstrapReport struct {
 	NestedGuidance    []NestedGuidanceDocument   `json:"nested_guidance,omitempty"`
 	PathGuidance      []NestedGuidanceDocument   `json:"path_guidance,omitempty"`
 	State             BootstrapStateSummary      `json:"state"`
+	Skills            []SkillSummary           `json:"skills,omitempty"`
+	SkillCount        int                      `json:"skill_count,omitempty"`
 	LegacyQuarantined []string                   `json:"legacy_quarantined"`
 }
 

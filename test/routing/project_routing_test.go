@@ -53,3 +53,56 @@ func TestApplyProjectRoutingAndReceiptCompaction(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectRoutingMultiFileEditsSemanticNavAndCodemode(t *testing.T) {
+	ctx := context.Background()
+	resolve := func(_ context.Context, pid string) (string, error) {
+		return filepath.Join("projects", pid), nil
+	}
+
+	// 1. file_edit with edits[] must rewrite each edit.path under project root.
+	editOut, err := routing.ApplyProjectRouting(ctx, "file_edit", map[string]any{
+		"project_id": "alpha",
+		"edits": []any{
+			map[string]any{"path": "a.go", "old_text": "x", "new_text": "y"},
+			map[string]any{"path": "pkg/b.go", "old_text": "1", "new_text": "2"},
+		},
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edits, ok := editOut["edits"].([]any)
+	if !ok || len(edits) != 2 {
+		t.Fatalf("expected 2 routed edits, got %#v", editOut["edits"])
+	}
+	if edits[0].(map[string]any)["path"] != filepath.Join("projects", "alpha", "a.go") {
+		t.Fatalf("unexpected edits[0].path: %v", edits[0].(map[string]any)["path"])
+	}
+	if edits[1].(map[string]any)["path"] != filepath.Join("projects", "alpha", "pkg", "b.go") {
+		t.Fatalf("unexpected edits[1].path: %v", edits[1].(map[string]any)["path"])
+	}
+
+	// 2. semantic_nav must route path (defaulting to project root when omitted).
+	semOut, err := routing.ApplyProjectRouting(ctx, "semantic_nav", map[string]any{
+		"project_id": "alpha",
+		"action":     "symbols",
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if semOut["path"] != filepath.Join("projects", "alpha") {
+		t.Fatalf("expected semantic_nav path routed to project root, got %v", semOut["path"])
+	}
+
+	// 3. codemode must preserve project_id for native propagation.
+	cmOut, err := routing.ApplyProjectRouting(ctx, "codemode", map[string]any{
+		"project_id": "alpha",
+		"code":       "return 1",
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmOut["project_id"] != "alpha" {
+		t.Fatalf("expected codemode to retain project_id=alpha, got %#v", cmOut)
+	}
+}

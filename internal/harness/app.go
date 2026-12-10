@@ -74,6 +74,7 @@ type Application struct {
 	adaptive       *adaptive.Planner
 	receipts       *receipts.Builder
 	idempotency    *idempotency.Store
+	secretVault    *masking.SecretVault
 	dispatch       *dispatch.Dispatcher
 	gateway        *gateway.Server
 	started        time.Time
@@ -192,6 +193,7 @@ func (app *Application) initCapabilitySubsystems(cfg config.Config) error {
 	}
 	app.machineExec = routing.NewMachineExecutor(app.machines)
 	app.adaptive = adaptive.DefaultPlanner()
+	app.secretVault = masking.NewSecretVault()
 	logStore, err := receipts.NewLogStore(filepath.Join(stateRoot, "receipts"))
 	if err != nil {
 		return fmt.Errorf("init receipts log store: %w", err)
@@ -292,6 +294,11 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	}, audit.NewForConfig(cfg), app.Stop)
 	app.dispatch.SetIdempotency(app.idempotency)
 	app.dispatch.SetProjectRouter(func(ctx context.Context, opName string, args map[string]any) (map[string]any, error) {
+		if app.secretVault != nil && app.Config().EnableSecretMasking && args != nil {
+			if unmasked, ok := app.secretVault.UnmaskValue(args).(map[string]any); ok {
+				args = unmasked
+			}
+		}
 		return routing.ApplyProjectRouting(ctx, opName, args, app.ResolveProjectRoot)
 	})
 	app.dispatch.SetPostProcessor(app.postProcessOutput)

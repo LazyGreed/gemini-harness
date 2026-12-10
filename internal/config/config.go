@@ -66,7 +66,8 @@ type Config struct {
 	AllowGit           bool     `toml:"allow_git"`
 	DisableDesktop     bool     `toml:"disable_desktop,omitempty"`
 	EnableWorkflowV2   *bool    `toml:"enable_workflow_v2,omitempty"`
-	EnablePiExtensions bool     `toml:"enable_pi_extensions,omitempty"`
+	EnablePiExtensions  bool     `toml:"enable_pi_extensions,omitempty"`
+	EnableSecretMasking bool     `toml:"enable_secret_masking"`
 	PiExtensionPaths   []string `toml:"pi_extension_paths,omitempty"`
 	DesktopDisplay     string   `toml:"desktop_display"`
 	DesktopResolution  string   `toml:"desktop_resolution"`

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"log"
 	"math"
 	"strings"
@@ -247,7 +248,37 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 	case "symbols":
 		query := argutil.Str(args, "query", "")
 		kind := semantic.SymbolKind(strings.TrimSpace(argutil.Str(args, "kind", "")))
-		syms := app.semantic.Symbols(query, kind, limit)
+		pathFilter := strings.TrimSpace(argutil.Str(args, "path", ""))
+		fetchLimit := limit
+		if pathFilter != "" {
+			fetchLimit = 500
+		}
+		syms := app.semantic.Symbols(query, kind, fetchLimit)
+		if pathFilter != "" {
+			cleanFilter := filepath.ToSlash(filepath.Clean(pathFilter))
+			if filepath.IsAbs(cleanFilter) {
+				if rel, err := filepath.Rel(app.Config().WorkspaceRoot, cleanFilter); err == nil {
+					cleanFilter = filepath.ToSlash(filepath.Clean(rel))
+				}
+			}
+			cleanFilter = strings.TrimPrefix(cleanFilter, "./")
+			if cleanFilter != "" && cleanFilter != "." {
+				prefix := cleanFilter + "/"
+				filtered := make([]semantic.Symbol, 0, min(len(syms), limit))
+				for _, sym := range syms {
+					p := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(sym.File)), "./")
+					if p == cleanFilter || strings.HasPrefix(p, prefix) {
+						filtered = append(filtered, sym)
+						if len(filtered) >= limit {
+							break
+						}
+					}
+				}
+				syms = filtered
+			} else if len(syms) > limit {
+				syms = syms[:limit]
+			}
+		}
 		return map[string]any{"ok": true, "symbols": syms, "count": len(syms)}, nil
 	case "references":
 		sym := strings.TrimSpace(argutil.Str(args, "symbol", ""))
