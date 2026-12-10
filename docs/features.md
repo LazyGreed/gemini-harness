@@ -1,6 +1,6 @@
-# Features Guide (`v0.3.0`)
+# Features Guide (`v0.3.1`)
 
-Usage reference for Gemini Harness operations on the **v0.3.0 Neon native Linux runtime**. Call read-only operations through `inspect` (or `batch_read`) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
+Usage reference for Gemini Harness operations on the **v0.3.1 Neon native Linux runtime**. Call read-only operations through `inspect` (or `batch_read`) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
 
 ---
 
@@ -38,17 +38,18 @@ Gemini Harness enforces the **deterministic actionable-output invariant**: Gemin
 
 ## Browser Intelligence (`browser_cdp` / `internal/cdp`)
 
-Persistent Chrome DevTools Protocol client with per-project `BrowserContext` isolation (`project_id`, `close_project`), idle headless Chromium cleanup, and auto-launch on mutating actions:
+Multi-backend loopback browser automation (`backend="auto"|"cdp"|"bidi"|"bridge"`) supporting Chromium CDP (with per-project `BrowserContext` isolation and idle headless cleanup), LibreWolf/Firefox WebDriver BiDi (`launch(browser="librewolf"|"firefox")` with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), and the live WebExtension Bridge (`extensions/browser-bridge`, `bridge_status`):
 
-- **Core actions:** `targets`, `navigate`, `eval`, `click`, `type`, `screenshot`, `resize` (`width`, `height`, `device_scale_factor`, `mobile`), `close_project`.
-- **`accessibility_snapshot`:** Captures a pruned, depth- and node-bounded accessibility tree via `Accessibility.getFullAXTree` for semantic inspection.
+- **Core actions:** `launch`, `close`, `targets`, `navigate`, `eval`, `click`, `type`, `screenshot`, `resize` (`width`, `height`, `device_scale_factor`, `mobile`), `close_project`, `bridge_status`.
+- **`dom_snapshot`:** Unified cross-backend (`cdp`, `bidi`, `bridge`) page snapshot returning normalized `{title, url, text, controls, headings, links}` with optional `selector` and `max_chars`.
+- **`accessibility_snapshot`:** Captures a pruned, depth- and node-bounded accessibility tree for semantic inspection.
 - **`capture_dom_snapshot` / `dom_diff`:** Captures structured DOM snapshots and computes deterministic added/removed node, attribute, and text diffs.
 - **`console_errors`:** Reads a bounded 200-entry per-session ring buffer capturing `Runtime.consoleAPICalled` errors/warnings, `Runtime.exceptionThrown`, and `Log.entryAdded`.
 - **`responsive_verify`:** Exercises mobile, tablet, and desktop viewport presets via `Emulation.setDeviceMetricsOverride`, reporting horizontal overflow, clipped elements, and per-viewport console errors.
 
 ## Universal Pi Compatibility (`.pi` / `internal/piext`)
 
-Enable with `enable_pi_extensions = true` in `.harness/config.toml`. Runs natively with `node` or `bun` (no Pi CLI or container runtime required).
+Enabled by default (`enable_pi_extensions = true` in `.harness/config.toml`; set `false` to disable). Runs natively with `node` or `bun` (no Pi CLI or container runtime required).
 
 - Discovers `~/.pi/agent/extensions/`, `.pi/extensions/`, `~/.pi/agent/skills/`, `.pi/skills/`, and `.pi/packages/` (including scoped `@scope/pkg` directories).
 - Actions on `pi_extensions`: `status`, `reload`, `call_tool`, `call_command`, `pkg_install` (npm with `--ignore-scripts`, Git URL with hooks disabled, or local path), `pkg_list`, `pkg_update`, and `pkg_remove`.

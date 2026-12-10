@@ -1,4 +1,4 @@
-# Multi-User Admin Hub & Tailscale Guide (`v0.3.0`)
+# Multi-User Admin Hub & Tailscale Guide (`v0.3.1`)
 
 Run **one** admin-managed port (`127.0.0.1:8765`) for multiple Linux users while isolating each user to their own UID and `/home/<user>/gemini-workspace`.
 

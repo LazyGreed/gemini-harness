@@ -1,6 +1,6 @@
 # Gemini Harness Architecture
 
-A request from Gemini travels through an optional HTTPS tunnel (or directly over loopback) to the Go MCP gateway on your Linux machine. In **v0.3.0**, Gemini Harness implements the **Neon native Linux runtime** (`Gemini Web -> MCP -> native Linux runtime`): the gateway verifies OAuth 2.1 / PKCE authorization, validates arguments, dispatches directly to native Linux backends, applies deterministic output masking and local context indexing, and logs every call to the audit trail. The operator Control Center listens separately on loopback `127.0.0.1:8766`. [Setup guide](gemini-setup.md) · [Feature guide](features.md)
+A request from Gemini travels through an optional HTTPS tunnel (or directly over loopback) to the Go MCP gateway on your Linux machine. In **v0.3.1**, Gemini Harness implements the **Neon native Linux runtime** (`Gemini Web -> MCP -> native Linux runtime`): the gateway verifies OAuth 2.1 / PKCE authorization, validates arguments, dispatches directly to native Linux backends, applies deterministic output masking and local context indexing, and logs every call to the audit trail. The operator Control Center listens separately on loopback `127.0.0.1:8766`. [Setup guide](gemini-setup.md) · [Feature guide](features.md)
 
 [Gateway & Dispatch](#gateway-and-tool-dispatch) · [Deterministic Output Invariant](#deterministic-actionable-output-invariant) · [Package Boundaries](#package-boundaries-and-ddd-layering) · [Execution Boundaries](#execution-boundaries) · [Persistent State](#persistent-state)
 

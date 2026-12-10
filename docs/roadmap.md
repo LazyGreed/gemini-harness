@@ -74,3 +74,10 @@ All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Co
 
 - [x] **Universal package compatibility (`internal/piext`):** `VerifyPackageCompat` / `CompatReport` auditing Pi packages against supported runtime APIs and reporting unsupported capabilities explicitly instead of failing silently.
 - [x] **Multi-machine execution (`internal/routing`):** Typed `MachineRegistry` and `MachineExecutor` routing to registered local (`TransportLocal`) or remote Linux machines over non-interactive SSH (`TransportSSH`, `BatchMode=yes`, `ConnectTimeout`).
+
+## 7. v0.3.1 Release — Implemented in `v0.3.1`
+
+- [x] **Control Center 6-page redesign & 32-key Settings (`internal/dashboard`, `internal/config`):** Schema-driven `config.toml` editor covering all 32 canonical TOML keys with provenance badges, diff preview, live vs. restart indicators, and cursor-based job log streaming.
+- [x] **Multi-backend browser automation (`internal/cdp`, `extensions/browser-bridge`):** Added pure-Go WebDriver BiDi backend (LibreWolf/Firefox with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), loopback WebExtension Bridge, and unified cross-backend `dom_snapshot`.
+- [x] **Default secret masking & catalog consolidation (`internal/masking`, `internal/dispatch`):** Rule-based + Luhn secret masking enabled by default (`enable_secret_masking = true`), `account_continuation` removed, and overlapping ops consolidated behind hidden deprecated aliases.
+- [x] **Architecture RFCs (`docs/rfcs/`):** Formalized `RFC-0001` through `RFC-0006` architectural invariants.

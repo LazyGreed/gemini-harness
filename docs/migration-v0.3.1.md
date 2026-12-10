@@ -1,6 +1,6 @@
 # Gemini Harness v0.3.1 Migration Guide
 
-Gemini Harness v0.3.1 refines the Control Center UI, introduces schema-driven configuration management for all 31 TOML keys, and consolidates overlapping internal operations while preserving backward compatibility via hidden deprecated aliases.
+Gemini Harness v0.3.1 refines the Control Center UI, introduces schema-driven configuration management for all 32 TOML keys, and consolidates overlapping internal operations while preserving backward compatibility via hidden deprecated aliases.
 
 ## 1. Control Center Redesign (6-Page Layout)
 
@@ -12,7 +12,7 @@ The loopback Control Center (`http://127.0.0.1:8766` by default) now uses a cent
   - *Bug fix*: Earlier versions failed to render job logs in the UI because `app.js` read `data.log_tail || data.output` instead of the server's `tail` / `tail_lines` fields and ignored HTTP errors.
 - **Extensions**: Pi extension runtime status, registered tools/commands/hooks, workspace skills, reload control, and a standalone **Compatibility Checker** that works even when `enable_pi_extensions = false`.
 - **Connections**: Live probes for MCP gateway, OAuth metadata & identity boundaries, loopback CDP `/json/version` reachability with measured latency, Desktop status, and active PTY/LSP counts.
-- **Settings**: Complete schema-driven `config.toml` editor covering all 31 canonical TOML keys with search (`/`), provenance badges (`Default`, `File`, `Env`, `CLI`), live-vs-restart indicators, tri-state `enable_workflow_v2`, change diff preview, revision conflict detection (`409 Conflict`), atomic save preserving file mode, rollback on live-apply failure, and a separate read-only Launch/Tunnel/Hub Scope panel.
+- **Settings**: Complete schema-driven `config.toml` editor covering all 32 canonical TOML keys with search (`/`), provenance badges (`Default`, `File`, `Env`, `CLI`), live-vs-restart indicators, tri-state `enable_workflow_v2`, change diff preview, revision conflict detection (`409 Conflict`), atomic save preserving file mode, rollback on live-apply failure, and a separate read-only Launch/Tunnel/Hub Scope panel.
 
 ## 2. Configuration & Settings Precedence
 

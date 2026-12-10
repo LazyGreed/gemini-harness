@@ -1,4 +1,4 @@
-# Pi Compatibility Matrix (v0.3.0)
+# Pi Compatibility Matrix (v0.3.1)
 
 The Gemini Harness Pi compatibility layer consumes Pi packages, extensions, and
 skills without requiring the Pi CLI, Pi inference, or provider credentials. This
