@@ -57,8 +57,9 @@ var (
 			re:   regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
 		},
 		{
-			kind: "API_KEY",
-			re: regexp.MustCompile(`\b(?:` +
+			kind:     "API_KEY",
+			validate: isLikelyRealSecret,
+			re:       regexp.MustCompile(`\b(?:` +
 				`sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|` +
 				`rk_(?:live|test)_[A-Za-z0-9]{20,}|` +
 				`AIza[0-9A-Za-z_-]{35}|` +
@@ -90,7 +91,7 @@ var (
 		},
 		{
 			kind:     "SECRET",
-			re:       regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
+			re:       regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|APP_SECRET|SIGNING_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
 			group:    1,
 			validate: isLikelyRealSecret,
 		},
@@ -122,7 +123,42 @@ var (
 	}
 )
 
+func hasRepeatedDummyRun(s string) bool {
+	// Strip common prefixes (sk-, sk-proj-, ghp_, hf_, etc.) before checking character variety.
+	body := s
+	for _, p := range []string{"sk-proj-", "sk-ant-", "sk-live-", "sk-test-", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "glpat-", "hf_", "npm_", "pypi-", "gmcp_"} {
+		if strings.HasPrefix(body, p) {
+			body = body[len(p):]
+			break
+		}
+	}
+	if len(body) >= 6 {
+		uniq := make(map[rune]struct{}, 8)
+		runLen := 1
+		var prev rune
+		for i, r := range body {
+			uniq[r] = struct{}{}
+			if i > 0 && r == prev {
+				runLen++
+				if runLen >= 6 {
+					return true
+				}
+			} else {
+				runLen = 1
+			}
+			prev = r
+		}
+		if len(uniq) <= 2 {
+			return true
+		}
+	}
+	return false
+}
+
 func isLikelyRealSecret(val string) bool {
+	if hasRepeatedDummyRun(val) {
+		return false
+	}
 	lower := strings.ToLower(strings.TrimSpace(val))
 	if lower == "" || strings.HasPrefix(lower, "{{") || strings.HasPrefix(lower, "<") || strings.HasPrefix(lower, "$") {
 		return false

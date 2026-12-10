@@ -277,6 +277,20 @@ func (app *Application) bootstrapLeanRuntimeSnapshot(result map[string]any) {
 		result["instructions_bytes"] = len(inst)
 		delete(result, "instructions")
 	}
+	// Compact skills list in lean bootstrap to save ~12KB per call; full details remain in skill_manage(action="list").
+	if rawSkills, ok := result["skills"].([]any); ok && len(rawSkills) > 0 {
+		names := make([]string, 0, len(rawSkills))
+		for _, item := range rawSkills {
+			if m, ok := item.(map[string]any); ok {
+				if n, _ := m["name"].(string); n != "" {
+					names = append(names, n)
+				}
+			}
+		}
+		result["skill_names"] = names
+		result["skill_count"] = len(names)
+		delete(result, "skills")
+	}
 }
 
 func (app *Application) bootstrapStateMetadata(ctx context.Context, result map[string]any) {
@@ -427,26 +441,57 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 	if app.piext != nil {
 		st := app.piext.Status()
 		pi := map[string]any{}
-		if len(st.Extensions) > 0 {
-			pi["extensions"] = st.Extensions
-		}
-		if len(st.Tools) > 0 {
-			if full {
+		if full {
+			if len(st.Extensions) > 0 {
+				pi["extensions"] = st.Extensions
+			}
+			if len(st.Tools) > 0 {
 				pi["tools"] = st.Tools
-			} else {
+			}
+			if len(st.Commands) > 0 {
+				pi["commands"] = st.Commands
+			}
+			if len(st.Warnings) > 0 {
+				pi["warnings"] = st.Warnings
+			}
+		} else {
+			if len(st.Extensions) > 0 {
+				compactExts := make([]map[string]any, 0, len(st.Extensions))
+				for _, e := range st.Extensions {
+					row := map[string]any{"name": e.Name, "status": e.Status}
+					if len(e.Warnings) > 0 {
+						row["warnings"] = e.Warnings
+					}
+					compactExts = append(compactExts, row)
+				}
+				pi["extensions"] = compactExts
+			}
+			if len(st.Tools) > 0 {
 				compactTools := make([]piext.ToolSpec, 0, len(st.Tools))
 				for _, t := range st.Tools {
+					desc := t.Description
+					if len(desc) > 120 {
+						desc = desc[:117] + "..."
+					}
 					compactTools = append(compactTools, piext.ToolSpec{
 						Name:        t.Name,
-						Description: t.Description,
+						Description: desc,
 						Extension:   t.Extension,
 					})
 				}
 				pi["tools"] = compactTools
 			}
-		}
-		if len(st.Commands) > 0 {
-			pi["commands"] = st.Commands
+			if len(st.Commands) > 0 {
+				cNames := make([]string, 0, len(st.Commands))
+				for _, c := range st.Commands {
+					cNames = append(cNames, c.Name)
+				}
+				pi["command_count"] = len(cNames)
+				pi["command_names"] = cNames
+			}
+			if len(st.Warnings) > 0 {
+				pi["warning_count"] = len(st.Warnings)
+			}
 		}
 		if len(st.Skills) > 0 {
 			names := make([]string, 0, len(st.Skills))
@@ -455,9 +500,6 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 			}
 			pi["skill_count"] = len(names)
 			pi["skill_names"] = names
-		}
-		if len(st.Warnings) > 0 {
-			pi["warnings"] = st.Warnings
 		}
 		if len(pi) > 0 {
 			pi["confinement"] = st.Confinement

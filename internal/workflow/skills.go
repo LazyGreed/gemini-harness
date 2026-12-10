@@ -65,11 +65,15 @@ func (ws workspaceService) skillRoots(root string) []skillRoot {
 		roots = append(roots,
 			skillRoot{dir: filepath.Join(root, "skills"), scope: "project", source: "project_skills"},
 			skillRoot{dir: filepath.Join(root, ".pi", "skills"), scope: "project", source: "project_pi_skills"},
+			skillRoot{dir: filepath.Join(root, ".agents", "skills"), scope: "project", source: "project_agents_skills"},
+			skillRoot{dir: filepath.Join(root, ".claude", "skills"), scope: "project", source: "project_claude_skills"},
 		)
 	}
 	roots = append(roots,
 		skillRoot{dir: "skills", scope: "workspace", source: "workspace_skills"},
 		skillRoot{dir: filepath.Join(".pi", "skills"), scope: "workspace", source: "workspace_pi_skills"},
+		skillRoot{dir: filepath.Join(".agents", "skills"), scope: "workspace", source: "workspace_agents_skills"},
+		skillRoot{dir: filepath.Join(".claude", "skills"), scope: "workspace", source: "workspace_claude_skills"},
 	)
 	if home := ws.userHome(); home != "" {
 		roots = append(roots,

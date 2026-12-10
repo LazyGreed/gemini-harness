@@ -61,6 +61,8 @@ var (
 	cargoPassRe       = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+ok`)
 	genericPassRe     = regexp.MustCompile(`(?i)\b(\d+)\s+(?:passed|passing)\b`)
 	genericFailRe     = regexp.MustCompile(`(?i)\b(\d+)\s+(?:failed|failing)\b`)
+	nodeTestPassRe    = regexp.MustCompile(`^(?:ℹ|#)\s*pass\s+(\d+)\b`)
+	nodeTestFailRe    = regexp.MustCompile(`^(?:ℹ|#)\s*fail\s+(\d+)\b`)
 )
 
 // RunTests auto-detects (or runs a custom) project test command and returns parsed pass/fail output.
@@ -424,6 +426,16 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 			if m := genericPassRe.FindStringSubmatch(line); len(m) == 2 {
 				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryPassed {
 					summaryPassed = n
+				}
+			}
+			if m := nodeTestPassRe.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryPassed {
+					summaryPassed = n
+				}
+			}
+			if m := nodeTestFailRe.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryFailed {
+					summaryFailed = n
 				}
 			}
 			if m := genericFailRe.FindStringSubmatch(line); len(m) == 2 {

@@ -109,6 +109,13 @@ var canonicalFieldMeta = map[string]fieldMeta{
 		Type:           "bool",
 		LiveReloadable: true,
 	},
+	"enable_secret_masking": {
+		Group:          "execution",
+		Label:          "Rule-Based Secret Masking",
+		Description:    "Mask high-confidence secrets outbound with reversible in-memory {{KIND_hash}} placeholders and unmask inbound arguments.",
+		Type:           "bool",
+		LiveReloadable: true,
+	},
 	"allow_gpu": {
 		Group: "execution", Label: "Allow GPU access",
 		Description:    "Permit GPU-enabled compute commands and GPU job admission.",

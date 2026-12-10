@@ -88,7 +88,7 @@ func Default() Config {
 	return Config{
 		Host: "127.0.0.1", Port: 8765, PublicURL: "https://mcp.example.com", TunnelName: "gemini-mcp",
 		DashboardPort: 8766, ToolMode: "compact", DefaultTimeoutSec: 60, MaxTimeoutSec: 1800,
-		MaxOutputChars: 12000, AllowGPU: true, AllowNetwork: true, AllowGit: true,
+		MaxOutputChars: 12000, AllowGPU: true, AllowNetwork: true, AllowGit: true, EnableSecretMasking: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
 		MaxRunningJobs: 16, MaxQueuedJobs: 64,

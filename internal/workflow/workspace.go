@@ -112,7 +112,15 @@ func (ws workspaceService) dirEntries(path string, limit int) ([]os.DirEntry, er
 	if err := ws.m.store.noSymlinks(path); err != nil {
 		return nil, err
 	}
-	f, err := ws.m.store.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	var (
+		f   *os.File
+		err error
+	)
+	if filepath.IsAbs(path) {
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	} else {
+		f, err = ws.m.store.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	}
 	if err != nil {
 		return nil, err
 	}

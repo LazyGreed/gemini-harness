@@ -63,3 +63,21 @@ func TestSecretVaultMaskAndUnmaskRoundTrip(t *testing.T) {
 		t.Fatalf("expected >=4 unique secrets tracked, got %+v", stats)
 	}
 }
+
+func TestSecretVaultUnquotedAPISecretAndRepeatedDummySkip(t *testing.T) {
+	v := masking.NewSecretVault()
+	raw := "api_secret=ProdLiveSecretValue98765\nFAKE_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+	masked, n := v.MaskString(raw)
+	if n == 0 {
+		t.Fatalf("expected api_secret to be masked")
+	}
+	if strings.Contains(masked, "ProdLiveSecretValue98765") {
+		t.Fatalf("unquoted api_secret leaked:\n%s", masked)
+	}
+	if !strings.Contains(masked, "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxx") {
+		t.Fatalf("repeated-character dummy sk-xxxx... should not be masked:\n%s", masked)
+	}
+	if got := v.UnmaskString(masked); got != raw {
+		t.Fatalf("round-trip mismatch:\ngot:  %q\nwant: %q", got, raw)
+	}
+}

@@ -227,21 +227,31 @@ func (s *stateStore) relative(raw string) (string, error) {
 	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
 		return "", errors.New("invalid workspace path")
 	}
-	if filepath.IsAbs(raw) {
-		rel, err := filepath.Rel(s.root, raw)
-		if err != nil {
-			return "", fmt.Errorf("relative workspace path: %w", err)
-		}
-		raw = rel
+	cleanInput := filepath.Clean(raw)
+	// Always protect .harness/private regardless of host mode.
+	if strings.Contains(filepath.ToSlash(cleanInput), ".harness/private") {
+		return "", fmt.Errorf("access denied to private harness path: %q", raw)
 	}
-	clean := filepath.Clean(raw)
-	if !filepath.IsLocal(clean) {
+	if filepath.IsAbs(raw) {
+		if rel, err := filepath.Rel(s.root, cleanInput); err == nil && filepath.IsLocal(rel) {
+			return filepath.Clean(rel), nil
+		}
+		// Pure host execution (RFC-0001): allow host-wide absolute paths outside workspace_root.
+		return cleanInput, nil
+	}
+	if !filepath.IsLocal(cleanInput) {
 		return "", fmt.Errorf("path outside workspace: %q", raw)
 	}
-	return clean, nil
+	return cleanInput, nil
 }
 
 func (s *stateStore) noSymlinks(name string) error {
+	if filepath.IsAbs(name) {
+		if strings.Contains(filepath.ToSlash(filepath.Clean(name)), ".harness/private") {
+			return fmt.Errorf("access denied to private harness path: %q", name)
+		}
+		return nil
+	}
 	if !filepath.IsLocal(name) {
 		return fmt.Errorf("invalid relative path: %q", name)
 	}

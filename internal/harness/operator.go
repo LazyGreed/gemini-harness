@@ -639,8 +639,10 @@ func (app *Application) DashboardData(ctx context.Context) dashboard.Data {
 // DashboardActions returns the live control, telemetry, and settings callbacks exposed on the dashboard.
 func (app *Application) DashboardActions() *dashboard.Actions {
 	return &dashboard.Actions{
-		UpdatePolicy: app.UpdatePolicy,
-		ReloadConfig: app.ReloadConfig,
+		UpdatePolicy:        app.UpdatePolicy,
+		ReloadConfig:        app.ReloadConfig,
+		BrowserBridge:       app.cdp.BridgeHandler(),
+		BrowserBridgeStatus: func() any { return app.cdp.BridgeStatus() },
 		JobControl: func(ctx context.Context, jobID, action string) (any, error) {
 			return app.jobs.Call(ctx, "job_control", map[string]any{"job_id": jobID, "action": action})
 		},

@@ -377,7 +377,7 @@ func ParseGPU(data []byte) ([]GPUDevice, error) {
 			MemoryUsedMB:      parseMetricNumber(cols[3]),
 			MemoryTotalMB:     memTotal,
 			TemperatureC:      parseMetricNumber(cols[5]),
-			PowerDrawW:        parseMetricNumber(cols[6]),
+			PowerDrawW:        sanitizePowerDraw(name, parseMetricNumber(cols[6])),
 		})
 	}
 	if len(gpus) == 0 {
@@ -504,4 +504,20 @@ func trustedNvidiaSMIPath(path string) (string, error) {
 		return "", errors.New("nvidia-smi is not an executable file")
 	}
 	return resolved, nil
+}
+
+// sanitizePowerDraw guards against known Linux NVIDIA/NVML laptop PCIe D3 wake-up
+// spikes that report impossible power draws (e.g. >600W on a Laptop GPU).
+func sanitizePowerDraw(gpuName string, v MetricValue) MetricValue {
+	if !v.Valid {
+		return v
+	}
+	maxW := 1200.0
+	if strings.Contains(strings.ToLower(gpuName), "laptop") {
+		maxW = 300.0
+	}
+	if v.Float < 0 || v.Float > maxW {
+		return MetricValue{}
+	}
+	return v
 }
