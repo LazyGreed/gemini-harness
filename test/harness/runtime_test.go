@@ -30,6 +30,7 @@ import (
 
 func TestRuntimeCompactDesktopResponse(t *testing.T) {
 	cfg := config.Default()
+	cfg.DisableDesktop = false
 	cfg.StructuredOutput = true
 	app := runtimeFixture(t, cfg)
 	var jpegData bytes.Buffer
@@ -506,6 +507,7 @@ func TestDoctorOptionalDesktop(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	cfg := config.Default()
+	cfg.DisableDesktop = false
 	cfg.Port = listener.Addr().(*net.TCPAddr).Port
 	app := runtimeFixture(t, cfg)
 	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: app.Gateway()}}

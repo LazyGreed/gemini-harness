@@ -55,7 +55,7 @@ func InitWorkspace(cfg config.Config, configPath string, overwrite bool, out io.
 	if err := config.EnsureStateDir(cfg); err != nil {
 		return 1, err
 	}
-	if err := config.Write(cfg, configPath, overwrite); err != nil {
+	if err := config.WriteDefault(cfg, configPath, overwrite); err != nil {
 		return 1, err
 	}
 	creds, err := operatorCredentials(cfg)

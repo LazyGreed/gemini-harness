@@ -19,6 +19,7 @@ func TestCatalogPruningAndResourceRemoval(t *testing.T) {
 
 	prunedCfg := config.Default()
 	prunedCfg.DisableDesktop = true
+	prunedCfg.EnablePiExtensions = false
 	prunedApp := runtimeFixture(t, prunedCfg)
 
 	var fullDesc, prunedDesc struct {

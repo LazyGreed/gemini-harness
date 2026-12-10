@@ -17,6 +17,7 @@ func TestGitSearchJobsAndPiExtIntegration(t *testing.T) {
 		cfg := config.Default()
 		cfg.WorkspaceRoot = t.TempDir()
 		cfg.DisableDesktop = true
+		cfg.EnablePiExtensions = false
 		app := runtimeFixture(t, cfg)
 
 		gitOps, ok := app.Dispatch().CatalogOperation("git_ops")

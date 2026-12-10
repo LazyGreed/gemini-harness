@@ -86,9 +86,10 @@ type Config struct {
 // Default returns the baseline configuration for the native Linux runtime.
 func Default() Config {
 	return Config{
-		Host: "127.0.0.1", Port: 8765, PublicURL: "https://mcp.example.com", TunnelName: "gemini-mcp",
-		DashboardPort: 8766, ToolMode: "compact", DefaultTimeoutSec: 60, MaxTimeoutSec: 1800,
-		MaxOutputChars: 12000, AllowGPU: true, AllowNetwork: true, AllowGit: true, EnableSecretMasking: true,
+		Host: "127.0.0.1", Port: 8765, PublicURL: "https://sub.domain.com", TrustCloudflare: true,
+		DashboardPort: 8766, ToolMode: "compact", DisableDesktop: true, EnablePiExtensions: true,
+		DefaultTimeoutSec: 60, MaxTimeoutSec: 1800, MaxOutputChars: 12000,
+		AllowGPU: true, AllowNetwork: true, AllowGit: true, EnableSecretMasking: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
 		MaxRunningJobs: 16, MaxQueuedJobs: 64,
@@ -347,6 +348,72 @@ func Write(cfg Config, path string, overwrite bool) error {
 	defer os.Remove(file.Name())
 	encodeErr := toml.NewEncoder(file).Encode(cfg)
 	if err := errors.Join(encodeErr, file.Close()); err != nil {
+		return err
+	}
+	if overwrite {
+		return os.Rename(file.Name(), path)
+	}
+	if err := os.Link(file.Name(), path); !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+// RenderDefaultTOML formats the lean default config.toml using the resolved user workspace_root.
+func RenderDefaultTOML(cfg Config) string {
+	return fmt.Sprintf(`workspace_root = %q
+host = %q
+port = %d
+public_url = %q
+trust_cloudflare = %t
+dashboard_port = %d
+
+tool_mode = %q
+disable_desktop = %t
+enable_pi_extensions = %t
+cdp_url = %q
+
+allow_gpu = %t
+allow_network = %t
+allow_git = %t
+
+default_timeout_sec = %d
+max_timeout_sec = %d
+max_output_chars = %d
+audit_max_bytes = %d
+`,
+		cfg.WorkspaceRoot,
+		cfg.Host,
+		cfg.Port,
+		cfg.PublicURL,
+		cfg.TrustCloudflare,
+		cfg.DashboardPort,
+		cfg.ToolMode,
+		cfg.DisableDesktop,
+		cfg.EnablePiExtensions,
+		cfg.CDPURL,
+		cfg.AllowGPU,
+		cfg.AllowNetwork,
+		cfg.AllowGit,
+		cfg.DefaultTimeoutSec,
+		cfg.MaxTimeoutSec,
+		cfg.MaxOutputChars,
+		cfg.AuditMaxBytes,
+	)
+}
+
+// WriteDefault writes the lean default config.toml atomically.
+func WriteDefault(cfg Config, path string, overwrite bool) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".config-*.toml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(RenderDefaultTOML(cfg))
+	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
 	}
 	if overwrite {

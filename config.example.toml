@@ -1,62 +1,20 @@
-# Gemini Harness v0.3.1 — Canonical Configuration Example (31 TOML Keys)
-# Copy to .harness/config.toml or manage all keys via the Control Center Settings page.
-# Precedence: CLI flags > GEMINI_HARNESS_<KEY_UPPER> env vars > config.toml > defaults.
-# Env and CLI overrides are shown as provenance badges in Settings and are never inadvertently persisted.
+workspace_root = "/home/user/gemini-workspace"
+host = "127.0.0.1"
+port = 8765
+public_url = "https://sub.domain.com"
+trust_cloudflare = true
+dashboard_port = 8766
 
-# --- Execution Policy (Live-reloadable without restart) ---
-allow_git = false
-allow_network = false
-allow_gpu = true
-# Loopback HTTP/WS origin for browser_cdp automation. Nonempty loopback updates apply live.
+tool_mode = "compact"
+disable_desktop = true
+enable_pi_extensions = true
 cdp_url = "http://127.0.0.1:9222"
 
-# --- Workspace ---
-# workspace_root = "/absolute/path/to/workspace"
-# repository_roots = []
+allow_gpu = true
+allow_network = true
+allow_git = true
 
-# --- Compute & Jobs ---
 default_timeout_sec = 60
 max_timeout_sec = 1800
 max_output_chars = 12000
-max_running_jobs = 16
-max_queued_jobs = 64
-
-# --- Tools & Extensions ---
-# compact (6 top-level tools), legacy (direct tool names), or antigravity (compact + read_file).
-tool_mode = "compact"
-# Emit structuredContent alongside JSON text blocks when enabled.
-structured_output = false
-# Optional tri-state Workflow V2 flag (comment out for default/unset, or set true/false).
-# enable_workflow_v2 = false
-# Load Pi packages/extensions in native Node/Bun sidecars (pi_extensions).
-enable_pi_extensions = false
-# Extra extension files or directories (workspace-relative or absolute).
-# pi_extension_paths = []
-
-# --- Gateway & OAuth ---
-host = "127.0.0.1"
-port = 8765
-public_url = "http://127.0.0.1:8765"
-# Loopback-only Control Center port (0 selects an ephemeral port).
-dashboard_port = 8766
-# static_redirect_uris = []
-# Requires loopback host and nonlocal HTTPS public_url.
-trust_cloudflare = false
-
-# --- Desktop & CUA ---
-disable_desktop = false
-desktop_display = ":99"
-desktop_resolution = "1280x800"
-# text_only or multimodal
-cua_image_mode = "multimodal"
-cua_jpeg_quality = 75
-cua_max_image_width = 1280
-# cua_socket_path = ".harness/private/desktop-go-ipc/cua.sock"
-
-# --- Audit & Retention ---
-enable_secret_masking = true
 audit_max_bytes = 10485760
-
-# --- Compatibility (Deprecated, Read-Only) ---
-# tunnel_name is deprecated and ignored by runtime; configure tunnel UUID in .harness/private/cloudflared-config.yml.
-# tunnel_name = ""

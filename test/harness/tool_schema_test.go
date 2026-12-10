@@ -17,9 +17,12 @@ import (
 )
 
 func TestRuntimeSchemaDiscovery(t *testing.T) {
-	compact := runtimeFixture(t, config.Default())
+	compactCfg := config.Default()
+	compactCfg.DisableDesktop = false
+	compact := runtimeFixture(t, compactCfg)
 	enabled := true
 	legacyConfig := config.Default()
+	legacyConfig.DisableDesktop = false
 	legacyConfig.ToolMode = "legacy"
 	legacyConfig.EnableWorkflowV2 = &enabled
 	legacy := runtimeFixture(t, legacyConfig)
@@ -260,6 +263,7 @@ func TestRuntimeTaskActionSchemas(t *testing.T) {
 
 func TestRuntimeDesktopSelectorSchemas(t *testing.T) {
 	cfg := config.Default()
+	cfg.DisableDesktop = false
 	cfg.ToolMode = "legacy"
 	listing := listedSchemas(t, runtimeFixture(t, cfg))
 	window := map[string]any{
@@ -329,6 +333,7 @@ func TestRuntimeDesktopCompatibility(t *testing.T) {
 	for _, mode := range []string{"compact", "legacy"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := config.Default()
+		cfg.DisableDesktop = false
 			cfg.ToolMode = mode
 			app := runtimeFixture(t, cfg)
 			app.Dispatch().SetRoute("desktop", func(_ context.Context, name string, args map[string]any) (any, error) {
@@ -449,6 +454,7 @@ func TestRuntimeWorkflowNativeAndPackedArguments(t *testing.T) {
 
 func TestRuntimeRunStepsValidation(t *testing.T) {
 	cfg := config.Default()
+	cfg.DisableDesktop = false
 	cfg.ToolMode = "compact"
 	app := runtimeFixture(t, cfg)
 	calls := 0
