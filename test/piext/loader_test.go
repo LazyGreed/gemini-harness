@@ -344,6 +344,7 @@ func TestHostInstalledPiPackagesLoadCleanly(t *testing.T) {
 	}
 
 	workspace := t.TempDir()
+	testutil.WriteFile(t, filepath.Join(workspace, "sample.py"), "x = 1\n")
 	isolatedHome := t.TempDir()
 	m, err := piext.New(piext.Config{
 		WorkspaceRoot:  workspace,
@@ -378,8 +379,15 @@ func TestHostInstalledPiPackagesLoadCleanly(t *testing.T) {
 	}
 
 	// Verify functional tool invocation on the real loaded Pi packages.
-	if _, err := m.CallTool(context.Background(), "lsp_diagnostics", map[string]any{"files": []string{}}); err != nil {
-		t.Fatalf("CallTool lsp_diagnostics failed: %v", err)
+	// Passing sample.py exercises pi-lsp's runner path that calls ctx.ui.setStatus().
+	if _, err := m.CallTool(context.Background(), "lsp_diagnostics", map[string]any{"paths": []string{"sample.py"}}); err != nil {
+		if strings.Contains(err.Error(), "setStatus") || strings.Contains(err.Error(), "is not a function") {
+			t.Fatalf("CallTool lsp_diagnostics crashed on missing UI shim: %v", err)
+		}
+		if _, ruffErr := exec.LookPath("ruff"); ruffErr == nil {
+			t.Fatalf("CallTool lsp_diagnostics failed with ruff available: %v", err)
+		}
+		t.Logf("lsp_diagnostics non-UI error without ruff: %v", err)
 	}
 	if _, err := m.CallTool(context.Background(), "recall", map[string]any{"query": "test"}); err != nil {
 		t.Fatalf("CallTool recall failed: %v", err)
@@ -409,6 +417,115 @@ func TestHostInstalledPiPackagesLoadCleanly(t *testing.T) {
 			if ext.Status != piext.StatusLoaded {
 				t.Fatalf("real Pi package %s failed under Node fallback: %s", ext.Name, ext.Error)
 			}
+		}
+	}
+}
+
+func TestHeadlessExtensionUIContextNoOps(t *testing.T) {
+	requireRuntime(t)
+	workspace := t.TempDir()
+	home := t.TempDir()
+
+	testutil.WriteFile(t, filepath.Join(workspace, ".pi", "extensions", "ui-shim-check.mjs"), `
+import { getSettingsListTheme, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+
+export default function (pi) {
+  pi.registerTool({
+    name: "ui_shim_probe",
+    description: "Exercise Pi 1.8.0 ExtensionUIContext headless no-ops",
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      ctx.ui.setStatus("lsp", "ruff diagnostics");
+      ctx.ui.setWidget("w1", ["line1"]);
+      ctx.ui.setWorkingMessage("working...");
+      ctx.ui.setTitle("title");
+      ctx.ui.setFooter(undefined);
+      ctx.ui.setHeader(undefined);
+      ctx.ui.setEditorText("draft");
+      ctx.ui.pasteToEditor("more");
+      ctx.ui.addAutocompleteProvider(() => ({}));
+      ctx.ui.setEditorComponent(undefined);
+      ctx.ui.setToolsExpanded(true);
+      ctx.ui.rerenderMessage(123);
+      ctx.ui.refreshTranscript(["blk-1"]);
+      const unsub = ctx.ui.onTerminalInput(() => {});
+      if (typeof unsub === "function") unsub();
+      await ctx.ui.notify("hello", "info");
+
+      const confirmRes = await ctx.ui.confirm("Confirm", "Proceed?");
+      const selectRes = await ctx.ui.select("Select", ["a", "b"]);
+      const inputRes = await ctx.ui.input("Input", "placeholder");
+      const editorRes = await ctx.ui.editor("Editor", "prefill");
+      const customRes = await ctx.ui.custom(() => ({}));
+      const allThemes = await ctx.ui.getAllThemes();
+      const gotTheme = await ctx.ui.getTheme("dark");
+      const setThemeRes = await ctx.ui.setTheme("dark");
+      ctx.ui.setStatus("lsp", undefined);
+
+      const parsed = parseFrontmatter("---\nname: demo\ndescription: >-\n  Hello\n  world\n---\nBody");
+
+      return {
+        hasUI: ctx.hasUI,
+        editorText: ctx.ui.getEditorText(),
+        editorComponent: ctx.ui.getEditorComponent() === undefined,
+        toolsExpanded: ctx.ui.getToolsExpanded(),
+        linkClicks: ctx.ui.getLinkClicksAvailable(),
+        unsubCallable: typeof unsub === "function",
+        confirmRes,
+        selectUndefined: selectRes === undefined,
+        inputUndefined: inputRes === undefined,
+        editorUndefined: editorRes === undefined,
+        customUndefined: customRes === undefined,
+        themeFg: ctx.ui.theme.fg("accent", "ok"),
+        themeBold: ctx.ui.theme.bold("ok"),
+        themeFallback: ctx.ui.theme.customStyle("ok"),
+        allThemesEmpty: Array.isArray(allThemes) && allThemes.length === 0,
+        gotThemeUndefined: gotTheme === undefined,
+        setThemeSuccess: setThemeRes && setThemeRes.success === false,
+        settingsThemeObj: typeof getSettingsListTheme() === "object",
+        parsedDesc: parsed.frontmatter.description,
+      };
+    },
+  });
+}
+`)
+
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
+	if err := m.Reload(context.Background()); err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+
+	out, err := m.CallTool(context.Background(), "ui_shim_probe", map[string]any{})
+	if err != nil {
+		t.Fatalf("CallTool ui_shim_probe failed: %v", err)
+	}
+	res, ok := out.(map[string]any)
+	if !ok {
+		t.Fatalf("expected object result, got %#v", out)
+	}
+	expected := map[string]any{
+		"hasUI":             false,
+		"editorText":        "",
+		"editorComponent":   true,
+		"toolsExpanded":     false,
+		"linkClicks":        false,
+		"unsubCallable":     true,
+		"confirmRes":        false,
+		"selectUndefined":   true,
+		"inputUndefined":    true,
+		"editorUndefined":   true,
+		"customUndefined":   true,
+		"themeFg":           "ok",
+		"themeBold":         "ok",
+		"themeFallback":     "ok",
+		"allThemesEmpty":    true,
+		"gotThemeUndefined": true,
+		"setThemeSuccess":   true,
+		"settingsThemeObj":  true,
+		"parsedDesc":        "Hello world",
+	}
+	for k, want := range expected {
+		if res[k] != want {
+			t.Fatalf("ui_shim_probe[%s] = %#v, want %#v (full: %#v)", k, res[k], want, res)
 		}
 	}
 }

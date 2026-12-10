@@ -1043,6 +1043,54 @@ func TestSkillFrontmatterMultilineBlockScalars(t *testing.T) {
 			wantName: "literal-keep",
 			wantDesc: "Keep me\n",
 		},
+		{
+			name: "folded_keep",
+			content: "---\n" +
+				"name: folded-keep\n" +
+				"description: >+\n" +
+				"  Folded keep\n" +
+				"  second line\n" +
+				"\n" +
+				"---\n",
+			wantName: "folded-keep",
+			wantDesc: "Folded keep second line\n\n",
+		},
+		{
+			name: "gwscli_style_folded_strip",
+			content: "---\n" +
+				"name: gwscli\n" +
+				"version: 1.0.0\n" +
+				"description: >-\n" +
+				"  Provides top-level guidance for the Google Workspace CLI (gwscli), focusing on\n" +
+				"  authentication, safety in headless environments, and general utilities.\n" +
+				"category: workspace_productivity\n" +
+				"---  \n# Body\n",
+			wantName: "gwscli",
+			wantDesc: "Provides top-level guidance for the Google Workspace CLI (gwscli), focusing on authentication, safety in headless environments, and general utilities.",
+		},
+		{
+			name: "latex_style_folded",
+			content: "---\n" +
+				"name: latex-paper-skills\n" +
+				"description: >\n" +
+				"  Write, revise, and validate ML/AI research papers in LaTeX.\n" +
+				"  Use for topic-to-paper planning and citation audits.\n" +
+				"license: MIT\n" +
+				"---\n",
+			wantName: "latex-paper-skills",
+			wantDesc: "Write, revise, and validate ML/AI research papers in LaTeX. Use for topic-to-paper planning and citation audits.",
+		},
+		{
+			name: "modern_web_style_literal",
+			content: "---\n" +
+				"name: modern-web-guidance\n" +
+				"description: |\n" +
+				"  Search tool for modern web development best practices.\n" +
+				"  Trigger immediately for: modals/dialogs/popovers.\n" +
+				"---\n",
+			wantName: "modern-web-guidance",
+			wantDesc: "Search tool for modern web development best practices.\nTrigger immediately for: modals/dialogs/popovers.",
+		},
 	}
 
 	for _, tc := range cases {

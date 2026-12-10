@@ -41,19 +41,58 @@ export const buildSessionContext = (entries, leafId) => ({
 });
 export const getMarkdownTheme = () => ({});
 export const getSelectListTheme = () => ({});
+export const getSettingsListTheme = () => ({});
 export const parseFrontmatter = (raw) => {
-  const text = String(raw || '');
+  const text = String(raw || '').replace(/\r\n/g, '\n');
   if (!text.startsWith('---')) return { frontmatter: {}, body: text };
-  const end = text.indexOf('\n---', 3);
-  if (end < 0) return { frontmatter: {}, body: text };
+  const lines = text.split('\n');
+  if (lines[0].trim() !== '---') return { frontmatter: {}, body: text };
+  let endLine = -1;
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i].trimEnd();
+    if (trimmed === '---' || trimmed === '...') { endLine = i; break; }
+  }
+  if (endLine < 0) return { frontmatter: {}, body: text };
   const frontmatter = {};
-  for (const line of text.slice(3, end).split('\n')) {
+  const fmLines = lines.slice(1, endLine);
+  for (let i = 0; i < fmLines.length; i++) {
+    const line = fmLines[i];
+    if (!line || line[0] === ' ' || line[0] === '\t' || line.trim().startsWith('#')) continue;
     const idx = line.indexOf(':');
-    if (idx > 0) {
-      frontmatter[line.slice(0, idx).trim()] = line.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const rawVal = line.slice(idx + 1).trim();
+    const header = rawVal.replace(/\s+#.*$/, '');
+    if (/^[>|][+-]?[1-9]?$/.test(header) || /^[>|][1-9][+-]?$/.test(header)) {
+      const style = header[0];
+      const chomp = header.includes('-') ? '-' : (header.includes('+') ? '+' : '');
+      const block = [];
+      let j = i + 1;
+      for (; j < fmLines.length; j++) {
+        const next = fmLines[j];
+        if (next.trim() === '') { block.push(''); continue; }
+        if (next[0] !== ' ' && next[0] !== '\t') break;
+        block.push(next);
+      }
+      i = j - 1;
+      let minIndent = Infinity;
+      for (const b of block) {
+        if (b.trim() === '') continue;
+        const m = b.match(/^[ \t]*/)[0].length;
+        if (m < minIndent) minIndent = m;
+      }
+      if (!Number.isFinite(minIndent)) { frontmatter[key] = ''; continue; }
+      const dedented = block.map((b) => (b.trim() === '' ? '' : b.slice(minIndent)));
+      let trailing = 0;
+      while (dedented.length > 0 && dedented[dedented.length - 1] === '') { dedented.pop(); trailing++; }
+      let out = style === '|' ? dedented.join('\n') : dedented.join('\n').replace(/([^\n])\n([^\n \t])/g, '$1 $2');
+      if (chomp === '+') out += '\n'.repeat(trailing + 1);
+      frontmatter[key] = out;
+    } else {
+      frontmatter[key] = rawVal.replace(/^["']|["']$/g, '');
     }
   }
-  return { frontmatter, body: text.slice(end + 4).replace(/^\r?\n/, '') };
+  return { frontmatter, body: lines.slice(endLine + 1).join('\n') };
 };
 export class AgentSession {}
 export class SessionManager {
@@ -97,6 +136,7 @@ export default {
   buildSessionContext,
   getMarkdownTheme,
   getSelectListTheme,
+  getSettingsListTheme,
   parseFrontmatter,
   AgentSession,
   SessionManager,
@@ -463,10 +503,77 @@ function rpc(action, args) {
   });
 }
 
-function rejectTier3(feature) {
-  warn(feature, 3, 'unsupported by the Gemini Harness Pi compatibility layer');
-  return Promise.reject(new Error('tier 3 unsupported: ' + feature));
-}
+const noopTheme = new Proxy({
+  name: 'headless',
+  fg(_color, text) { return String(text == null ? '' : text); },
+  bg(_color, text) { return String(text == null ? '' : text); },
+  bold(text) { return String(text == null ? '' : text); },
+  italic(text) { return String(text == null ? '' : text); },
+  underline(text) { return String(text == null ? '' : text); },
+  strikethrough(text) { return String(text == null ? '' : text); },
+  dim(text) { return String(text == null ? '' : text); },
+  inverse(text) { return String(text == null ? '' : text); },
+  getFgAnsi() { return ''; },
+  getBgAnsi() { return ''; },
+  getColorMode() { return 'none'; },
+}, {
+  get(obj, prop) {
+    if (prop in obj) return obj[prop];
+    if (typeof prop === 'string') return (...args) => (args.length > 0 ? String(args[args.length - 1] ?? '') : '');
+    return undefined;
+  },
+});
+
+const headlessUI = {
+  notify(message, type) {
+    return rpc('notify', {
+      message: String(message == null ? '' : message),
+      type: type ? String(type) : undefined,
+    }).catch(() => ({ ok: false }));
+  },
+  async confirm() {
+    warn('ui.confirm', 3, 'interactive UI unavailable in headless mode');
+    return false;
+  },
+  async select() {
+    warn('ui.select', 3, 'interactive UI unavailable in headless mode');
+    return undefined;
+  },
+  async input() {
+    warn('ui.input', 3, 'interactive UI unavailable in headless mode');
+    return undefined;
+  },
+  async editor() {
+    warn('ui.editor', 3, 'interactive UI unavailable in headless mode');
+    return undefined;
+  },
+  async custom() {
+    warn('ui.custom', 3, 'interactive UI unavailable in headless mode');
+    return undefined;
+  },
+  setStatus() {},
+  setWidget() {},
+  setWorkingMessage() {},
+  setTitle() {},
+  setFooter() {},
+  setHeader() {},
+  setEditorText() {},
+  getEditorText() { return ''; },
+  pasteToEditor() {},
+  addAutocompleteProvider() {},
+  setEditorComponent() {},
+  getEditorComponent() { return undefined; },
+  setToolsExpanded() {},
+  getToolsExpanded() { return false; },
+  onTerminalInput() { return () => {}; },
+  rerenderMessage() {},
+  refreshTranscript() {},
+  getLinkClicksAvailable() { return false; },
+  theme: noopTheme,
+  getAllThemes() { return Promise.resolve([]); },
+  getTheme() { return Promise.resolve(undefined); },
+  setTheme() { return Promise.resolve({ success: false, error: 'UI not available' }); },
+};
 
 const flags = new Map();
 const target = {
@@ -551,13 +658,7 @@ const target = {
       stdin: options.stdin,
     });
   },
-  ui: {
-    notify(message) { return rpc('notify', { message: String(message == null ? '' : message) }); },
-    confirm() { return rejectTier3('ui.confirm'); },
-    select() { return rejectTier3('ui.select'); },
-    input() { return rejectTier3('ui.input'); },
-    editor() { return rejectTier3('ui.editor'); },
-  },
+  ui: headlessUI,
 };
 for (const method of TIER3_METHODS) {
   target[method] = () => {

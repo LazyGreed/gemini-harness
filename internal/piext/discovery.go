@@ -744,7 +744,8 @@ func parseSkillFrontmatter(raw string) (string, string) {
 	var name, description string
 	for i := 1; i < len(lines); i++ {
 		line := lines[i]
-		if line == "---" || line == "..." {
+		trimmedEnd := strings.TrimRight(line, " \t")
+		if trimmedEnd == "---" || trimmedEnd == "..." {
 			break
 		}
 		if line == "" || line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(strings.TrimSpace(line), "#") {
@@ -762,7 +763,8 @@ func parseSkillFrontmatter(raw string) (string, string) {
 			j := i + 1
 			for ; j < len(lines); j++ {
 				next := lines[j]
-				if next == "---" || next == "..." {
+				trimmedNextEnd := strings.TrimRight(next, " \t")
+				if trimmedNextEnd == "---" || trimmedNextEnd == "..." {
 					break
 				}
 				if strings.TrimSpace(next) == "" {
