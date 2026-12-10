@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +17,11 @@ import (
 const gateProgram = `IFS= read -r job_ready && [ "$job_ready" = go ] || exit 125
 exec </dev/null
 unset job_ready
+if [ -n "${GEMINI_JOB_EXIT_FD:-}" ]; then
+  __job_exit_fd="$GEMINI_JOB_EXIT_FD"
+  unset GEMINI_JOB_EXIT_FD
+  trap '__ec=$?; printf "%d\n" "$__ec" >&"$__job_exit_fd" 2>/dev/null || true' EXIT
+fi
 `
 
 // LaunchPhase tracks the startup handshake state of a job launch.
@@ -33,6 +39,7 @@ const (
 type launchResources struct {
 	cmd          *exec.Cmd
 	logFile      *os.File
+	exitFile     *os.File
 	gateRead     *os.File
 	gateWrite    *os.File
 	cancel       context.CancelFunc
@@ -46,6 +53,9 @@ func (lr *launchResources) cleanup() {
 	}
 	if lr.gateRead != nil {
 		_ = lr.gateRead.Close()
+	}
+	if lr.exitFile != nil {
+		_ = lr.exitFile.Close()
 	}
 	if lr.logFile != nil {
 		_ = lr.logFile.Close()
@@ -124,11 +134,21 @@ func (m *Manager) prepareLaunch(r Record) (*launchResources, error) {
 	if err != nil {
 		return res, err
 	}
+	res.exitFile, err = m.store.file(r.ID+".exit", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL)
+	if err != nil {
+		return res, err
+	}
 	res.gateRead, res.gateWrite, err = os.Pipe()
 	if err != nil {
 		return res, err
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = res.gateRead, res.logFile, res.logFile
+	exitFD := 3 + len(cmd.ExtraFiles)
+	cmd.ExtraFiles = append(cmd.ExtraFiles, res.exitFile)
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	cmd.Env = append(cmd.Env, "GEMINI_JOB_EXIT_FD="+strconv.Itoa(exitFD))
 	attr := syscall.SysProcAttr{}
 	if cmd.SysProcAttr != nil {
 		attr = *cmd.SysProcAttr
@@ -253,6 +273,13 @@ func (m *Manager) refresh(j *entry, now time.Time) (*proc, error) {
 		default:
 			return nil, nil
 		}
+	}
+	if code == nil && !j.Sandbox {
+		exitCode, err := m.store.hostExitCode(j.ID)
+		if err != nil {
+			return nil, err
+		}
+		code = exitCode
 	}
 	next := j.Record
 	switch {

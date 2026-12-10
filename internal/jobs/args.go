@@ -18,7 +18,7 @@ import (
 
 const (
 	maxCommand = 16 << 10
-	maxWait    = 30 * time.Second
+	maxWait    = 600 * time.Second
 )
 
 func stringArg(args map[string]any, key, fallback string, limit int) (string, error) {

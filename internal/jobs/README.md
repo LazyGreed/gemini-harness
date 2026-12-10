@@ -29,8 +29,8 @@ The app's workspace network setting applies to jobs on v0.1.3 or later. After re
 
 ### Inspect or control a job
 
-- `job_inspect` with an ID returns status, `/proc` stats, a log tail, JSONL or regex metrics, and artifact and checkpoint availability. Without an ID it returns the 30 newest visible jobs. Use `tail_lines` from 0 to 200 (default 80). Send the returned `next_cursor` back as `cursor` for the next page. With a cursor, `wait_sec` can wait up to 30 seconds for output or a final state.
-- `job_control` takes `job_id`, `action` (`wait`, `stop`, or `kill`), and `wait_sec` from 0 to 30 seconds (default 5). `stop` requests SIGTERM followed by SIGKILL at the grace deadline. `kill` requests SIGKILL immediately. Both cancel queued jobs. Confirm the final state by ID after cancellation.
+- `job_inspect` with an ID returns status, `/proc` stats, a log tail, JSONL or regex metrics, and artifact and checkpoint availability. Without an ID it returns the 30 newest visible jobs. Use `tail_lines` from 0 to 200 (default 80). Send the returned `next_cursor` back as `cursor` for the next page. With a cursor, `wait_sec` can wait up to 600 seconds for output or a final state.
+- `job_control` takes `job_id`, `action` (`wait`, `stop`, or `kill`), and `wait_sec` from 0 to 600 seconds (default 5). `stop` requests SIGTERM followed by SIGKILL at the grace deadline. `kill` requests SIGKILL immediately. Both cancel queued jobs. Confirm the final state by ID after cancellation.
 - `gpu_status` reports NVIDIA utilization, memory, temperature, and power when available, plus local CPU, memory, and disk statistics. An unavailable NVIDIA query returns an error and an empty `gpus` list.
 
 ## Service integration

@@ -179,7 +179,6 @@ func (r *Record) view() map[string]any {
 		"status":        string(r.Status),
 		"allow_gpu":     r.AllowGPU,
 		"allow_network": r.AllowNetwork,
-		"log_path":      filepath.Join(StoreRelPath, r.ID+".log"),
 		"created_at":    r.CreatedAt,
 	}
 	if r.PendingSignal != 0 {

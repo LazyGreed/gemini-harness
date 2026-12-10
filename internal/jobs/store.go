@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -173,6 +174,25 @@ func (s *Store) read(name string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("job file %q exceeds its size limit", name)
 	}
 	return data, err
+}
+
+func (s *Store) hostExitCode(id string) (*int, error) {
+	data, err := s.read(id+".exit", 32)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return nil, nil
+	}
+	code, err := strconv.Atoi(text)
+	if err != nil || code < 0 || code > 255 {
+		return nil, fmt.Errorf("invalid host exit code %q", text)
+	}
+	return &code, nil
 }
 
 func (s *Store) load() ([]*Record, error) {

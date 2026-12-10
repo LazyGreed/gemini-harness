@@ -135,8 +135,11 @@ func TestConcurrentStopAndAdmission(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
-	if _, err := m.Call(ctx, "job_control", map[string]any{"job_id": active, "action": "wait", "wait_sec": 5}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("poll failed to honor the context: %v", err)
+	if _, err := m.Call(ctx, "job_control", map[string]any{"job_id": active, "action": "wait", "wait_sec": 120}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("long wait_sec poll failed to honor the context: %v", err)
+	}
+	if _, err := m.Call(context.Background(), "job_control", map[string]any{"job_id": active, "action": "wait", "wait_sec": 601}); err == nil {
+		t.Fatal("wait_sec > 600 should be rejected")
 	}
 	var checks sync.WaitGroup
 	for range 8 {
@@ -186,9 +189,12 @@ func TestCloseSurvivalAndUnknownMockExit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	unknown := waitFor(t, adopted, id, jobs.StatusInterrupted)
-	if unknown["exit_code"] != nil || unknown["tail"] != "released" {
-		t.Fatalf("unknown exit was reported as known: %+v", unknown)
+	unknown := waitFor(t, adopted, id, jobs.StatusCompleted)
+	if exitCode(t, unknown) != 0 || unknown["tail"] != "released" {
+		t.Fatalf("adopted exit was not preserved: %+v", unknown)
+	}
+	if _, hasLogPath := unknown["log_path"]; hasLogPath {
+		t.Fatalf("unreadable log_path should be omitted: %+v", unknown)
 	}
 	waitFor(t, adopted, pending, jobs.StatusCompleted)
 }
@@ -320,9 +326,9 @@ func TestNativeJobSurvivalAfterDaemonExit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	interrupted := waitFor(t, m, id, jobs.StatusInterrupted)
-	if interrupted["tail"] != "resumed" {
-		t.Fatalf("missing post-restart log: %+v", interrupted)
+	resumed := waitFor(t, m, id, jobs.StatusFailed)
+	if exitCode(t, resumed) != 7 || resumed["tail"] != "resumed" {
+		t.Fatalf("post-restart exit code or log mismatch: %+v", resumed)
 	}
 	if _, err := m.Call(context.Background(), "job_start", map[string]any{"command": "true"}); err == nil {
 		t.Fatal("admission reopened automatically after abrupt daemon exit")
