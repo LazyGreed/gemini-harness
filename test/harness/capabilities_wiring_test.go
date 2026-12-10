@@ -62,6 +62,120 @@ func TestDeterministicOutputMiddlewareMaskingAndIndexing(t *testing.T) {
 	}
 }
 
+func TestOutputMiddlewareFullSpillRecoveryAndDeterministicContextIDs(t *testing.T) {
+	cfg := config.Default()
+	cfg.DisableDesktop = true
+	app := runtimeFixture(t, cfg)
+
+	// (a) >12 KB stdout is fully recoverable via context_mode with zero data loss past 12 KB.
+	bigOut := v020Call(t, app, "act", "shell_exec", map[string]any{
+		"command": `python3 -c 'for i in range(1, 501): print(f"stdout-row-{i:04d} payload-chunk-alpha-beta-gamma-marker-{i:04d}")'`,
+	})
+	ctxID, _ := bigOut["context_id"].(string)
+	if ctxID == "" || bigOut["context_indexed"] != true {
+		t.Fatalf("expected >12KB stdout to be indexed, got %+v", bigOut)
+	}
+	ctxBytes, _ := bigOut["context_bytes"].(float64)
+	if ctxBytes <= 12000 {
+		t.Fatalf("expected indexed context_bytes > 12000 (full output, not 12KB prefix), got %v (%+v)", bigOut["context_bytes"], bigOut)
+	}
+	if bigOut["truncated"] == true {
+		t.Fatalf("expected truncated != true for output within spill cap, got %+v", bigOut)
+	}
+	if _, hasSpill := bigOut["spill_path"]; hasSpill && bigOut["spill_path"] != nil {
+		t.Fatalf("expected temp spill_path to be cleaned up after indexing, got %+v", bigOut["spill_path"])
+	}
+	hint, _ := bigOut["context_hint"].(string)
+	if !strings.Contains(hint, "Full output indexed locally") {
+		t.Fatalf("expected full-output hint when not truncated, got %q", hint)
+	}
+	ctxIDs, ok := bigOut["context_ids"].(map[string]any)
+	if !ok || ctxIDs["stdout"] != ctxID {
+		t.Fatalf("expected context_ids[stdout]=%q, got %#v", ctxID, bigOut["context_ids"])
+	}
+	tailRead := v020Call(t, app, "inspect", "context_mode", map[string]any{
+		"action":     "read_range",
+		"entry_id":   ctxID,
+		"start_line": 495,
+		"end_line":   500,
+	})
+	if content, _ := tailRead["content"].(string); !strings.Contains(content, "marker-0500") {
+		t.Fatalf("expected line 500 past 12KB to be fully recoverable, got %q", content)
+	}
+	tailQuery := v020Call(t, app, "inspect", "context_mode", map[string]any{
+		"action":   "query",
+		"query":    "marker-0500",
+		"entry_id": ctxID,
+	})
+	if tailQuery["ok"] != true {
+		t.Fatalf("context_mode query for tail marker failed: %+v", tailQuery)
+	}
+
+	// (b) When both stdout and stderr exceed threshold (and >12KB), BOTH handles are returned
+	// deterministically in context_ids, context_id points to stdout, and both are readable.
+	for iter := 0; iter < 5; iter++ {
+		both := v020Call(t, app, "act", "shell_exec", map[string]any{
+			"command": `python3 -c '
+import sys
+for i in range(1, 351):
+    print(f"out-line-{i:04d} stdout-body-padding-alpha-beta-gamma-outneedle-{i:04d}")
+    print(f"err-line-{i:04d} stderr-body-padding-delta-epsilon-zeta-errneedle-{i:04d}", file=sys.stderr)
+'`,
+		})
+		ids, ok := both["context_ids"].(map[string]any)
+		if !ok {
+			t.Fatalf("iter %d: expected context_ids map, got %T (%#v)", iter, both["context_ids"], both["context_ids"])
+		}
+		outID, _ := ids["stdout"].(string)
+		errID, _ := ids["stderr"].(string)
+		if outID == "" || errID == "" || outID == errID {
+			t.Fatalf("iter %d: expected distinct stdout and stderr handles in context_ids, got %#v", iter, ids)
+		}
+		if both["context_id"] != outID {
+			t.Fatalf("iter %d: expected deterministic context_id=%q (stdout), got %v", iter, outID, both["context_id"])
+		}
+		if iter == 0 {
+			outRange := v020Call(t, app, "inspect", "context_mode", map[string]any{
+				"action":     "read_range",
+				"entry_id":   outID,
+				"start_line": 345,
+				"end_line":   350,
+			})
+			if content, _ := outRange["content"].(string); !strings.Contains(content, "outneedle-0350") {
+				t.Fatalf("expected stdout tail marker recoverable via context_ids[stdout], got %q", content)
+			}
+			errRange := v020Call(t, app, "inspect", "context_mode", map[string]any{
+				"action":     "read_range",
+				"entry_id":   errID,
+				"start_line": 345,
+				"end_line":   350,
+			})
+			if content, _ := errRange["content"].(string); !strings.Contains(content, "errneedle-0350") {
+				t.Fatalf("expected stderr tail marker recoverable via context_ids[stderr], got %q", content)
+			}
+		}
+	}
+
+	// (c) Output exceeding the 4 MiB hard spill cap is genuinely truncated and MUST NOT claim
+	// "Full output indexed locally".
+	huge := v020Call(t, app, "act", "shell_exec", map[string]any{
+		"command": `python3 -c 'import sys; sys.stdout.write("A" * 4700000)'`,
+	})
+	if huge["truncated"] != true {
+		t.Fatalf("expected truncated=true for >4MiB output, got %+v", huge)
+	}
+	if huge["context_indexed"] != true {
+		t.Fatalf("expected captured prefix to still be indexed, got %+v", huge)
+	}
+	hugeHint, _ := huge["context_hint"].(string)
+	if strings.Contains(hugeHint, "Full output indexed locally") {
+		t.Fatalf("truncated output must NOT claim 'Full output indexed locally', got %q", hugeHint)
+	}
+	if !strings.Contains(strings.ToLower(hugeHint), "truncated") {
+		t.Fatalf("expected truncated hint to mention truncation, got %q", hugeHint)
+	}
+}
+
 func TestContextModeAndArtifactsDispatch(t *testing.T) {
 	cfg := config.Default()
 	cfg.DisableDesktop = true
@@ -219,11 +333,11 @@ func TestMachineRouteContinuationAdaptivePiCompatAndReceipts(t *testing.T) {
 		t.Fatalf("machine_route unregister failed: %+v", unreg)
 	}
 
-	// 2. account_continuation: create -> get -> list -> consume -> create+revoke.
+	// 2. account_continuation: create -> get -> list -> consume -> create+revoke (authenticated as operator).
 	created := v020Call(t, app, "act", "account_continuation", map[string]any{
 		"action":         "create",
-		"source_account": "acct-a",
-		"target_account": "acct-b",
+		"source_account": "operator",
+		"target_account": "operator",
 		"project_id":     "proj-demo",
 		"summary":        "Handing off verified feature branch",
 		"open_tasks":     []any{"task-1"},
@@ -239,14 +353,14 @@ func TestMachineRouteContinuationAdaptivePiCompatAndReceipts(t *testing.T) {
 	consumed := v020Call(t, app, "act", "account_continuation", map[string]any{
 		"action":          "consume",
 		"continuation_id": bundleID,
-		"actor_account":   "acct-b",
+		"actor_account":   "operator",
 	})
 	if consumed["ok"] != true || consumed["bundle"].(map[string]any)["status"] != "consumed" {
 		t.Fatalf("account_continuation consume failed: %+v", consumed)
 	}
 	created2 := v020Call(t, app, "act", "account_continuation", map[string]any{
 		"action":         "create",
-		"source_account": "acct-a",
+		"source_account": "operator",
 		"target_account": "acct-b",
 		"project_id":     "proj-demo",
 		"summary":        "Second bundle to revoke",
@@ -255,7 +369,7 @@ func TestMachineRouteContinuationAdaptivePiCompatAndReceipts(t *testing.T) {
 	revoked := v020Call(t, app, "act", "account_continuation", map[string]any{
 		"action":          "revoke",
 		"continuation_id": bundleID2,
-		"actor_account":   "acct-a",
+		"actor_account":   "operator",
 	})
 	if revoked["ok"] != true || revoked["bundle"].(map[string]any)["status"] != "revoked" {
 		t.Fatalf("account_continuation revoke failed: %+v", revoked)

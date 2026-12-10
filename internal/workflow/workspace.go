@@ -52,7 +52,8 @@ func (ws workspaceService) bootstrap(args map[string]any) (BootstrapReport, erro
 	if root == "." {
 		skipDirs = ws.registeredProjectRoots(".")
 	}
-	nested := ws.discoverNestedGuidance(root, skipDirs)
+	full := argutil.Bool(args, "full", false)
+	nested := ws.discoverNestedGuidance(root, skipDirs, full)
 	var pathGuidance []NestedGuidanceDocument
 	if targetPath := strings.TrimSpace(argutil.Str(args, "path", "")); targetPath != "" {
 		pathGuidance, err = ws.guidanceForPath(root, targetPath)

@@ -33,7 +33,7 @@ flowchart LR
 
 ## Quick Start
 
-Requires **Linux (`amd64` or `arm64`)**, `git`, and `curl` (zero Bubblewrap or container runtime required).
+Requires **Linux (`amd64` or `arm64`)**, `git`, and `curl` (no container runtime required).
 
 ```sh
 # 1. Install
@@ -55,7 +55,7 @@ Open **`http://127.0.0.1:8766/`** for the local Control Center. To connect Gemin
 
 | Area | Operations / Packages | What it does |
 | :--- | :--- | :--- |
-| **Native Linux Runtime** | `internal/compute`, `internal/desktop`, `internal/safefs`, `internal/hostpath` | Direct native Linux execution (`Setpgid` process-group cancellation, emergency stop, path confinement protecting `.harness`, atomic writes, and `0600` JSONL audit logging) with sandbox mode completely removed. |
+| **Native Linux Runtime** | `internal/compute`, `internal/desktop`, `internal/safefs`, `internal/hostpath` | Direct native Linux execution (`Setpgid` process-group cancellation, emergency stop, path confinement protecting `.harness`, atomic writes, and `0600` JSONL audit logging) under a unified native Linux runtime. |
 | **Context Mode & Masking** | `context_mode`, `internal/contextmode`, `internal/masking` | Indexes large tool outputs locally into bounded, queryable chunks (`index`, `query`, `read_range`, `list`, `get`, `delete`) and strips ANSI codes, progress-bar noise, duplicates, and boilerplate deterministically with zero LLM inference. |
 | **Artifact Store** | `artifact_manage`, `internal/artifacts` | Persists typed artifacts (`report`, `screenshot`, `binary`, `log`, `diff`, `other`) atomically with SHA-256 integrity and retrieves them on demand by `ArtifactID`. |
 | **Adaptive Exec & Receipts** | `internal/adaptive`, `internal/receipts` | Deterministically selects `sync`, `background`, or `batched` execution from typed policies, and emits compact, SHA-256 verifiable execution receipts (`edit`, `test`, `command`, `batch`) backed by local ground-truth logs. |
@@ -72,7 +72,7 @@ Open **`http://127.0.0.1:8766/`** for the local Control Center. To connect Gemin
 
 ### Direct Native Linux Architecture (Neon)
 
-v0.3.0 completely removes Bubblewrap/seccomp sandbox mode and `sandbox` vs `host` branching. Every command, test runner, hook, desktop process, and Pi sidecar executes directly on the Linux host under a single unified runtime:
+v0.3.0 runs every command, test runner, hook, desktop process, and Pi sidecar directly on the Linux host under a single unified native runtime:
 
 - **Path confinement:** `internal/safefs` and `internal/hostpath` enforce symlink-safe operations, atomic writes, and strict `.harness` protection.
 - **Process-group lifecycle:** Child processes run in dedicated process groups (`Setpgid: true`) so timeouts, MCP cancellation (`notifications/cancelled`), HTTP disconnects, and Control Center **Emergency Stop** terminate entire process trees (`Kill(-pgid)`).

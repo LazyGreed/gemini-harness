@@ -69,7 +69,7 @@ func (ws workspaceService) registeredProjectRoots(excludeRoot string) map[string
 	return skip
 }
 
-func (ws workspaceService) discoverNestedGuidance(root string, skipDirs map[string]bool) []NestedGuidanceDocument {
+func (ws workspaceService) discoverNestedGuidance(root string, skipDirs map[string]bool, includeContent bool) []NestedGuidanceDocument {
 	scope := "root"
 	if root != "." {
 		scope = "project"
@@ -107,13 +107,17 @@ func (ws workspaceService) discoverNestedGuidance(root string, skipDirs map[stri
 					continue
 				}
 				totalBytes += len(content)
-				found = append(found, NestedGuidanceDocument{
-					Dir:     filepath.ToSlash(relDir),
-					Name:    name,
-					Path:    filepath.ToSlash(wsPath),
-					Scope:   scope,
-					Content: content,
-				})
+				doc := NestedGuidanceDocument{
+					Dir:       filepath.ToSlash(relDir),
+					Name:      name,
+					Path:      filepath.ToSlash(wsPath),
+					Scope:     scope,
+					SizeBytes: len(content),
+				}
+				if includeContent {
+					doc.Content = content
+				}
+				found = append(found, doc)
 			}
 		}
 
@@ -221,11 +225,12 @@ func (ws workspaceService) guidanceForPath(root, targetPath string) ([]NestedGui
 				continue
 			}
 			docs = append(docs, NestedGuidanceDocument{
-				Dir:     filepath.ToSlash(dir),
-				Name:    name,
-				Path:    filepath.ToSlash(filePath),
-				Scope:   scope,
-				Content: content,
+				Dir:       filepath.ToSlash(dir),
+				Name:      name,
+				Path:      filepath.ToSlash(filePath),
+				Scope:     scope,
+				SizeBytes: len(content),
+				Content:   content,
 			})
 		}
 	}

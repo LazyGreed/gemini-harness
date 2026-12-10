@@ -3,9 +3,11 @@ package netguard_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"testing"
 	"time"
 
@@ -217,5 +219,85 @@ func TestSafeHTTPClientBlocksRedirectSSRF(t *testing.T) {
 	strictClient := netguard.StrictPublicPolicy.NewHTTPClient(5*time.Second, 2*time.Second)
 	if _, err := strictClient.Get(srv.URL + "/ok"); err == nil {
 		t.Fatal("expected StrictPublicPolicy client to block loopback dial")
+	}
+}
+
+func TestBlockedLoopbackPortsAndDynamicRegistration(t *testing.T) {
+	ctx := context.Background()
+
+	// DefaultFetchPolicy must block default MCP (8765) and Control Center (8766) loopback ports.
+	for _, raw := range []string{
+		"http://127.0.0.1:8765/mcp",
+		"http://localhost:8765/mcp",
+		"http://[::1]:8765/mcp",
+		"http://127.0.0.1:8766/",
+		"http://localhost:8766/",
+		"http://[::1]:8766/",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if err := netguard.ValidateFetchURL(ctx, u); !errors.Is(err, netguard.ErrBlockedPort) {
+			t.Errorf("ValidateFetchURL(%q) = %v, want ErrBlockedPort", raw, err)
+		}
+	}
+
+	for _, addr := range []string{"127.0.0.1:8765", "[::1]:8765", "127.0.0.1:8766", "[::1]:8766"} {
+		if err := netguard.SafeDialControl("tcp", addr, nil); !errors.Is(err, netguard.ErrBlockedPort) {
+			t.Errorf("SafeDialControl(%q) = %v, want ErrBlockedPort", addr, err)
+		}
+	}
+
+	// Non-loopback hosts on port 8765 remain allowed under DefaultFetchPolicy.
+	if err := netguard.SafeDialControl("tcp", "93.184.216.34:8765", nil); err != nil {
+		t.Errorf("SafeDialControl public IP port 8765 unexpected error: %v", err)
+	}
+
+	// Dynamic registration must block a live ephemeral loopback port in both ValidateFetchURL and DialControl.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("secret-rpc"))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse srv.URL: %v", err)
+	}
+	var port uint16
+	if _, err := fmt.Sscanf(u.Port(), "%d", &port); err != nil || port == 0 {
+		t.Fatalf("parse port %q: %v", u.Port(), err)
+	}
+
+	netguard.RegisterBlockedLoopbackPort(port)
+	defer netguard.UnregisterBlockedLoopbackPort(port)
+
+	if err := netguard.ValidateFetchURL(ctx, u); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Errorf("ValidateFetchURL(registered %q) = %v, want ErrBlockedPort", srv.URL, err)
+	}
+	if err := netguard.SafeDialControl("tcp", fmt.Sprintf("127.0.0.1:%d", port), nil); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Errorf("SafeDialControl(registered port %d) = %v, want ErrBlockedPort", port, err)
+	}
+
+	// Safe HTTP client must also block redirects to blocked loopback ports.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL, http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	fetchClient := netguard.NewSafeHTTPClient(5*time.Second, 2*time.Second)
+	if _, err := fetchClient.Get(redirSrv.URL); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Errorf("redirect to registered loopback port = %v, want ErrBlockedPort", err)
+	}
+
+	// Explicit Policy opting out of registered ports can allow it if not in BlockedLoopbackPorts.
+	allowPolicy := netguard.Policy{
+		AllowLoopback:                true,
+		AllowPrivate:                 true,
+		AllowRegisteredLoopbackPorts: true,
+	}
+	if err := allowPolicy.ValidateURL(ctx, u); err != nil {
+		t.Errorf("allowPolicy.ValidateURL unexpected error: %v", err)
 	}
 }

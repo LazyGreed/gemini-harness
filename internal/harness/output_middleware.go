@@ -1,16 +1,31 @@
 package harness
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 
+	"github.com/LazyGreed/gemini-harness/internal/contextmode"
 	"github.com/LazyGreed/gemini-harness/internal/masking"
 )
 
 const (
 	defaultOutputIndexThreshold = 4096
 	defaultOutputExcerptBytes   = 2048
+	execSpillFilePrefix         = "gemini-harness-spill-"
 )
+
+type execSpillPayload struct {
+	Stdout          string `json:"stdout"`
+	Stderr          string `json:"stderr"`
+	StdoutTruncated bool   `json:"stdout_truncated"`
+	StderrTruncated bool   `json:"stderr_truncated"`
+}
 
 var (
 	// maskableFields are command/log output fields normalized by deterministic masking rules.
@@ -68,7 +83,7 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 	var out map[string]any
 	ensureCopy := func() map[string]any {
 		if out == nil {
-			out = make(map[string]any, len(m)+4)
+			out = make(map[string]any, len(m)+6)
 			for k, v := range m {
 				out[k] = v
 			}
@@ -76,20 +91,64 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 		return out
 	}
 
-	for field, rawVal := range m {
-		text, isStr := rawVal.(string)
-		if !isStr || text == "" {
+	var spill *execSpillPayload
+	spillPath, _ := m["spill_path"].(string)
+	if spillPath != "" && isManagedSpillFile(spillPath) {
+		if payload, err := readExecSpillFile(spillPath); err == nil {
+			spill = payload
+		}
+	}
+
+	outputTruncated, _ := m["truncated"].(bool)
+	if spill != nil && (spill.StdoutTruncated || spill.StderrTruncated) {
+		outputTruncated = true
+	}
+
+	var (
+		firstEntry           *contextmode.Entry
+		contextIDs           map[string]string
+		spilledFieldsNeeded  int
+		spilledFieldsIndexed int
+	)
+
+	for _, field := range orderedPostProcessFields(m) {
+		rawText, isStr := m[field].(string)
+		if !isStr {
 			continue
+		}
+		text := rawText
+		fromSpill := false
+		if spill != nil {
+			switch field {
+			case "stdout":
+				if len(spill.Stdout) > len(text) {
+					text = spill.Stdout
+					fromSpill = true
+				}
+			case "stderr":
+				if len(spill.Stderr) > len(text) {
+					text = spill.Stderr
+					fromSpill = true
+				}
+			}
+		}
+		if text == "" {
+			continue
+		}
+		if fromSpill {
+			spilledFieldsNeeded++
 		}
 		if maskableFields[field] && app.masking != nil {
 			masked := app.masking.Mask(text)
 			if masked.Masked != text {
-				dst := ensureCopy()
-				dst[field] = masked.Masked
+				if !fromSpill {
+					dst := ensureCopy()
+					dst[field] = masked.Masked
+				}
 				text = masked.Masked
 			}
 		}
-		if !indexableFields[field] || app.contextmode == nil || len(text) <= threshold {
+		if !indexableFields[field] || app.contextmode == nil || (len(text) <= threshold && !fromSpill) {
 			continue
 		}
 		entry, err := app.contextmode.Index(ctx, opName+":"+field, text, map[string]string{
@@ -100,26 +159,107 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 			log.Printf("contextmode auto-index failed for %s.%s: %v", opName, field, err)
 			continue
 		}
+		if fromSpill {
+			spilledFieldsIndexed++
+		}
+		fieldExcerptLimit := excerptLimit
+		if fromSpill && len(rawText) > 0 && len(rawText) < fieldExcerptLimit {
+			fieldExcerptLimit = len(rawText)
+		}
 		excerpt := text
 		if app.masking != nil {
-			excerpt = app.masking.MaskWithOptions(text, masking.MaskOptions{MaxBytes: excerptLimit}).Masked
-		} else if len(excerpt) > excerptLimit {
-			excerpt = excerpt[:excerptLimit]
+			excerpt = app.masking.MaskWithOptions(text, masking.MaskOptions{MaxBytes: fieldExcerptLimit}).Masked
+		} else if len(excerpt) > fieldExcerptLimit {
+			excerpt = excerpt[:fieldExcerptLimit]
 		}
 		dst := ensureCopy()
 		dst[field] = excerpt
-		if _, alreadySet := dst["context_id"]; !alreadySet {
-			dst["context_id"] = entry.ID.String()
-			dst["context_indexed"] = true
-			dst["context_bytes"] = entry.ContentBytes
-			dst["context_lines"] = entry.LineCount
-			dst["context_hint"] = "Full output indexed locally; use context_mode(action=query|read_range, entry_id=...) to inspect."
+		if contextIDs == nil {
+			contextIDs = make(map[string]string, 2)
+		}
+		contextIDs[field] = entry.ID.String()
+		if firstEntry == nil {
+			e := entry
+			firstEntry = &e
 		}
 	}
+
+	if firstEntry != nil {
+		dst := ensureCopy()
+		dst["context_id"] = firstEntry.ID.String()
+		dst["context_ids"] = contextIDs
+		dst["context_indexed"] = true
+		dst["context_bytes"] = firstEntry.ContentBytes
+		dst["context_lines"] = firstEntry.LineCount
+		dst["context_hint"] = formatContextHint(outputTruncated, len(contextIDs) > 1)
+	}
+
+	if spill != nil && spilledFieldsNeeded > 0 && spilledFieldsIndexed == spilledFieldsNeeded {
+		_ = os.Remove(spillPath)
+		dst := ensureCopy()
+		delete(dst, "spill_path")
+	}
+
 	if out != nil {
 		return out
 	}
 	return res
+}
+
+func orderedPostProcessFields(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		pa, pb := fieldOrderPriority(a), fieldOrderPriority(b)
+		if pa != pb {
+			return cmp.Compare(pa, pb)
+		}
+		return strings.Compare(a, b)
+	})
+	return keys
+}
+
+func fieldOrderPriority(field string) int {
+	switch field {
+	case "stdout":
+		return 0
+	case "stderr":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func formatContextHint(truncated, multiField bool) string {
+	if truncated {
+		if multiField {
+			return "Output exceeded capture cap and was truncated; captured prefixes indexed locally (see context_ids). Use context_mode(action=query|read_range, entry_id=...) to inspect."
+		}
+		return "Output exceeded capture cap and was truncated; captured prefix indexed locally. Use context_mode(action=query|read_range, entry_id=...) to inspect."
+	}
+	if multiField {
+		return "Full output indexed locally across multiple fields (see context_ids); use context_mode(action=query|read_range, entry_id=...) to inspect."
+	}
+	return "Full output indexed locally; use context_mode(action=query|read_range, entry_id=...) to inspect."
+}
+
+func isManagedSpillFile(path string) bool {
+	return filepath.Clean(filepath.Dir(path)) == filepath.Clean(os.TempDir()) &&
+		strings.HasPrefix(filepath.Base(path), execSpillFilePrefix)
+}
+
+func readExecSpillFile(path string) (*execSpillPayload, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var payload execSpillPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	return &payload, nil
 }
 
 func (app *Application) outputIndexThreshold() int {

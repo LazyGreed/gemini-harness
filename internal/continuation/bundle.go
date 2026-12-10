@@ -4,6 +4,7 @@
 package continuation
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -22,6 +23,7 @@ const (
 	maxContinuationIDLength = 64
 	maxSummaryBytes         = 8192
 	defaultBundleTTL        = 24 * time.Hour
+	hmacDigestPrefix        = "hmac-sha256:"
 )
 
 var (
@@ -145,8 +147,7 @@ type digestPayload struct {
 	NextActions   []string       `json:"next_actions"`
 }
 
-// ComputeDigest calculates the canonical SHA-256 hex digest of a bundle's immutable fields.
-func ComputeDigest(b ContinuationBundle) (string, error) {
+func marshalDigestPayload(b ContinuationBundle) ([]byte, error) {
 	payload := digestPayload{
 		ID:            b.ID,
 		SourceAccount: b.SourceAccount,
@@ -164,13 +165,22 @@ func ComputeDigest(b ContinuationBundle) (string, error) {
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("continuation: marshal digest payload: %w", err)
+		return nil, fmt.Errorf("continuation: marshal digest payload: %w", err)
+	}
+	return raw, nil
+}
+
+// ComputeDigest calculates the canonical unkeyed SHA-256 hex digest of a bundle's immutable fields.
+func ComputeDigest(b ContinuationBundle) (string, error) {
+	raw, err := marshalDigestPayload(b)
+	if err != nil {
+		return "", err
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// VerifyDigest recomputes the bundle's SHA-256 digest and verifies it matches b.Digest.
+// VerifyDigest recomputes the bundle's unkeyed SHA-256 digest and verifies it matches b.Digest.
 func VerifyDigest(b ContinuationBundle) error {
 	if strings.TrimSpace(b.Digest) == "" {
 		return fmt.Errorf("%w: empty digest", ErrDigestMismatch)
@@ -181,6 +191,38 @@ func VerifyDigest(b ContinuationBundle) error {
 	}
 	if subtle.ConstantTimeCompare([]byte(expected), []byte(b.Digest)) != 1 {
 		return fmt.Errorf("%w: bundle %q integrity check failed", ErrDigestMismatch, b.ID)
+	}
+	return nil
+}
+
+// ComputeHMACDigest calculates the keyed HMAC-SHA256 digest of a bundle's immutable fields.
+func ComputeHMACDigest(b ContinuationBundle, key []byte) (string, error) {
+	if len(key) == 0 {
+		return "", fmt.Errorf("%w: hmac key is required", ErrInvalidBundle)
+	}
+	raw, err := marshalDigestPayload(b)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(raw)
+	return hmacDigestPrefix + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+// VerifyHMACDigest recomputes the bundle's keyed HMAC-SHA256 digest and verifies it matches b.Digest.
+func VerifyHMACDigest(b ContinuationBundle, key []byte) error {
+	if len(key) == 0 {
+		return fmt.Errorf("%w: hmac key is required", ErrDigestMismatch)
+	}
+	if strings.TrimSpace(b.Digest) == "" {
+		return fmt.Errorf("%w: empty digest", ErrDigestMismatch)
+	}
+	expected, err := ComputeHMACDigest(b, key)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(b.Digest)) != 1 {
+		return fmt.Errorf("%w: bundle %q HMAC integrity check failed", ErrDigestMismatch, b.ID)
 	}
 	return nil
 }

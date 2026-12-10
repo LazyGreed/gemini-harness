@@ -40,7 +40,7 @@ func TestStoreCreateGetConsumeAndAuthorization(t *testing.T) {
 	if created.Status != continuation.StatusActive {
 		t.Fatalf("expected StatusActive, got %q", created.Status)
 	}
-	if err := continuation.VerifyDigest(created); err != nil {
+	if err := store.VerifyDigest(created); err != nil {
 		t.Fatalf("VerifyDigest failed: %v", err)
 	}
 
@@ -227,5 +227,95 @@ func TestStoreRevokeExpireTamperAndList(t *testing.T) {
 	}
 	if _, err := store.Get(b2.ID); !errors.Is(err, continuation.ErrDigestMismatch) {
 		t.Fatalf("expected ErrDigestMismatch after tamper, got %v", err)
+	}
+}
+
+
+func TestStoreHMACKeyAutoGenerationAndTamperDetection(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "hmac-bundles")
+	store, err := continuation.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+
+	// Verify auto-generated .hmac.key exists with 0600 permissions.
+	keyPath := filepath.Join(dir, ".hmac.key")
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("expected auto-generated .hmac.key: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected .hmac.key mode 0600, got %o", perm)
+	}
+
+	created, err := store.Create(continuation.ContinuationBundle{
+		ID:            "hmac-check-1",
+		SourceAccount: "acct-a",
+		TargetAccount: "acct-b",
+		ProjectID:     "proj-hmac",
+		Summary:       "Signed with store HMAC key",
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if !strings.HasPrefix(created.Digest, "hmac-sha256:") {
+		t.Fatalf("expected hmac-sha256 digest prefix, got %q", created.Digest)
+	}
+
+	// Opening the same store with a different HMAC key must reject the bundle.
+	wrongKeyStore, err := continuation.NewStore(dir, continuation.WithHMACKey([]byte("different-secret-key-0123456789ab")))
+	if err != nil {
+		t.Fatalf("NewStore(wrong key) failed: %v", err)
+	}
+	if _, err := wrongKeyStore.Get(created.ID); !errors.Is(err, continuation.ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch with wrong HMAC key, got %v", err)
+	}
+
+	// Forging a tampered bundle by recomputing unkeyed SHA-256 must fail HMAC verification.
+	forged := created
+	forged.Summary = "Forged summary"
+	unkeyedDigest, err := continuation.ComputeDigest(forged)
+	if err != nil {
+		t.Fatalf("ComputeDigest failed: %v", err)
+	}
+	bundlePath := filepath.Join(dir, string(created.ID)+".json")
+	raw, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(raw), created.Summary, forged.Summary, 1)
+	tampered = strings.Replace(tampered, created.Digest, unkeyedDigest, 1)
+	if err := os.WriteFile(bundlePath, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(created.ID); !errors.Is(err, continuation.ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch for unkeyed SHA-256 downgrade forgery, got %v", err)
+	}
+
+	// Explicit WithHMACKey works across store reopen.
+	customDir := filepath.Join(t.TempDir(), "custom-hmac")
+	customKey := []byte("explicit-32-byte-secret-key-1234")
+	s1, err := continuation.NewStore(customDir, continuation.WithHMACKey(customKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s1.Create(continuation.ContinuationBundle{
+		SourceAccount: "acct-a",
+		TargetAccount: "acct-b",
+		ProjectID:     "proj-custom",
+		Summary:       "Explicit key handoff",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := continuation.VerifyHMACDigest(b, customKey); err != nil {
+		t.Fatalf("VerifyHMACDigest failed: %v", err)
+	}
+	s2, err := continuation.NewStore(customDir, continuation.WithHMACKey(customKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.Get(b.ID); err != nil {
+		t.Fatalf("reopened Get with same explicit HMAC key failed: %v", err)
 	}
 }

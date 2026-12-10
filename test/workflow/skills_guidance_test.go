@@ -382,7 +382,16 @@ func TestSkillFrontmatterBlockScalars(t *testing.T) {
 	m := start(t, root, nil)
 	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
 
-	list := call(t, m, "skill_list", map[string]any{"project_id": "p"})
+	compactList := call(t, m, "skill_list", map[string]any{"project_id": "p"})
+	compactByDir := skillMapByDir(t, compactList)
+	for _, tc := range cases {
+		row := compactByDir[tc.name]
+		if _, hasFM := row["frontmatter"]; hasFM {
+			t.Fatalf("default compact skill_list %q must omit frontmatter, got %v", tc.name, row)
+		}
+	}
+
+	list := call(t, m, "skill_list", map[string]any{"project_id": "p", "full": true})
 	byDir := skillMapByDir(t, list)
 
 	for _, tc := range cases {
@@ -471,11 +480,36 @@ func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 	}
 	firstNested := nestedRaw[0].(map[string]any)
 	secondNested := nestedRaw[1].(map[string]any)
-	if strField(firstNested, "dir") != "src/nested" || strField(firstNested, "name") != "AGENTS.md" || !strings.Contains(strField(firstNested, "content"), "NESTED-SCOPE-RULE") {
-		t.Fatalf("unexpected first nested guidance: %v", firstNested)
+	if strField(firstNested, "dir") != "src/nested" || strField(firstNested, "name") != "AGENTS.md" || strField(firstNested, "scope") != "project" {
+		t.Fatalf("unexpected first nested guidance metadata: %v", firstNested)
 	}
-	if strField(secondNested, "dir") != "src/nested" || strField(secondNested, "name") != "CLAUDE.md" || !strings.Contains(strField(secondNested, "content"), "NESTED-CLAUDE-RULE") {
-		t.Fatalf("unexpected second nested guidance: %v", secondNested)
+	if _, hasContent := firstNested["content"]; hasContent {
+		t.Fatalf("default workspace_bootstrap must omit nested_guidance content, got %v", firstNested)
+	}
+	if sz, _ := firstNested["size_bytes"].(float64); sz <= 0 {
+		t.Fatalf("expected positive size_bytes on first nested guidance, got %v", firstNested)
+	}
+	if strField(secondNested, "dir") != "src/nested" || strField(secondNested, "name") != "CLAUDE.md" || strField(secondNested, "scope") != "project" {
+		t.Fatalf("unexpected second nested guidance metadata: %v", secondNested)
+	}
+	if _, hasContent := secondNested["content"]; hasContent {
+		t.Fatalf("default workspace_bootstrap must omit nested_guidance content, got %v", secondNested)
+	}
+	if sz, _ := secondNested["size_bytes"].(float64); sz <= 0 {
+		t.Fatalf("expected positive size_bytes on second nested guidance, got %v", secondNested)
+	}
+
+	// Full workspace_bootstrap(full=true) includes full nested_guidance content.
+	bootFull := call(t, m, "workspace_bootstrap", map[string]any{"project_id": "guidance", "full": true})
+	nestedFull, ok := bootFull["nested_guidance"].([]any)
+	if !ok || len(nestedFull) != 2 {
+		t.Fatalf("expected 2 full nested_guidance docs, got %v", bootFull["nested_guidance"])
+	}
+	if !strings.Contains(strField(nestedFull[0].(map[string]any), "content"), "NESTED-SCOPE-RULE") {
+		t.Fatalf("expected NESTED-SCOPE-RULE in full nested_guidance[0], got %v", nestedFull[0])
+	}
+	if !strings.Contains(strField(nestedFull[1].(map[string]any), "content"), "NESTED-CLAUDE-RULE") {
+		t.Fatalf("expected NESTED-CLAUDE-RULE in full nested_guidance[1], got %v", nestedFull[1])
 	}
 
 	// 2. Project B: CLAUDE.md-only fallback and zero nested leakage from guidance project.
@@ -513,4 +547,100 @@ func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 	// 4. Reject path traversal and protected segments.
 	rejected(t, m, "workspace_bootstrap", map[string]any{"project_id": "guidance", "path": "../project_b"}, "outside")
 	rejected(t, m, "workspace_bootstrap", map[string]any{"project_id": "guidance", "path": ".harness/state"}, "restricted")
+}
+
+func TestPiPackageSkillDiscoveryAndCompactSkillList(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, repo, _ := fixture(t)
+
+	// Pi package skills across all supported package roots.
+	wsPkgRoot := filepath.Join(root, ".pi", "packages", "ws-pkg-root")
+	testutil.WriteFile(t, filepath.Join(wsPkgRoot, "SKILL.md"), "---\nname: ws-pkg-root\ndescription: Workspace Pi package root skill\n---\n# ws-pkg-root\n")
+	testutil.WriteFile(t, filepath.Join(wsPkgRoot, "notes.txt"), "package ref note\n")
+
+	agentPkgSkills := filepath.Join(home, ".pi", "agent", "packages", "agent-pkg", "skills")
+	writeSkill(t, agentPkgSkills, "agent-pkg-nested", "Nested agent package skill", "body agent-pkg-nested")
+
+	userPkgSkills := filepath.Join(home, ".pi", "packages", "user-pkg", "skills")
+	writeSkill(t, userPkgSkills, "user-pkg-nested", "Nested user package skill", "body user-pkg-nested")
+
+	npmRootPkg := filepath.Join(home, ".pi", "agent", "npm", "node_modules", "npm-root-skill")
+	testutil.WriteFile(t, filepath.Join(npmRootPkg, "SKILL.md"), "---\nname: npm-root-skill\ndescription: NPM root skill without pi.extensions\n---\n# npm-root-skill\n")
+
+	npmScopedSkills := filepath.Join(home, ".pi", "agent", "npm", "node_modules", "@acme", "toolkit", "skills")
+	longDesc := "First paragraph with detailed instructions for invoking the skill cleanly across multi-step repositories and CI pipelines.\n\nSecond paragraph with extensive operational guidance, troubleshooting tips, edge-case handling, and verification checklists that should be truncated in compact skill_list mode."
+	testutil.WriteFile(t, filepath.Join(npmScopedSkills, "verbose-pkg-skill", "SKILL.md"),
+		"---\nname: verbose-pkg-skill\ndescription: |\n  "+strings.ReplaceAll(longDesc, "\n", "\n  ")+"\n---\n# verbose-pkg-skill\n")
+
+	// Precedence: project > workspace > user > package.
+	writeSkill(t, userPkgSkills, "override-by-user", "from package", "pkg body")
+	writeSkill(t, filepath.Join(home, ".pi", "agent", "skills"), "override-by-user", "from user", "user body")
+
+	writeSkill(t, userPkgSkills, "override-by-ws", "from package", "pkg body")
+	writeSkill(t, filepath.Join(root, "skills"), "override-by-ws", "from workspace", "ws body")
+
+	writeSkill(t, userPkgSkills, "override-by-proj", "from package", "pkg body")
+	writeSkill(t, filepath.Join(repo, "skills"), "override-by-proj", "from project", "proj body")
+
+	m := start(t, root, nil)
+	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
+
+	// Default compact skill_list: discovers all Pi package skills, truncates long descriptions, omits frontmatter.
+	compact := call(t, m, "skill_list", map[string]any{"project_id": "p"})
+	byDir := skillMapByDir(t, compact)
+
+	wantScopes := map[string][2]string{
+		"ws-pkg-root":       {"package", "workspace_pi_packages"},
+		"agent-pkg-nested":  {"package", "user_pi_agent_packages"},
+		"user-pkg-nested":   {"package", "user_pi_packages"},
+		"npm-root-skill":    {"package", "user_pi_npm_packages"},
+		"verbose-pkg-skill": {"package", "user_pi_npm_packages"},
+		"override-by-user":  {"user", "user_pi_skills"},
+		"override-by-ws":    {"workspace", "workspace_skills"},
+		"override-by-proj":  {"project", "project_skills"},
+	}
+	for name, want := range wantScopes {
+		row, ok := byDir[name]
+		if !ok {
+			t.Fatalf("missing skill %q in compact skill_list: %v", name, byDir)
+		}
+		if gotScope := strField(row, "scope"); gotScope != want[0] {
+			t.Fatalf("skill %q: scope=%q, want %q", name, gotScope, want[0])
+		}
+		if gotSource := strField(row, "source"); gotSource != want[1] {
+			t.Fatalf("skill %q: source=%q, want %q", name, gotSource, want[1])
+		}
+		if _, hasFM := row["frontmatter"]; hasFM {
+			t.Fatalf("compact skill_list must omit frontmatter for %q, got %v", name, row)
+		}
+	}
+	if pkgCount, _ := compact["package_count"].(float64); pkgCount != 5 {
+		t.Fatalf("expected package_count=5, got %v", compact["package_count"])
+	}
+	compactDesc := strField(byDir["verbose-pkg-skill"], "description")
+	if len([]rune(compactDesc)) > 220 || !strings.HasSuffix(compactDesc, "...") {
+		t.Fatalf("expected truncated description (<=220 runes ending in ...), got len=%d %q", len([]rune(compactDesc)), compactDesc)
+	}
+
+	// full=true preserves full description and frontmatter.
+	fullList := call(t, m, "skill_list", map[string]any{"project_id": "p", "full": true})
+	fullByDir := skillMapByDir(t, fullList)
+	fullRow := fullByDir["verbose-pkg-skill"]
+	if !strings.Contains(strField(fullRow, "description"), "verification checklists") {
+		t.Fatalf("expected untruncated description on skill_list(full=true), got %q", strField(fullRow, "description"))
+	}
+	if fm := getRow(fullRow, "frontmatter"); !strings.Contains(strField(fm, "description"), "verification checklists") {
+		t.Fatalf("expected populated frontmatter on skill_list(full=true), got %v", fullRow["frontmatter"])
+	}
+
+	// skill_manage(read & read_file) works for Pi package skills and returns full description.
+	readDetail := call(t, m, "skill_manage", map[string]any{"action": "read", "project_id": "p", "name": "verbose-pkg-skill"})
+	if strField(readDetail, "scope") != "package" || !strings.Contains(strField(readDetail, "description"), "verification checklists") {
+		t.Fatalf("unexpected skill_manage(read) for verbose-pkg-skill: %v", readDetail)
+	}
+	readRef := call(t, m, "skill_manage", map[string]any{"action": "read_file", "project_id": "p", "name": "ws-pkg-root", "path": "notes.txt"})
+	if !strings.Contains(strField(readRef, "content"), "package ref note") {
+		t.Fatalf("expected package reference file content, got %v", readRef)
+	}
 }

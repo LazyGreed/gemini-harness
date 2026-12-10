@@ -81,11 +81,10 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
 
 ### Native Linux Runtime (Neon)
 
-Bubblewrap, seccomp, and `sandbox` vs `host` mode branching have been completely removed. All workspace operations run directly on the Linux host under unified native safety controls:
+All workspace operations run directly on the Linux host under unified native safety controls:
 
 - **Process-group lifecycle & cancellation:** Commands (`shell_exec`, `code_run`, `test_run`, `job_start`, declarative hooks) spawn in isolated process groups (`Setpgid: true`). Timeouts, MCP cancellation, HTTP disconnects, and Control Center **Emergency Stop** signal the entire process group (`Kill(-pgid)`).
 - **Path confinement & protection:** `internal/safefs` and `internal/hostpath` protect `.harness` state directories, reject symlink escapes on confined operations, perform atomic temp-file writes, and maintain pre-edit backups (`safefs.BackupSet`) for automatic rollback.
-- **Scoped V2 checks (`compute.NewScoped`):** Restrict working directory and policy flags (`allow_gpu = false`, `allow_git = false`) on native Linux without container overhead.
 - **Multi-machine execution (`internal/routing`):** Dispatches commands either locally (`TransportLocal`) or to registered remote Linux hosts over non-interactive SSH (`TransportSSH` with `BatchMode=yes` and bounded `ConnectTimeout`).
 
 ### Subsystems & ACLs

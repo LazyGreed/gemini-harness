@@ -2,8 +2,11 @@ package devtools_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/devtools"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/release"
 	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
@@ -250,5 +254,50 @@ exit 2
 	}
 	if !res.OK || res.Runner != "pytest" || res.Passed != 1 || !strings.Contains(res.Command, "-m pytest") {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestWebFetchVersionUserAgentAndBlockedLoopbackPorts(t *testing.T) {
+	var gotUA string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	res, err := devtools.FetchURL(context.Background(), devtools.WebFetchOptions{URL: ts.URL})
+	if err != nil || !res.OK {
+		t.Fatalf("FetchURL failed: %v %+v", err, res)
+	}
+	wantUA := "gemini-harness/" + release.Version
+	if gotUA != wantUA {
+		t.Fatalf("User-Agent = %q, want %q", gotUA, wantUA)
+	}
+
+	// Default harness loopback ports 8765 and 8766 must be blocked by web_fetch.
+	for _, blocked := range []string{
+		"http://127.0.0.1:8765/mcp",
+		"http://localhost:8766/",
+	} {
+		if _, err := devtools.FetchURL(context.Background(), devtools.WebFetchOptions{URL: blocked}); !errors.Is(err, netguard.ErrBlockedPort) {
+			t.Errorf("FetchURL(%q) = %v, want ErrBlockedPort", blocked, err)
+		}
+	}
+
+	// Dynamically registered loopback port must also be blocked by web_fetch.
+	u, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse ts.URL: %v", err)
+	}
+	var port uint16
+	if _, err := fmt.Sscanf(u.Port(), "%d", &port); err != nil || port == 0 {
+		t.Fatalf("parse port %q: %v", u.Port(), err)
+	}
+	netguard.RegisterBlockedLoopbackPort(port)
+	defer netguard.UnregisterBlockedLoopbackPort(port)
+
+	if _, err := devtools.FetchURL(context.Background(), devtools.WebFetchOptions{URL: ts.URL}); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Fatalf("FetchURL(registered loopback port %d) = %v, want ErrBlockedPort", port, err)
 	}
 }

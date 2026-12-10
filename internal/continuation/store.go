@@ -1,6 +1,7 @@
 package continuation
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +15,12 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
-const maxBundleFileBytes = 256 << 10
+const (
+	maxBundleFileBytes = 256 << 10
+	hmacKeyFilename    = ".hmac.key"
+	hmacKeyBytes       = 32
+	minHMACKeyBytes    = 16
+)
 
 // ListFilter optionally filters bundles returned by Store.List.
 type ListFilter struct {
@@ -36,11 +42,23 @@ func WithClock(now func() time.Time) StoreOption {
 	}
 }
 
+// WithHMACKey configures the secret key used for keyed HMAC-SHA256 bundle integrity.
+// When omitted, NewStore loads or auto-generates a 0600 key file in the store directory.
+func WithHMACKey(key []byte) StoreOption {
+	cp := append([]byte(nil), key...)
+	return func(s *Store) {
+		if len(cp) > 0 {
+			s.hmacKey = cp
+		}
+	}
+}
+
 // Store persists ContinuationBundles atomically in a dedicated directory.
 type Store struct {
-	dir string
-	now func() time.Time
-	mu  sync.RWMutex
+	dir     string
+	now     func() time.Time
+	hmacKey []byte
+	mu      sync.RWMutex
 }
 
 // NewStore creates or opens a ContinuationBundle store at dir.
@@ -62,7 +80,44 @@ func NewStore(dir string, opts ...StoreOption) (*Store, error) {
 			opt(s)
 		}
 	}
+	if len(s.hmacKey) == 0 {
+		key, err := loadOrCreateHMACKey(cleaned)
+		if err != nil {
+			return nil, err
+		}
+		s.hmacKey = key
+	}
 	return s, nil
+}
+
+// VerifyDigest verifies a bundle's keyed HMAC-SHA256 digest using this store's secret key.
+func (s *Store) VerifyDigest(bundle ContinuationBundle) error {
+	return VerifyHMACDigest(bundle, s.hmacKey)
+}
+
+func loadOrCreateHMACKey(dir string) ([]byte, error) {
+	keyPath, err := safefs.ResolveRelative(dir, hmacKeyFilename)
+	if err != nil {
+		return nil, fmt.Errorf("continuation: resolve hmac key path: %w", err)
+	}
+	data, err := safefs.ReadFileNoFollow(keyPath, 1024)
+	if err == nil {
+		if len(data) < minHMACKeyBytes {
+			return nil, fmt.Errorf("%w: hmac key file is too short", ErrInvalidBundle)
+		}
+		return data, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("continuation: read hmac key: %w", err)
+	}
+	key := make([]byte, hmacKeyBytes)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("continuation: generate hmac key: %w", err)
+	}
+	if err := safefs.WriteFileAtomic(keyPath, key, 0o600); err != nil {
+		return nil, fmt.Errorf("continuation: persist hmac key: %w", err)
+	}
+	return key, nil
 }
 
 // Create validates, computes the SHA-256 digest, and atomically persists a new ContinuationBundle.
@@ -97,7 +152,7 @@ func (s *Store) Create(bundle ContinuationBundle) (ContinuationBundle, error) {
 	if err := out.Validate(); err != nil {
 		return ContinuationBundle{}, err
 	}
-	digest, err := ComputeDigest(out)
+	digest, err := ComputeHMACDigest(out, s.hmacKey)
 	if err != nil {
 		return ContinuationBundle{}, err
 	}
@@ -293,7 +348,7 @@ func (s *Store) readBundleLocked(id ContinuationID) (ContinuationBundle, error) 
 	if err := json.Unmarshal(data, &bundle); err != nil {
 		return ContinuationBundle{}, fmt.Errorf("continuation: decode bundle %q: %w", id, err)
 	}
-	if err := VerifyDigest(bundle); err != nil {
+	if err := VerifyHMACDigest(bundle, s.hmacKey); err != nil {
 		return ContinuationBundle{}, err
 	}
 	return bundle, nil

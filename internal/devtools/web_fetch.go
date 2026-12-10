@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/release"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -57,7 +58,7 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return WebFetchResult{}, errors.New("web_fetch: url must be valid http(s)")
 	}
-	if err := netguard.ValidateFetchHost(ctx, u.Hostname()); err != nil {
+	if err := netguard.ValidateFetchURL(ctx, u); err != nil {
 		return WebFetchResult{}, err
 	}
 
@@ -86,14 +87,14 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("web_fetch: disallowed redirect scheme %q", req.URL.Scheme)
 			}
-			return netguard.ValidateFetchHost(req.Context(), req.URL.Hostname())
+			return netguard.ValidateFetchURL(req.Context(), req.URL)
 		},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return WebFetchResult{}, err
 	}
-	req.Header.Set("User-Agent", "gemini-harness/0.2.6")
+	req.Header.Set("User-Agent", "gemini-harness/"+release.Version)
 
 	resp, err := client.Do(req)
 	if err != nil {

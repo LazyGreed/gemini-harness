@@ -37,9 +37,9 @@ var Tier3Hooks = map[string]struct{}{
 	"compaction":              {},
 }
 
-// Permissions is the per-extension security boundary. Conservative defaults
-// grant read-only workspace discovery and tool interception, and deny network
-// and process execution until configured.
+// Permissions is the per-extension RPC callback gate enforced by the harness on
+// extension->harness RPC calls. On native Linux host sidecars it does not
+// provide OS-level filesystem, network, or process isolation.
 type Permissions struct {
 	FS           bool `json:"fs"`
 	Network      bool `json:"network"`
@@ -47,8 +47,26 @@ type Permissions struct {
 	ToolOverride bool `json:"tool_override"`
 }
 
-// DefaultPermissions returns the built-in permission set for extensions that do
-// not declare one.
+// RuntimeConfinement describes the actual OS-level isolation boundary of an
+// extension sidecar process.
+type RuntimeConfinement struct {
+	RuntimeMode string `json:"runtime_mode"`
+	Sandboxed   bool   `json:"sandboxed"`
+	Note        string `json:"note"`
+}
+
+// NativeRuntimeConfinement returns honest confinement metadata for native
+// Linux host sidecars, clarifying that rpc_permissions only gate RPC callbacks.
+func NativeRuntimeConfinement() RuntimeConfinement {
+	return RuntimeConfinement{
+		RuntimeMode: "native",
+		Sandboxed:   false,
+		Note:        "Native host sidecar runs unsandboxed; rpc_permissions only gate extension->harness RPC callbacks, not OS-level fs/network/exec access.",
+	}
+}
+
+// DefaultPermissions returns the built-in RPC callback permission set for
+// extensions that do not declare one.
 func DefaultPermissions() Permissions {
 	return Permissions{FS: true, Network: false, Exec: false, ToolOverride: true}
 }
@@ -107,37 +125,48 @@ type HookWarning struct {
 	Message   string `json:"message"`
 }
 
+// PackageSkillDir describes a skill directory discovered inside a Pi package.
+type PackageSkillDir struct {
+	DirName string
+	Dir     string
+	Source  string
+}
+
 // ExtensionStatus is a point-in-time snapshot for the Control Center.
 type ExtensionStatus struct {
-	Name        string        `json:"name"`
-	Path        string        `json:"path"`
-	Source      string        `json:"source"`
-	Status      string        `json:"status"`
-	Error       string        `json:"error,omitempty"`
-	Permissions Permissions   `json:"permissions"`
-	Tools       []ToolSpec    `json:"-"`
-	Commands    []CommandSpec `json:"-"`
-	Hooks       []string      `json:"hooks,omitempty"`
-	Warnings    []HookWarning `json:"warnings,omitempty"`
-	PID         int           `json:"pid,omitempty"`
-	SocketPath  string        `json:"-"`
-	LoadedAt    time.Time     `json:"loaded_at,omitempty"`
-	Restarts    int           `json:"restarts,omitempty"`
-	LastCrash   *time.Time    `json:"last_crash,omitempty"`
+	Name        string             `json:"name"`
+	Path        string             `json:"path"`
+	Source      string             `json:"source"`
+	Status      string             `json:"status"`
+	Error       string             `json:"error,omitempty"`
+	Permissions Permissions        `json:"rpc_permissions"`
+	Confinement RuntimeConfinement `json:"confinement"`
+	Tools       []ToolSpec         `json:"-"`
+	Commands    []CommandSpec      `json:"-"`
+	Hooks       []string           `json:"hooks,omitempty"`
+	Warnings    []HookWarning      `json:"warnings,omitempty"`
+	PID         int                `json:"pid,omitempty"`
+	SocketPath  string             `json:"-"`
+	LoadedAt    time.Time          `json:"loaded_at,omitempty"`
+	Restarts    int                `json:"restarts,omitempty"`
+	LastCrash   *time.Time         `json:"last_crash,omitempty"`
 }
 
 // Status is the Manager snapshot consumed by the Control Center and the
 // extension_reload operation.
 type Status struct {
-	ExecutionMode string            `json:"execution_mode"`
-	Runtime       string            `json:"runtime"`
-	Reloads       int               `json:"reloads"`
-	LastReload    *time.Time        `json:"last_reload,omitempty"`
-	Extensions    []ExtensionStatus `json:"extensions"`
-	Tools         []ToolSpec        `json:"tools,omitempty"`
-	Commands      []CommandSpec     `json:"commands,omitempty"`
-	Skills        []SkillInfo       `json:"skills,omitempty"`
-	Warnings      []HookWarning     `json:"warnings,omitempty"`
+	ExecutionMode string             `json:"execution_mode"`
+	RuntimeMode   string             `json:"runtime_mode"`
+	Sandboxed     bool               `json:"sandboxed"`
+	Confinement   RuntimeConfinement `json:"confinement"`
+	Runtime       string             `json:"runtime"`
+	Reloads       int                `json:"reloads"`
+	LastReload    *time.Time         `json:"last_reload,omitempty"`
+	Extensions    []ExtensionStatus  `json:"extensions"`
+	Tools         []ToolSpec         `json:"tools,omitempty"`
+	Commands      []CommandSpec      `json:"commands,omitempty"`
+	Skills        []SkillInfo        `json:"skills,omitempty"`
+	Warnings      []HookWarning      `json:"warnings,omitempty"`
 }
 
 // ToolCallDecision is the composed result of all tool_call interceptors.

@@ -1,53 +1,46 @@
 # Security Policy
 
-A connected MCP client can read and modify files and execute commands inside the workspace you share. Use a dedicated workspace folder, review tool confirmations, and keep unrelated private data outside the workspace. [Google custom app risks](https://support.google.com/gemini/answer/17209137)
+A connected MCP client can read and modify files and execute commands directly on the Linux host inside your workspace. Use a dedicated workspace folder, review tool confirmations, and keep unrelated private data outside the workspace. [Google custom app risks](https://support.google.com/gemini/answer/17209137)
 
-[Workspace & Compute](#workspace-and-compute) · [Codemode, Swarm, PTY, LSP & CDP](#local-agent-tools) · [Credentials & Exposure](#credentials-and-exposure) · [Emergency Stop](#stop-access-and-active-work)
+[Trust Model & Compute](#native-linux-trust-model) · [Local Agent Tools & SSRF](#local-agent-tools-and-ssrf-protection) · [Credentials, OAuth & Control Center](#credentials-oauth-and-control-center) · [Emergency Stop](#stop-access-and-active-work)
 
 ## Report a vulnerability
 
 Report security issues privately via [GitHub Security Advisories](https://github.com/LazyGreed/gemini-harness/security) or directly to a maintainer. Include affected components, reproduction steps, and observed impact with all credentials redacted.
 
-## Workspace and compute
+## Native Linux trust model
 
-### Execution modes (`sandbox` vs `host`)
+### Direct native Linux execution (v0.3.0 Neon)
 
-- **`sandbox` (default):** Compute commands (`shell_exec`, `code_run`, `test_run`, and `.harness/hooks.toml` hooks) run inside Linux Bubblewrap (`--unshare-all`, `--unshare-user`, `--disable-userns`, `--cap-drop ALL`, `--seccomp`, `--clearenv`), hiding `.harness`, `.wt`, and (by default) `.git`. Set `allow_git = true` to expose `.git` inside full-workspace sandboxes, and `allow_network = true` to enable host IP networking. Configure `/tmp` via `tmp_size` (default `1G`) or `tmp_host_path` (validated with `O_NOFOLLOW|O_DIRECTORY` and blocked from overlapping `/`, `$HOME`, system directories, or the workspace).
-- **`host` (opt-in local CLI mode):** Intended for single-operator trusted workstations. Commands execute directly as the host user (inheriting `$HOME`, `git`/`gh` credentials, network, GPU, and Unix sockets), and `hostpath.Resolve` permits host paths outside the workspace while still blocking `.harness`, preserving process-group cancellation, audit logging, and emergency stop. Do **not** enable `host` mode for shared or untrusted workspaces.
-- **Scoped V2 verification:** `v2_verify_stream` and `v2_verify_integration` always force `sandbox` mode (`allow_gpu = false`, `allow_git = false`), even when the workspace is configured for `host` mode.
+Gemini Harness v0.3.0 runs a single unified **native Linux runtime** with no container or sandbox isolation layer. Commands (`shell_exec`, `code_run`, `test_run`, `job_start`, and `.harness/hooks.toml` hooks) execute directly as the host OS user, inheriting host toolchains, network, GPU, and user credentials.
 
-### Files, patching, and checkpoints
+- **Single-operator trust boundary:** Intended for trusted single-operator workstations, or multi-user deployments where each user runs an isolated daemon under their own Linux UID (see `docs/multi-user-hub.md`). Do **not** share one Linux user account across untrusted tenants.
+- **Process-group lifecycle & cancellation:** Every foreground and background command runs in its own process group (`Setpgid: true`). Timeouts, MCP cancellation (`notifications/cancelled`), HTTP disconnects, and Control Center **Emergency Stop** terminate the entire process tree (`Kill(-pgid)`).
+- **Path confinement & workspace safety:** `internal/safefs` and `internal/hostpath` protect `.harness` state directories, reject symlink escapes on confined operations, perform atomic writes with pre-edit backups (`safefs.BackupSet`), and support SHA-256 rollback checkpoints (`checkpoint_manage`). `git_ops` blocks force-push, forced branch deletion, and amending published commits, and blocking `on_edit` hooks roll back modified files on failure.
+- **Public GitHub imports (`project_manage`):** `upsert` and `refresh` run anonymously over HTTPS with credential helpers, hooks, prompts, and submodule recursion disabled, and require active full-workspace compute/jobs to be idle.
+- **Audit logging:** Tool invocations are logged to `.harness/go-app/tool-audit.jsonl` (`0600`) with secret redaction and response byte sizing.
 
-- In `sandbox` mode, `file_read`, `file_search`, `file_tree`, `file_write`, `file_edit`, `multi_edit`, `apply_patch`, `repo_map`, `symbol_search`, `git_ops`, `monitor`, and `checkpoint_manage` stay confined to the workspace root, validate per-file symlinks, and block `.harness` escapes. In `host` mode, path-accepting file/dev tools allow host paths outside the workspace while still blocking `.harness` (`git_ops` always blocks force-push, forced branch deletion, and amending published commits; blocking `on_edit` hooks roll back modified files on failure).
-- Public GitHub imports (`project_manage` `upsert`/`refresh`) run anonymously over HTTPS with credential helpers, hooks, prompts, and submodule recursion disabled, and require full-workspace compute/jobs to be idle.
+## Local agent tools and SSRF protection
 
-### Resource limits
+- **SSRF protection (`internal/netguard` & `web_fetch`):** `web_fetch` and `netguard` HTTP clients block cloud metadata hosts/IPs (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`, `instance-data`), CGNAT (`100.64.0.0/10`), link-local, multicast, and unspecified addresses at both URL validation and `net.Dialer.Control` (`connect()` time, defending against DNS rebinding), and reject redirects to disallowed schemes or targets. `DefaultFetchPolicy` permits loopback dev servers while blocking harness loopback ports (`8765` MCP gateway, `8766` Control Center, and live ports registered via `netguard.RegisterBlockedLoopbackPort`).
+- **Pi Extensions (`pi_extensions`, opt-in via `enable_pi_extensions = true`):** Native Node/Bun sidecar processes run with an allowlisted environment (no inherited harness secrets), per-extension server-mapped bearer tokens (preventing cross-extension permission spoofing), and `O_NOFOLLOW` single-fd read/write confinement.
+- **Codemode (`codemode`):** Each invocation starts an ephemeral `127.0.0.1:0` HTTP RPC bridge authenticated by a fresh 256-bit random `X-Codemode-Token`. Nested `codemode` calls are blocked, tool invocations are capped (`max_tool_calls`), and every RPC call executes through the main dispatcher with audit logging and emergency stop.
+- **Interactive PTY (`pty_session`):** Confines `cwd` while protecting `.harness`, bounds output buffers, and terminates all active sessions on emergency stop.
+- **LSP (`lsp_query`):** Confines document sync, `rename`, and `format` edits inside the workspace root.
+- **Chrome CDP (`browser_cdp`):** Enforces loopback-only `cdp_url` (`127.0.0.1` / `::1` / `localhost`) via `netguard` to prevent SSRF to remote hosts. Attach only to a browser profile intended for development.
+- **Optional native desktop (`disable_desktop = false`):** Launches native Xvfb, the Go EWMH window manager, and AT-SPI2 on the configured display (no container isolation). Set `disable_desktop = true` or pass `--no-desktop` when using host Chrome CDP exclusively.
 
-User `systemd-run` scopes enforce `memory_max`, `cpu_quota`, and `tasks_max` in `sandbox` mode when available, falling back to `prlimit`. Set `require_aggregate_limits = true` to refuse sandboxed compute without a systemd user scope.
+## Credentials, OAuth and Control Center
 
-## Local agent tools
+### OAuth 2.1 + PKCE and operator credentials
 
-- **Isolated Pi Extensions (`pi_extensions`, opt-in via `enable_pi_extensions = true`):** Sidecar processes run with an allowlisted environment (no inherited harness secrets), per-extension server-mapped bearer tokens (preventing cross-extension permission spoofing), `O_NOFOLLOW` single-fd read/write confinement, and `.harness`/`.git` tmpfs masking inside Bubblewrap sandboxes.
-- **Codemode (`codemode`):** Each invocation spins up an ephemeral `127.0.0.1:0` HTTP RPC bridge authenticated by a fresh 256-bit random `X-Codemode-Token`. Nested `codemode` calls are blocked, tool invocations are capped (`max_tool_calls`), and every RPC call executes through the main dispatcher (subject to audit logging and emergency stop).
-- **Interactive PTY (`pty_session`):** Confines `cwd` to the workspace in `sandbox` mode (blocking `.harness`), bounds output buffers, and terminates all active sessions on emergency stop.
-- **LSP (`lsp_query`):** Confines document sync, `rename`, and `format` edits strictly inside the workspace root.
-- **Chrome CDP (`browser_cdp`):** Enforces loopback-only `cdp_url` (`127.0.0.1` / `::1` / `localhost`) to prevent SSRF to remote hosts. Only attach to a browser profile intended for development.
-
-### Optional isolated desktop
-
-When enabled (`disable_desktop = false`), the isolated browser runs in its own Bubblewrap mount and network namespace with no external network access and can read only `.harness/private/desktop-fixtures/`.
-
-## Credentials and exposure
-
-### Protect operator credentials
-
-Keep `.harness/private/` owned by the operator with mode `0700`. It stores OAuth grants (SHA-256 digests of tokens/codes, PBKDF2-HMAC-SHA-256 passphrase hashes), local credentials, Cloudflare Tunnel config, and checkpoints.
-
-`gemini-harness update` verifies release `SHA256SUMS` before replacing the binary and refuses group- or world-writable install directories.
+- Streamable HTTP MCP (`POST /mcp`) is authenticated via **OAuth 2.1 + PKCE**.
+- Keep `.harness/private/` owned by the operator with mode `0700`. It stores OAuth grants (SHA-256 digests of tokens/codes, PBKDF2-HMAC-SHA-256 passphrase hashes), local credentials, Cloudflare Tunnel config, and checkpoints.
+- `gemini-harness update` verifies release `SHA256SUMS` before replacing the binary and refuses group- or world-writable install directories.
 
 ### Limit public exposure & Control Center hardening
 
-- Bind the MCP gateway to `127.0.0.1` (`host = "127.0.0.1"`) and expose only `/mcp` + OAuth endpoints through your HTTPS tunnel.
+- Bind the MCP gateway to `127.0.0.1` (`host = "127.0.0.1"`) and expose only `/mcp` + OAuth endpoints through your HTTPS tunnel (Cloudflare Tunnel or Tailscale).
 - The Control Center dashboard (`127.0.0.1:8766`) rejects non-loopback peers, mismatched `Host` headers, and all proxy forwarding headers (`Forwarded`, `X-Forwarded-*`, `CF-Connecting-IP`, `Via`). Every mutating POST requires same-origin `Origin` plus a constant-time per-process CSRF token, and HTML responses enforce `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`.
 
 ## Stop access and active work

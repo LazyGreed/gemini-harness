@@ -199,6 +199,11 @@ func TestCodeAndScopedEnvironment(t *testing.T) {
 func TestBoundedOutputTimeoutAndStop(t *testing.T) {
 	e := engine(t, nil)
 	r := call(t, e, "shell_exec", map[string]any{"command": `printf '\033[31mred\033[0m\n'; printf 'tick\ntick\ntick\n'; head -c 5000000 /dev/zero | tr '\000' x; head -c 5000000 /dev/zero | tr '\000' y >&2`})
+	if sp, ok := r["spill_path"].(string); ok && sp != "" {
+		t.Cleanup(func() { _ = os.Remove(sp) })
+	} else {
+		t.Fatalf("expected spill_path to be populated for >limit output, got %v", r["spill_path"])
+	}
 	if r["exit_code"] != 0 || r["truncated"] != true || r["output"] != nil || len(r["stdout"].(string)) > 256 || len(r["stderr"].(string)) > 256 || !strings.HasPrefix(r["stdout"].(string), "red\ntick\n[repeated x2]\n") {
 		t.Fatal(r)
 	}
@@ -491,4 +496,52 @@ func TestFileReadEndLine(t *testing.T) {
 			t.Fatalf("expected external end_line < start_line error, got: %v", err)
 		}
 	})
+}
+
+func TestOutputSpillBeyondLimitPreservesFullOutput(t *testing.T) {
+	e := engine(t, func(cfg *compute.Config) {
+		cfg.MaxOutputChars = 12000
+	})
+	r := call(t, e, "shell_exec", map[string]any{
+		"command": `python3 -c '
+import sys
+for i in range(1, 501):
+    print(f"out-{i:04d} padding-alpha-beta-gamma-tail-{i:04d}")
+    print(f"err-{i:04d} padding-delta-epsilon-zeta-tail-{i:04d}", file=sys.stderr)
+'`,
+	})
+	if r["exit_code"] != 0 || r["truncated"] != false {
+		t.Fatalf("expected exit_code=0 and truncated=false within 4MiB spill cap, got exit=%v truncated=%v", r["exit_code"], r["truncated"])
+	}
+	if len(r["stdout"].(string)) > 12000 || len(r["stderr"].(string)) > 12000 {
+		t.Fatalf("expected inline stdout/stderr clipped to 12000 bytes, got stdout=%d stderr=%d", len(r["stdout"].(string)), len(r["stderr"].(string)))
+	}
+	spillPath, _ := r["spill_path"].(string)
+	if spillPath == "" {
+		t.Fatalf("expected non-empty spill_path for >12KB output, got %v", r["spill_path"])
+	}
+	t.Cleanup(func() { _ = os.Remove(spillPath) })
+
+	raw, err := os.ReadFile(spillPath)
+	if err != nil {
+		t.Fatalf("read spill file %q: %v", spillPath, err)
+	}
+	var payload struct {
+		Stdout          string `json:"stdout"`
+		Stderr          string `json:"stderr"`
+		StdoutTruncated bool   `json:"stdout_truncated"`
+		StderrTruncated bool   `json:"stderr_truncated"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal spill file: %v", err)
+	}
+	if payload.StdoutTruncated || payload.StderrTruncated {
+		t.Fatalf("expected no hard truncation flags, got stdout=%v stderr=%v", payload.StdoutTruncated, payload.StderrTruncated)
+	}
+	if len(payload.Stdout) <= 12000 || !strings.Contains(payload.Stdout, "tail-0500") {
+		t.Fatalf("expected full stdout >12KB with tail-0500 in spill file, got len=%d", len(payload.Stdout))
+	}
+	if len(payload.Stderr) <= 12000 || !strings.Contains(payload.Stderr, "err-0500") {
+		t.Fatalf("expected full stderr >12KB with err-0500 in spill file, got len=%d", len(payload.Stderr))
+	}
 }

@@ -29,6 +29,7 @@ type Store struct {
 	stateDir string
 	root     *os.Root
 	opts     IndexOptions
+	now      func() time.Time
 	mu       sync.RWMutex
 }
 
@@ -53,7 +54,34 @@ func NewStore(stateDir string, opts IndexOptions) (*Store, error) {
 		stateDir: cleanDir,
 		root:     root,
 		opts:     normOpts,
+		now:      func() time.Time { return time.Now().UTC() },
 	}, nil
+}
+
+// SetClock overrides the clock used for entry timestamps and TTL eviction (primarily for tests).
+func (s *Store) SetClock(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now != nil {
+		s.now = now
+	}
+}
+
+func (s *Store) currentTime() time.Time {
+	s.mu.RLock()
+	fn := s.now
+	s.mu.RUnlock()
+	if fn == nil {
+		return time.Now().UTC()
+	}
+	return fn().UTC()
+}
+
+func allowedForPrincipal(entry Entry, principal string) bool {
+	if principal == "" {
+		return true
+	}
+	return entry.OwnerPrincipal == principal
 }
 
 // Close releases the underlying confined directory handle.
@@ -94,14 +122,15 @@ func (s *Store) Index(ctx context.Context, source string, content string, meta m
 	chunks, inverted := buildChunks(content, spans, s.opts)
 
 	entry := Entry{
-		ID:           id,
-		Source:       source,
-		Metadata:     cloneStringMap(meta),
-		ContentBytes: len(content),
-		LineCount:    len(spans),
-		ChunkCount:   len(chunks),
-		SHA256:       digest,
-		CreatedAt:    time.Now().UTC(),
+		ID:             id,
+		Source:         source,
+		OwnerPrincipal: principalFromContext(ctx),
+		Metadata:       cloneStringMap(meta),
+		ContentBytes:   len(content),
+		LineCount:      len(spans),
+		ChunkCount:     len(chunks),
+		SHA256:         digest,
+		CreatedAt:      s.currentTime(),
 	}
 
 	idxDoc := persistedIndex{
@@ -132,6 +161,7 @@ func (s *Store) Index(ctx context.Context, source string, content string, meta m
 		return Entry{}, fmt.Errorf("contextmode: write index: %w", err)
 	}
 
+	s.evictLocked(entry.ID)
 	return entry, nil
 }
 
@@ -154,6 +184,9 @@ func (s *Store) Get(ctx context.Context, id EntryID) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
+	if !allowedForPrincipal(idx.Entry, principalFromContext(ctx)) {
+		return Entry{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
 	return idx.Entry, nil
 }
 
@@ -174,6 +207,7 @@ func (s *Store) List(ctx context.Context) ([]Entry, error) {
 		return nil, err
 	}
 
+	principal := principalFromContext(ctx)
 	entries := make([]Entry, 0, len(ids))
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
@@ -185,6 +219,9 @@ func (s *Store) List(ctx context.Context) ([]Entry, error) {
 				continue
 			}
 			return nil, err
+		}
+		if !allowedForPrincipal(idx.Entry, principal) {
+			continue
 		}
 		entries = append(entries, idx.Entry)
 	}
@@ -211,6 +248,16 @@ func (s *Store) Delete(ctx context.Context, id EntryID) error {
 	defer s.mu.Unlock()
 	if s.root == nil {
 		return fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+	}
+
+	if principal := principalFromContext(ctx); principal != "" {
+		idx, err := s.loadIndexLocked(id)
+		if err != nil {
+			return err
+		}
+		if !allowedForPrincipal(idx.Entry, principal) {
+			return fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
 	}
 
 	idxErr := s.root.Remove(string(id) + idxSuffix)
@@ -248,6 +295,9 @@ func (s *Store) ReadRange(ctx context.Context, id EntryID, startLine, endLine in
 	idx, err := s.loadIndexLocked(id)
 	if err != nil {
 		return "", err
+	}
+	if !allowedForPrincipal(idx.Entry, principalFromContext(ctx)) {
+		return "", fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	if idx.Entry.LineCount == 0 {
 		return "", nil
@@ -306,6 +356,7 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 	totalChunks := 0
 	totalTokens := 0
 
+	principal := principalFromContext(ctx)
 	for _, id := range targetIDs {
 		if err := ctx.Err(); err != nil {
 			return QueryResult{}, fmt.Errorf("contextmode: query canceled: %w", err)
@@ -316,6 +367,12 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 				continue
 			}
 			return QueryResult{}, err
+		}
+		if !allowedForPrincipal(idx.Entry, principal) {
+			if len(normReq.EntryIDs) > 0 {
+				return QueryResult{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+			}
+			continue
 		}
 		if normReq.SourcePrefix != "" && !strings.HasPrefix(idx.Entry.Source, normReq.SourcePrefix) {
 			continue
@@ -523,4 +580,71 @@ func generateEntryID(shaHex string) (EntryID, error) {
 		prefix = prefix[:12]
 	}
 	return EntryID("ctx-" + prefix + "-" + hex.EncodeToString(rnd[:])), nil
+}
+
+func (s *Store) evictLocked(keepID EntryID) {
+	ids, err := s.listIDsLocked()
+	if err != nil || len(ids) == 0 {
+		return
+	}
+	type entryMeta struct {
+		id           EntryID
+		createdAt    time.Time
+		contentBytes int64
+	}
+	items := make([]entryMeta, 0, len(ids))
+	for _, id := range ids {
+		idx, err := s.loadIndexLocked(id)
+		if err != nil {
+			continue
+		}
+		items = append(items, entryMeta{
+			id:           id,
+			createdAt:    idx.Entry.CreatedAt,
+			contentBytes: int64(idx.Entry.ContentBytes),
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].createdAt.Equal(items[j].createdAt) {
+			return items[i].createdAt.Before(items[j].createdAt)
+		}
+		return items[i].id < items[j].id
+	})
+
+	removeEntry := func(id EntryID) {
+		_ = s.root.Remove(string(id) + idxSuffix)
+		_ = s.root.Remove(string(id) + rawSuffix)
+	}
+
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now().UTC()
+	}
+	remaining := items[:0]
+	var totalBytes int64
+	for _, it := range items {
+		if s.opts.TTL > 0 && it.id != keepID && !it.createdAt.After(now.Add(-s.opts.TTL)) {
+			removeEntry(it.id)
+			continue
+		}
+		remaining = append(remaining, it)
+		totalBytes += it.contentBytes
+	}
+
+	for (s.opts.MaxEntries > 0 && len(remaining) > s.opts.MaxEntries) ||
+		(s.opts.MaxTotalBytes > 0 && totalBytes > s.opts.MaxTotalBytes) {
+		evictedIdx := -1
+		for i, it := range remaining {
+			if it.id != keepID {
+				evictedIdx = i
+				break
+			}
+		}
+		if evictedIdx < 0 {
+			break
+		}
+		removeEntry(remaining[evictedIdx].id)
+		totalBytes -= remaining[evictedIdx].contentBytes
+		remaining = append(remaining[:evictedIdx], remaining[evictedIdx+1:]...)
+	}
 }

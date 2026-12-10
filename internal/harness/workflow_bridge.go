@@ -16,6 +16,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/gitops"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 )
 
@@ -313,9 +314,10 @@ func (app *Application) CallSessionHandoff(ctx context.Context, _ string, args m
 		"workspace_root": cfg.WorkspaceRoot,
 		"runtime":        "native",
 	}
+	full := argutil.Bool(args, "full", false)
 	projectRows := app.handoffWorkflowAndJobs(ctx, projectID, handoff)
 	app.handoffGitSummary(ctx, cfg.WorkspaceRoot, projectID, repoPath, projectRows, handoff)
-	app.handoffRuntimeSubsystems(ctx, handoff)
+	app.handoffRuntimeSubsystems(ctx, full, handoff)
 	return handoff, nil
 }
 
@@ -413,7 +415,7 @@ func (app *Application) handoffProjectGitFallbacks(ctx context.Context, workspac
 	return projectGit
 }
 
-func (app *Application) handoffRuntimeSubsystems(ctx context.Context, handoff map[string]any) {
+func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool, handoff map[string]any) {
 	if app.pty != nil {
 		handoff["pty_sessions"] = app.pty.Snapshot()
 	}
@@ -429,7 +431,19 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, handoff ma
 			pi["extensions"] = st.Extensions
 		}
 		if len(st.Tools) > 0 {
-			pi["tools"] = st.Tools
+			if full {
+				pi["tools"] = st.Tools
+			} else {
+				compactTools := make([]piext.ToolSpec, 0, len(st.Tools))
+				for _, t := range st.Tools {
+					compactTools = append(compactTools, piext.ToolSpec{
+						Name:        t.Name,
+						Description: t.Description,
+						Extension:   t.Extension,
+					})
+				}
+				pi["tools"] = compactTools
+			}
 		}
 		if len(st.Commands) > 0 {
 			pi["commands"] = st.Commands
@@ -442,7 +456,11 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, handoff ma
 			pi["skill_count"] = len(names)
 			pi["skill_names"] = names
 		}
+		if len(st.Warnings) > 0 {
+			pi["warnings"] = st.Warnings
+		}
 		if len(pi) > 0 {
+			pi["confinement"] = st.Confinement
 			handoff["pi_extensions"] = pi
 		}
 	}

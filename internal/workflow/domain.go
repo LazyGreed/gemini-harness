@@ -470,11 +470,12 @@ type BootstrapStateSummary struct {
 }
 
 type NestedGuidanceDocument struct {
-	Dir     string `json:"dir"`
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	Scope   string `json:"scope"`
-	Content string `json:"content"`
+	Dir       string `json:"dir"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Scope     string `json:"scope"`
+	SizeBytes int    `json:"size_bytes,omitempty"`
+	Content   string `json:"content,omitempty"`
 }
 
 type BootstrapReport struct {
@@ -495,14 +496,14 @@ type SkillFrontmatter struct {
 }
 
 type SkillSummary struct {
-	Name               string           `json:"name"`
-	DirName            string           `json:"dir_name"`
-	Description        string           `json:"description"`
-	Scope              string           `json:"scope"`
-	Source             string           `json:"source,omitempty"`
-	Path               string           `json:"path"`
-	Frontmatter        SkillFrontmatter `json:"frontmatter"`
-	OverridesWorkspace *bool            `json:"overrides_workspace,omitempty"`
+	Name               string            `json:"name"`
+	DirName            string            `json:"dir_name"`
+	Description        string            `json:"description"`
+	Scope              string            `json:"scope"`
+	Source             string            `json:"source,omitempty"`
+	Path               string            `json:"path"`
+	Frontmatter        *SkillFrontmatter `json:"frontmatter,omitempty"`
+	OverridesWorkspace *bool             `json:"overrides_workspace,omitempty"`
 }
 
 type InvalidSkill struct {
@@ -519,6 +520,7 @@ type SkillListReport struct {
 	WorkspaceCount int            `json:"workspace_count"`
 	ProjectCount   int            `json:"project_count"`
 	UserCount      int            `json:"user_count"`
+	PackageCount   int            `json:"package_count"`
 	Warnings       []string       `json:"warnings,omitempty"`
 	InvalidSkills  []InvalidSkill `json:"invalid_skills,omitempty"`
 }

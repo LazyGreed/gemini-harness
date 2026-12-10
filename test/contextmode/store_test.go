@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/contextmode"
@@ -280,4 +281,183 @@ func TestStoreValidationCancellationAndConcurrency(t *testing.T) {
 	if len(entries) != 8 {
 		t.Fatalf("len(entries) = %d, want 8", len(entries))
 	}
+}
+
+
+func TestStorePrincipalIsolation(t *testing.T) {
+	t.Parallel()
+	store, err := contextmode.NewStore(t.TempDir(), contextmode.DefaultIndexOptions())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ctxA := contextmode.WithPrincipal(context.Background(), "principal-a")
+	ctxB := contextmode.WithPrincipal(context.Background(), "principal-b")
+
+	entryA, err := store.Index(ctxA, "logs/alpha", "secret token alpha_only_secret\nline two\n", nil)
+	if err != nil {
+		t.Fatalf("Index A: %v", err)
+	}
+	if entryA.OwnerPrincipal != "principal-a" {
+		t.Fatalf("OwnerPrincipal = %q, want principal-a", entryA.OwnerPrincipal)
+	}
+	entryB, err := store.Index(ctxB, "logs/beta", "beta payload beta_only_token\nline two\n", nil)
+	if err != nil {
+		t.Fatalf("Index B: %v", err)
+	}
+
+	// Principal B cannot Get, ReadRange, Query, or Delete Principal A's entry.
+	if _, err := store.Get(ctxB, entryA.ID); !errors.Is(err, contextmode.ErrNotFound) {
+		t.Fatalf("cross-principal Get: want ErrNotFound, got %v", err)
+	}
+	if _, err := store.ReadRange(ctxB, entryA.ID, 1, 2); !errors.Is(err, contextmode.ErrNotFound) {
+		t.Fatalf("cross-principal ReadRange: want ErrNotFound, got %v", err)
+	}
+	if err := store.Delete(ctxB, entryA.ID); !errors.Is(err, contextmode.ErrNotFound) {
+		t.Fatalf("cross-principal Delete: want ErrNotFound, got %v", err)
+	}
+	if _, err := store.Query(ctxB, contextmode.QueryRequest{Query: "alpha_only_secret", EntryIDs: []contextmode.EntryID{entryA.ID}}); !errors.Is(err, contextmode.ErrNotFound) {
+		t.Fatalf("cross-principal explicit Query: want ErrNotFound, got %v", err)
+	}
+	qB, err := store.Query(ctxB, contextmode.QueryRequest{Query: "alpha_only_secret"})
+	if err != nil {
+		t.Fatalf("unscoped Query B: %v", err)
+	}
+	if len(qB.Hits) != 0 {
+		t.Fatalf("expected 0 cross-principal query hits, got %+v", qB.Hits)
+	}
+
+	// List only returns caller's own entries.
+	listB, err := store.List(ctxB)
+	if err != nil {
+		t.Fatalf("List B: %v", err)
+	}
+	if len(listB) != 1 || listB[0].ID != entryB.ID {
+		t.Fatalf("List B = %+v, want only entryB (%s)", listB, entryB.ID)
+	}
+
+	// Principal A still owns and can read/delete its entry.
+	if gotA, err := store.Get(ctxA, entryA.ID); err != nil || gotA.ID != entryA.ID {
+		t.Fatalf("owner Get A failed: got=%+v err=%v", gotA, err)
+	}
+	if err := store.Delete(ctxA, entryA.ID); err != nil {
+		t.Fatalf("owner Delete A failed: %v", err)
+	}
+}
+
+func TestStoreBoundedEviction(t *testing.T) {
+	t.Parallel()
+
+	// 1. MaxEntries cap evicts oldest entries.
+	t.Run("MaxEntries", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		store, err := contextmode.NewStore(t.TempDir(), contextmode.IndexOptions{
+			MaxEntries:    3,
+			MaxTotalBytes: 1 << 20,
+			TTL:           24 * time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		store.SetClock(func() time.Time { return now })
+
+		var ids []contextmode.EntryID
+		for i := 0; i < 5; i++ {
+			now = now.Add(time.Minute)
+			e, err := store.Index(context.Background(), fmt.Sprintf("src/%d", i), fmt.Sprintf("payload-%d\n", i), nil)
+			if err != nil {
+				t.Fatalf("Index %d: %v", i, err)
+			}
+			ids = append(ids, e.ID)
+		}
+		entries, err := store.List(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 3 {
+			t.Fatalf("len(entries) = %d, want 3", len(entries))
+		}
+		for _, evicted := range ids[:2] {
+			if _, err := store.Get(context.Background(), evicted); !errors.Is(err, contextmode.ErrNotFound) {
+				t.Fatalf("expected %s to be evicted, got err=%v", evicted, err)
+			}
+		}
+		for _, kept := range ids[2:] {
+			if _, err := store.Get(context.Background(), kept); err != nil {
+				t.Fatalf("expected %s to be retained, got err=%v", kept, err)
+			}
+		}
+	})
+
+	// 2. MaxTotalBytes cap evicts oldest entries until within byte budget.
+	t.Run("MaxTotalBytes", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		store, err := contextmode.NewStore(t.TempDir(), contextmode.IndexOptions{
+			MaxEntries:    100,
+			MaxTotalBytes: 100,
+			TTL:           24 * time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		store.SetClock(func() time.Time { return now })
+
+		payload := strings.Repeat("a", 40) + "\n" // 41 bytes each
+		var ids []contextmode.EntryID
+		for i := 0; i < 4; i++ {
+			now = now.Add(time.Minute)
+			e, err := store.Index(context.Background(), fmt.Sprintf("bytes/%d", i), payload, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, e.ID)
+		}
+		entries, err := store.List(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("len(entries) = %d, want 2 (82 <= 100 bytes)", len(entries))
+		}
+		if _, err := store.Get(context.Background(), ids[0]); !errors.Is(err, contextmode.ErrNotFound) {
+			t.Fatalf("expected oldest entry evicted, got %v", err)
+		}
+		if _, err := store.Get(context.Background(), ids[3]); err != nil {
+			t.Fatalf("expected newest entry retained, got %v", err)
+		}
+	})
+
+	// 3. TTL cap evicts expired entries on subsequent Index.
+	t.Run("TTL", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		store, err := contextmode.NewStore(t.TempDir(), contextmode.IndexOptions{
+			MaxEntries:    100,
+			MaxTotalBytes: 1 << 20,
+			TTL:           10 * time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		store.SetClock(func() time.Time { return now })
+
+		oldEntry, err := store.Index(context.Background(), "ttl/old", "old content\n", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(15 * time.Minute)
+		freshEntry, err := store.Index(context.Background(), "ttl/fresh", "fresh content\n", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Get(context.Background(), oldEntry.ID); !errors.Is(err, contextmode.ErrNotFound) {
+			t.Fatalf("expected expired entry evicted, got %v", err)
+		}
+		if _, err := store.Get(context.Background(), freshEntry.ID); err != nil {
+			t.Fatalf("expected fresh entry retained, got %v", err)
+		}
+	})
 }

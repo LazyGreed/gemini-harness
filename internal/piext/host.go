@@ -25,10 +25,10 @@ import (
 )
 
 const (
-	maxRPCBody     = 8 << 20
-	maxRPCOutput   = 4 << 20
-	maxExecOutput  = 1 << 20
-	maxLogLines    = 400
+	maxRPCBody              = 8 << 20
+	maxRPCOutput            = 4 << 20
+	maxExecOutput           = 1 << 20
+	maxLogLines             = 400
 	readyPrefix             = "PIEXT_READY "
 	hostScriptName          = "host.cjs"
 	shimScriptName          = "shim.mjs"
@@ -206,6 +206,7 @@ ready:
 			Message:   warning.Message,
 		})
 	}
+	s.warnings = dedupeHookWarnings(s.warnings)
 	if ready.Port > 0 {
 		s.baseURL = fmt.Sprintf("http://127.0.0.1:%d/rpc", ready.Port)
 	}
@@ -301,6 +302,35 @@ func (m *Manager) sidecarCommand(runtime string, ext DiscoveredExtension, token,
 func permissionsJSON(perms Permissions) string {
 	data, _ := json.Marshal(perms)
 	return string(data)
+}
+
+type hookWarningKey struct {
+	extension string
+	event     string
+	tier      int
+	message   string
+}
+
+func dedupeHookWarnings(in []HookWarning) []HookWarning {
+	if len(in) <= 1 {
+		return append([]HookWarning(nil), in...)
+	}
+	seen := make(map[hookWarningKey]struct{}, len(in))
+	out := make([]HookWarning, 0, len(in))
+	for _, w := range in {
+		key := hookWarningKey{
+			extension: w.Extension,
+			event:     w.Event,
+			tier:      w.Tier,
+			message:   w.Message,
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, w)
+	}
+	return out
 }
 
 func scanLines(reader io.Reader, lines chan<- string, logs *logRing) {

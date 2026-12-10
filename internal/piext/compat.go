@@ -101,13 +101,13 @@ type compatManifest struct {
 	Gypfile      bool              `json:"gypfile"`
 	Dependencies map[string]string `json:"dependencies"`
 	Pi           struct {
-		Extensions   []string     `json:"extensions"`
-		Skills       []string     `json:"skills"`
-		Hooks        []string     `json:"hooks"`
-		Tools        []string     `json:"tools"`
-		RPC          []string     `json:"rpc"`
-		APIs         []string     `json:"apis"`
-		Permissions  *Permissions `json:"permissions"`
+		Extensions  []string     `json:"extensions"`
+		Skills      []string     `json:"skills"`
+		Hooks       []string     `json:"hooks"`
+		Tools       []string     `json:"tools"`
+		RPC         []string     `json:"rpc"`
+		APIs        []string     `json:"apis"`
+		Permissions *Permissions `json:"permissions"`
 	} `json:"pi"`
 }
 

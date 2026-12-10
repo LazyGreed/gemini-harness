@@ -7,7 +7,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -17,24 +20,70 @@ var (
 	ErrBlockedHost = errors.New("netguard: blocked host")
 	// ErrBlockedAddress indicates an IP address is blocked by SSRF policy.
 	ErrBlockedAddress = errors.New("netguard: blocked IP address")
+	// ErrBlockedPort indicates a loopback port is blocked by SSRF policy.
+	ErrBlockedPort = errors.New("netguard: blocked loopback port")
 )
 
 var (
 	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 	awsIMDSv6   = netip.MustParseAddr("fd00:ec2::254")
+
+	blockedLoopbackPortsMu sync.RWMutex
+	blockedLoopbackPorts   = map[uint16]bool{}
 )
+
+// RegisterBlockedLoopbackPort registers a live harness loopback port (such as the
+// MCP gateway, Control Center, or internal RPC listener) to be blocked by SSRF
+// fetch policies. Passing 0 is a no-op.
+func RegisterBlockedLoopbackPort(port uint16) {
+	if port == 0 {
+		return
+	}
+	blockedLoopbackPortsMu.Lock()
+	blockedLoopbackPorts[port] = true
+	blockedLoopbackPortsMu.Unlock()
+}
+
+// UnregisterBlockedLoopbackPort removes a dynamically registered loopback port.
+func UnregisterBlockedLoopbackPort(port uint16) {
+	if port == 0 {
+		return
+	}
+	blockedLoopbackPortsMu.Lock()
+	delete(blockedLoopbackPorts, port)
+	blockedLoopbackPortsMu.Unlock()
+}
+
+func isRegisteredBlockedLoopbackPort(port uint16) bool {
+	blockedLoopbackPortsMu.RLock()
+	blocked := blockedLoopbackPorts[port]
+	blockedLoopbackPortsMu.RUnlock()
+	return blocked
+}
 
 // Policy configures which network destinations are permitted by SSRF validation.
 type Policy struct {
 	AllowLoopback bool
 	AllowPrivate  bool
+	// BlockedLoopbackPorts blocks specific ports on loopback targets (e.g. harness
+	// MCP gateway or Control Center) even when AllowLoopback is true.
+	BlockedLoopbackPorts map[uint16]bool
+	// AllowRegisteredLoopbackPorts, when true, skips dynamically registered
+	// loopback ports while still honoring Policy.BlockedLoopbackPorts.
+	AllowRegisteredLoopbackPorts bool
 }
 
 // DefaultFetchPolicy permits loopback and private addresses while blocking metadata,
-// link-local, multicast, CGNAT, and unspecified destinations.
+// link-local, multicast, CGNAT, unspecified destinations, and default harness
+// loopback ports (8765 MCP gateway, 8766 Control Center) plus any dynamically
+// registered harness ports.
 var DefaultFetchPolicy = Policy{
 	AllowLoopback: true,
 	AllowPrivate:  true,
+	BlockedLoopbackPorts: map[uint16]bool{
+		8765: true,
+		8766: true,
+	},
 }
 
 // StrictPublicPolicy permits only globally routable unicast addresses, blocking
@@ -42,6 +91,19 @@ var DefaultFetchPolicy = Policy{
 var StrictPublicPolicy = Policy{
 	AllowLoopback: false,
 	AllowPrivate:  false,
+}
+
+func (p Policy) isBlockedLoopbackPort(port uint16) bool {
+	if port == 0 {
+		return false
+	}
+	if p.BlockedLoopbackPorts != nil && p.BlockedLoopbackPorts[port] {
+		return true
+	}
+	if !p.AllowRegisteredLoopbackPorts && isRegisteredBlockedLoopbackPort(port) {
+		return true
+	}
+	return false
 }
 
 // ValidateAddr checks whether addr is permitted under the policy.
@@ -67,6 +129,18 @@ func (p Policy) ValidateAddr(addr netip.Addr) error {
 	}
 	if addr.IsPrivate() && !p.AllowPrivate {
 		return fmt.Errorf("%w: private %q", ErrBlockedAddress, addr.String())
+	}
+	return nil
+}
+
+// ValidateAddrPort checks whether addr and port are permitted under the policy.
+func (p Policy) ValidateAddrPort(addr netip.Addr, port uint16) error {
+	if err := p.ValidateAddr(addr); err != nil {
+		return err
+	}
+	unmapped := addr.Unmap()
+	if unmapped.IsLoopback() && p.isBlockedLoopbackPort(port) {
+		return fmt.Errorf("%w: loopback port %d on %q", ErrBlockedPort, port, unmapped.String())
 	}
 	return nil
 }
@@ -101,9 +175,62 @@ func (p Policy) ValidateHost(ctx context.Context, host string) error {
 	return nil
 }
 
-// DialControl enforces addr policy right before connect() to prevent DNS-rebinding SSRF.
+// ValidateURL validates an HTTP(S) URL against host, address, and blocked loopback port rules.
+func (p Policy) ValidateURL(ctx context.Context, u *url.URL) error {
+	if u == nil {
+		return fmt.Errorf("%w: nil URL", ErrInvalidURL)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%w: disallowed scheme %q", ErrInvalidURL, u.Scheme)
+	}
+	host := u.Hostname()
+	if err := p.ValidateHost(ctx, host); err != nil {
+		return err
+	}
+	port, err := effectiveURLPort(u)
+	if err != nil {
+		return err
+	}
+	if !p.isBlockedLoopbackPort(port) {
+		return nil
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return fmt.Errorf("%w: loopback port %d on %q", ErrBlockedPort, port, host)
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if ip.Unmap().IsLoopback() {
+			return fmt.Errorf("%w: loopback port %d on %q", ErrBlockedPort, port, host)
+		}
+		return nil
+	}
+	if ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", h); err == nil {
+		for _, addr := range ips {
+			if addr.Unmap().IsLoopback() {
+				return fmt.Errorf("%w: loopback port %d on %q", ErrBlockedPort, port, host)
+			}
+		}
+	}
+	return nil
+}
+
+func effectiveURLPort(u *url.URL) (uint16, error) {
+	if rawPort := u.Port(); rawPort != "" {
+		parsed, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil || parsed == 0 {
+			return 0, fmt.Errorf("%w: invalid port %q", ErrInvalidURL, rawPort)
+		}
+		return uint16(parsed), nil
+	}
+	if u.Scheme == "https" {
+		return 443, nil
+	}
+	return 80, nil
+}
+
+// DialControl enforces addr and port policy right before connect() to prevent DNS-rebinding SSRF.
 func (p Policy) DialControl(_ string, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
+	host, portStr, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
 	}
@@ -111,7 +238,15 @@ func (p Policy) DialControl(_ string, address string, _ syscall.RawConn) error {
 	if err != nil {
 		return fmt.Errorf("%w: invalid dialed IP %q", ErrBlockedAddress, host)
 	}
-	return p.ValidateAddr(addr)
+	var port uint16
+	if portStr != "" {
+		parsed, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil {
+			return fmt.Errorf("%w: invalid dialed port %q", ErrInvalidURL, portStr)
+		}
+		port = uint16(parsed)
+	}
+	return p.ValidateAddrPort(addr, port)
 }
 
 // NewDialer returns a net.Dialer configured with DialControl under p.
@@ -141,7 +276,7 @@ func (p Policy) NewHTTPClient(timeout, dialTimeout time.Duration) *http.Client {
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("%w: disallowed redirect scheme %q", ErrInvalidURL, req.URL.Scheme)
 			}
-			return p.ValidateHost(req.Context(), req.URL.Hostname())
+			return p.ValidateURL(req.Context(), req.URL)
 		},
 	}
 }
@@ -162,6 +297,11 @@ func ValidateFetchAddr(addr netip.Addr) error {
 // ValidateFetchHost validates host against DefaultFetchPolicy.
 func ValidateFetchHost(ctx context.Context, host string) error {
 	return DefaultFetchPolicy.ValidateHost(ctx, host)
+}
+
+// ValidateFetchURL validates u against DefaultFetchPolicy (host, IP, and blocked loopback ports).
+func ValidateFetchURL(ctx context.Context, u *url.URL) error {
+	return DefaultFetchPolicy.ValidateURL(ctx, u)
 }
 
 // SafeDialControl enforces DefaultFetchPolicy on net.Dialer.Control calls.

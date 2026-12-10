@@ -1,10 +1,13 @@
 package contextmode
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 )
 
 var (
@@ -24,7 +27,31 @@ const (
 	defaultOverlapLines  = 4
 	defaultMaxHits       = 10
 	defaultMaxQueryBytes = 16384
+	defaultMaxEntries    = 200
+	defaultMaxTotalBytes = int64(64 << 20)
+	defaultEntryTTL      = 24 * time.Hour
 )
+
+type principalCtxKey struct{}
+
+// WithPrincipal attaches a caller principal to ctx for scoping contextmode operations.
+// When gateway.Principal(ctx) is also set, gateway.Principal(ctx) takes precedence.
+func WithPrincipal(ctx context.Context, principal string) context.Context {
+	return context.WithValue(ctx, principalCtxKey{}, strings.TrimSpace(principal))
+}
+
+func principalFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(gateway.Principal(ctx)); p != "" {
+		return p
+	}
+	if p, ok := ctx.Value(principalCtxKey{}).(string); ok {
+		return strings.TrimSpace(p)
+	}
+	return ""
+}
 
 // EntryID uniquely identifies an indexed tool output in a Store.
 type EntryID string
@@ -55,9 +82,10 @@ func (id EntryID) Validate() error {
 
 // Entry describes an indexed tool output stored locally.
 type Entry struct {
-	ID           EntryID           `json:"id"`
-	Source       string            `json:"source"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
+	ID             EntryID           `json:"id"`
+	Source         string            `json:"source"`
+	OwnerPrincipal string            `json:"owner_principal,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
 	ContentBytes int               `json:"content_bytes"`
 	LineCount    int               `json:"line_count"`
 	ChunkCount   int               `json:"chunk_count"`
@@ -77,19 +105,25 @@ type Chunk struct {
 	TermFreqs  map[string]int `json:"term_freqs,omitempty"`
 }
 
-// IndexOptions configures deterministic chunking for Store.
+// IndexOptions configures deterministic chunking and bounded retention for Store.
 type IndexOptions struct {
 	MaxChunkLines int
 	MaxChunkBytes int
 	OverlapLines  int
+	MaxEntries    int
+	MaxTotalBytes int64
+	TTL           time.Duration
 }
 
-// DefaultIndexOptions returns pragmatic chunking defaults.
+// DefaultIndexOptions returns pragmatic chunking and bounded retention defaults.
 func DefaultIndexOptions() IndexOptions {
 	return IndexOptions{
 		MaxChunkLines: defaultMaxChunkLines,
 		MaxChunkBytes: defaultMaxChunkBytes,
 		OverlapLines:  defaultOverlapLines,
+		MaxEntries:    defaultMaxEntries,
+		MaxTotalBytes: defaultMaxTotalBytes,
+		TTL:           defaultEntryTTL,
 	}
 }
 
@@ -102,6 +136,15 @@ func (o IndexOptions) Normalize() (IndexOptions, error) {
 	if out.MaxChunkBytes == 0 {
 		out.MaxChunkBytes = defaultMaxChunkBytes
 	}
+	if out.MaxEntries == 0 {
+		out.MaxEntries = defaultMaxEntries
+	}
+	if out.MaxTotalBytes == 0 {
+		out.MaxTotalBytes = defaultMaxTotalBytes
+	}
+	if out.TTL == 0 {
+		out.TTL = defaultEntryTTL
+	}
 	if out.MaxChunkLines < 0 {
 		return IndexOptions{}, fmt.Errorf("%w: max_chunk_lines must be >= 0", ErrInvalidRequest)
 	}
@@ -110,6 +153,15 @@ func (o IndexOptions) Normalize() (IndexOptions, error) {
 	}
 	if out.OverlapLines < 0 {
 		return IndexOptions{}, fmt.Errorf("%w: overlap_lines must be >= 0", ErrInvalidRequest)
+	}
+	if out.MaxEntries < 0 {
+		return IndexOptions{}, fmt.Errorf("%w: max_entries must be >= 0", ErrInvalidRequest)
+	}
+	if out.MaxTotalBytes < 0 {
+		return IndexOptions{}, fmt.Errorf("%w: max_total_bytes must be >= 0", ErrInvalidRequest)
+	}
+	if out.TTL < 0 {
+		return IndexOptions{}, fmt.Errorf("%w: ttl must be >= 0", ErrInvalidRequest)
 	}
 	if out.OverlapLines >= out.MaxChunkLines {
 		out.OverlapLines = out.MaxChunkLines - 1

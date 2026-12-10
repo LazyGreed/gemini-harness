@@ -164,18 +164,27 @@ func (d *Dispatcher) Record(event, tool string, ok bool, started time.Time) {
 	d.RecordValue(event, tool, ok, started, nil)
 }
 
+type byteCounter int
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	*c += byteCounter(len(p))
+	return len(p), nil
+}
+
 // RecordValue writes an audit event recording the marshaled response size.
 func (d *Dispatcher) RecordValue(event, tool string, ok bool, started time.Time, value any) {
-	if d.audit != nil {
-		respBytes := 0
-		if value != nil {
-			if raw, err := json.Marshal(value); err == nil {
-				respBytes = len(raw)
-			}
+	if d.audit == nil {
+		return
+	}
+	respBytes := 0
+	if value != nil {
+		var counter byteCounter
+		if err := json.NewEncoder(&counter).Encode(value); err == nil && counter > 0 {
+			respBytes = int(counter) - 1 // subtract trailing newline added by json.Encoder.Encode
 		}
-		if err := d.audit.Write(event, tool, ok, started, respBytes); err != nil {
-			log.Print("could not write tool audit")
-		}
+	}
+	if err := d.audit.Write(event, tool, ok, started, respBytes); err != nil {
+		log.Print("could not write tool audit")
 	}
 }
 

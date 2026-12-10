@@ -491,3 +491,32 @@ func TestDiscoveryCatalogAndConfig(t *testing.T) {
 		t.Fatalf("existing config replaced without --overwrite-config: %v", err)
 	}
 }
+
+func TestRecordValueByteCountMatchesJSONMarshalAndSkipsNilAudit(t *testing.T) {
+	// Nil audit must not panic or fail even with unmarshalable values (no marshaling work done).
+	nilDisp := testDispatcher(t, nil)
+	nilDisp.RecordValue("tool_request", "noop", true, time.Now(), make(chan int))
+
+	// Non-nil audit must record exact byte count matching json.Marshal(value).
+	auditPath := filepath.Join(t.TempDir(), "audit-bytes.jsonl")
+	auditLog := audit.New(auditPath, 4096)
+	d := dispatch.New(nil, nil, nil, auditLog, nil)
+	payload := map[string]any{
+		"ok":    true,
+		"items": []string{"alpha", "beta", "gamma"},
+		"count": 42,
+	}
+	wantRaw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.RecordValue("tool_request", "sample", true, time.Now(), payload)
+
+	entries, err := auditLog.Recent(10)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected audit entries: %+v, err=%v", entries, err)
+	}
+	if entries[0].RespBytes != len(wantRaw) {
+		t.Fatalf("RespBytes = %d, want %d", entries[0].RespBytes, len(wantRaw))
+	}
+}

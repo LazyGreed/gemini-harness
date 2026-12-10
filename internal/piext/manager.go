@@ -226,7 +226,8 @@ func (m *Manager) Reload(ctx context.Context) error {
 			Source:      ext.Source,
 			Status:      StatusLoaded,
 			Permissions: perms,
-			Warnings:    append([]HookWarning(nil), permWarnings...),
+			Confinement: NativeRuntimeConfinement(),
+			Warnings:    dedupeHookWarnings(permWarnings),
 			LoadedAt:    time.Now(),
 		}
 		side, startErr := m.startSidecar(ctx, ext, perms, i)
@@ -245,7 +246,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 		status.Tools = side.tools
 		status.Commands = side.commands
 		status.Hooks = side.hooks
-		status.Warnings = append(status.Warnings, side.warnings...)
+		status.Warnings = dedupeHookWarnings(append(status.Warnings, side.warnings...))
 		status.PID = side.cmd.Process.Pid
 		status.SocketPath = side.socketPath
 		newSides[ext.Name] = side
@@ -305,7 +306,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.tools = tools
 	m.commands = commands
 	m.extensions = statuses
-	m.warnings = append(discoveryWarnings, toolWarnings...)
+	m.warnings = dedupeHookWarnings(append(discoveryWarnings, toolWarnings...))
 	m.skills = m.discoverSkills()
 	m.restarts = map[string]*restartTracker{}
 	m.reloads++
@@ -323,7 +324,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 		"reload":    reloadNum,
 	}); err == nil && len(ws) > 0 {
 		m.mu.Lock()
-		m.warnings = append(m.warnings, ws...)
+		m.warnings = dedupeHookWarnings(append(m.warnings, ws...))
 		warningCount = len(m.warnings)
 		m.mu.Unlock()
 	}
@@ -377,14 +378,18 @@ func (m *Manager) Status() Status {
 		ts := m.lastReload
 		lastReload = &ts
 	}
+	confinement := NativeRuntimeConfinement()
 	status := Status{
 		ExecutionMode: m.cfg.ExecutionMode,
+		RuntimeMode:   confinement.RuntimeMode,
+		Sandboxed:     confinement.Sandboxed,
+		Confinement:   confinement,
 		Runtime:       m.runtimeName(),
 		Reloads:       m.reloads,
 		LastReload:    lastReload,
 		Extensions:    cloneExtensions(m.extensions),
 		Skills:        append([]SkillInfo(nil), m.skills...),
-		Warnings:      append([]HookWarning(nil), m.warnings...),
+		Warnings:      dedupeHookWarnings(m.warnings),
 	}
 	for _, ext := range m.extensions {
 		status.Tools = append(status.Tools, ext.Tools...)
@@ -407,10 +412,13 @@ func cloneExtensions(in []ExtensionStatus) []ExtensionStatus {
 	out := make([]ExtensionStatus, len(in))
 	for i, ext := range in {
 		out[i] = ext
+		if out[i].Confinement.RuntimeMode == "" {
+			out[i].Confinement = NativeRuntimeConfinement()
+		}
 		out[i].Tools = append([]ToolSpec(nil), ext.Tools...)
 		out[i].Commands = append([]CommandSpec(nil), ext.Commands...)
 		out[i].Hooks = append([]string(nil), ext.Hooks...)
-		out[i].Warnings = append([]HookWarning(nil), ext.Warnings...)
+		out[i].Warnings = dedupeHookWarnings(ext.Warnings)
 		if ext.LastCrash != nil {
 			ts := *ext.LastCrash
 			out[i].LastCrash = &ts

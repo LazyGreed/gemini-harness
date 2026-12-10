@@ -22,6 +22,12 @@ const (
 	maxInputSize   = 1 << 20
 	// MaxInputSize is the maximum stdin byte size accepted by code_run.
 	MaxInputSize = maxInputSize
+	// defaultSpillCapBytes is the hard per-stream capture cap (4 MiB) before
+	// bytes are permanently dropped. Output between max_output_chars and this
+	// cap is spilled to disk without data loss so output middleware can index
+	// the complete output.
+	defaultSpillCapBytes = 4 << 20
+	spillFilePrefix      = "gemini-harness-spill-"
 )
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*$`)
@@ -276,7 +282,8 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	if err != nil {
 		return nil, err
 	}
-	stdout, stderr := boundedOutput{max: limit}, boundedOutput{max: limit}
+	spillCap := max(limit, defaultSpillCapBytes)
+	stdout, stderr := boundedOutput{max: spillCap}, boundedOutput{max: spillCap}
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Start(); err != nil {
@@ -301,7 +308,16 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		}
 	}
 	out, errOut := cleanOutput(stdout.String()), cleanOutput(stderr.String())
-	truncated := stdout.truncated || stderr.truncated
+	stdoutTruncated, stderrTruncated := stdout.truncated, stderr.truncated
+	truncated := stdoutTruncated || stderrTruncated
+	var spillPath any
+	if len(out) > limit || len(errOut) > limit {
+		if path, spillErr := writeSpillFile(out, errOut, stdoutTruncated, stderrTruncated); spillErr == nil {
+			spillPath = path
+		} else {
+			truncated = true
+		}
+	}
 	cwd := "."
 	if request.CWD != "" {
 		if !e.scoped && e.isOutsideWorkspace(request.CWD) {
@@ -315,9 +331,43 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	return map[string]any{
 		"ok": exitCode == 0, "exit_code": exitCode, "timed_out": timedOut, "canceled": canceled,
 		"duration_sec": time.Since(started).Seconds(), "stdout": clip(out, limit), "stderr": clip(errOut, limit),
-		"truncated": truncated, "spill_path": nil, "cwd": cwd,
+		"truncated": truncated, "spill_path": spillPath, "cwd": cwd,
 		"read_only": false, "allow_network": true, "allow_gpu": true,
 	}, nil
+}
+
+type spillPayload struct {
+	Stdout          string `json:"stdout,omitempty"`
+	Stderr          string `json:"stderr,omitempty"`
+	StdoutTruncated bool   `json:"stdout_truncated,omitempty"`
+	StderrTruncated bool   `json:"stderr_truncated,omitempty"`
+}
+
+func writeSpillFile(stdout, stderr string, stdoutTruncated, stderrTruncated bool) (string, error) {
+	raw, err := json.Marshal(spillPayload{
+		Stdout:          stdout,
+		Stderr:          stderr,
+		StdoutTruncated: stdoutTruncated,
+		StderrTruncated: stderrTruncated,
+	})
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", spillFilePrefix+"*.json")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 type boundedOutput struct {
@@ -338,7 +388,9 @@ func (out *boundedOutput) String() string {
 }
 
 func cleanOutput(value string) string {
-	value = ansiEscape.ReplaceAllString(value, "")
+	if strings.IndexByte(value, 0x1b) >= 0 {
+		value = ansiEscape.ReplaceAllString(value, "")
+	}
 	value = strings.ToValidUTF8(value, "\uFFFD")
 	var lines []string
 	for part := range strings.SplitSeq(value, "\n") {
