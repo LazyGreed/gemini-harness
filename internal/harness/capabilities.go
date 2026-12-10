@@ -15,9 +15,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/artifacts"
 	"github.com/LazyGreed/gemini-harness/internal/contextmode"
-	"github.com/LazyGreed/gemini-harness/internal/continuation"
 	"github.com/LazyGreed/gemini-harness/internal/devtools"
-	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/receipts"
@@ -356,126 +354,6 @@ func (app *Application) callMachineRoute(ctx context.Context, name string, args 
 		}, nil
 	default:
 		return nil, fmt.Errorf("unknown machine_route action %q", action)
-	}
-}
-
-func (app *Application) callContinuation(ctx context.Context, name string, args map[string]any) (any, error) {
-	if name != "account_continuation" {
-		return nil, fmt.Errorf("unknown continuation tool %q", name)
-	}
-	if app.continuation == nil {
-		return nil, errors.New("continuation store is unavailable")
-	}
-	principal := continuation.AccountID(strings.TrimSpace(gateway.Principal(ctx)))
-	action := argutil.Str(args, "action", "list")
-	switch action {
-	case "create":
-		now := time.Now().UTC()
-		ttlSec := argutil.Int(args, "ttl_sec", 3600, 60, 86400*30)
-		sourceAccount := continuation.AccountID(strings.TrimSpace(argutil.Str(args, "source_account", "")))
-		if principal != "" {
-			if sourceAccount != "" && sourceAccount != principal {
-				return nil, fmt.Errorf("account_continuation create: %w: source_account %q does not match principal %q", continuation.ErrUnauthorizedAccount, sourceAccount, principal)
-			}
-			sourceAccount = principal
-		}
-		bundle := continuation.ContinuationBundle{
-			ID:            continuation.ContinuationID(strings.TrimSpace(argutil.Str(args, "continuation_id", ""))),
-			SourceAccount: sourceAccount,
-			TargetAccount: continuation.AccountID(strings.TrimSpace(argutil.Str(args, "target_account", ""))),
-			CreatedAt:     now,
-			ExpiresAt:     now.Add(time.Duration(ttlSec) * time.Second),
-			ProjectID:     strings.TrimSpace(argutil.Str(args, "project_id", "")),
-			Branch:        argutil.Str(args, "branch", ""),
-			CommitSHA:     argutil.Str(args, "commit_sha", ""),
-			Summary:       argutil.Str(args, "summary", ""),
-			OpenTasks:     routing.StringValues(args["open_tasks"]),
-			ArtifactIDs:   routing.StringValues(args["artifact_ids"]),
-			ReceiptIDs:    routing.StringValues(args["receipt_ids"]),
-			NextActions:   routing.StringValues(args["next_actions"]),
-		}
-		created, err := app.continuation.Create(bundle)
-		if err != nil {
-			return nil, fmt.Errorf("account_continuation create: %w", err)
-		}
-		return map[string]any{"ok": true, "bundle": created}, nil
-	case "get":
-		id := continuation.ContinuationID(strings.TrimSpace(argutil.Str(args, "continuation_id", "")))
-		bundle, err := app.continuation.Get(id)
-		if err != nil {
-			return nil, fmt.Errorf("account_continuation get: %w", err)
-		}
-		if principal != "" && bundle.SourceAccount != principal && bundle.TargetAccount != principal {
-			return nil, fmt.Errorf("account_continuation get: %w: principal %q is not authorized for bundle %q", continuation.ErrUnauthorizedAccount, principal, id)
-		}
-		return map[string]any{"ok": true, "bundle": bundle}, nil
-	case "consume":
-		id := continuation.ContinuationID(strings.TrimSpace(argutil.Str(args, "continuation_id", "")))
-		reqActor := continuation.AccountID(strings.TrimSpace(argutil.Str(args, "actor_account", "")))
-		reqTarget := continuation.AccountID(strings.TrimSpace(argutil.Str(args, "target_account", "")))
-		actor := reqActor
-		if actor == "" {
-			actor = reqTarget
-		}
-		if principal != "" {
-			if reqActor != "" && reqActor != principal {
-				return nil, fmt.Errorf("account_continuation consume: %w: actor_account %q does not match principal %q", continuation.ErrUnauthorizedAccount, reqActor, principal)
-			}
-			if reqTarget != "" && reqTarget != principal {
-				return nil, fmt.Errorf("account_continuation consume: %w: target_account %q does not match principal %q", continuation.ErrUnauthorizedAccount, reqTarget, principal)
-			}
-			actor = principal
-		}
-		bundle, err := app.continuation.Consume(id, actor)
-		if err != nil {
-			return nil, fmt.Errorf("account_continuation consume: %w", err)
-		}
-		return map[string]any{"ok": true, "bundle": bundle}, nil
-	case "revoke":
-		id := continuation.ContinuationID(strings.TrimSpace(argutil.Str(args, "continuation_id", "")))
-		reqActor := continuation.AccountID(strings.TrimSpace(argutil.Str(args, "actor_account", "")))
-		reqSource := continuation.AccountID(strings.TrimSpace(argutil.Str(args, "source_account", "")))
-		actor := reqActor
-		if actor == "" {
-			actor = reqSource
-		}
-		if principal != "" {
-			if reqActor != "" && reqActor != principal {
-				return nil, fmt.Errorf("account_continuation revoke: %w: actor_account %q does not match principal %q", continuation.ErrUnauthorizedAccount, reqActor, principal)
-			}
-			if reqSource != "" && reqSource != principal {
-				return nil, fmt.Errorf("account_continuation revoke: %w: source_account %q does not match principal %q", continuation.ErrUnauthorizedAccount, reqSource, principal)
-			}
-			actor = principal
-		}
-		bundle, err := app.continuation.Revoke(id, actor)
-		if err != nil {
-			return nil, fmt.Errorf("account_continuation revoke: %w", err)
-		}
-		return map[string]any{"ok": true, "bundle": bundle}, nil
-	case "list":
-		filter := continuation.ListFilter{
-			SourceAccount: continuation.AccountID(strings.TrimSpace(argutil.Str(args, "source_account", ""))),
-			TargetAccount: continuation.AccountID(strings.TrimSpace(argutil.Str(args, "target_account", ""))),
-			ProjectID:     strings.TrimSpace(argutil.Str(args, "project_id", "")),
-			Status:        continuation.BundleStatus(strings.TrimSpace(argutil.Str(args, "status", ""))),
-		}
-		bundles, err := app.continuation.List(filter)
-		if err != nil {
-			return nil, fmt.Errorf("account_continuation list: %w", err)
-		}
-		if principal != "" {
-			scoped := make([]continuation.ContinuationBundle, 0, len(bundles))
-			for _, b := range bundles {
-				if b.SourceAccount == principal || b.TargetAccount == principal {
-					scoped = append(scoped, b)
-				}
-			}
-			bundles = scoped
-		}
-		return map[string]any{"ok": true, "bundles": bundles, "count": len(bundles)}, nil
-	default:
-		return nil, fmt.Errorf("unknown account_continuation action %q", action)
 	}
 }
 

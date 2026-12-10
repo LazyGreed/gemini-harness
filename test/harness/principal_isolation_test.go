@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
@@ -58,114 +57,6 @@ func callAsPrincipal(t *testing.T, app *harness.Application, principal, route, n
 		t.Fatalf("principal=%q %s/%s decode body %q: %v", principal, route, name, text, err)
 	}
 	return out, text, false
-}
-
-func TestContinuationPrincipalBindingPreventsSpoofing(t *testing.T) {
-	cfg := config.Default()
-	cfg.DisableDesktop = true
-	cfg.TrustedProxy = true
-	app := runtimeFixture(t, cfg)
-
-	// 1. Spoofing source_account on create is rejected.
-	if _, text, isErr := callAsPrincipal(t, app, "acct-mallory", "act", "account_continuation", map[string]any{
-		"action":         "create",
-		"source_account": "acct-a",
-		"target_account": "acct-b",
-		"project_id":     "proj-sec",
-		"summary":        "spoofed create",
-	}); !isErr || !strings.Contains(text, "unauthorized") {
-		t.Fatalf("expected unauthorized error on spoofed create, isErr=%v text=%q", isErr, text)
-	}
-
-	// 2. Legitimate create by acct-a defaults source_account to principal when omitted.
-	created, text, isErr := callAsPrincipal(t, app, "acct-a", "act", "account_continuation", map[string]any{
-		"action":         "create",
-		"target_account": "acct-b",
-		"project_id":     "proj-sec",
-		"summary":        "legitimate handoff from acct-a to acct-b",
-	})
-	if isErr {
-		t.Fatalf("legitimate create failed: %s", text)
-	}
-	bundle := created["bundle"].(map[string]any)
-	bundleID := bundle["id"].(string)
-	if bundle["source_account"] != "acct-a" {
-		t.Fatalf("expected source_account=acct-a, got %v", bundle["source_account"])
-	}
-
-	// 3. Unrelated principal cannot get, list, consume, or revoke the bundle.
-	if _, text, isErr := callAsPrincipal(t, app, "acct-mallory", "inspect", "account_continuation", map[string]any{
-		"action":          "get",
-		"continuation_id": bundleID,
-	}); !isErr || !strings.Contains(text, "unauthorized") {
-		t.Fatalf("expected unauthorized error on mallory get, isErr=%v text=%q", isErr, text)
-	}
-
-	malloryList, text, isErr := callAsPrincipal(t, app, "acct-mallory", "inspect", "account_continuation", map[string]any{
-		"action": "list",
-	})
-	if isErr {
-		t.Fatalf("mallory list failed: %s", text)
-	}
-	if malloryList["count"].(float64) != 0 {
-		t.Fatalf("expected 0 bundles visible to mallory, got %+v", malloryList)
-	}
-
-	if _, text, isErr := callAsPrincipal(t, app, "acct-mallory", "act", "account_continuation", map[string]any{
-		"action":          "consume",
-		"continuation_id": bundleID,
-		"actor_account":   "acct-b",
-	}); !isErr || !strings.Contains(text, "unauthorized") {
-		t.Fatalf("expected unauthorized error on spoofed consume, isErr=%v text=%q", isErr, text)
-	}
-
-	if _, text, isErr := callAsPrincipal(t, app, "acct-mallory", "act", "account_continuation", map[string]any{
-		"action":          "revoke",
-		"continuation_id": bundleID,
-		"actor_account":   "acct-a",
-	}); !isErr || !strings.Contains(text, "unauthorized") {
-		t.Fatalf("expected unauthorized error on spoofed revoke, isErr=%v text=%q", isErr, text)
-	}
-
-	// 4. Target principal acct-b can list, get, and consume (without passing actor_account).
-	listB, text, isErr := callAsPrincipal(t, app, "acct-b", "inspect", "account_continuation", map[string]any{
-		"action": "list",
-	})
-	if isErr || listB["count"].(float64) != 1 {
-		t.Fatalf("expected acct-b to see 1 bundle, isErr=%v res=%+v text=%q", isErr, listB, text)
-	}
-	if _, text, isErr := callAsPrincipal(t, app, "acct-b", "inspect", "account_continuation", map[string]any{
-		"action":          "get",
-		"continuation_id": bundleID,
-	}); isErr {
-		t.Fatalf("acct-b get failed: %s", text)
-	}
-	consumed, text, isErr := callAsPrincipal(t, app, "acct-b", "act", "account_continuation", map[string]any{
-		"action":          "consume",
-		"continuation_id": bundleID,
-	})
-	if isErr || consumed["bundle"].(map[string]any)["status"] != "consumed" {
-		t.Fatalf("acct-b consume failed: isErr=%v res=%+v text=%q", isErr, consumed, text)
-	}
-
-	// 5. Source principal acct-a can revoke a second bundle.
-	created2, text, isErr := callAsPrincipal(t, app, "acct-a", "act", "account_continuation", map[string]any{
-		"action":         "create",
-		"target_account": "acct-b",
-		"project_id":     "proj-sec",
-		"summary":        "second handoff to revoke",
-	})
-	if isErr {
-		t.Fatalf("second create failed: %s", text)
-	}
-	bundleID2 := created2["bundle"].(map[string]any)["id"].(string)
-	revoked, text, isErr := callAsPrincipal(t, app, "acct-a", "act", "account_continuation", map[string]any{
-		"action":          "revoke",
-		"continuation_id": bundleID2,
-	})
-	if isErr || revoked["bundle"].(map[string]any)["status"] != "revoked" {
-		t.Fatalf("acct-a revoke failed: isErr=%v res=%+v text=%q", isErr, revoked, text)
-	}
 }
 
 func TestContextModeCrossPrincipalIsolation(t *testing.T) {

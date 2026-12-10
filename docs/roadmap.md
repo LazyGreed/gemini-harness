@@ -70,8 +70,7 @@ All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Co
 - [x] **Semantic repository navigation (`internal/semantic`):** Incremental stdlib symbol index (`Go` AST + TS/JS/Python extractors), reference tracking, forward/reverse dependency graphs, and `affected_files` impact analysis with atomic `safefs` persistence.
 - [x] **Browser intelligence (`internal/cdp`):** Extended `internal/cdp` ACL with `accessibility_snapshot` (pruned AX tree), `capture_dom_snapshot` + deterministic `dom_diff`, 200-entry `console_errors` ring buffer, and multi-viewport `responsive_verify`.
 
-### Compatibility, Multi-Machine Routing & Continuation
+### Compatibility & Multi-Machine Routing
 
 - [x] **Universal package compatibility (`internal/piext`):** `VerifyPackageCompat` / `CompatReport` auditing Pi packages against supported runtime APIs and reporting unsupported capabilities explicitly instead of failing silently.
 - [x] **Multi-machine execution (`internal/routing`):** Typed `MachineRegistry` and `MachineExecutor` routing to registered local (`TransportLocal`) or remote Linux machines over non-interactive SSH (`TransportSSH`, `BatchMode=yes`, `ConnectTimeout`).
-- [x] **Cross-account continuation (`internal/continuation`):** Typed `ContinuationBundle` and `Store` supporting explicit handoff between authorized Gemini accounts (`AccountID`) with SHA-256 verification, TTL/revocation, and explicit rejection of raw conversation transcripts.

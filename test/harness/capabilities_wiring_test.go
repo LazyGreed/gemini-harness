@@ -297,7 +297,7 @@ func TestSemanticNavAndBrowserCDPCatalog(t *testing.T) {
 	}
 }
 
-func TestMachineRouteContinuationAdaptivePiCompatAndReceipts(t *testing.T) {
+func TestMachineRouteAdaptivePiCompatAndReceipts(t *testing.T) {
 	cfg := config.Default()
 	cfg.DisableDesktop = true
 	app := runtimeFixture(t, cfg)
@@ -331,48 +331,6 @@ func TestMachineRouteContinuationAdaptivePiCompatAndReceipts(t *testing.T) {
 	}
 	if unreg := v020Call(t, app, "act", "machine_route", map[string]any{"action": "unregister", "machine_id": "local-dev"}); unreg["ok"] != true {
 		t.Fatalf("machine_route unregister failed: %+v", unreg)
-	}
-
-	// 2. account_continuation: create -> get -> list -> consume -> create+revoke (authenticated as operator).
-	created := v020Call(t, app, "act", "account_continuation", map[string]any{
-		"action":         "create",
-		"source_account": "operator",
-		"target_account": "operator",
-		"project_id":     "proj-demo",
-		"summary":        "Handing off verified feature branch",
-		"open_tasks":     []any{"task-1"},
-		"next_actions":   []any{"run release"},
-	})
-	bundleID := created["bundle"].(map[string]any)["id"].(string)
-	if got := v020Call(t, app, "inspect", "account_continuation", map[string]any{"action": "get", "continuation_id": bundleID}); got["ok"] != true {
-		t.Fatalf("account_continuation get failed: %+v", got)
-	}
-	if list := v020Call(t, app, "inspect", "account_continuation", map[string]any{"action": "list", "project_id": "proj-demo"}); list["ok"] != true || list["count"].(float64) != 1 {
-		t.Fatalf("account_continuation list failed: %+v", list)
-	}
-	consumed := v020Call(t, app, "act", "account_continuation", map[string]any{
-		"action":          "consume",
-		"continuation_id": bundleID,
-		"actor_account":   "operator",
-	})
-	if consumed["ok"] != true || consumed["bundle"].(map[string]any)["status"] != "consumed" {
-		t.Fatalf("account_continuation consume failed: %+v", consumed)
-	}
-	created2 := v020Call(t, app, "act", "account_continuation", map[string]any{
-		"action":         "create",
-		"source_account": "operator",
-		"target_account": "acct-b",
-		"project_id":     "proj-demo",
-		"summary":        "Second bundle to revoke",
-	})
-	bundleID2 := created2["bundle"].(map[string]any)["id"].(string)
-	revoked := v020Call(t, app, "act", "account_continuation", map[string]any{
-		"action":          "revoke",
-		"continuation_id": bundleID2,
-		"actor_account":   "operator",
-	})
-	if revoked["ok"] != true || revoked["bundle"].(map[string]any)["status"] != "revoked" {
-		t.Fatalf("account_continuation revoke failed: %+v", revoked)
 	}
 
 	// 3. adaptive_plan: deterministic strategy selection.

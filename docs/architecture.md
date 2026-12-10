@@ -12,7 +12,7 @@ flowchart TD
     G --> C["Native Compute & Files<br/>Process Groups · safefs/hostpath · apply_patch"]
     G --> CM["Adaptive & Advanced Codemode<br/>Planner · Plans/Vars/Parallel · JS/Python"]
     G --> SEM["Semantic Nav & Dev Tools<br/>semantic · PTY · LSP · Chrome CDP · monitor · Jobs"]
-    G --> RT["Multi-Machine & Continuation<br/>local/SSH routing · Cross-Account Bundles"]
+    G --> RT["Multi-Machine Routing<br/>local/SSH routing"]
     G --> PI["Native Pi Sidecar & Desktop<br/>piext + Compat Verifier · Optional Xvfb/CUA"]
     UI["Control Center :8766 (SSE)"] -.-> G
 ```
@@ -70,7 +70,6 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
   - `internal/adaptive`: deterministic execution strategy planner (`Sync`, `Background`, `Batched`) driven by typed `Policy`, `Hint`, and `RequestProfile`.
   - `internal/codemode`: loopback JS/Python runner plus structured `Plan`/`RunPlan` execution with `$var`/`${var.path}` variable store, `When` conditions, bounded `ParallelReads`, and deterministic `SelectFields`.
   - `internal/semantic`: incremental repository symbol index (`Go` AST + TS/JS/Python extractors), reference tracking, forward/reverse dependency graphs, and affected-file analysis.
-  - `internal/continuation`: typed cross-account continuation bundles (`AccountID`, `ContinuationID`, `ContinuationBundle`, `Store`) with SHA-256 integrity, target-account authorization, and explicit rejection of raw conversation transcripts.
   - `internal/workflow`, `internal/jobs`, `internal/checkpoint`, `internal/idempotency`, `internal/locks`: projects, worktrees, tasks/streams, verification verdicts, recovery ledgers, job scheduling/telemetry, SHA-256 file rollback checkpoints, bounded WAL/LRU deduplication, and advisory leases.
 - **Infrastructure ACLs & Shared Leaf Primitives:**
   - External-system ACLs: `internal/compute` (native Linux process-group execution & confined file/patch ops), `internal/desktop` & `internal/cua` (native Xvfb/WM/AT-SPI2 & CUA schema/step validation), `internal/cdp` (loopback Chrome CDP + WebSocket + browser intelligence), `internal/gateway` / `internal/hub` / `internal/oauth` (Streamable HTTP MCP, OAuth 2.1 + PKCE, multi-user admin router), `internal/piext` (native Node/Bun Pi sidecar & universal compatibility verifier), `internal/gitops` (Git), `internal/devtools`, `internal/lsp`, `internal/pty`, `internal/search`, `internal/ops`, `internal/release`, and `internal/bench`.
@@ -117,7 +116,6 @@ All paths are relative to the workspace root:
 | Context-mode local output index | `.harness/private/contextmode/` |
 | Typed artifact store | `.harness/private/artifacts/` |
 | Execution receipt log store | `.harness/private/receipts/` |
-| Cross-account continuation bundles | `.harness/private/continuation/` |
 | Registered multi-machine specs | `.harness/private/routing/` |
 | Incremental semantic index | `.harness/private/semantic/` |
 | File rollback checkpoints | `.harness/private/checkpoints/` |

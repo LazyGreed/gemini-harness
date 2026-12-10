@@ -23,7 +23,6 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/compute"
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/contextmode"
-	"github.com/LazyGreed/gemini-harness/internal/continuation"
 	"github.com/LazyGreed/gemini-harness/internal/dashboard"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
@@ -72,7 +71,6 @@ type Application struct {
 	semanticReady  bool
 	machines       *routing.MachineRegistry
 	machineExec    *routing.MachineExecutor
-	continuation   *continuation.Store
 	adaptive       *adaptive.Planner
 	receipts       *receipts.Builder
 	idempotency    *idempotency.Store
@@ -193,9 +191,6 @@ func (app *Application) initCapabilitySubsystems(cfg config.Config) error {
 		return fmt.Errorf("init machine registry: %w", err)
 	}
 	app.machineExec = routing.NewMachineExecutor(app.machines)
-	if app.continuation, err = continuation.NewStore(filepath.Join(stateRoot, "continuation")); err != nil {
-		return fmt.Errorf("init continuation store: %w", err)
-	}
 	app.adaptive = adaptive.DefaultPlanner()
 	logStore, err := receipts.NewLogStore(filepath.Join(stateRoot, "receipts"))
 	if err != nil {
@@ -293,13 +288,10 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 		"config_reload": app.callConfigReload, "handoff": app.CallSessionHandoff, "devtools": app.callDevTools,
 		"contextmode": app.callContextMode, "artifacts": app.callArtifacts,
 		"semantic": app.callSemantic, "machine_route": app.callMachineRoute,
-		"continuation": app.callContinuation, "adaptive": app.callAdaptive,
+		"adaptive": app.callAdaptive,
 	}, audit.NewForConfig(cfg), app.Stop)
 	app.dispatch.SetIdempotency(app.idempotency)
 	app.dispatch.SetProjectRouter(func(ctx context.Context, opName string, args map[string]any) (map[string]any, error) {
-		if opName == "account_continuation" {
-			return args, nil
-		}
 		return routing.ApplyProjectRouting(ctx, opName, args, app.ResolveProjectRoot)
 	})
 	app.dispatch.SetPostProcessor(app.postProcessOutput)

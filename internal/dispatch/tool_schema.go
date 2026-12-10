@@ -128,13 +128,6 @@ var actionSchemasByOp = map[string]map[string]actionFieldSpec{
 		"affected_files": {"changed_paths", "limit"},
 		"refresh":        {"", ""},
 	},
-	"account_continuation": {
-		"list":    {"", "status project_id"},
-		"get":     {"continuation_id", ""},
-		"create":  {"source_account target_account summary", "project_id branch commit_sha open_tasks artifact_ids receipt_ids next_actions ttl_sec"},
-		"consume": {"continuation_id", "actor_account"},
-		"revoke":  {"continuation_id", "actor_account"},
-	},
 }
 
 func (op Operation) actionInputSchema(action string) json.RawMessage {

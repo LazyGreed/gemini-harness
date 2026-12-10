@@ -338,9 +338,6 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		actions(signature("machine_route", "machine_route", "Register, unregister, list, or execute commands on local or remote SSH machines.", false,
 			d("action", "list"), s("machine_id"), s("label"), s("transport").choices("", "local", "ssh"), s("host"), s("user"), i("port"), s("workspace_root"), csvArray("tags", 0), d("enabled", true), s("tag"), s("command"), array("args", "string", 0, 64), s("work_dir"), array("env", "string", 0, 64), s("stdin"), i("timeout_sec")),
 			"list", "register unregister exec"),
-		actions(signature("continuation", "account_continuation", "Create, inspect, consume, list, or revoke integrity-protected cross-account handoff bundles.", false,
-			d("action", "list"), s("continuation_id"), s("source_account"), s("target_account"), s("actor_account"), s("project_id"), s("branch"), s("commit_sha"), s("summary"), array("open_tasks", "string", 0, 64), array("artifact_ids", "string", 0, 64), array("receipt_ids", "string", 0, 64), array("next_actions", "string", 0, 64), i("ttl_sec"), s("status").choices("", "active", "consumed", "revoked")),
-			"get list", "create consume revoke"),
 		signature("adaptive", "adaptive_plan", "Deterministically choose an execution strategy (sync, background, batch, codemode) and timeout from an operation profile.", true,
 			r("tool_name"), s("command"), i("estimated_ms"), i("item_count"), s("caller_preference").choices("", "sync", "background", "batch", "codemode"), d("background_allowed", true), d("batchable", false), csvArray("hints", 0)),
 	}

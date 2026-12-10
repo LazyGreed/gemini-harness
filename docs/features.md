@@ -55,12 +55,10 @@ Enable with `enable_pi_extensions = true` in `.harness/config.toml`. Runs native
 - **Universal compatibility verifier (`VerifyPackageCompat`):** Inspects Pi packages against actual supported Tier 1/2/3 harness APIs and returns a structured `CompatReport` (`CapabilityStatus`, `CapabilityCheck`) reporting unsupported capabilities explicitly instead of failing silently.
 - Direct dispatch: invoke loaded Pi tools directly via `act` with `name: "pi:<tool>"` or inspect schemas via `describe(name: "pi:<tool>")`. See [Pi Compatibility Matrix](pi-compatibility-matrix.md).
 
-## Multi-Machine Routing & Cross-Account Continuation
 
 - **`machine_route` (`internal/routing`):** Explicit typed routing across registered local or remote Linux machines (`MachineID`, `MachineSpec`, `MachineRegistry` with atomic `safefs` persistence).
   - Actions: `register`, `unregister`, `list`, and `exec`.
   - Supports native `local` execution (`TransportLocal`) and non-interactive `ssh` (`TransportSSH` with `BatchMode=yes` and `ConnectTimeout`).
-- **`account_continuation` (`internal/continuation`):** Explicit cross-account handoff between authorized Gemini accounts (`AccountID`, `ContinuationID`, `ContinuationBundle`) without transferring raw conversation history.
   - Actions: `create`, `get`, `consume`, `list`, and `revoke`.
   - Enforces target-account authorization, TTL expiration, SHA-256 digest verification, atomic `safefs` persistence, and explicit rejection of embedded raw conversation transcripts (`ErrTranscriptRejected`).
 

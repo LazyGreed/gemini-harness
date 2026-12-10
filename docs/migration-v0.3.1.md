@@ -42,3 +42,6 @@ All six deprecated aliases remain callable during migration so existing prompts 
 - `describe()` now returns concise `{name, description, read_only, actions_read_only}` entries by default, dramatically reducing initial discovery context. Pass `include_schemas=true` for full argument maps.
 - `describe(query="...")` uses ranked intent-based matching with synonym expansion.
 - `describe(name="...", action="...")` returns action-scoped schemas for multiplexed operations (`job_control`, `file_edit`, `file_search`, `pi_extensions`, `skill_manage`, `project_manage`, `git_ops`, `browser_cdp`, `pty_session`, `lsp_query`, `semantic_nav`).
+
+## Removed Operations
+- **`account_continuation`** (and `internal/continuation`) has been removed, reducing baseline discoverable core operations from **35 → 34**. Use `session_handoff` for read-only workspace continuity across chats/accounts (and workflow tasks or repo notes for chat-only next steps). Any pre-existing `.harness/continuation/` files on disk are left untouched and can be deleted manually.

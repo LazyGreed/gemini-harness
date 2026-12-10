@@ -27,7 +27,7 @@ flowchart LR
   GW --> CODE["Code & Semantic Nav<br/>semantic_nav · repo_map · multi_edit · apply_patch · test_run"]
   GW --> EXEC["Native Linux Runtime & Routing<br/>adaptive · code_run · PTY · LSP · Jobs · machine_route"]
   GW --> WEB["Browser & Pi Compat<br/>browser_cdp (AX/DOM/Responsive) · pi_extensions"]
-  GW --> WF["Workflow, Git & Handoff<br/>git_ops · Worktrees · Checkpoints · account_continuation"]
+  GW --> WF["Workflow, Git & Handoff<br/>git_ops · Worktrees · Checkpoints · session_handoff"]
   UI["Control Center (:8766)<br/>Loopback SSE Dashboard"] -.-> GW
 ```
 
@@ -65,7 +65,6 @@ Open **`http://127.0.0.1:8766/`** for the local Control Center. To connect Gemin
 | **Code Editing & Testing** | `multi_edit`, `file_edit`, `apply_patch`, `test_run`, `git_ops` | Atomic multi-file edits with rollback and inline LSP diagnostics, auto-detected or custom `test_run`, and structured Git operations with force-push protection. |
 | **Universal Pi Compat** | `pi_extensions`, `internal/piext` | Runs Pi packages/extensions in native Node/Bun sidecars with Tier 1 & 2 hooks, package management (`pkg_install`/`pkg_update`/`pkg_remove`), and explicit capability compatibility auditing (`VerifyPackageCompat`). |
 | **Multi-Machine Routing** | `machine_route`, `internal/routing` | Explicit typed routing to registered local or remote Linux machines (`local` native or non-interactive `ssh` with `BatchMode=yes` and `ConnectTimeout`), plus per-call `project_id` isolation. |
-| **Cross-Account Handoff** | `account_continuation`, `internal/continuation` | Typed, SHA-256 verified continuation bundles for authorized Gemini account handoffs (`create`, `get`, `consume`, `list`, `revoke`) with explicit rejection of raw conversation transcripts. |
 | **Dev Runtime & Hooks** | `pty_session`, `lsp_query`, `monitor`, `web_fetch`, `job_start`, `hooks.toml` | Persistent `/dev/ptmx` terminals, stdio LSP clients, bounded condition waiter, SSRF-hardened fetch, priority GPU/CPU job queues, declarative edit/commit hooks, checkpoints, and `SIGHUP`/`config_reload` live policy updates. |
 
 ## Native Linux Runtime & Output Discipline
@@ -124,7 +123,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 
 | Guide | Covers |
 | :--- | :--- |
-| **[Features Guide](docs/features.md)** | Usage reference for all v0.3.0 capabilities: `context_mode`, `artifact_manage`, `semantic_nav`, `browser_cdp`, `machine_route`, `account_continuation`, `code_run`, `pi_extensions`, PTY, LSP, hooks, and jobs. |
+| **[Features Guide](docs/features.md)** | Usage reference for all v0.3.0 capabilities: `context_mode`, `artifact_manage`, `semantic_nav`, `browser_cdp`, `machine_route`, `session_handoff`, `code_run`, `pi_extensions`, PTY, LSP, hooks, and jobs. |
 | **[Architecture](docs/architecture.md)** | Direct native Linux runtime, deterministic actionable-output pipeline, DDD package boundaries, catalog modes, and persistent state paths. |
 | **[Roadmap](docs/roadmap.md)** | Completed v0.3.0 milestones and long-term engineering priorities. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port admin hub, systemd isolation, `hub` CLI, Tailscale Serve/Funnel, and uninstall steps. |
