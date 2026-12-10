@@ -473,6 +473,17 @@ func (c *Client) ensureBiDiSession(ctx context.Context) (*bidiSession, error) {
 	return sess, nil
 }
 
+func bidiLaunchEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1")
+}
+
 func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, headless bool) (map[string]any, error) {
 	binPath, binName, err := findBiDiBinary(browserPref)
 	if err != nil {
@@ -498,6 +509,7 @@ func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, head
 		args = append(args, "--headless")
 	}
 	cmd := exec.Command(binPath, args...)
+	cmd.Env = bidiLaunchEnv(os.Environ())
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(profileDir)
 		return nil, fmt.Errorf("start %s: %w", binName, err)

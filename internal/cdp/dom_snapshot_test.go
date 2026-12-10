@@ -448,3 +448,31 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 		<-done
 	})
 }
+
+func TestBiDiLaunchEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+	}{
+		{name: "missing", in: []string{"PATH=/usr/bin", "HOME=/tmp"}},
+		{name: "disabled", in: []string{"PATH=/usr/bin", "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=0"}},
+		{name: "duplicate", in: []string{"MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=0", "FOO=bar", "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := bidiLaunchEnv(tc.in)
+			count := 0
+			for _, kv := range got {
+				if strings.HasPrefix(kv, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=") {
+					if kv != "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1" {
+						t.Fatalf("unexpected value: %q", kv)
+					}
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("expected exactly 1 MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 entry, got %d in %v", count, got)
+			}
+		})
+	}
+}
