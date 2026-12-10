@@ -22,3 +22,14 @@
 
 1. **No digits in filenames**: Filenames across the repository (`cmd/`, `internal/`, `test/`, `docs/`) MUST NOT start with or contain digits (no milestone/version tags such as `v029_*`, `m0_*`, `bucket3_*`, or `roadmap-v*`). Use domain-driven names.
 2. **Top-level black-box `test/` layout**: All Go tests MUST live under `test/<package>/` as black-box `package <pkg>_test` suites (zero colocated `*_test.go` files in `cmd/` or `internal/`). Tests MUST target exported contracts and use `test/testutil` polling/barriers instead of fixed-duration `time.Sleep` waits.
+
+# Architectural RFC Governance
+
+- All changes MUST comply with the accepted RFCs in `docs/rfcs/README.md` (`RFC-0001` through `RFC-0006`):
+  - **RFC-0001**: Pure host execution (no sandbox / no `..` path confinement), read-only `auth show`, default rule-based in-memory secret masking (`enable_secret_masking`).
+  - **RFC-0002**: 6 top-level MCP tools, lean ~34-op catalog, strict `project_id` scoping (`file_edit(edits[])`, `codemode`, `semantic_nav`), `MERGE_HEAD` commit handling, no re-adding `account_continuation`.
+  - **RFC-0003**: 32-key canonical Go config schema (`internal/config/schema.go`) driving the embedded 6-page Control Center (no UI drift, no env/CLI persistence, no silent restarts).
+  - **RFC-0004**: General Pi SDK shim (no package-specific hacks) and unified skills discovery in `workspace_bootstrap`.
+  - **RFC-0005**: Unified `browser_cdp` across Chromium CDP, LibreWolf/Firefox WebDriver BiDi, and loopback WebExtension Bridge (`extensions/browser-bridge/`).
+  - **RFC-0006**: Stdlib-first single binary, `Setpgid` job teardown, `--version` LSP probing.
+- Any change that intentionally reverses an accepted RFC invariant MUST add a superseding RFC in `docs/rfcs/` first.
