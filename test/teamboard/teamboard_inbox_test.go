@@ -281,23 +281,32 @@ func TestGatewayPiggybackAppendsSecondContentBlock(t *testing.T) {
 		return env.Result.Content
 	}
 
-	// First call returns primary JSON block + piggybacked ping block.
+	// First call merges piggybacked ping into the single primary JSON block so
+	// MCP bridges that drop extra text blocks never clobber tool output.
 	first := callOnce(1)
-	if len(first) != 2 {
-		t.Fatalf("expected 2 content blocks on first call, got %d: %+v", len(first), first)
+	if len(first) != 1 {
+		t.Fatalf("expected 1 content block on first call, got %d: %+v", len(first), first)
 	}
 	var primary map[string]any
-	if err := json.Unmarshal([]byte(first[0].Text), &primary); err != nil || primary["ok"] != true {
+	if err := json.Unmarshal([]byte(first[0].Text), &primary); err != nil || primary["ok"] != true || primary["value"] != float64(42) {
 		t.Fatalf("primary tool JSON was corrupted: %q err=%v", first[0].Text, err)
 	}
-	if !strings.Contains(first[1].Text, "Human -> @agent-1: Approved") {
-		t.Fatalf("missing piggyback content in block 2: %q", first[1].Text)
+	pings, _ := primary["_teamboard_pings"].(string)
+	if !strings.Contains(pings, "Human -> @agent-1: Approved") {
+		t.Fatalf("missing piggyback content in primary JSON block: %q", first[0].Text)
 	}
 
-	// Second call has no pending pings -> only 1 content block.
+	// Second call has no pending pings -> only 1 content block without _teamboard_pings.
 	second := callOnce(2)
 	if len(second) != 1 {
 		t.Fatalf("expected 1 content block on second call, got %d: %+v", len(second), second)
+	}
+	var secondary map[string]any
+	if err := json.Unmarshal([]byte(second[0].Text), &secondary); err != nil || secondary["ok"] != true {
+		t.Fatalf("second tool JSON was corrupted: %q err=%v", second[0].Text, err)
+	}
+	if _, hasPings := secondary["_teamboard_pings"]; hasPings {
+		t.Fatalf("unexpected _teamboard_pings on second call: %q", second[0].Text)
 	}
 }
 
@@ -482,12 +491,83 @@ func TestGatewayPiggybackInjectsStructuredContent(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatalf("unmarshal rpc response: %v", err)
 	}
-	if len(env.Result.Content) != 2 {
-		t.Fatalf("expected 2 content blocks, got %d", len(env.Result.Content))
+	if len(env.Result.Content) != 1 {
+		t.Fatalf("expected 1 content block, got %d", len(env.Result.Content))
+	}
+	var textPayload map[string]any
+	if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &textPayload); err != nil || textPayload["ok"] != true || textPayload["exit_code"] != float64(0) {
+		t.Fatalf("primary JSON payload in content[0] corrupted: %q err=%v", env.Result.Content[0].Text, err)
+	}
+	textPings, _ := textPayload["_teamboard_pings"].(string)
+	if !strings.Contains(textPings, "@Nightcord ping") {
+		t.Fatalf("expected _teamboard_pings in content[0] JSON, got %q", env.Result.Content[0].Text)
 	}
 	pings, _ := env.Result.StructuredContent["_teamboard_pings"].(string)
 	if !strings.Contains(pings, "@Nightcord ping") {
 		t.Fatalf("expected _teamboard_pings in structuredContent, got %+v", env.Result.StructuredContent)
+	}
+}
+
+func TestGatewayPiggybackMergesPlainTextSingleBlock(t *testing.T) {
+	root := t.TempDir()
+	pending := "[teamboard ping (untrusted_collaboration_data; reply optional)]\n- #discord #36 k -> @ftc (decision): @FTC Approved"
+	srv, err := gateway.New(gateway.Config{
+		Root:         root,
+		PublicURL:    "http://127.0.0.1:8765",
+		TrustedProxy: true,
+		Tools: []gateway.Tool{
+			{
+				Name:        "plain_echo",
+				Description: "plain text tool",
+				ReadOnly:    true,
+			},
+		},
+		Call: func(_ context.Context, _ string, _ map[string]any) (any, error) {
+			return "gemini-harness v0.3.6", nil
+		},
+		Piggyback: func(_ context.Context, _ string) string {
+			out := pending
+			pending = ""
+			return out
+		},
+	})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "plain_echo",
+			"arguments": map[string]any{},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/mcp", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-Harness-Principal", "agent-1@local")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tools/call status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Result struct {
+			Content []gateway.TextContent `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal rpc response: %v", err)
+	}
+	if len(env.Result.Content) != 1 {
+		t.Fatalf("expected 1 content block for plain text, got %d", len(env.Result.Content))
+	}
+	got := env.Result.Content[0].Text
+	if !strings.HasPrefix(got, "gemini-harness v0.3.6\n\n[teamboard ping") || !strings.Contains(got, "@FTC Approved") {
+		t.Fatalf("expected concatenated plain text + ping in content[0], got %q", got)
 	}
 }
 

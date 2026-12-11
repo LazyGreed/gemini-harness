@@ -787,9 +787,49 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 		}
 		switch content := reply.Content.(type) {
 		case []TextContent:
-			reply.Content = append(content, TextContent{Type: "text", Text: notice})
+			if len(content) == 0 {
+				reply.Content = []TextContent{{Type: "text", Text: notice}}
+			} else {
+				merged := append([]TextContent(nil), content...)
+				merged[0].Text = mergePiggybackText(merged[0].Text, notice)
+				reply.Content = merged
+			}
 		case []any:
-			reply.Content = append(content, TextContent{Type: "text", Text: notice})
+			merged := append([]any(nil), content...)
+			attached := false
+			for i, item := range merged {
+				switch v := item.(type) {
+				case TextContent:
+					v.Text = mergePiggybackText(v.Text, notice)
+					merged[i] = v
+					attached = true
+				case *TextContent:
+					if v != nil {
+						cp := *v
+						cp.Text = mergePiggybackText(cp.Text, notice)
+						merged[i] = cp
+						attached = true
+					}
+				case map[string]any:
+					if typ, _ := v["type"].(string); typ == "text" {
+						cp := make(map[string]any, len(v))
+						for k, val := range v {
+							cp[k] = val
+						}
+						orig, _ := cp["text"].(string)
+						cp["text"] = mergePiggybackText(orig, notice)
+						merged[i] = cp
+						attached = true
+					}
+				}
+				if attached {
+					break
+				}
+			}
+			if !attached {
+				merged = append(merged, TextContent{Type: "text", Text: notice})
+			}
+			reply.Content = merged
 		}
 		if reply.StructuredContent != nil {
 			if raw, err := json.Marshal(reply.StructuredContent); err == nil && len(raw) > 0 && raw[0] == '{' {
@@ -840,6 +880,23 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 		}
 	}
 	sendResult(appendPiggyback(ToolResponse{Content: []TextContent{{"text", text}}, StructuredContent: structured, IsError: isError}))
+}
+
+func mergePiggybackText(original, notice string) string {
+	trimmed := strings.TrimSpace(original)
+	if trimmed == "" {
+		return notice
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj != nil {
+			obj["_teamboard_pings"] = notice
+			if updated, err := json.Marshal(obj); err == nil {
+				return string(updated)
+			}
+		}
+	}
+	return original + "\n\n" + notice
 }
 
 func structuredObject(encoded json.RawMessage) any {
