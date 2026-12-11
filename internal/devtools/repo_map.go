@@ -106,9 +106,9 @@ type RepoMapResult struct {
 }
 
 type repoMapEntry struct {
-	absPath       string
-	relPath       string
-	deprioritized bool
+	absPath  string
+	relPath  string
+	priority int
 }
 
 // BuildRepoMap walks a directory and emits file paths + top-level signatures.
@@ -189,9 +189,9 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 		}
 		slashRel := filepath.ToSlash(rel)
 		entries = append(entries, repoMapEntry{
-			absPath:       p,
-			relPath:       slashRel,
-			deprioritized: isDeprioritizedPath(slashRel),
+			absPath:  p,
+			relPath:  slashRel,
+			priority: repoMapPriority(slashRel, customRe != nil),
 		})
 		return nil
 	})
@@ -200,8 +200,8 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].deprioritized != entries[j].deprioritized {
-			return !entries[i].deprioritized
+		if entries[i].priority != entries[j].priority {
+			return entries[i].priority < entries[j].priority
 		}
 		return entries[i].relPath < entries[j].relPath
 	})
@@ -245,6 +245,25 @@ func isSkippedRepoFile(name string) bool {
 	}
 	ext := strings.ToLower(filepath.Ext(name))
 	return skipFileExts[ext]
+}
+
+func hasSignatureExtractor(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".go" {
+		return true
+	}
+	_, ok := sigRegexByExt[ext]
+	return ok
+}
+
+func repoMapPriority(slashRel string, hasCustomPattern bool) int {
+	if !hasCustomPattern && !hasSignatureExtractor(slashRel) {
+		return 2
+	}
+	if isDeprioritizedPath(slashRel) {
+		return 1
+	}
+	return 0
 }
 
 func isDeprioritizedPath(slashRel string) bool {

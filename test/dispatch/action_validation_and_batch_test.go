@@ -443,4 +443,37 @@ func TestBatchDescribeStopOnErrorAndSpiller(t *testing.T) {
 	if spillCount.Load() != 1 {
 		t.Errorf("expected exactly 1 spill call, got %d", spillCount.Load())
 	}
+
+	// 6. Largest items (>= 1 KiB) spill first; small trailing items (< 1 KiB) are never spilled.
+	spillCount.Store(0)
+	mixedVal, err := d.Call(ctx, "batch_read", map[string]any{
+		"calls": []any{
+			map[string]any{"name": "file_read", "args": map[string]any{"path": fmt.Sprintf("size:%d", 20<<10)}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": fmt.Sprintf("size:%d", 50<<10)}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": fmt.Sprintf("size:%d", 20<<10)}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "size:500"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("batch_read mixed-size envelope test failed: %v", err)
+	}
+	mixed := mixedVal.(dispatch.BatchResponse)
+	if !mixed.OK || mixed.SucceededCount != 4 {
+		t.Fatalf("expected all 4 mixed items OK, got %+v", mixed)
+	}
+	if _, wasSpilled := toWireMap(t, mixed.Results[0].Result)["spilled"]; wasSpilled {
+		t.Errorf("item 0 (20 KiB) should remain inline after spilling largest item")
+	}
+	if m1 := toWireMap(t, mixed.Results[1].Result); m1["spilled"] != true {
+		t.Errorf("item 1 (50 KiB, largest) should have been spilled first, got %#v", m1)
+	}
+	if _, wasSpilled := toWireMap(t, mixed.Results[2].Result)["spilled"]; wasSpilled {
+		t.Errorf("item 2 (20 KiB) should remain inline after spilling largest item")
+	}
+	if _, wasSpilled := toWireMap(t, mixed.Results[3].Result)["spilled"]; wasSpilled {
+		t.Errorf("item 3 (500 B < 1 KiB) must never be spilled")
+	}
+	if spillCount.Load() != 1 {
+		t.Errorf("expected exactly 1 spill call for mixed-size batch, got %d", spillCount.Load())
+	}
 }

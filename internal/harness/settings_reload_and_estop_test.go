@@ -72,7 +72,7 @@ func TestSettingsSecretMaskingLiveReload(t *testing.T) {
 	}
 	token := dash.Token()
 
-	// Confirm 26-key active host-mode Settings schema count.
+	// Confirm 29-key active host-mode Settings schema count.
 	setResp := doDashJSON(t, dash, host, http.MethodGet, "/api/settings", nil, "")
 	if setResp.Code != http.StatusOK {
 		t.Fatalf("GET /api/settings returned %d: %s", setResp.Code, setResp.Body.String())
@@ -81,8 +81,8 @@ func TestSettingsSecretMaskingLiveReload(t *testing.T) {
 	if err := json.Unmarshal(setResp.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("decode /api/settings: %v", err)
 	}
-	if got := int(snap["key_count"].(float64)); got != 26 {
-		t.Fatalf("expected 26 active host-mode Settings keys, got %d", got)
+	if got := int(snap["key_count"].(float64)); got != 29 {
+		t.Fatalf("expected 29 active host-mode Settings keys, got %d", got)
 	}
 
 	// Write a workspace file containing a high-confidence secret token.

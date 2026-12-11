@@ -114,6 +114,13 @@ type Actions struct {
 	SettingsPreview  func(revision string, patch map[string]any) (config.PatchResult, error)
 	SettingsSave     func(revision string, patch map[string]any) (config.PatchResult, error)
 	SettingsReset    func(revision string) (config.PatchResult, error)
+
+	// Optional 7th tab: Team Board collaboration plane (RFC-0007).
+	TeamBoard             func(ctx context.Context) (any, error)
+	TeamBoardPost         func(ctx context.Context, payload map[string]any) (any, error)
+	TeamBoardRevokeClaim  func(ctx context.Context, payload map[string]any) (any, error)
+	TeamBoardRevokeMember func(ctx context.Context, payload map[string]any) (any, error)
+
 	BrowserBridge       http.Handler
 	BrowserBridgeStatus func() any
 }
@@ -423,6 +430,52 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			return http.StatusOK, map[string]any{"ok": true, "snapshot": snap}
+		})
+	case "/api/teamboard":
+		d.handleGET(w, r, func(ctx context.Context) (any, error) {
+			if d.actions != nil && d.actions.TeamBoard != nil {
+				return d.actions.TeamBoard(ctx)
+			}
+			return map[string]any{
+				"enabled":      false,
+				"boards":       []any{},
+				"participants": []any{},
+				"messages":     []any{},
+				"claims":       []any{},
+			}, nil
+		})
+	case "/api/teamboard/post":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.TeamBoardPost == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "team board posting unavailable"}
+			}
+			res, err := d.actions.TeamBoardPost(ctx, body)
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/teamboard/revoke-claim":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.TeamBoardRevokeClaim == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "team board claim revocation unavailable"}
+			}
+			res, err := d.actions.TeamBoardRevokeClaim(ctx, body)
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
+		})
+	case "/api/teamboard/revoke-member":
+		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if d.actions == nil || d.actions.TeamBoardRevokeMember == nil {
+				return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "team board member revocation unavailable"}
+			}
+			res, err := d.actions.TeamBoardRevokeMember(ctx, body)
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "result": res}
 		})
 	case "/action/policy", "/action/reload", "/action/job/control", "/action/project/refresh", "/action/piext/reload":
 		d.handleAction(w, r, sameOrigin)

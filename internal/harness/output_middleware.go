@@ -477,7 +477,7 @@ func (app *Application) spillBatchItem(ctx context.Context, opName string, paylo
 	if opName != "describe" && app.secretVault != nil && app.SecretMaskingEnabled() {
 		payload, _ = app.secretVault.MaskValue(payload)
 	}
-	raw, err := json.Marshal(payload)
+	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil || len(raw) == 0 {
 		return nil, false
 	}

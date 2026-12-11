@@ -479,8 +479,8 @@ func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 		if strField(docRow, "source") != "project" {
 			t.Fatalf("expected %s source=project, got %v", docName, docRow)
 		}
-		if got := strField(docRow, "content"); got != "" {
-			t.Fatalf("expected deduplicated %s content omitted when merged_content is populated, got %q", docName, got)
+		if _, hasContent := docRow["content"]; hasContent {
+			t.Fatalf("expected deduplicated %s content omitted when merged_content is populated, got %v", docName, docRow)
 		}
 	}
 

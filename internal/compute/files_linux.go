@@ -136,14 +136,14 @@ func fileTreeArgs(a *arguments) (depth, limit int, includeIgnored bool, format s
 	depth = a.integer("max_depth", 3, 0, 64)
 	limit = a.integer("max_entries", 200, 1, maxListEntries)
 	includeIgnored = a.boolean("include_ignored", false)
-	format = strings.ToLower(strings.TrimSpace(a.str("format", "both")))
+	format = strings.ToLower(strings.TrimSpace(a.str("format", "tree")))
 	if a.err != nil {
 		return 0, 0, false, "", a.err
 	}
 	switch format {
-	case "", "both":
-		format = "both"
-	case "tree", "json":
+	case "", "tree":
+		format = "tree"
+	case "both", "json":
 	default:
 		return 0, 0, false, "", errors.New("format must be one of both, tree, json")
 	}

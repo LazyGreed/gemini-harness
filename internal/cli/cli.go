@@ -63,7 +63,7 @@ func Run(ctx context.Context, args []string, info BuildInfo, stdout, stderr io.W
 	showVersion := global.Bool("version", false, "print the version")
 	global.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: gemini-harness [--workspace-root DIR] [--config FILE] [--version] <command> [flags]")
-		fmt.Fprintln(stderr, "Commands: start install install-system hub serve doctor auth init desktop bench update version")
+		fmt.Fprintln(stderr, "Commands: start install install-system hub teamboard serve doctor auth init desktop bench update version")
 		global.PrintDefaults()
 	}
 	if err := global.Parse(args); err != nil {
@@ -91,6 +91,8 @@ func Run(ctx context.Context, args []string, info BuildInfo, stdout, stderr io.W
 		return runOps(workspace, configPath, global.Args(), stdout, stderr)
 	case "hub":
 		return runHub(ctx, rest, stdout, stderr)
+	case "teamboard":
+		return runTeamBoard(ctx, *workspace, rest, stdout, stderr)
 	case "install-system":
 		return runInstallSystem(rest, stdout, stderr)
 	case "bench":

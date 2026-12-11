@@ -72,6 +72,7 @@ var SettingsGroups = []GroupSpec{
 	{ID: "workspace", Title: "Workspace", Description: "Root directory and workspace-relative repository boundaries."},
 	{ID: "compute_jobs", Title: "Compute & jobs", Description: "Command timeouts, output truncation limits, and background job queues."},
 	{ID: "tools_extensions", Title: "Tools & extensions", Description: "MCP tool mode, structured output, workflow v2, and Pi extensions."},
+	{ID: "teamboard", Title: "Team Board", Description: "Peer-to-peer collaboration board toggle, message retention, and claim lease defaults."},
 	{ID: "gateway", Title: "Gateway & OAuth", Description: "HTTP bind address, ports, public origin, and OAuth redirect policy."},
 	{ID: "desktop", Title: "Desktop & CUA", Description: "Virtual display, screenshot encoding, and CUA socket settings."},
 	{ID: "audit", Title: "Audit & retention", Description: "Audit log rotation size."},
@@ -197,6 +198,23 @@ var canonicalFieldMeta = map[string]fieldMeta{
 		Description: "Additional directories or files scanned for Pi extensions (one per line).",
 		Type:        "string_list",
 		Placeholder: ".pi/extensions",
+	},
+
+	// Team Board
+	"enable_team_board": {
+		Group: "teamboard", Label: "Enable Team Board",
+		Description: "Enable the peer-to-peer Team Board collaboration plane and Control Center tab.",
+		Type:        "bool",
+	},
+	"team_board_max_messages": {
+		Group: "teamboard", Label: "Team Board max messages",
+		Description: "Maximum retained messages per Team Board (50-5000).",
+		Type:        "int", Min: intPtr(50), Max: intPtr(5000), Unit: "msgs",
+	},
+	"team_board_default_lease_sec": {
+		Group: "teamboard", Label: "Team Board default lease",
+		Description: "Default work claim lease duration in seconds (30-86400).",
+		Type:        "int", Min: intPtr(30), Max: intPtr(86400), Unit: "sec",
 	},
 
 	// Gateway & OAuth
@@ -394,7 +412,7 @@ func extractFieldValue(v reflect.Value) any {
 	return nil
 }
 
-// ConfigMap returns a map of TOML key -> value for all 31 TOML-backed fields of cfg.
+// ConfigMap returns a map of TOML key -> value for all 35 TOML-backed fields of cfg.
 func ConfigMap(cfg Config) map[string]any {
 	rt := reflect.TypeOf(cfg)
 	rv := reflect.ValueOf(cfg)
@@ -797,6 +815,12 @@ func (cfg Config) ValidateDetailed() ValidationResult {
 		if err := cdp.ValidateLoopbackURL(cfg.CDPURL); err != nil {
 			addField("cdp_url", err.Error())
 		}
+	}
+	if cfg.TeamBoardMaxMessages < 50 || cfg.TeamBoardMaxMessages > 5000 {
+		addField("team_board_max_messages", "must be between 50 and 5000")
+	}
+	if cfg.TeamBoardDefaultLeaseSec < 30 || cfg.TeamBoardDefaultLeaseSec > 86400 {
+		addField("team_board_default_lease_sec", "must be between 30 and 86400 seconds")
 	}
 	if len(res.FieldErrors) == 0 {
 		res.FieldErrors = nil

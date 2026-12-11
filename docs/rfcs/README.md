@@ -12,6 +12,7 @@ These RFCs define the **non-negotiable architectural invariants** of `gemini-har
 | [RFC-0004](./RFC-0004-general-pi-extension-and-skills-compatibility.md) | General Pi Extension & Skills Compatibility | Accepted | Generic Pi SDK shim (no package-specific hacks), unified skills discovery |
 | [RFC-0005](./RFC-0005-multi-backend-browser-automation.md) | Multi-Backend Browser Automation | Accepted | Unified `browser_cdp` across Chromium CDP, LibreWolf/Firefox BiDi, and WebExtension Bridge |
 | [RFC-0006](./RFC-0006-zero-bloat-dependencies-and-reliability.md) | Zero-Bloat Dependencies & Runtime Reliability | Accepted | Stdlib-first Go runtime, process-group jobs, LSP probing, idempotency |
+| [RFC-0007](./RFC-0007-team-board-collaboration.md) | Team Board — Cross-Account & Cross-MCP Collaboration | Proposed | Peer-to-peer `team_board` op, standalone `teamboard` host subcommand, credential profiles, atomic claims, optional Control Center tab |
 
 ## Governance Rules
 

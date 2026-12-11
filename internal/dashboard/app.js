@@ -3,7 +3,7 @@
   "use strict";
 
   const CSRF = document.body.dataset.csrf || "";
-  const PAGES = ["overview", "projects", "jobs", "extensions", "connections", "settings"];
+  const PAGES = ["overview", "projects", "jobs", "extensions", "connections", "settings", "teamboard"];
 
   const state = {
     page: "overview",
@@ -23,6 +23,9 @@
     settingsDraft: {},
     settingsErrors: {},
     settingsSearch: "",
+    tbData: null,
+    selectedBoardId: "",
+    tbLastRefresh: 0,
     lastKey: null,
     lastKeyAt: 0,
   };
@@ -145,6 +148,7 @@
     else if (page === "extensions") loadExtensions();
     else if (page === "connections") loadConnections();
     else if (page === "settings") loadSettings();
+    else if (page === "teamboard") loadTeamBoard(false);
   }
 
   /* ---------------- SSE & Runtime State ---------------- */
@@ -185,6 +189,9 @@
     }
     if ($("nav-jobs-count") && typeof s.jobs_running === "number") {
       $("nav-jobs-count").textContent = String(s.jobs_running + (s.jobs_queued || 0));
+    }
+    if (state.page === "teamboard" && !document.hidden && Date.now() - state.tbLastRefresh >= 2000) {
+      loadTeamBoard(true);
     }
     updateSidebarPolicy(s);
 
@@ -857,6 +864,155 @@
     showSettingsBanner((res.restart_required || []).length ? "warn" : "ok", parts.join(" "));
   }
 
+  /* ---------------- 7. TEAM BOARD (RFC-0007) ---------------- */
+  function tbBoardKey(b) {
+    if (!b) return "";
+    if (typeof b === "string") return b;
+    return String(b.board || b.id || b.name || "");
+  }
+
+  function renderTeamBoard() {
+    const d = state.tbData || {};
+    const enabled = Boolean(d.enabled);
+    const pill = $("tb-status-pill");
+    const disEl = $("tb-disabled-state");
+    const actEl = $("tb-active-content");
+    const sel = $("tb-board-select");
+
+    if (pill) {
+      pill.textContent = enabled ? "Enabled" : "Disabled";
+      pill.className = "pill " + (enabled ? "pill-ok" : "pill-muted");
+    }
+    if (!enabled) {
+      if (disEl) disEl.classList.remove("hidden");
+      if (actEl) actEl.classList.add("hidden");
+      if (sel) sel.disabled = true;
+      if ($("nav-teamboard-count")) $("nav-teamboard-count").textContent = "0";
+      return;
+    }
+    if (disEl) disEl.classList.add("hidden");
+    if (actEl) actEl.classList.remove("hidden");
+
+    const boards = Array.isArray(d.boards) ? d.boards : [];
+    const boardIds = boards.map(tbBoardKey).filter(Boolean);
+    if (state.selectedBoardId && !boardIds.includes(state.selectedBoardId)) {
+      state.selectedBoardId = boardIds[0] || "";
+    } else if (!state.selectedBoardId && boardIds.length > 0) {
+      state.selectedBoardId = boardIds[0];
+    }
+
+    if (sel) {
+      sel.disabled = boardIds.length === 0;
+      sel.innerHTML = boardIds.length === 0
+        ? '<option value="">No boards</option>'
+        : boardIds.map((id) => '<option value="' + esc(id) + '"' + (id === state.selectedBoardId ? " selected" : "") + '>' + esc(id) + '</option>').join("");
+    }
+
+    const activeBoardObj = boards.find((b) => tbBoardKey(b) === state.selectedBoardId) || null;
+    const matchBoard = (item) => {
+      if (!state.selectedBoardId || !item || !item.board) return true;
+      return String(item.board) === state.selectedBoardId;
+    };
+
+    const participants = (Array.isArray(activeBoardObj && activeBoardObj.participants) ? activeBoardObj.participants : (Array.isArray(d.participants) ? d.participants.filter(matchBoard) : []));
+    const claims = (Array.isArray(activeBoardObj && activeBoardObj.claims) ? activeBoardObj.claims : (Array.isArray(d.claims) ? d.claims.filter(matchBoard) : []));
+    const messages = (Array.isArray(activeBoardObj && activeBoardObj.messages) ? activeBoardObj.messages : (Array.isArray(d.messages) ? d.messages.filter(matchBoard) : []));
+
+    if ($("nav-teamboard-count")) $("nav-teamboard-count").textContent = String(participants.length);
+    if ($("tb-feed-count")) $("tb-feed-count").textContent = String(messages.length);
+    if ($("tb-claims-count")) $("tb-claims-count").textContent = String(claims.length);
+    if ($("tb-participants-count")) $("tb-participants-count").textContent = String(participants.length);
+
+    const summaryEl = $("tb-boards-summary");
+    if (summaryEl) {
+      summaryEl.innerHTML =
+        '<div class="panel"><div class="kpi-label">Boards</div><div class="kpi-value">' + boards.length + '</div><div class="kpi-sub">' + esc(state.selectedBoardId || "No active board") + '</div></div>' +
+        '<div class="panel"><div class="kpi-label">Participants</div><div class="kpi-value">' + participants.length + '</div><div class="kpi-sub">Active identities &amp; MCP instances</div></div>' +
+        '<div class="panel"><div class="kpi-label">Active Claims</div><div class="kpi-value">' + claims.length + '</div><div class="kpi-sub">' + messages.length + ' message(s) in feed</div></div>';
+    }
+
+    const feedEl = $("tb-feed");
+    if (feedEl) {
+      if (messages.length === 0) {
+        feedEl.innerHTML = '<div class="empty-state">No messages on this board yet.</div>';
+      } else {
+        feedEl.innerHTML = messages.map((m) => {
+          const sender = m.handle || m.sender || m.participant_id || "unknown";
+          const principal = m.principal || m.bound_principal || "";
+          const kind = m.kind || m.type || "note";
+          const ts = m.created_at || m.timestamp || m.ts || "";
+          const text = m.body || m.text || m.message || "";
+          const refs = Array.isArray(m.refs) ? m.refs : [];
+          return '<div class="tb-msg">' +
+            '<div class="tb-msg-head">' +
+              '<div><strong>' + esc(sender) + '</strong>' + (principal ? ' <span class="mono muted">(' + esc(principal) + ')</span>' : '') + ' <span class="pill pill-muted">' + esc(kind) + '</span></div>' +
+              '<span class="mono muted">' + esc(ts) + '</span>' +
+            '</div>' +
+            '<div class="tb-msg-body">' + esc(text) + '</div>' +
+            (refs.length ? '<div class="mono muted" style="margin-top:4px;">Refs: ' + esc(refs.join(", ")) + '</div>' : '') +
+          '</div>';
+        }).join("");
+      }
+    }
+
+    const claimsEl = $("tb-claims");
+    if (claimsEl) {
+      if (claims.length === 0) {
+        claimsEl.innerHTML = '<div class="empty-state">No active work claims.</div>';
+      } else {
+        claimsEl.innerHTML = '<table class="data-table"><thead><tr><th>Scope</th><th>Owner</th><th>Lease</th><th>Action</th></tr></thead><tbody>' +
+          claims.map((c) => {
+            const scope = c.scope || c.key || c.id || "";
+            const owner = c.handle || c.owner || c.participant_id || "unknown";
+            const exp = c.expires_at || (c.ttl_sec != null ? c.ttl_sec + "s" : "—");
+            const brd = c.board || state.selectedBoardId || "";
+            return '<tr>' +
+              '<td class="mono"><strong>' + esc(scope) + '</strong></td>' +
+              '<td><div>' + esc(owner) + '</div>' + (c.participant_id ? '<div class="mono muted">' + esc(c.participant_id) + '</div>' : '') + '</td>' +
+              '<td class="mono muted">' + esc(exp) + '</td>' +
+              '<td><button type="button" class="btn btn-danger btn-sm" data-tb-revoke-claim="' + esc(scope) + '" data-tb-claim-id="' + esc(c.id || c.claim_id || "") + '" data-tb-board="' + esc(brd) + '">Revoke</button></td>' +
+            '</tr>';
+          }).join("") + '</tbody></table>';
+      }
+    }
+
+    const partsEl = $("tb-participants");
+    if (partsEl) {
+      if (participants.length === 0) {
+        partsEl.innerHTML = '<div class="empty-state">No active participants.</div>';
+      } else {
+        partsEl.innerHTML = '<table class="data-table"><thead><tr><th>Identity</th><th>MCP / Project</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+          participants.map((p) => {
+            const pid = p.participant_id || p.id || "";
+            const handle = p.handle || p.display_name || pid || "participant";
+            const principal = p.principal || p.bound_principal || "";
+            const inst = [p.mcp_instance, p.machine, p.project].filter(Boolean).join(" · ") || "local";
+            const status = p.status || (p.revoked ? "revoked" : "active");
+            const brd = p.board || state.selectedBoardId || "";
+            return '<tr>' +
+              '<td><div><strong>' + esc(handle) + '</strong></div><div class="mono muted">' + esc(pid) + (principal ? ' · ' + esc(principal) : '') + '</div></td>' +
+              '<td class="mono muted">' + esc(inst) + '</td>' +
+              '<td><span class="pill ' + statusPillClass(status === "active" ? "ok" : status) + '">' + esc(status) + '</span></td>' +
+              '<td><button type="button" class="btn btn-danger btn-sm" data-tb-revoke-member="' + esc(pid) + '" data-tb-principal="' + esc(principal) + '" data-tb-board="' + esc(brd) + '">Revoke</button></td>' +
+            '</tr>';
+          }).join("") + '</tbody></table>';
+      }
+    }
+  }
+
+  async function loadTeamBoard(quiet) {
+    state.tbLastRefresh = Date.now();
+    try {
+      const d = await apiGet("/api/teamboard");
+      state.tbData = d;
+      renderTeamBoard();
+    } catch (err) {
+      if (!quiet && $("tb-feed")) {
+        $("tb-feed").innerHTML = '<div class="diag-item danger"><div><strong>Failed to load Team Board</strong><div class="muted">' + esc(err.message) + '</div></div></div>';
+      }
+    }
+  }
+
   /* ---------------- Event Wiring ---------------- */
   function bindEvents() {
     document.addEventListener("click", async (ev) => {
@@ -896,6 +1052,34 @@
         if (!confirm("Remove project registration " + projDel.dataset.projDelete + "? (Files on disk are not deleted.)")) return;
         await apiPost("/api/projects/delete", { project_id: projDel.dataset.projDelete });
         loadProjects();
+        return;
+      }
+      const revokeClaim = ev.target.closest("[data-tb-revoke-claim]");
+      if (revokeClaim) {
+        const scope = revokeClaim.dataset.tbRevokeClaim;
+        if (!confirm("Revoke active work claim " + scope + "?")) return;
+        revokeClaim.disabled = true;
+        const r = await apiPost("/api/teamboard/revoke-claim", {
+          board: revokeClaim.dataset.tbBoard || state.selectedBoardId,
+          scope,
+          claim_id: revokeClaim.dataset.tbClaimId || undefined,
+        });
+        if (!r.ok) showGlobalBanner("danger", "Claim revocation failed: " + esc(r.data.error || "unknown error"));
+        loadTeamBoard(false);
+        return;
+      }
+      const revokeMember = ev.target.closest("[data-tb-revoke-member]");
+      if (revokeMember) {
+        const pid = revokeMember.dataset.tbRevokeMember;
+        if (!confirm("Revoke participant " + pid + "?")) return;
+        revokeMember.disabled = true;
+        const r = await apiPost("/api/teamboard/revoke-member", {
+          board: revokeMember.dataset.tbBoard || state.selectedBoardId,
+          participant_id: pid,
+          principal: revokeMember.dataset.tbPrincipal || undefined,
+        });
+        if (!r.ok) showGlobalBanner("danger", "Member revocation failed: " + esc(r.data.error || "unknown error"));
+        loadTeamBoard(false);
       }
     });
 
@@ -958,6 +1142,37 @@
 
     $("btn-conn-refresh").addEventListener("click", loadConnections);
 
+    if ($("btn-tb-refresh")) $("btn-tb-refresh").addEventListener("click", () => loadTeamBoard(false));
+    if ($("tb-board-select")) {
+      $("tb-board-select").addEventListener("change", (ev) => {
+        state.selectedBoardId = ev.target.value;
+        renderTeamBoard();
+      });
+    }
+    if ($("form-tb-post")) {
+      $("form-tb-post").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const msgEl = $("tb-post-msg");
+        const bodyEl = $("tb-post-body");
+        const text = (bodyEl.value || "").trim();
+        if (!text) return;
+        msgEl.textContent = "Posting…";
+        const r = await apiPost("/api/teamboard/post", {
+          board: state.selectedBoardId || "default",
+          handle: ($("tb-post-sender").value || "operator").trim(),
+          kind: $("tb-post-kind").value || "note",
+          body: text,
+        });
+        if (!r.ok) {
+          msgEl.textContent = "Error: " + (r.data.error || "failed to post");
+          return;
+        }
+        bodyEl.value = "";
+        msgEl.textContent = "Posted.";
+        loadTeamBoard(false);
+      });
+    }
+
     $("settings-search").addEventListener("input", (ev) => {
       state.settingsSearch = ev.target.value;
       renderSettings();
@@ -1014,7 +1229,7 @@
       if (typing) return;
       const now = Date.now();
       if (state.lastKey === "g" && now - state.lastKeyAt < 900) {
-        const map = { o: "overview", p: "projects", j: "jobs", e: "extensions", c: "connections", s: "settings" };
+        const map = { o: "overview", p: "projects", j: "jobs", e: "extensions", c: "connections", s: "settings", t: "teamboard" };
         if (map[ev.key]) {
           ev.preventDefault();
           setPage(map[ev.key]);

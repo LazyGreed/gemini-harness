@@ -106,3 +106,33 @@ func TestRepoMapDynamicSignatureCapPreservesBreadth(t *testing.T) {
 		t.Fatalf("expected signatures beyond dynamic cap (12) to be omitted when >50 files")
 	}
 }
+
+func TestRepoMapDeprioritizesNonCodeNoiseBeforeSourceFiles(t *testing.T) {
+	dir := t.TempDir()
+
+	for _, noise := range []string{
+		".gitignore", "AGENTS.md", "LICENSE", "README.md",
+		"config.json", "index.html", "notes.txt", "settings.toml",
+		"ci.yml", "deploy.yaml",
+	} {
+		testutil.WriteFile(t, filepath.Join(dir, noise), "noise content\n")
+	}
+	testutil.WriteFile(t, filepath.Join(dir, "pkg", "core.go"), "package pkg\nfunc CoreInit() {}\n")
+	testutil.WriteFile(t, filepath.Join(dir, "pkg", "worker.py"), "def run_worker():\n    return 1\n")
+
+	res, err := devtools.BuildRepoMap(dir, devtools.RepoMapOptions{MaxFiles: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated || res.Files != 2 {
+		t.Fatalf("expected truncated 2-file map, got %+v", res)
+	}
+	if !strings.Contains(res.Map, "pkg/core.go") || !strings.Contains(res.Map, "pkg/worker.py") {
+		t.Fatalf("expected source files to fill budget before non-code files:\n%s", res.Map)
+	}
+	for _, noise := range []string{".gitignore", "LICENSE", "README.md", "config.json", "index.html", "notes.txt", "settings.toml", "ci.yml", "deploy.yaml"} {
+		if strings.Contains(res.Map, noise) {
+			t.Fatalf("non-code noise %q should not displace source files:\n%s", noise, res.Map)
+		}
+	}
+}

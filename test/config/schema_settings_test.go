@@ -11,7 +11,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/config"
 )
 
-func TestCanonicalSchemaCoversAll32TOMLKeys(t *testing.T) {
+func TestCanonicalSchemaCoversAll35TOMLKeys(t *testing.T) {
 	rt := reflect.TypeOf(config.Config{})
 	tomlKeys := make(map[string]bool)
 	for i := 0; i < rt.NumField(); i++ {
@@ -21,8 +21,8 @@ func TestCanonicalSchemaCoversAll32TOMLKeys(t *testing.T) {
 		}
 		tomlKeys[key] = true
 	}
-	if len(tomlKeys) != 32 {
-		t.Fatalf("expected 32 TOML keys on config.Config, got %d", len(tomlKeys))
+	if len(tomlKeys) != 35 {
+		t.Fatalf("expected 35 TOML keys on config.Config, got %d", len(tomlKeys))
 	}
 
 	schema := config.Schema()
@@ -49,6 +49,22 @@ func TestCanonicalSchemaCoversAll32TOMLKeys(t *testing.T) {
 		if !seen[k] {
 			t.Errorf("config.Config TOML key %q missing from Schema()", k)
 		}
+	}
+
+	byKey := config.SchemaByKey()
+	tbEnable := byKey["enable_team_board"]
+	if tbEnable.Group != "teamboard" || tbEnable.EnvVar != "GEMINI_HARNESS_ENABLE_TEAM_BOARD" || tbEnable.Default != false {
+		t.Errorf("unexpected enable_team_board spec: %+v", tbEnable)
+	}
+	tbMax := byKey["team_board_max_messages"]
+	if tbMax.Group != "teamboard" || tbMax.EnvVar != "GEMINI_HARNESS_TEAM_BOARD_MAX_MESSAGES" || tbMax.Default != 500 ||
+		tbMax.Min == nil || *tbMax.Min != 50 || tbMax.Max == nil || *tbMax.Max != 5000 {
+		t.Errorf("unexpected team_board_max_messages spec: %+v", tbMax)
+	}
+	tbLease := byKey["team_board_default_lease_sec"]
+	if tbLease.Group != "teamboard" || tbLease.EnvVar != "GEMINI_HARNESS_TEAM_BOARD_DEFAULT_LEASE_SEC" || tbLease.Default != 900 ||
+		tbLease.Min == nil || *tbLease.Min != 30 || tbLease.Max == nil || *tbLease.Max != 86400 {
+		t.Errorf("unexpected team_board_default_lease_sec spec: %+v", tbLease)
 	}
 }
 
@@ -77,16 +93,16 @@ func TestSettingsProvenanceEnvCLINeverPersistedAndTriState(t *testing.T) {
 		t.Fatalf("LoadWithProvenance: %v", err)
 	}
 	snap := config.BuildSnapshot(prov, prov.Effective, nil)
-	if snap.KeyCount != 26 {
-		t.Fatalf("expected 26 active host-mode fields in snapshot (6 legacy desktop keys hidden), got %d", snap.KeyCount)
+	if snap.KeyCount != 29 {
+		t.Fatalf("expected 29 active host-mode fields in snapshot (6 legacy desktop keys hidden), got %d", snap.KeyCount)
 	}
-	// Enabling desktop mode should reveal all 32 keys.
+	// Enabling desktop mode should reveal all 35 keys.
 	provDesktop := prov
 	provDesktop.Persisted.DisableDesktop = false
 	provDesktop.Effective.DisableDesktop = false
 	desktopSnap := config.BuildSnapshot(provDesktop, provDesktop.Effective, nil)
-	if desktopSnap.KeyCount != 32 {
-		t.Fatalf("expected 32 fields when desktop mode is enabled, got %d", desktopSnap.KeyCount)
+	if desktopSnap.KeyCount != 35 {
+		t.Fatalf("expected 35 fields when desktop mode is enabled, got %d", desktopSnap.KeyCount)
 	}
 
 	byKey := map[string]config.FieldView{}
@@ -163,13 +179,15 @@ func TestInvalidPatchRejectedWithoutPartialWrites(t *testing.T) {
 	}
 	rev, _, _ := config.FileRevision(cfgPath)
 
-	// Invalid cross-field (max_timeout_sec < default_timeout_sec) + read-only tunnel_name + bad cdp_url.
+	// Invalid cross-field (max_timeout_sec < default_timeout_sec) + read-only tunnel_name + bad cdp_url + out-of-range teamboard bounds.
 	res, err := config.ApplyPatch(root, cfgPath, rev, map[string]any{
-		"allow_git":           true,
-		"default_timeout_sec": 500,
-		"max_timeout_sec":     100,
-		"cdp_url":             "https://example.com:9222",
-		"tunnel_name":         "forbidden-edit",
+		"allow_git":                    true,
+		"default_timeout_sec":          500,
+		"max_timeout_sec":              100,
+		"cdp_url":                      "https://example.com:9222",
+		"tunnel_name":                  "forbidden-edit",
+		"team_board_max_messages":      10,
+		"team_board_default_lease_sec": 5,
 	}, nil, nil, false)
 	if err != nil {
 		t.Fatalf("unexpected hard error: %v", err)
@@ -177,8 +195,9 @@ func TestInvalidPatchRejectedWithoutPartialWrites(t *testing.T) {
 	if res.Valid {
 		t.Fatalf("expected invalid patch to be rejected")
 	}
-	if res.Validation.FieldErrors["cdp_url"] == "" || res.Validation.FieldErrors["tunnel_name"] == "" {
-		t.Fatalf("expected field errors for cdp_url and tunnel_name, got %+v", res.Validation.FieldErrors)
+	if res.Validation.FieldErrors["cdp_url"] == "" || res.Validation.FieldErrors["tunnel_name"] == "" ||
+		res.Validation.FieldErrors["team_board_max_messages"] == "" || res.Validation.FieldErrors["team_board_default_lease_sec"] == "" {
+		t.Fatalf("expected field errors for cdp_url, tunnel_name, and teamboard bounds, got %+v", res.Validation.FieldErrors)
 	}
 	afterBytes, _ := os.ReadFile(cfgPath)
 	if string(beforeBytes) != string(afterBytes) {

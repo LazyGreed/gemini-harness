@@ -214,9 +214,14 @@ func TestFileTreeFormatOption(t *testing.T) {
 
 	writeFixture(t, filepath.Join(root, "src/app.go"), "package main\n")
 
-	both := call(t, e, "file_tree", map[string]any{"path": "."})
+	defaultTree := call(t, e, "file_tree", map[string]any{"path": "."})
+	if defaultTree["tree"] == nil || defaultTree["entries"] != nil {
+		t.Fatalf("expected default format=tree to include tree and omit entries: %+v", defaultTree)
+	}
+
+	both := call(t, e, "file_tree", map[string]any{"path": ".", "format": "both"})
 	if both["tree"] == nil || both["entries"] == nil {
-		t.Fatalf("expected default format=both to include tree and entries: %+v", both)
+		t.Fatalf("expected format=both to include tree and entries: %+v", both)
 	}
 
 	treeOnly := call(t, e, "file_tree", map[string]any{"path": ".", "format": "tree"})

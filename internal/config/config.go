@@ -77,10 +77,13 @@ type Config struct {
 	CuaSocketPath      string   `toml:"cua_socket_path,omitempty"`
 	CDPURL             string   `toml:"cdp_url,omitempty"`
 	AuditMaxBytes      int      `toml:"audit_max_bytes"`
-	MaxRunningJobs     int      `toml:"max_running_jobs,omitempty"`
-	MaxQueuedJobs      int      `toml:"max_queued_jobs,omitempty"`
-	UnixSocket         string   `toml:"-"`
-	TrustedProxy       bool     `toml:"-"`
+	MaxRunningJobs           int      `toml:"max_running_jobs,omitempty"`
+	MaxQueuedJobs            int      `toml:"max_queued_jobs,omitempty"`
+	EnableTeamBoard          bool     `toml:"enable_team_board"`
+	TeamBoardMaxMessages     int      `toml:"team_board_max_messages"`
+	TeamBoardDefaultLeaseSec int      `toml:"team_board_default_lease_sec"`
+	UnixSocket               string   `toml:"-"`
+	TrustedProxy             bool     `toml:"-"`
 }
 
 // Default returns the baseline configuration for the native Linux runtime.
@@ -93,6 +96,7 @@ func Default() Config {
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
 		MaxRunningJobs: 16, MaxQueuedJobs: 64,
+		EnableTeamBoard: false, TeamBoardMaxMessages: 500, TeamBoardDefaultLeaseSec: 900,
 	}
 }
 
@@ -274,6 +278,12 @@ func (cfg Config) Validate() error {
 		if err := cdp.ValidateLoopbackURL(cfg.CDPURL); err != nil {
 			return err
 		}
+	}
+	if cfg.TeamBoardMaxMessages < 50 || cfg.TeamBoardMaxMessages > 5000 {
+		return errors.New("team_board_max_messages must be between 50 and 5000")
+	}
+	if cfg.TeamBoardDefaultLeaseSec < 30 || cfg.TeamBoardDefaultLeaseSec > 86400 {
+		return errors.New("team_board_default_lease_sec must be between 30 and 86400")
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/dashboard"
 	"github.com/LazyGreed/gemini-harness/internal/harness"
 )
 
@@ -68,12 +69,12 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 		return w
 	}
 
-	// 1. Static assets & 6-page HTML shell.
+	// 1. Static assets & 7-page HTML shell.
 	htmlResp := doJSON(http.MethodGet, "/", nil, "", "", "")
 	if htmlResp.Code != 200 || strings.Contains(htmlResp.Body.String(), "<script>") {
 		t.Fatalf("unexpected / response %d", htmlResp.Code)
 	}
-	for _, id := range []string{"page-overview", "page-projects", "page-jobs", "page-extensions", "page-connections", "page-settings"} {
+	for _, id := range []string{"page-overview", "page-projects", "page-jobs", "page-extensions", "page-connections", "page-settings", "page-teamboard"} {
 		if !strings.Contains(htmlResp.Body.String(), id) {
 			t.Errorf("missing page panel %q in Control Center HTML", id)
 		}
@@ -84,21 +85,21 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 	}
 
 	// 2. All read APIs succeed.
-	for _, ep := range []string{"/api/overview", "/api/projects", "/api/jobs", "/api/extensions", "/api/connections", "/api/settings"} {
+	for _, ep := range []string{"/api/overview", "/api/projects", "/api/jobs", "/api/extensions", "/api/connections", "/api/settings", "/api/teamboard"} {
 		r := doJSON(http.MethodGet, ep, nil, "", "", "")
 		if r.Code != 200 {
 			t.Fatalf("GET %s returned %d: %s", ep, r.Code, r.Body.String())
 		}
 	}
 
-	// 3. Settings exposes all 31 keys, previews, saves live & restart-required, rejects invalid & stale revision.
+	// 3. Settings exposes all 35 keys (29 active in host mode), previews, saves live & restart-required, rejects invalid & stale revision.
 	setResp := doJSON(http.MethodGet, "/api/settings", nil, "", "", "")
 	var snap map[string]any
 	if err := json.Unmarshal(setResp.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if int(snap["key_count"].(float64)) != 26 {
-		t.Fatalf("expected 26 active host-mode keys in /api/settings, got %v", snap["key_count"])
+	if int(snap["key_count"].(float64)) != 29 {
+		t.Fatalf("expected 29 active host-mode keys in /api/settings, got %v", snap["key_count"])
 	}
 	rev := snap["revision"].(string)
 
@@ -180,5 +181,124 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 	estop := doJSON(http.MethodPost, "/emergency-stop", map[string]any{}, token, "http://"+host, "")
 	if estop.Code != 200 || !app.Dispatch().IsStopped() {
 		t.Fatalf("expected emergency stop to succeed, code=%d stopped=%v", estop.Code, app.Dispatch().IsStopped())
+	}
+}
+
+func TestTeamBoardEndpointsAndCSRF(t *testing.T) {
+	const host = "127.0.0.1:8766"
+	snapshot := func(context.Context) dashboard.Data {
+		return dashboard.Data{Version: "test"}
+	}
+
+	doJSON := func(d *dashboard.Dashboard, method, path string, body any, csrf, origin, remote string) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, "http://"+host+path, rdr)
+		if remote == "" {
+			remote = "127.0.0.1:54321"
+		}
+		req.RemoteAddr = remote
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Nil actions returns graceful disabled state on GET and 503 on POST.
+	disabledDash, err := dashboard.NewWithActions(host, nil, snapshot, &dashboard.Actions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	getDis := doJSON(disabledDash, http.MethodGet, "/api/teamboard", nil, "", "", "")
+	if getDis.Code != http.StatusOK {
+		t.Fatalf("expected 200 on disabled GET /api/teamboard, got %d", getDis.Code)
+	}
+	var disPayload map[string]any
+	if err := json.Unmarshal(getDis.Body.Bytes(), &disPayload); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, _ := disPayload["enabled"].(bool); enabled {
+		t.Fatalf("expected enabled=false when TeamBoard action is nil, got %+v", disPayload)
+	}
+	for _, ep := range []string{"/api/teamboard/post", "/api/teamboard/revoke-claim", "/api/teamboard/revoke-member"} {
+		resp := doJSON(disabledDash, http.MethodPost, ep, map[string]any{"board": "main"}, disabledDash.Token(), "http://"+host, "")
+		if resp.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on %s when action is nil, got %d", ep, resp.Code)
+		}
+	}
+
+	// 2. Active actions handle GET and CSRF-protected POST endpoints.
+	var posted, revokedClaim, revokedMember map[string]any
+	dash, err := dashboard.NewWithActions(host, nil, snapshot, &dashboard.Actions{
+		TeamBoard: func(context.Context) (any, error) {
+			return map[string]any{
+				"enabled":      true,
+				"boards":       []any{map[string]any{"id": "main"}},
+				"participants": []any{map[string]any{"participant_id": "p_1", "handle": "Denia"}},
+				"messages":     []any{map[string]any{"board": "main", "handle": "Denia", "body": "hello"}},
+				"claims":       []any{map[string]any{"board": "main", "scope": "path:internal/config", "participant_id": "p_1"}},
+			}, nil
+		},
+		TeamBoardPost: func(_ context.Context, payload map[string]any) (any, error) {
+			posted = payload
+			return map[string]any{"message_id": "m_1"}, nil
+		},
+		TeamBoardRevokeClaim: func(_ context.Context, payload map[string]any) (any, error) {
+			revokedClaim = payload
+			return map[string]any{"revoked": true}, nil
+		},
+		TeamBoardRevokeMember: func(_ context.Context, payload map[string]any) (any, error) {
+			revokedMember = payload
+			return map[string]any{"revoked": true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := dash.Token()
+
+	getOK := doJSON(dash, http.MethodGet, "/api/teamboard", nil, "", "", "")
+	if getOK.Code != http.StatusOK || !strings.Contains(getOK.Body.String(), "Denia") {
+		t.Fatalf("unexpected GET /api/teamboard: code=%d body=%s", getOK.Code, getOK.Body.String())
+	}
+
+	// Security checks: wrong CSRF, cross-origin, non-loopback rejected with 403.
+	for _, ep := range []string{"/api/teamboard/post", "/api/teamboard/revoke-claim", "/api/teamboard/revoke-member"} {
+		if c := doJSON(dash, http.MethodPost, ep, map[string]any{}, "bad-csrf", "http://"+host, "").Code; c != http.StatusForbidden {
+			t.Fatalf("expected 403 for bad CSRF on %s, got %d", ep, c)
+		}
+		if c := doJSON(dash, http.MethodPost, ep, map[string]any{}, tok, "http://evil.example", "").Code; c != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-origin on %s, got %d", ep, c)
+		}
+		if c := doJSON(dash, http.MethodPost, ep, map[string]any{}, tok, "http://"+host, "203.0.113.9:1234").Code; c != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-loopback on %s, got %d", ep, c)
+		}
+	}
+
+	// Valid POSTs succeed and forward payloads.
+	postResp := doJSON(dash, http.MethodPost, "/api/teamboard/post", map[string]any{"board": "main", "body": "operator ping"}, tok, "http://"+host, "")
+	if postResp.Code != http.StatusOK || posted["body"] != "operator ping" {
+		t.Fatalf("unexpected POST /api/teamboard/post: code=%d posted=%+v", postResp.Code, posted)
+	}
+	claimResp := doJSON(dash, http.MethodPost, "/api/teamboard/revoke-claim", map[string]any{"board": "main", "scope": "path:internal/config"}, tok, "http://"+host, "")
+	if claimResp.Code != http.StatusOK || revokedClaim["scope"] != "path:internal/config" {
+		t.Fatalf("unexpected POST /api/teamboard/revoke-claim: code=%d revoked=%+v", claimResp.Code, revokedClaim)
+	}
+	memResp := doJSON(dash, http.MethodPost, "/api/teamboard/revoke-member", map[string]any{"board": "main", "participant_id": "p_1"}, tok, "http://"+host, "")
+	if memResp.Code != http.StatusOK || revokedMember["participant_id"] != "p_1" {
+		t.Fatalf("unexpected POST /api/teamboard/revoke-member: code=%d revoked=%+v", memResp.Code, revokedMember)
 	}
 }

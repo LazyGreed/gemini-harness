@@ -39,6 +39,7 @@
           <li><button type="button" class="nav-btn" data-nav="extensions"><span>Extensions</span></button></li>
           <li><button type="button" class="nav-btn" data-nav="connections"><span>Connections</span></button></li>
           <li><button type="button" class="nav-btn" data-nav="settings"><span>Settings</span></button></li>
+          <li><button type="button" class="nav-btn" data-nav="teamboard"><span>Team Board</span><span id="nav-teamboard-count" class="nav-count">0</span></button></li>
         </ul>
       </nav>
 
@@ -309,6 +310,86 @@
           </div>
           <p class="muted" style="margin:0 0 10px;">Privileged daemon launch flags, Cloudflare tunnel bindings, and multi-host hub configuration are isolated from ordinary workspace settings.</p>
           <div id="settings-launch-scope" class="table-wrap"><p class="muted">Loading…</p></div>
+        </div>
+      </section>
+
+      <!-- 7. TEAM BOARD -->
+      <section id="page-teamboard" class="page-panel" aria-labelledby="heading-teamboard">
+        <div class="page-header">
+          <div>
+            <h1 id="heading-teamboard">Team Board</h1>
+            <p class="page-subtitle">Peer-to-peer collaboration boards, participant identities, active work claims, and live feed.</p>
+          </div>
+          <div class="toolbar">
+            <span id="tb-status-pill" class="pill pill-muted">Disabled</span>
+            <label class="sr-only" for="tb-board-select">Select board</label>
+            <select id="tb-board-select" class="select" style="width:auto;" disabled>
+              <option value="">All boards</option>
+            </select>
+            <button id="btn-tb-refresh" type="button" class="btn">Refresh</button>
+          </div>
+        </div>
+
+        <div id="tb-disabled-state" class="panel">
+          <div class="empty-state">
+            <p style="margin:0 0 10px;">Team Board is currently disabled. Enable <code>enable_team_board</code> in Settings (or set <code>GEMINI_HARNESS_ENABLE_TEAM_BOARD=true</code>) and restart to activate peer-to-peer collaboration.</p>
+            <button type="button" class="btn btn-primary btn-sm" data-nav="settings">Open Settings</button>
+          </div>
+        </div>
+
+        <div id="tb-active-content" class="hidden">
+          <div id="tb-boards-summary" class="grid-3"></div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h2>Live conversation feed</h2>
+                <span id="tb-feed-count" class="pill pill-muted">0</span>
+              </div>
+              <div id="tb-feed" class="tb-feed"><div class="empty-state">No messages yet.</div></div>
+              <form id="form-tb-post" class="tb-post-form">
+                <div class="grid-2" style="margin-bottom:8px;">
+                  <div>
+                    <label for="tb-post-sender" class="kpi-label" style="display:block;">Display handle</label>
+                    <input id="tb-post-sender" name="handle" class="input" placeholder="operator" value="operator">
+                  </div>
+                  <div>
+                    <label for="tb-post-kind" class="kpi-label" style="display:block;">Kind</label>
+                    <select id="tb-post-kind" name="kind" class="select">
+                      <option value="note">note</option>
+                      <option value="update">update</option>
+                      <option value="blocker">blocker</option>
+                      <option value="decision">decision</option>
+                    </select>
+                  </div>
+                </div>
+                <label for="tb-post-body" class="sr-only">Message</label>
+                <textarea id="tb-post-body" name="body" class="textarea" placeholder="Post a message to the selected board…" required></textarea>
+                <div class="toolbar" style="justify-content:space-between; margin-top:8px;">
+                  <span id="tb-post-msg" class="muted"></span>
+                  <button type="submit" class="btn btn-primary btn-sm">Post message</button>
+                </div>
+              </form>
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:16px; min-width:0;">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2>Active work claims</h2>
+                  <span id="tb-claims-count" class="pill pill-muted">0</span>
+                </div>
+                <div id="tb-claims" class="table-wrap"><div class="empty-state">No active work claims.</div></div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-header">
+                  <h2>Participants &amp; identities</h2>
+                  <span id="tb-participants-count" class="pill pill-muted">0</span>
+                </div>
+                <div id="tb-participants" class="table-wrap"><div class="empty-state">No active participants.</div></div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </main>

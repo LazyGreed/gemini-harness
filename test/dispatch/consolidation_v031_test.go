@@ -47,15 +47,15 @@ func TestCatalogConsolidationTargetAndAliases(t *testing.T) {
 		t.Fatalf("expected 6 top-level compact tools, got %d", got)
 	}
 
-	// 2. Discoverable core operations == 34 under baseline configuration.
+	// 2. Discoverable core operations == 35 under baseline configuration (includes team_board).
 	descVal, err := app.Dispatch().Call(context.Background(), "describe", map[string]any{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	descMap := toWireMap(t, descVal)
 	opsAny := descMap["operations"].([]any)
-	if len(opsAny) != 34 {
-		t.Fatalf("expected 34 discoverable core operations, got %d", len(opsAny))
+	if len(opsAny) != 35 {
+		t.Fatalf("expected 35 discoverable core operations, got %d", len(opsAny))
 	}
 
 	// 3. Default describe() is concise (omits full arguments map).

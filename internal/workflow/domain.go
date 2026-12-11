@@ -452,7 +452,7 @@ type WorktreeRemoveResult struct {
 
 type ContextDocument struct {
 	Source  string `json:"source"`
-	Content string `json:"content"`
+	Content string `json:"content,omitempty"`
 }
 
 // EffectiveContext holds resolved guidance documents together with their

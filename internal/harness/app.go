@@ -39,6 +39,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 	"github.com/LazyGreed/gemini-harness/internal/search"
 	"github.com/LazyGreed/gemini-harness/internal/semantic"
+	"github.com/LazyGreed/gemini-harness/internal/teamboard"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
@@ -55,6 +56,7 @@ type Application struct {
 	desktop        *desktop.Manager
 	jobs           *jobs.Manager
 	locks          *locks.Manager
+	teamboard      *teamboard.Manager
 	workflow       *workflow.Manager
 	pty            *pty.Manager
 	lsp            *lsp.Manager
@@ -156,6 +158,12 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 		return err
 	}
 	app.locks.SetJobActiveChecker(app.jobs.IsJobActive)
+	if app.teamboard, err = teamboard.New(cfg.WorkspaceRoot, teamboard.Options{
+		MaxMessages:        cfg.TeamBoardMaxMessages,
+		DefaultLeaseTTLSec: cfg.TeamBoardDefaultLeaseSec,
+	}); err != nil {
+		return err
+	}
 	if app.workflow, err = workflow.New(cfg.WorkspaceRoot, app.RunWorkflow); err != nil {
 		return err
 	}
@@ -287,7 +295,7 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	app.initCodeMode(cfg, catalog)
 	app.dispatch = dispatch.New(ops, published, map[string]dispatch.CallBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
-		"jobs": app.callJobs, "locks": app.locks.Call, "workflow": app.CallWorkflow, "desktop": app.callDesktop,
+		"jobs": app.callJobs, "locks": app.locks.Call, "teamboard": app.callTeamBoard, "workflow": app.CallWorkflow, "desktop": app.callDesktop,
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.CallPiExt,

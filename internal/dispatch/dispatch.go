@@ -32,6 +32,8 @@ const (
 	MaxBatchResult = 256 << 10
 	// MaxBatchEnvelopeBytes caps cumulative serialized JSON bytes returned inline across a batch_read response before spilling subsequent items.
 	MaxBatchEnvelopeBytes = 64 << 10
+	// MinBatchSpillBytes is the minimum serialized JSON size eligible for envelope spilling in batch_read.
+	MinBatchSpillBytes = 1024
 )
 
 // ErrEmergencyStop is returned for mutating calls after emergency stop has been engaged.
@@ -554,11 +556,25 @@ func scoreOperationIntent(op Operation, query string) int {
 	return score
 }
 
+type idempotencyKeyCtxKey struct{}
+
+// WithIdempotencyKey attaches the caller's raw idempotency key to ctx for downstream forwarding.
+func WithIdempotencyKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, idempotencyKeyCtxKey{}, strings.TrimSpace(key))
+}
+
+// IdempotencyKey extracts the caller's raw idempotency key from ctx, if present.
+func IdempotencyKey(ctx context.Context) string {
+	v, _ := ctx.Value(idempotencyKeyCtxKey{}).(string)
+	return v
+}
+
 func (d *Dispatcher) executeIdempotent(ctx context.Context, rawKey string, call PreparedCall) (any, error) {
 	key := idempotency.Key(gateway.Principal(ctx), "", rawKey)
 	reqHash := idempotency.RequestHash(call.Op.Name, call.Args)
-	val, replayed, execErr := d.idempotency.ExecuteWithHash(ctx, key, reqHash, func() (any, error) {
-		return d.Execute(ctx, call, true)
+	execCtx := WithIdempotencyKey(ctx, rawKey)
+	val, replayed, execErr := d.idempotency.ExecuteWithHash(execCtx, key, reqHash, func() (any, error) {
+		return d.Execute(execCtx, call, true)
 	})
 	if execErr != nil {
 		return nil, execErr
@@ -896,6 +912,11 @@ func (d *Dispatcher) validateBatchEntry(entry any, index int, parallel bool) (Pr
 		}
 		return PreparedCall{}, name, fmt.Errorf("call %d: %s is mutating; parallel batches require read-only operations (use act or batch)", index+1, label)
 	}
+	if parallel && call.Op.Name == "team_board" {
+		if waitSec, err := argutil.ParseInt(call.Args, "wait_sec", 0, 0, 86400); err == nil && waitSec > 0 {
+			return PreparedCall{}, name, fmt.Errorf("call %d: team_board(read) with wait_sec > 0 is not allowed inside batch_read; call inspect directly", index+1)
+		}
+	}
 	return call, call.Op.Name, nil
 }
 
@@ -946,27 +967,38 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 		workers.Wait()
 		if d.batchSpiller != nil {
 			cumulativeBytes := 0
-			budgetExceeded := false
 			for i := range results {
 				if !results[i].OK || len(results[i].Result) == 0 {
 					continue
 				}
-				itemBytes := len(results[i].Result)
-				if !alreadySpilled[i] && (budgetExceeded || (cumulativeBytes > 0 && cumulativeBytes+itemBytes > MaxBatchEnvelopeBytes)) {
-					budgetExceeded = true
-					if values[i] != nil {
-						if spilled, ok := d.batchSpiller(ctx, results[i].Name, values[i]); ok {
-							if encoded, err := json.Marshal(spilled); err == nil {
-								results[i].Result = encoded
-								results[i].OK = CallSucceeded(spilled, nil)
-								itemBytes = len(encoded)
-							}
+				cumulativeBytes += len(results[i].Result)
+			}
+			if cumulativeBytes > MaxBatchEnvelopeBytes {
+				candidates := make([]int, 0, len(results))
+				for i := range results {
+					if !results[i].OK || alreadySpilled[i] || values[i] == nil || len(results[i].Result) < MinBatchSpillBytes {
+						continue
+					}
+					candidates = append(candidates, i)
+				}
+				sort.Slice(candidates, func(a, b int) bool {
+					ia, ib := candidates[a], candidates[b]
+					if len(results[ia].Result) != len(results[ib].Result) {
+						return len(results[ia].Result) > len(results[ib].Result)
+					}
+					return ia > ib
+				})
+				for _, i := range candidates {
+					if cumulativeBytes <= MaxBatchEnvelopeBytes {
+						break
+					}
+					if spilled, ok := d.batchSpiller(ctx, results[i].Name, values[i]); ok {
+						if encoded, err := json.Marshal(spilled); err == nil {
+							cumulativeBytes = cumulativeBytes - len(results[i].Result) + len(encoded)
+							results[i].Result = encoded
+							results[i].OK = CallSucceeded(spilled, nil)
 						}
 					}
-				}
-				cumulativeBytes += itemBytes
-				if cumulativeBytes > MaxBatchEnvelopeBytes {
-					budgetExceeded = true
 				}
 			}
 		}

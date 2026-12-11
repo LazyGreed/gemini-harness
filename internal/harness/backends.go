@@ -17,6 +17,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/compute"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/devtools"
+	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/gitops"
 	"github.com/LazyGreed/gemini-harness/internal/hooks"
@@ -432,6 +433,20 @@ func (app *Application) callJobs(ctx context.Context, name string, args map[stri
 		defer app.projectImport.RUnlock()
 	}
 	return app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
+}
+
+func (app *Application) callTeamBoard(ctx context.Context, name string, args map[string]any) (any, error) {
+	if name != "team_board" {
+		return nil, fmt.Errorf("unknown teamboard tool %q", name)
+	}
+	if app.teamboard == nil {
+		return nil, errors.New("team board subsystem is unavailable")
+	}
+	principal := strings.TrimSpace(gateway.Principal(ctx))
+	if principal == "" {
+		principal = "operator"
+	}
+	return app.teamboard.Call(ctx, principal, dispatch.IdempotencyKey(ctx), args)
 }
 
 func (app *Application) callGitOps(ctx context.Context, name string, args map[string]any) (any, error) {

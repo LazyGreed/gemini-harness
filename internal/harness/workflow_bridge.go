@@ -139,6 +139,13 @@ func (app *Application) enrichWorkspaceBootstrap(ctx context.Context, result map
 		}
 	}
 	app.bootstrapStateMetadata(ctx, result)
+	if app.teamboard != nil {
+		pid, _ := result["project_id"].(string)
+		summary := app.teamboard.Summary(pid)
+		if cfg.EnableTeamBoard || summary.TotalMessages > 0 || summary.TotalActiveClaims > 0 || len(summary.Boards) > 0 {
+			result["team_board"] = summary
+		}
+	}
 }
 
 func (app *Application) bootstrapPiSummary(full, omitSkillNames bool) map[string]any {
@@ -406,6 +413,12 @@ func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID st
 	if app.locks != nil {
 		if active := app.locks.ActiveLeases(); len(active) > 0 {
 			handoff["active_locks"] = active
+		}
+	}
+	if app.teamboard != nil {
+		summary := app.teamboard.Summary(projectID)
+		if app.Config().EnableTeamBoard || summary.TotalMessages > 0 || summary.TotalActiveClaims > 0 || len(summary.Boards) > 0 {
+			handoff["team_board"] = summary
 		}
 	}
 	return projectRows

@@ -597,6 +597,40 @@ dialog.modal::backdrop { background: rgba(24, 34, 29, 0.42); }
   font-size: 13px;
 }
 
+.hidden { display: none !important; }
+
+/* Team Board */
+.tb-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+.tb-msg {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  padding: 10px 12px;
+  background: var(--bg-ground);
+}
+.tb-msg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.tb-msg-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+}
+.tb-post-form {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1100px) {
   .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
