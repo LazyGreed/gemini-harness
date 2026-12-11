@@ -300,3 +300,193 @@ func TestGatewayPiggybackAppendsSecondContentBlock(t *testing.T) {
 		t.Fatalf("expected 1 content block on second call, got %d: %+v", len(second), second)
 	}
 }
+
+func TestTeamBoardBodyMentionAndLazyRemoteReRegistration(t *testing.T) {
+	// Authoritative remote board server.
+	serverMgr, err := teamboard.New(t.TempDir(), teamboard.Options{})
+	if err != nil {
+		t.Fatalf("server teamboard.New: %v", err)
+	}
+	defer func() { _ = serverMgr.Close() }()
+
+	const aliceToken = "tb_remote_alice_restart_token_012345"
+	const bobToken = "tb_remote_bob_restart_token_67890123"
+	if _, err := serverMgr.AddMemberWithToken("discord", "alice@remote", "Alice", aliceToken); err != nil {
+		t.Fatalf("AddMemberWithToken alice: %v", err)
+	}
+	if _, err := serverMgr.AddMemberWithToken("discord", "bob@remote", "Bob", bobToken); err != nil {
+		t.Fatalf("AddMemberWithToken bob: %v", err)
+	}
+	httpSrv := httptest.NewServer(teamboard.NewHTTPServer(serverMgr, teamboard.ServerConfig{}))
+	defer httpSrv.Close()
+
+	// Client 1 joins before a simulated harness restart.
+	clientRoot := t.TempDir()
+	profiles1, err := teamboard.NewProfileStore(clientRoot)
+	if err != nil {
+		t.Fatalf("NewProfileStore 1: %v", err)
+	}
+	if err := profiles1.SetWithBoard("discord-team", httpSrv.URL, aliceToken, "discord"); err != nil {
+		t.Fatalf("SetWithBoard: %v", err)
+	}
+	clientMgr1, err := teamboard.New(clientRoot, teamboard.Options{
+		ProfileStore: profiles1,
+		HTTPClient:   httpSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("client1 teamboard.New: %v", err)
+	}
+	joinRes, err := clientMgr1.Call(context.Background(), "agent-a@local", "", map[string]any{
+		"action":             "join",
+		"board":              "discord",
+		"handle":             "Nightcord",
+		"url":                httpSrv.URL,
+		"credential_profile": "discord-team",
+	})
+	if err != nil {
+		t.Fatalf("remote join: %v", err)
+	}
+	alicePID := joinRes.(map[string]any)["participant_id"].(string)
+	_ = clientMgr1.Close()
+
+	// Client 2 simulates a fresh harness process after restart (no in-memory inbox or remoteParticipants).
+	profiles2, err := teamboard.NewProfileStore(clientRoot)
+	if err != nil {
+		t.Fatalf("NewProfileStore 2: %v", err)
+	}
+	clientMgr2, err := teamboard.New(clientRoot, teamboard.Options{
+		ProfileStore: profiles2,
+		HTTPClient:   httpSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("client2 teamboard.New: %v", err)
+	}
+	defer func() { _ = clientMgr2.Close() }()
+
+	// Calling read with pre-restart participant_id lazily re-registers the remote watcher
+	// and resolves handle ("Nightcord") from the remote board's status response.
+	if _, err := clientMgr2.Call(context.Background(), "agent-a@local", "", map[string]any{
+		"action":             "poll", // also verifies poll -> read alias
+		"board":              "discord",
+		"participant_id":     alicePID,
+		"cursor":             0,
+		"url":                httpSrv.URL,
+		"credential_profile": "discord-team",
+	}); err != nil {
+		t.Fatalf("remote poll after restart: %v", err)
+	}
+
+	// Peer joins and posts: first an email containing @nightcord (must NOT ping),
+	// then a body mention @Nightcord without setting `to` (MUST ping).
+	bobClient, err := teamboard.NewRemoteClient(httpSrv.URL, bobToken, httpSrv.Client())
+	if err != nil {
+		t.Fatalf("NewRemoteClient bob: %v", err)
+	}
+	bobJoin, err := bobClient.Call(context.Background(), "join", "", map[string]any{
+		"board":  "discord",
+		"handle": "FTC",
+	})
+	if err != nil {
+		t.Fatalf("bob join: %v", err)
+	}
+	bobPID := bobJoin.(map[string]any)["participant_id"].(string)
+
+	// Email address must NOT trigger a body @mention ping.
+	if _, err := bobClient.Call(context.Background(), "post", "", map[string]any{
+		"board":          "discord",
+		"participant_id": bobPID,
+		"body":           "contact ops@nightcord.dev for logs",
+	}); err != nil {
+		t.Fatalf("bob post email: %v", err)
+	}
+
+	// Body @Nightcord mention with empty `to` MUST trigger a ping.
+	if _, err := bobClient.Call(context.Background(), "post", "", map[string]any{
+		"board":          "discord",
+		"participant_id": bobPID,
+		"body":           "hey @Nightcord check wave 8 numbers",
+	}); err != nil {
+		t.Fatalf("bob post mention: %v", err)
+	}
+
+	var notice string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		notice = clientMgr2.DrainPings("agent-a@local")
+		if notice != "" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(notice, "hey @Nightcord check wave 8 numbers") {
+		t.Fatalf("expected piggyback notice for body @Nightcord mention after restart, got %q", notice)
+	}
+	if strings.Contains(notice, "ops@nightcord.dev") {
+		t.Fatalf("email address must not trigger body mention ping, got %q", notice)
+	}
+}
+
+func TestGatewayPiggybackInjectsStructuredContent(t *testing.T) {
+	root := t.TempDir()
+	pending := "[teamboard ping (untrusted_collaboration_data; reply optional)]\n- #discord #18 FTC: @Nightcord ping"
+	srv, err := gateway.New(gateway.Config{
+		Root:         root,
+		PublicURL:    "http://127.0.0.1:8765",
+		TrustedProxy: true,
+		Tools: []gateway.Tool{
+			{
+				Name:         "code_echo",
+				Description:  "test tool with structured output",
+				ReadOnly:     false,
+				OutputSchema: json.RawMessage(`{"type":"object"}`),
+			},
+		},
+		Call: func(_ context.Context, _ string, _ map[string]any) (any, error) {
+			return map[string]any{"ok": true, "exit_code": 0}, nil
+		},
+		Piggyback: func(_ context.Context, _ string) string {
+			out := pending
+			pending = ""
+			return out
+		},
+	})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "code_echo",
+			"arguments": map[string]any{},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/mcp", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-Harness-Principal", "agent-1@local")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tools/call status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Result struct {
+			Content           []gateway.TextContent `json:"content"`
+			StructuredContent map[string]any        `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal rpc response: %v", err)
+	}
+	if len(env.Result.Content) != 2 {
+		t.Fatalf("expected 2 content blocks, got %d", len(env.Result.Content))
+	}
+	pings, _ := env.Result.StructuredContent["_teamboard_pings"].(string)
+	if !strings.Contains(pings, "@Nightcord ping") {
+		t.Fatalf("expected _teamboard_pings in structuredContent, got %+v", env.Result.StructuredContent)
+	}
+}

@@ -229,8 +229,10 @@ type inspectRequest struct {
 	limit          int
 	includeCommand bool
 	tailLines      int
+	tailChars      int
 	cursor         *int64
 	wait           time.Duration
+	waitForExit    bool
 	stripANSI      bool
 	filterPattern  *regexp.Regexp
 }
@@ -260,6 +262,13 @@ func parseInspectRequest(args map[string]any) (inspectRequest, error) {
 		return req, err
 	}
 	req.tailLines = int(tail)
+	if args["tail_chars"] != nil {
+		tc, err := numberArg(args, "tail_chars", 0, 65536, true)
+		if err != nil {
+			return req, err
+		}
+		req.tailChars = int(tc)
+	}
 	if args["cursor"] != nil {
 		value, err := numberArg(args, "cursor", 0, 1<<53-1, true)
 		if err != nil {
@@ -273,6 +282,12 @@ func parseInspectRequest(args map[string]any) (inspectRequest, error) {
 		return req, err
 	}
 	req.wait = time.Duration(seconds * float64(time.Second))
+	if args["wait_for_exit"] != nil {
+		req.waitForExit, err = boolArg(args, "wait_for_exit")
+		if err != nil {
+			return req, err
+		}
+	}
 	req.includeCommand = req.cursor == nil
 	if args["include_command"] != nil {
 		req.includeCommand, err = boolArg(args, "include_command")
@@ -350,7 +365,11 @@ func (m *Manager) inspectJob(ctx context.Context, owner string, req inspectReque
 			return nil, err
 		}
 		ready := !r.active() || !time.Now().Before(deadline)
-		if req.cursor != nil {
+		if req.waitForExit {
+			if req.wait <= 0 {
+				ready = true
+			}
+		} else if req.cursor != nil {
 			ready = ready || log.nextCursor > *req.cursor
 		} else if req.wait <= 0 {
 			ready = true
@@ -429,13 +448,17 @@ func (m *Manager) buildInspectView(j *entry, r Record, log logView, stats *proc,
 	if stats != nil {
 		view["proc_stats"] = stats.view()
 	}
+	lines := log.lines
+	if req.tailChars > 0 {
+		lines = trimLinesToTailChars(lines, req.tailChars)
+	}
 	view["elapsed_sec"] = elapsedSec(j.Record, time.Now().UTC())
-	view["tail"] = strings.Join(log.lines, "\n")
+	view["tail"] = strings.Join(lines, "\n")
 	if log.total != nil {
 		view["total_lines"] = log.total
 	}
 	if req.cursor == nil {
-		view["tail_lines"] = log.lines
+		view["tail_lines"] = lines
 	}
 	if len(log.metrics) > 0 {
 		view["metrics"] = log.metrics
@@ -493,6 +516,14 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 	if err != nil {
 		return nil, err
 	}
+	var tailChars int
+	if args["tail_chars"] != nil {
+		tc, err := numberArg(args, "tail_chars", 0, 65536, true)
+		if err != nil {
+			return nil, err
+		}
+		tailChars = int(tc)
+	}
 	var cursor *int64
 	if args["cursor"] != nil {
 		value, err := numberArg(args, "cursor", 0, 1<<53-1, true)
@@ -507,6 +538,13 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 		return nil, err
 	}
 	wait := time.Duration(seconds * float64(time.Second))
+	var waitForExit bool
+	if args["wait_for_exit"] != nil {
+		waitForExit, err = boolArg(args, "wait_for_exit")
+		if err != nil {
+			return nil, err
+		}
+	}
 	var includeGPUExplicit *bool
 	if args["include_gpu"] != nil {
 		v, err := boolArg(args, "include_gpu")
@@ -581,7 +619,11 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 			return nil, err
 		}
 		ready := !r.active() || !time.Now().Before(deadline)
-		if cursor != nil {
+		if waitForExit {
+			if wait <= 0 {
+				ready = true
+			}
+		} else if cursor != nil {
 			ready = ready || log.nextCursor > *cursor
 		} else if wait <= 0 {
 			ready = true
@@ -631,12 +673,16 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 		}
 	}
 
+	progLines := log.lines
+	if tailChars > 0 {
+		progLines = trimLinesToTailChars(progLines, tailChars)
+	}
 	out := map[string]any{
 		"id":          r.ID,
 		"name":        r.Name,
 		"status":      string(r.Status),
 		"elapsed_sec": elapsedSec(r, now),
-		"tail_lines":  log.lines,
+		"tail_lines":  progLines,
 		"log_size":    log.size,
 		"cursor":      log.cursor,
 		"next_cursor": log.nextCursor,
@@ -683,6 +729,19 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 		}
 	}
 	return out, nil
+}
+
+func trimLinesToTailChars(lines []string, maxChars int) []string {
+	if maxChars <= 0 || len(lines) == 0 {
+		return lines
+	}
+	joined := strings.Join(lines, "\n")
+	runes := []rune(joined)
+	if len(runes) <= maxChars {
+		return lines
+	}
+	trimmed := string(runes[len(runes)-maxChars:])
+	return strings.Split(trimmed, "\n")
 }
 
 func truncateListCommand(command string, limit int) string {

@@ -175,6 +175,9 @@ func (m *Manager) Call(ctx context.Context, principal string, idempotencyKey str
 	if action == "" {
 		return nil, fmt.Errorf("%w: action is required", ErrInvalidArgument)
 	}
+	if action == "poll" {
+		action = "read"
+	}
 
 	// Route to remote board server if url/credential_profile is specified or participant_id is remote-bound.
 	if remote, ok, err := m.resolveRemoteTarget(args); err != nil {
@@ -285,7 +288,7 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 						handle = strings.TrimSpace(h)
 					}
 				}
-				m.inbox.registerRemote(principal, boardName, pid, handle, remoteURL, target.ProfileName, prof.Token, m.httpClient)
+				m.inbox.registerRemote(principal, boardName, pid, handle, remoteURL, target.ProfileName, prof.Token, m.httpClient, 0)
 			}
 		}
 	case "read":
@@ -299,17 +302,33 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 					seen = nc
 				}
 			}
+			m.ensureRemoteInbox(principal, pid, remoteURL, target.ProfileName, prof.Token, args, res, seen)
 			m.inbox.markRead(pid, seen)
 		}
 	case "post":
 		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+			var seq int64
 			if rm, ok := res.(map[string]any); ok {
 				if msgMap, ok := rm["message"].(map[string]any); ok {
-					if seq, err := argutil.ParseInt64(msgMap, "seq", 0, 0, 1<<62); err == nil && seq > 0 {
-						m.inbox.markRead(pid, seq)
+					if s, err := argutil.ParseInt64(msgMap, "seq", 0, 0, 1<<62); err == nil && s > 0 {
+						seq = s
 					}
 				}
 			}
+			m.ensureRemoteInbox(principal, pid, remoteURL, target.ProfileName, prof.Token, args, res, seq)
+			if seq > 0 {
+				m.inbox.markRead(pid, seq)
+			}
+		}
+	case "status", "claim", "release":
+		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+			var seen int64
+			if rm, ok := res.(map[string]any); ok {
+				if ls, err := argutil.ParseInt64(rm, "latest_seq", 0, 0, 1<<62); err == nil && ls > 0 {
+					seen = ls
+				}
+			}
+			m.ensureRemoteInbox(principal, pid, remoteURL, target.ProfileName, prof.Token, args, res, seen)
 		}
 	case "leave":
 		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
@@ -320,6 +339,54 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 		}
 	}
 	return res, nil
+}
+
+func (m *Manager) ensureRemoteInbox(principal, pid, remoteURL, profileName, token string, args map[string]any, res any, initialSeq int64) {
+	if pid == "" {
+		return
+	}
+	m.mu.Lock()
+	if _, ok := m.remoteParticipants[pid]; !ok {
+		m.remoteParticipants[pid] = remoteBinding{URL: remoteURL, ProfileName: profileName}
+	}
+	m.mu.Unlock()
+	if m.inbox.hasSession(pid) {
+		return
+	}
+	boardName := strings.ToLower(strings.TrimSpace(argutil.Str(args, "board", DefaultBoardName)))
+	handle := strings.TrimSpace(argutil.Str(args, "handle", argutil.Str(args, "name", "")))
+	if rm, ok := res.(map[string]any); ok {
+		if b := strings.ToLower(strings.TrimSpace(argutil.Str(rm, "board", ""))); b != "" {
+			boardName = b
+		}
+		if handle == "" {
+			if msgMap, ok := rm["message"].(map[string]any); ok {
+				if h, ok := msgMap["sender_handle"].(string); ok && strings.TrimSpace(h) != "" {
+					handle = strings.TrimSpace(h)
+				}
+			}
+		}
+		if handle == "" {
+			if parts, ok := rm["participants"].([]any); ok {
+				for _, item := range parts {
+					pm, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					if argutil.Str(pm, "participant_id", "") == pid {
+						if h := strings.TrimSpace(argutil.Str(pm, "handle", "")); h != "" {
+							handle = h
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if boardName == "" {
+		boardName = DefaultBoardName
+	}
+	m.inbox.registerRemote(principal, boardName, pid, handle, remoteURL, profileName, token, m.httpClient, initialSeq)
 }
 
 func (m *Manager) join(principal, idempotencyKey string, args map[string]any) (any, error) {

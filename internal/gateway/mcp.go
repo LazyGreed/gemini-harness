@@ -36,6 +36,7 @@ const (
 		"- shell_exec(command, cwd|path?, timeout_sec?)\n" +
 		"- test_run(repo_path|path?, command?)\n" +
 		"- workspace_bootstrap(path?)\n" +
+		"- team_board(action=join|leave|status|read|post|claim|release, board?, url?, credential_profile?)\n" +
 		"Execution: code_run=standalone scripts/background, shell_exec=shell commands, codemode=multi-tool JS/Py/JSON orchestration."
 )
 
@@ -789,6 +790,17 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 			reply.Content = append(content, TextContent{Type: "text", Text: notice})
 		case []any:
 			reply.Content = append(content, TextContent{Type: "text", Text: notice})
+		}
+		if reply.StructuredContent != nil {
+			if raw, err := json.Marshal(reply.StructuredContent); err == nil && len(raw) > 0 && raw[0] == '{' {
+				var obj map[string]any
+				if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+					obj["_teamboard_pings"] = notice
+					if updated, err := json.Marshal(obj); err == nil {
+						reply.StructuredContent = json.RawMessage(updated)
+					}
+				}
+			}
 		}
 		return reply
 	}

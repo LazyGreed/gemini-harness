@@ -69,7 +69,17 @@ func (in *pingInbox) registerLocal(principal, board, participantID, handle strin
 	}
 }
 
-func (in *pingInbox) registerRemote(principal, board, participantID, handle, remoteURL, profileName, token string, httpClient *http.Client) {
+func (in *pingInbox) hasSession(participantID string) bool {
+	if in == nil || strings.TrimSpace(participantID) == "" {
+		return false
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	_, ok := in.sessions[participantID]
+	return ok
+}
+
+func (in *pingInbox) registerRemote(principal, board, participantID, handle, remoteURL, profileName, token string, httpClient *http.Client, initialSeq int64) {
 	if in == nil || strings.TrimSpace(participantID) == "" {
 		return
 	}
@@ -84,6 +94,7 @@ func (in *pingInbox) registerRemote(principal, board, participantID, handle, rem
 		profileName:   profileName,
 		token:         token,
 		httpClient:    httpClient,
+		deliveredSeq:  initialSeq,
 		cancel:        cancel,
 	}
 
@@ -174,19 +185,39 @@ func (in *pingInbox) watchRemote(ctx context.Context, sess *watchedSession) {
 		return
 	}
 
-	// Seed cursor from current board latest_seq so historical messages are not re-delivered.
-	var cursor int64
-	if raw, err := client.Call(ctx, "status", "", map[string]any{"board": sess.board}); err == nil {
-		var st struct {
-			LatestSeq int64 `json:"latest_seq"`
-		}
-		if decodeInto(raw, &st) == nil && st.LatestSeq > 0 {
-			cursor = st.LatestSeq
-			in.mu.Lock()
-			if cursor > sess.deliveredSeq {
-				sess.deliveredSeq = cursor
+	// Seed cursor from initialSeq or current board latest_seq, and resolve handle if omitted
+	// (e.g. when a session is lazily re-registered after a harness restart).
+	in.mu.Lock()
+	cursor := sess.deliveredSeq
+	needHandle := sess.handle == ""
+	in.mu.Unlock()
+	if cursor == 0 || needHandle {
+		if raw, err := client.Call(ctx, "status", "", map[string]any{"board": sess.board}); err == nil {
+			var st struct {
+				LatestSeq    int64 `json:"latest_seq"`
+				Participants []struct {
+					ID     string `json:"participant_id"`
+					Handle string `json:"handle"`
+				} `json:"participants"`
 			}
-			in.mu.Unlock()
+			if decodeInto(raw, &st) == nil {
+				in.mu.Lock()
+				if cursor == 0 && st.LatestSeq > 0 {
+					cursor = st.LatestSeq
+					if cursor > sess.deliveredSeq {
+						sess.deliveredSeq = cursor
+					}
+				}
+				if sess.handle == "" {
+					for _, p := range st.Participants {
+						if p.ID == sess.participantID && strings.TrimSpace(p.Handle) != "" {
+							sess.handle = strings.TrimSpace(p.Handle)
+							break
+						}
+					}
+				}
+				in.mu.Unlock()
+			}
 		}
 	}
 
@@ -452,15 +483,54 @@ func isPingForSession(msg Message, participantID, handle string) bool {
 	if msg.Kind == MessageKindBlocker || msg.Kind == MessageKindDecision {
 		return true
 	}
-	to := normalizeMention(msg.To)
-	if to == "" {
+	h := normalizeMention(handle)
+	if to := normalizeMention(msg.To); to != "" {
+		if to == "all" || to == "everyone" {
+			return true
+		}
+		if h != "" && to == h {
+			return true
+		}
+	}
+	return bodyMentions(msg.Body, h)
+}
+
+func bodyMentions(body, normalizedHandle string) bool {
+	if !strings.Contains(body, "@") {
 		return false
 	}
-	if to == "all" || to == "everyone" {
-		return true
+	for i := 0; i < len(body); i++ {
+		if body[i] != '@' {
+			continue
+		}
+		// Skip email-like addresses where '@' is preceded by an identifier character.
+		if i > 0 && isMentionChar(body[i-1]) {
+			continue
+		}
+		start := i + 1
+		end := start
+		for end < len(body) && isMentionChar(body[end]) {
+			end++
+		}
+		token := strings.TrimRight(strings.ToLower(body[start:end]), ".")
+		if token == "" {
+			continue
+		}
+		if token == "all" || token == "everyone" {
+			return true
+		}
+		if normalizedHandle != "" && token == normalizedHandle {
+			return true
+		}
 	}
-	h := normalizeMention(handle)
-	return h != "" && to == h
+	return false
+}
+
+func isMentionChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '-' || b == '.'
 }
 
 func normalizeMention(s string) string {

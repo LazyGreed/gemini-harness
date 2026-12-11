@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	maxCommand = 16 << 10
+	maxCommand = 96 << 10
 	maxWait    = 600 * time.Second
 )
 

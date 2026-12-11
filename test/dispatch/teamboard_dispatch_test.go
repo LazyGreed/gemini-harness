@@ -276,4 +276,18 @@ func TestTeamBoardDisabledGatesLocalAllowsRemoteAndOmitsBootstrap(t *testing.T) 
 	}); err == nil || !strings.Contains(err.Error(), "enable_team_board") {
 		t.Fatalf("expected local rejection after remote leave cleanup, got %v", err)
 	}
+
+	// Alias verification: action="poll" -> "read" (read-only via inspect) and board_url -> url.
+	if _, err := app.Dispatch().Call(ctx, "inspect", map[string]any{
+		"name": "team_board",
+		"args": map[string]any{
+			"action":             "poll",
+			"board":              "remote-b",
+			"board_url":          ts.URL,
+			"credential_profile": "remote-prof",
+			"cursor":             0,
+		},
+	}); err != nil {
+		t.Fatalf("expected team_board action=poll + board_url alias to succeed via inspect, got %v", err)
+	}
 }

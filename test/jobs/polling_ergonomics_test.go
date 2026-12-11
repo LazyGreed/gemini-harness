@@ -138,3 +138,54 @@ func TestJobInspectStripANSIAndRegexPattern(t *testing.T) {
 		t.Fatal("expected invalid regex pattern to fail")
 	}
 }
+
+func TestJobInspectWaitForExitTailCharsAndLargeCommand(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
+
+	// 1. wait_for_exit=true ignores intermediate stdout flushes and blocks until exit.
+	id := enqueue(t, m, "echo FLUSH_ONE; sleep 0.2; echo FLUSH_TWO; sleep 0.2; echo DONE_EXIT")
+	view := call(t, m, "job_inspect", map[string]any{
+		"job_id":        id,
+		"wait_sec":      5,
+		"wait_for_exit": true,
+	})
+	if view["status"] != string(jobs.StatusCompleted) {
+		t.Fatalf("expected wait_for_exit=true to wait until completed, got status=%v view=%+v", view["status"], view)
+	}
+	tail, _ := view["tail"].(string)
+	if !strings.Contains(tail, "DONE_EXIT") {
+		t.Fatalf("expected final output DONE_EXIT in tail, got %q", tail)
+	}
+
+	// 2. tail_chars bounds output cleanly in both full and progress modes.
+	bounded := call(t, m, "job_inspect", map[string]any{
+		"job_id":     id,
+		"tail_chars": 12,
+	})
+	boundedTail, _ := bounded["tail"].(string)
+	if len([]rune(boundedTail)) > 12 || !strings.Contains(boundedTail, "DONE_EXIT") {
+		t.Fatalf("expected tail_chars=12 to bound tail to <=12 runes ending with DONE_EXIT, got %q", boundedTail)
+	}
+	progBounded := call(t, m, "job_inspect", map[string]any{
+		"job_id":     id,
+		"mode":       "progress",
+		"tail_chars": 12,
+	})
+	progLines, _ := progBounded["tail_lines"].([]string)
+	if len([]rune(strings.Join(progLines, "\n"))) > 12 {
+		t.Fatalf("expected progress tail_chars=12 to bound tail_lines, got %#v", progLines)
+	}
+
+	// 3. Large inline command (>16KB, <96KB) accepted by job_start (used by code_run background=true).
+	largeCmd := "echo LARGE_OK # " + strings.Repeat("x", 24*1024)
+	largeID := enqueue(t, m, largeCmd)
+	largeDone := call(t, m, "job_inspect", map[string]any{
+		"job_id":        largeID,
+		"wait_sec":      5,
+		"wait_for_exit": true,
+	})
+	if largeDone["status"] != string(jobs.StatusCompleted) {
+		t.Fatalf("expected >16KB job to complete, got %+v", largeDone)
+	}
+}
