@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Verify tag matches release.Version
         run: |
@@ -46,6 +48,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          NOTES_ARGS=(--generate-notes)
+          if [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME" 2>/dev/null || true)" = "tag" ]; then
+            TAG_BODY="$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")"
+            if [ -n "$(printf '%s' "$TAG_BODY" | tr -d '[:space:]')" ]; then
+              printf '%s\n' "$TAG_BODY" > dist/RELEASE_NOTES.md
+              NOTES_ARGS=(--notes-file dist/RELEASE_NOTES.md)
+            fi
+          fi
           gh release create "$GITHUB_REF_NAME" \
             dist/gemini-harness_linux_amd64 \
             dist/gemini-harness_linux_arm64 \
@@ -53,4 +63,4 @@ jobs:
             dist/LICENSE \
             dist/SHA256SUMS \
             --title "Gemini Harness $GITHUB_REF_NAME" \
-            --generate-notes
+            "${NOTES_ARGS[@]}"
