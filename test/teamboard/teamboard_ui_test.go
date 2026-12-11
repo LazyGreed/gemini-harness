@@ -183,7 +183,14 @@ func TestTeamBoardUILocalOperatorFlowAndSSE(t *testing.T) {
 		return rec
 	}
 
-	rec := doPost("/api/post", map[string]any{"board": "ops", "handle": "OpsLead", "body": "Key provisioned"})
+	rec := doPost("/api/post", map[string]any{
+		"board":    "ops",
+		"handle":   "OpsLead",
+		"body":     "Key provisioned",
+		"kind":     "decision",
+		"to":       "Alice",
+		"reply_to": 1,
+	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/post: want 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -223,6 +230,13 @@ func TestTeamBoardUILocalOperatorFlowAndSSE(t *testing.T) {
 	}
 	if len(view.Blockers) != 1 || len(view.Snapshot.Messages) != 2 || len(view.Snapshot.Claims) != 1 {
 		t.Fatalf("unexpected view counts: blockers=%d msgs=%d claims=%d", len(view.Blockers), len(view.Snapshot.Messages), len(view.Snapshot.Claims))
+	}
+	if !view.CanPost {
+		t.Fatalf("local board view must set CanPost=true")
+	}
+	lastMsg := view.Snapshot.Messages[1]
+	if lastMsg.Kind != "decision" || lastMsg.To != "Alice" || lastMsg.ReplyTo != 1 {
+		t.Fatalf("expected decision/to/reply_to preserved, got %+v", lastMsg)
 	}
 
 	// Revoke claim and member.
@@ -354,5 +368,141 @@ func TestTeamBoardUIRemoteViewerProxiesAndBlocksMutations(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("remote SSE wakeup too slow (%v), expected instant long-poll wakeup", elapsed)
+	}
+}
+
+func TestTeamBoardUIRemoteHumanProfileCanPostAndReply(t *testing.T) {
+	remoteMgr, err := teamboard.New(t.TempDir(), teamboard.Options{})
+	if err != nil {
+		t.Fatalf("remote teamboard.New: %v", err)
+	}
+	const viewerToken = "tb_remote_viewer_only_token_000001"
+	const humanToken = "tb_remote_human_member_token_000002"
+	if _, err := remoteMgr.AddMemberWithToken("ops", "handler@example.com", "Handler", viewerToken); err != nil {
+		t.Fatalf("AddMemberWithToken viewer: %v", err)
+	}
+	if _, err := remoteMgr.AddMemberWithToken("ops", "human@example.com", "Human", humanToken); err != nil {
+		t.Fatalf("AddMemberWithToken human: %v", err)
+	}
+	// Agent joins and posts a blocker pinging Human.
+	joinRes, err := remoteMgr.Call(context.Background(), "handler@example.com", "", map[string]any{
+		"action": "join",
+		"board":  "ops",
+		"handle": "agent-1",
+	})
+	if err != nil {
+		t.Fatalf("agent join: %v", err)
+	}
+	agentPID := joinRes.(map[string]any)["participant_id"].(string)
+	if _, err := remoteMgr.Call(context.Background(), "handler@example.com", "", map[string]any{
+		"action":         "post",
+		"board":          "ops",
+		"participant_id": agentPID,
+		"kind":           "blocker",
+		"to":             "Human",
+		"body":           "Need approval to deploy v2",
+	}); err != nil {
+		t.Fatalf("agent post blocker: %v", err)
+	}
+
+	remoteAPI := httptest.NewServer(teamboard.NewHTTPServer(remoteMgr, teamboard.ServerConfig{}))
+	defer remoteAPI.Close()
+
+	store, err := teamboard.NewProfileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewProfileStore: %v", err)
+	}
+	if err := store.SetFull("handler-view", remoteAPI.URL, viewerToken, "ops", "viewer"); err != nil {
+		t.Fatalf("SetFull viewer: %v", err)
+	}
+	if err := store.SetFull("human-ops", remoteAPI.URL, humanToken, "ops", "human"); err != nil {
+		t.Fatalf("SetFull human: %v", err)
+	}
+
+	uiSrv, err := teamboardui.NewRemoteServer(store, teamboardui.RemoteOptions{
+		DefaultProfile: "human-ops",
+		HumanHandle:    "Boss",
+		PollInterval:   time.Second,
+		HTTPClient:     remoteAPI.Client(),
+	}, teamboardui.ServerOptions{Host: "127.0.0.1:8768"})
+	if err != nil {
+		t.Fatalf("NewRemoteServer: %v", err)
+	}
+
+	// Human profile view must report CanPost=true, ProfileRole="human", HumanHandle="Boss".
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8768/api/board?profile=human-ops", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	req.Host = "127.0.0.1:8768"
+	rec := httptest.NewRecorder()
+	uiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board human: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var humanView teamboardui.BoardView
+	if err := json.Unmarshal(rec.Body.Bytes(), &humanView); err != nil {
+		t.Fatalf("unmarshal humanView: %v", err)
+	}
+	if !humanView.CanPost || humanView.ProfileRole != "human" || humanView.HumanHandle != "Boss" {
+		t.Fatalf("unexpected human view flags: can_post=%v role=%q handle=%q", humanView.CanPost, humanView.ProfileRole, humanView.HumanHandle)
+	}
+
+	doPost := func(path string, body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8768"+path, bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50000"
+		req.Host = "127.0.0.1:8768"
+		req.Header.Set("Origin", "http://127.0.0.1:8768")
+		req.Header.Set("X-CSRF-Token", uiSrv.Token())
+		rec := httptest.NewRecorder()
+		uiSrv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Human profile can post a decision replying to agent-1's blocker (#1).
+	rec = doPost("/api/post", map[string]any{
+		"profile":  "human-ops",
+		"board":    "ops",
+		"handle":   "Boss",
+		"kind":     "decision",
+		"to":       "agent-1",
+		"reply_to": 1,
+		"body":     "Approved, proceed with v2 deploy",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("human POST /api/post: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Verify message landed on remote server with human principal, kind, to, reply_to.
+	allSnap := remoteMgr.Snapshot()
+	var opsMsgs []teamboard.Message
+	for _, b := range allSnap.Boards {
+		if b.Name == "ops" {
+			opsMsgs = b.Messages
+		}
+	}
+	if len(opsMsgs) != 2 {
+		t.Fatalf("expected 2 remote messages, got %d", len(opsMsgs))
+	}
+	got := opsMsgs[1]
+	if got.SenderPrincipal != "human@example.com" || got.SenderHandle != "Boss" || got.Kind != "decision" || got.To != "agent-1" || got.ReplyTo != 1 {
+		t.Fatalf("unexpected persisted human message: %+v", got)
+	}
+
+	// Viewer profile on the same server must still be denied (403) on /api/post.
+	rec = doPost("/api/post", map[string]any{
+		"profile": "handler-view",
+		"board":   "ops",
+		"body":    "should fail",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer POST /api/post: want 403, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Admin-only routes remain forbidden even for human profile.
+	for _, path := range []string{"/api/revoke-claim", "/api/revoke-member", "/api/member/add"} {
+		rec = doPost(path, map[string]any{"profile": "human-ops", "board": "ops", "scope": "x", "target": "y", "principal": "z"})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("human %s: want 403, got %d (%s)", path, rec.Code, rec.Body.String())
+		}
 	}
 }

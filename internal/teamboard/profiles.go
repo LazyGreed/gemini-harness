@@ -82,6 +82,11 @@ func (ps *ProfileStore) Set(name, rawURL, token string) error {
 
 // SetWithBoard creates or updates a named credential profile with an optional default board name.
 func (ps *ProfileStore) SetWithBoard(name, rawURL, token, board string) error {
+	return ps.SetFull(name, rawURL, token, board, "")
+}
+
+// SetFull creates or updates a named credential profile with optional default board and role ("viewer" or "human").
+func (ps *ProfileStore) SetFull(name, rawURL, token, board, role string) error {
 	cleanName := strings.TrimSpace(name)
 	if !validProfileName.MatchString(cleanName) {
 		return fmt.Errorf("%w: invalid profile name %q (use 1-64 chars: a-z, A-Z, 0-9, ., _, -)", ErrInvalidArgument, name)
@@ -105,6 +110,10 @@ func (ps *ProfileStore) SetWithBoard(name, rawURL, token, board string) error {
 		}
 		cleanBoard = normalized
 	}
+	cleanRole := strings.ToLower(strings.TrimSpace(role))
+	if cleanRole != "" && cleanRole != "viewer" && cleanRole != "human" {
+		return fmt.Errorf("%w: invalid profile role %q (expected viewer or human)", ErrInvalidArgument, role)
+	}
 
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -115,6 +124,7 @@ func (ps *ProfileStore) SetWithBoard(name, rawURL, token, board string) error {
 		URL:       cleanURL,
 		Token:     cleanToken,
 		Board:     cleanBoard,
+		Role:      cleanRole,
 		UpdatedAt: ps.now(),
 	}
 	if err := ps.saveLocked(); err != nil {
@@ -146,6 +156,7 @@ func (ps *ProfileStore) List() []CredentialProfileSummary {
 			Name:      p.Name,
 			URL:       p.URL,
 			Board:     p.Board,
+			Role:      p.Role,
 			HasToken:  p.Token != "",
 			UpdatedAt: p.UpdatedAt,
 		})

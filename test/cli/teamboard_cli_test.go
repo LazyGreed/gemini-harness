@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -143,5 +144,68 @@ func TestTeamBoardCLIHelpAndValidation(t *testing.T) {
 	code, err = cli.Run(context.Background(), []string{"--workspace-root", root, "teamboard", "profile", "list"}, info, &out, &errBuf)
 	if err != nil || code != 0 || !strings.Contains(out.String(), `"board": "ops"`) {
 		t.Fatalf("profile list missing board ops: code=%d err=%v out=%s", code, err, out.String())
+	}
+
+	// Isolated --profiles-file with --role human must not leak into workspace store.
+	humanFile := filepath.Join(t.TempDir(), "human-profiles.json")
+	out.Reset()
+	errBuf.Reset()
+	code, err = cli.Run(context.Background(), []string{
+		"--workspace-root", root,
+		"teamboard", "profile", "set", "human-ops",
+		"--url", "https://board.kosal.dev",
+		"--token", "tb_human_isolated_secret_999",
+		"--board", "ops",
+		"--role", "human",
+		"--profiles-file", humanFile,
+	}, info, &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("profile set --role human --profiles-file failed: code=%d err=%v stderr=%s", code, err, errBuf.String())
+	}
+
+	// Listing isolated file shows role=human and redacts token.
+	out.Reset()
+	errBuf.Reset()
+	code, err = cli.Run(context.Background(), []string{
+		"--workspace-root", root,
+		"teamboard", "profile", "list",
+		"--profiles-file", humanFile,
+	}, info, &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("profile list --profiles-file failed: code=%d err=%v stderr=%s", code, err, errBuf.String())
+	}
+	if strings.Contains(out.String(), "tb_human_isolated_secret_999") {
+		t.Fatalf("isolated profile list leaked token: %s", out.String())
+	}
+	if !strings.Contains(out.String(), `"role": "human"`) {
+		t.Fatalf("isolated profile list missing role=human: %s", out.String())
+	}
+
+	// Workspace profile list must NOT contain human-ops.
+	out.Reset()
+	errBuf.Reset()
+	code, err = cli.Run(context.Background(), []string{
+		"--workspace-root", root,
+		"teamboard", "profile", "list",
+	}, info, &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("workspace profile list failed: code=%d err=%v stderr=%s", code, err, errBuf.String())
+	}
+	if strings.Contains(out.String(), "human-ops") {
+		t.Fatalf("isolated human profile leaked into workspace store: %s", out.String())
+	}
+
+	// Invalid --role must fail.
+	out.Reset()
+	errBuf.Reset()
+	code, _ = cli.Run(context.Background(), []string{
+		"--workspace-root", root,
+		"teamboard", "profile", "set", "bad-role",
+		"--url", "https://board.kosal.dev",
+		"--token", "tok",
+		"--role", "superadmin",
+	}, info, &out, &errBuf)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for invalid --role, got 0")
 	}
 }

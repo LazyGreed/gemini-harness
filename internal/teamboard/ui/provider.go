@@ -23,7 +23,7 @@ const (
 	ModeRemote = "remote"
 )
 
-// Capabilities advertises which operator mutations the active UI server supports.
+// Capabilities advertises which mutations the active UI server supports.
 type Capabilities struct {
 	Post         bool `json:"post"`
 	RevokeClaim  bool `json:"revoke_claim"`
@@ -31,11 +31,25 @@ type Capabilities struct {
 	AddMember    bool `json:"add_member"`
 }
 
+// PostRequest carries a human/operator chat message posted from the UI.
+type PostRequest struct {
+	Profile string
+	Board   string
+	Handle  string
+	Body    string
+	Kind    string
+	To      string
+	ReplyTo int64
+}
+
 // BoardView is the normalized payload returned by GET /api/board.
 type BoardView struct {
 	OK          bool                    `json:"ok"`
 	Mode        string                  `json:"mode"`
 	Profile     string                  `json:"profile,omitempty"`
+	ProfileRole string                  `json:"profile_role,omitempty"`
+	CanPost     bool                    `json:"can_post"`
+	HumanHandle string                  `json:"human_handle,omitempty"`
 	Board       string                  `json:"board"`
 	Boards      []string                `json:"boards"`
 	Snapshot    teamboard.BoardSnapshot `json:"snapshot"`
@@ -43,7 +57,7 @@ type BoardView struct {
 	GeneratedAt time.Time               `json:"generated_at"`
 }
 
-// Provider supplies read-only Team Board data and update notifications to UIServer.
+// Provider supplies Team Board data and real-time update notifications to UIServer.
 type Provider interface {
 	Mode() string
 	DefaultProfile() string
@@ -53,9 +67,13 @@ type Provider interface {
 	Subscribe(ctx context.Context, profile, board string) (<-chan struct{}, func())
 }
 
-// OperatorActions is optionally implemented by local providers to expose operator controls.
+// PostActions is implemented by providers that support posting chat/decision messages.
+type PostActions interface {
+	Post(ctx context.Context, req PostRequest) (teamboard.Message, error)
+}
+
+// OperatorActions is implemented only by local providers to expose operator-only mutations.
 type OperatorActions interface {
-	Post(board, handle, body string) (teamboard.Message, error)
 	RevokeClaim(board, scope string) error
 	RevokeMember(board, target string) error
 	AddMember(board, principal, label string) (teamboard.Member, string, error)
@@ -122,6 +140,8 @@ func (p *LocalProvider) Snapshot(_ context.Context, _, board string) (BoardView,
 	return BoardView{
 		OK:          true,
 		Mode:        ModeLocal,
+		CanPost:     true,
+		HumanHandle: "Operator",
 		Board:       selected,
 		Boards:      boardNames,
 		Snapshot:    bSnap,
@@ -134,11 +154,12 @@ func (p *LocalProvider) Subscribe(_ context.Context, _, _ string) (<-chan struct
 	return p.mgr.Subscribe()
 }
 
-func (p *LocalProvider) Post(board, handle, body string) (teamboard.Message, error) {
-	if strings.TrimSpace(handle) == "" {
+func (p *LocalProvider) Post(_ context.Context, req PostRequest) (teamboard.Message, error) {
+	handle := strings.TrimSpace(req.Handle)
+	if handle == "" {
 		handle = "Operator"
 	}
-	return p.mgr.OperatorPost(board, handle, body)
+	return p.mgr.OperatorPostEx(req.Board, handle, req.Body, req.Kind, req.To, req.ReplyTo)
 }
 
 func (p *LocalProvider) RevokeClaim(board, scope string) error {
@@ -167,19 +188,26 @@ type RemoteProvider struct {
 	store          *teamboard.ProfileStore
 	defaultProfile string
 	defaultBoard   string
+	humanHandle    string
+	writable       bool
 	pollInterval   time.Duration
 	httpClient     *http.Client
+
+	mu             sync.Mutex
+	participantIDs map[string]string // "profile|board|handle" -> participant_id
 }
 
 // RemoteOptions configures a RemoteProvider.
 type RemoteOptions struct {
 	DefaultProfile string
 	DefaultBoard   string
+	HumanHandle    string
+	Writable       bool
 	PollInterval   time.Duration
 	HTTPClient     *http.Client
 }
 
-// NewRemoteProvider creates a read-only remote board viewer backed by store.
+// NewRemoteProvider creates a remote board viewer (and optional human chat client) backed by store.
 func NewRemoteProvider(store *teamboard.ProfileStore, opts RemoteOptions) (*RemoteProvider, error) {
 	if store == nil {
 		return nil, errors.New("teamboard ui: profile store is required")
@@ -191,12 +219,19 @@ func NewRemoteProvider(store *teamboard.ProfileStore, opts RemoteOptions) (*Remo
 	if poll < 500*time.Millisecond {
 		poll = 500 * time.Millisecond
 	}
+	handle := strings.TrimSpace(opts.HumanHandle)
+	if handle == "" {
+		handle = "Human"
+	}
 	return &RemoteProvider{
 		store:          store,
 		defaultProfile: strings.TrimSpace(opts.DefaultProfile),
 		defaultBoard:   strings.TrimSpace(opts.DefaultBoard),
+		humanHandle:    handle,
+		writable:       opts.Writable,
 		pollInterval:   poll,
 		httpClient:     opts.HTTPClient,
+		participantIDs: make(map[string]string),
 	}, nil
 }
 
@@ -208,6 +243,10 @@ func (p *RemoteProvider) Profiles() []teamboard.CredentialProfileSummary {
 	return p.store.List()
 }
 
+func (p *RemoteProvider) canPostProfile(prof teamboard.CredentialProfile) bool {
+	return p.writable || strings.EqualFold(strings.TrimSpace(prof.Role), "human")
+}
+
 func (p *RemoteProvider) resolveProfile(requested string) (teamboard.CredentialProfile, error) {
 	name := strings.TrimSpace(requested)
 	if name == "" {
@@ -215,13 +254,10 @@ func (p *RemoteProvider) resolveProfile(requested string) (teamboard.CredentialP
 	}
 	if name == "" {
 		list := p.store.List()
-		if len(list) == 1 {
-			name = list[0].Name
-		} else if len(list) == 0 {
+		if len(list) == 0 {
 			return teamboard.CredentialProfile{}, fmt.Errorf("%w: no credential profiles configured (use `gemini-harness teamboard profile set`)", teamboard.ErrNotFound)
-		} else {
-			name = list[0].Name
 		}
+		name = list[0].Name
 	}
 	prof, ok := p.store.Get(name)
 	if !ok {
@@ -294,6 +330,15 @@ func (p *RemoteProvider) Snapshot(ctx context.Context, profileName, boardName st
 		readResp.Messages = []teamboard.Message{}
 	}
 
+	role := strings.TrimSpace(prof.Role)
+	if role == "" {
+		if p.writable {
+			role = "human"
+		} else {
+			role = "viewer"
+		}
+	}
+
 	now := time.Now().UTC()
 	bSnap := teamboard.BoardSnapshot{
 		Name:         board,
@@ -308,12 +353,116 @@ func (p *RemoteProvider) Snapshot(ctx context.Context, profileName, boardName st
 		OK:          true,
 		Mode:        ModeRemote,
 		Profile:     prof.Name,
+		ProfileRole: role,
+		CanPost:     p.canPostProfile(prof),
+		HumanHandle: p.humanHandle,
 		Board:       board,
 		Boards:      []string{board},
 		Snapshot:    bSnap,
 		Blockers:    extractBlockers(readResp.Messages),
 		GeneratedAt: now,
 	}, nil
+}
+
+// Post joins the remote board lazily as a human participant and posts a message/decision.
+// Forbidden unless the selected profile has role="human" or RemoteOptions.Writable is true.
+func (p *RemoteProvider) Post(ctx context.Context, req PostRequest) (teamboard.Message, error) {
+	prof, err := p.resolveProfile(req.Profile)
+	if err != nil {
+		return teamboard.Message{}, err
+	}
+	if !p.canPostProfile(prof) {
+		return teamboard.Message{}, fmt.Errorf("%w: posting disabled for profile %q (set --role human on profile or pass --writable)", teamboard.ErrForbidden, prof.Name)
+	}
+	board := p.resolveBoard(prof, req.Board)
+	handle := strings.TrimSpace(req.Handle)
+	if handle == "" {
+		handle = p.humanHandle
+	}
+	body := strings.TrimSpace(req.Body)
+	if body == "" {
+		return teamboard.Message{}, fmt.Errorf("%w: body is required", teamboard.ErrInvalidArgument)
+	}
+	kind, err := teamboard.ParseMessageKind(req.Kind)
+	if err != nil {
+		return teamboard.Message{}, err
+	}
+
+	client, err := teamboard.NewRemoteClient(prof.URL, prof.Token, p.httpClient)
+	if err != nil {
+		return teamboard.Message{}, err
+	}
+
+	key := prof.Name + "|" + board + "|" + handle
+	ensureJoined := func(force bool) (string, error) {
+		p.mu.Lock()
+		pid := p.participantIDs[key]
+		p.mu.Unlock()
+		if pid != "" && !force {
+			return pid, nil
+		}
+		raw, err := client.Call(ctx, "join", "", map[string]any{
+			"board":  board,
+			"handle": handle,
+		})
+		if err != nil {
+			return "", err
+		}
+		var joined struct {
+			ParticipantID string `json:"participant_id"`
+		}
+		if err := remarshal(raw, &joined); err != nil {
+			return "", fmt.Errorf("decode remote join: %w", err)
+		}
+		if strings.TrimSpace(joined.ParticipantID) == "" {
+			return "", errors.New("remote join returned empty participant_id")
+		}
+		p.mu.Lock()
+		p.participantIDs[key] = joined.ParticipantID
+		p.mu.Unlock()
+		return joined.ParticipantID, nil
+	}
+
+	doPost := func(pid string) (teamboard.Message, error) {
+		args := map[string]any{
+			"board":          board,
+			"participant_id": pid,
+			"kind":           string(kind),
+			"body":           body,
+		}
+		if to := strings.TrimSpace(req.To); to != "" {
+			args["to"] = to
+		}
+		if req.ReplyTo > 0 {
+			args["reply_to"] = req.ReplyTo
+		}
+		raw, err := client.Call(ctx, "post", "", args)
+		if err != nil {
+			return teamboard.Message{}, err
+		}
+		var posted struct {
+			Message teamboard.Message `json:"message"`
+		}
+		if err := remarshal(raw, &posted); err != nil {
+			return teamboard.Message{}, fmt.Errorf("decode remote post: %w", err)
+		}
+		return posted.Message, nil
+	}
+
+	pid, err := ensureJoined(false)
+	if err != nil {
+		return teamboard.Message{}, err
+	}
+	msg, err := doPost(pid)
+	if errors.Is(err, teamboard.ErrNotFound) {
+		// Remote board may have rotated/restarted; re-join once and retry.
+		pid, err = ensureJoined(true)
+		if err != nil {
+			return teamboard.Message{}, err
+		}
+		return doPost(pid)
+	}
+	return msg, err
 }
 
 func (p *RemoteProvider) Subscribe(ctx context.Context, profileName, boardName string) (<-chan struct{}, func()) {

@@ -27,6 +27,12 @@
     lastSeqRendered: -1,
     hasScrolledInitially: false,
     drawerOpen: window.innerWidth > 1050,
+    replyTo: 0,
+    replySender: "",
+    handleTouched: false,
+    notifyEnabled: false,
+    notifiedSeq: 0,
+    latestPingSeq: 0,
   };
 
   function setBanner(msg) {
@@ -121,9 +127,40 @@
     return clean.slice(0, 2).toUpperCase();
   }
 
+  function normTarget(s) {
+    return (s || "").trim().replace(/^@+/, "").toLowerCase();
+  }
+
   function isOperatorMessage(m) {
     const p = (m.sender_principal || "").toLowerCase();
     return p === "operator" || (m.participant_id || "").startsWith("operator");
+  }
+
+  function isSelfMessage(m, view) {
+    if (isOperatorMessage(m)) return true;
+    const handle = normTarget((view && view.human_handle) || $("post-handle").value || "");
+    if (handle && normTarget(m.sender_handle) === handle) return true;
+    return false;
+  }
+
+  function isPingToHuman(m, view) {
+    if (isSelfMessage(m, view)) return false;
+    if (m.kind === "blocker") return true;
+    const target = normTarget(m.to);
+    if (!target) return false;
+    if (target === "human" || target === "operator" || target === "all") return true;
+    const handle = normTarget((view && view.human_handle) || $("post-handle").value || "");
+    return Boolean(handle && target === handle);
+  }
+
+  function computeResolvedSet(msgs) {
+    const resolved = new Set();
+    for (const m of msgs) {
+      if (m.kind === "decision" && m.reply_to > 0) {
+        resolved.add(m.reply_to);
+      }
+    }
+    return resolved;
   }
 
   function clearEl(el) {
@@ -146,6 +183,15 @@
     $("btn-jump-bottom").classList.add("hidden");
   }
 
+  function scrollToMessage(seq) {
+    if (!seq) return;
+    const el = document.querySelector(`.msg-row[data-seq="${seq}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("highlight-flash");
+    window.setTimeout(() => el.classList.remove("highlight-flash"), 1600);
+  }
+
   function syncDrawer() {
     const ws = document.querySelector(".workspace");
     const drawer = $("info-drawer");
@@ -158,6 +204,152 @@
     }
   }
 
+  function ensureTargetOption(value) {
+    const sel = $("post-to");
+    const clean = (value || "").trim();
+    if (!clean) return;
+    for (const opt of sel.options) {
+      if (opt.value === clean) return;
+    }
+    const opt = document.createElement("option");
+    opt.value = clean;
+    opt.textContent = `@${clean}`;
+    sel.appendChild(opt);
+  }
+
+  function syncTargetSelect(parts) {
+    const sel = $("post-to");
+    const prev = sel.value;
+    clearEl(sel);
+
+    const optEvery = document.createElement("option");
+    optEvery.value = "";
+    optEvery.textContent = "Everyone";
+    sel.appendChild(optEvery);
+
+    const optAll = document.createElement("option");
+    optAll.value = "all";
+    optAll.textContent = "@all";
+    sel.appendChild(optAll);
+
+    const seen = new Set(["", "all"]);
+    for (const p of parts) {
+      const h = (p.handle || "").trim();
+      if (!h || seen.has(h.toLowerCase())) continue;
+      seen.add(h.toLowerCase());
+      const opt = document.createElement("option");
+      opt.value = h;
+      opt.textContent = `@${h}`;
+      sel.appendChild(opt);
+    }
+
+    if (prev) {
+      ensureTargetOption(prev);
+      sel.value = prev;
+    }
+  }
+
+  function setReply(seq, sender, opts) {
+    state.replyTo = seq || 0;
+    state.replySender = sender || "";
+    const bar = $("reply-bar");
+    if (state.replyTo > 0) {
+      $("reply-label").textContent = state.replySender
+        ? `Replying to #${state.replyTo} (${state.replySender})`
+        : `Replying to #${state.replyTo}`;
+      bar.classList.remove("hidden");
+    } else {
+      bar.classList.add("hidden");
+    }
+    if (sender) {
+      ensureTargetOption(sender);
+      $("post-to").value = sender;
+    }
+    const bodyEl = $("post-body");
+    if (opts && opts.approve) {
+      $("post-kind").value = "decision";
+      if (!bodyEl.value.trim()) {
+        bodyEl.value = "Approved";
+      }
+      bodyEl.focus();
+      bodyEl.select();
+    } else {
+      bodyEl.focus();
+    }
+  }
+
+  function clearReply() {
+    state.replyTo = 0;
+    state.replySender = "";
+    $("reply-bar").classList.add("hidden");
+  }
+
+  function syncComposerState(view) {
+    const canPost = Boolean(view.can_post);
+    if (canPost) {
+      $("post-form").classList.remove("hidden");
+      $("readonly-bar").classList.add("hidden");
+    } else {
+      $("post-form").classList.add("hidden");
+      $("readonly-bar").classList.remove("hidden");
+    }
+
+    const modeBadge = $("mode-badge");
+    if (state.mode === "local") {
+      modeBadge.textContent = "Local operator";
+      modeBadge.className = "pill pill-ok";
+    } else if (canPost) {
+      modeBadge.textContent = view.profile_role === "human" ? "Human" : "Remote writable";
+      modeBadge.className = "pill pill-ok";
+    } else {
+      modeBadge.textContent = "Remote viewer";
+      modeBadge.className = "pill pill-warn";
+    }
+
+    if (!state.handleTouched) {
+      const defHandle = view.human_handle || (state.mode === "local" ? "Operator" : "Human");
+      $("post-handle").value = defHandle;
+    }
+  }
+
+  function syncNotifyButton() {
+    const btn = $("btn-notify");
+    if (!("Notification" in window)) {
+      btn.classList.add("hidden");
+      return;
+    }
+    if (state.notifyEnabled && Notification.permission === "granted") {
+      btn.textContent = "Alerts: On";
+      btn.classList.add("btn-active");
+    } else {
+      btn.textContent = "Alerts: Off";
+      btn.classList.remove("btn-active");
+    }
+  }
+
+  function maybeNotifyPings(view, unresolvedPings, latestSeq) {
+    if (state.lastSeqRendered < 0) {
+      state.notifiedSeq = latestSeq;
+      return;
+    }
+    if (!state.notifyEnabled || !("Notification" in window) || Notification.permission !== "granted") {
+      state.notifiedSeq = Math.max(state.notifiedSeq, latestSeq);
+      return;
+    }
+    const fresh = unresolvedPings.filter((m) => m.seq > state.notifiedSeq);
+    for (const m of fresh) {
+      const sender = m.sender_handle || m.sender_principal || "Agent";
+      const snippet = (m.body || "").slice(0, 140);
+      try {
+        new Notification(`Team Board #${view.board || state.board}`, {
+          body: `${sender}: ${snippet}`,
+          tag: `tb-${view.board || state.board}-${m.seq}`,
+        });
+      } catch (_) {}
+    }
+    state.notifiedSeq = Math.max(state.notifiedSeq, latestSeq);
+  }
+
   function renderView() {
     const view = state.view;
     if (!view || !view.snapshot) return;
@@ -168,9 +360,34 @@
     const claims = Array.isArray(snap.claims) ? snap.claims : [];
     const members = Array.isArray(snap.members) ? snap.members : [];
 
-    $("board-heading").textContent = `# ${view.board || state.board}`;
+    syncComposerState(view);
+    syncTargetSelect(parts);
+
+    const resolvedSet = computeResolvedSet(msgs);
+    const unresolvedPings = msgs.filter((m) => isPingToHuman(m, view) && !resolvedSet.has(m.seq));
+    state.latestPingSeq = unresolvedPings.length > 0 ? unresolvedPings[unresolvedPings.length - 1].seq : 0;
+
+    const boardLabel = view.board || state.board;
+    document.title = unresolvedPings.length > 0
+      ? `(${unresolvedPings.length}) #${boardLabel} — Team Board`
+      : `#${boardLabel} — Team Board`;
+
+    const attBar = $("attention-bar");
+    if (unresolvedPings.length > 0) {
+      const latest = unresolvedPings[unresolvedPings.length - 1];
+      const who = latest.sender_handle || latest.sender_principal || "Agent";
+      $("attention-text").textContent = unresolvedPings.length === 1
+        ? `1 item needs your input · latest from ${who} (#${latest.seq})`
+        : `${unresolvedPings.length} items need your input · latest from ${who} (#${latest.seq})`;
+      attBar.classList.remove("hidden");
+    } else {
+      attBar.classList.add("hidden");
+    }
+
+    $("board-heading").textContent = `# ${boardLabel}`;
+    const roleTag = view.profile_role ? ` [${view.profile_role}]` : "";
     $("board-subtitle").textContent = view.profile
-      ? `Remote profile "${view.profile}" · ${parts.length} active · ${claims.length} claims`
+      ? `Remote profile "${view.profile}"${roleTag} · ${parts.length} active · ${claims.length} claims`
       : `Local board · ${parts.length} active · ${claims.length} claims`;
 
     $("kpi-messages").textContent = String(msgs.length);
@@ -180,6 +397,7 @@
     $("kpi-claims").textContent = String(claims.length);
 
     $("msg-count").textContent = String(msgs.length);
+    $("ping-count").textContent = String(unresolvedPings.length);
     $("blocker-count").textContent = String(blockers.length);
     $("part-count").textContent = String(parts.length);
     $("claim-count").textContent = String(claims.length);
@@ -201,7 +419,7 @@
       $("board-select").classList.add("hidden");
       $("board-input").classList.remove("hidden");
       if (document.activeElement !== $("board-input")) {
-        $("board-input").value = view.board || state.board;
+        $("board-input").value = boardLabel;
       }
     }
 
@@ -211,10 +429,17 @@
     const latestSeq = msgs.length > 0 ? msgs[msgs.length - 1].seq : 0;
     const hasNewMessages = state.lastSeqRendered >= 0 && latestSeq > state.lastSeqRendered;
 
+    maybeNotifyPings(view, unresolvedPings, latestSeq);
+
     clearEl(feed);
-    const filtered = msgs.filter((m) => state.kindFilter === "all" || m.kind === state.kindFilter);
+    const filtered = msgs.filter((m) => {
+      if (state.kindFilter === "all") return true;
+      if (state.kindFilter === "pings") return isPingToHuman(m, view);
+      return m.kind === state.kindFilter;
+    });
+
     if (filtered.length === 0) {
-      feed.appendChild(emptyNote("No messages yet."));
+      feed.appendChild(emptyNote(state.kindFilter === "pings" ? "No pings or blockers needing input." : "No messages yet."));
     } else {
       let lastDate = "";
       let lastSenderKey = "";
@@ -234,11 +459,21 @@
         const senderName = m.sender_handle || m.sender_principal || "unknown";
         const senderKey = `${m.participant_id || senderName}|${m.sender_principal || ""}`;
         const tMs = m.created_at ? new Date(m.created_at).getTime() : 0;
-        const grouped = senderKey === lastSenderKey && tMs > 0 && lastTimeMs > 0 && (tMs - lastTimeMs) < 180000 && m.kind === "message";
-        const selfMsg = isOperatorMessage(m);
+        const pinged = isPingToHuman(m, view);
+        const resolved = resolvedSet.has(m.seq);
+        const grouped =
+          senderKey === lastSenderKey &&
+          tMs > 0 &&
+          lastTimeMs > 0 &&
+          (tMs - lastTimeMs) < 180000 &&
+          m.kind === "message" &&
+          !pinged &&
+          !m.reply_to;
+        const selfMsg = isSelfMessage(m, view);
 
         const row = document.createElement("div");
         row.className = "msg-row" + (selfMsg ? " self" : "") + (grouped ? " grouped" : "");
+        row.dataset.seq = String(m.seq);
 
         const avatar = document.createElement("div");
         avatar.className = "msg-avatar" + (grouped ? " spacer" : "");
@@ -250,9 +485,14 @@
         row.appendChild(avatar);
 
         const bubble = document.createElement("div");
-        bubble.className = "bubble" + (m.kind === "blocker" ? " blocker" : m.kind === "decision" ? " decision" : "");
+        let bClass = "bubble";
+        if (m.kind === "blocker") bClass += " blocker";
+        else if (m.kind === "decision") bClass += " decision";
+        if (pinged && !resolved) bClass += " ping-human";
+        if (resolved) bClass += " resolved";
+        bubble.className = bClass;
 
-        if (!grouped || m.kind !== "message" || m.to) {
+        if (!grouped || m.kind !== "message" || m.to || pinged || resolved) {
           const head = document.createElement("div");
           head.className = "bubble-head";
 
@@ -274,7 +514,29 @@
             kind.textContent = m.kind;
             head.appendChild(kind);
           }
+
+          if (pinged && !resolved) {
+            const pBadge = document.createElement("span");
+            pBadge.className = "bubble-kind ping";
+            pBadge.textContent = "pinged you";
+            head.appendChild(pBadge);
+          } else if (resolved) {
+            const rBadge = document.createElement("span");
+            rBadge.className = "bubble-kind resolved";
+            rBadge.textContent = "resolved";
+            head.appendChild(rBadge);
+          }
+
           bubble.appendChild(head);
+        }
+
+        if (m.reply_to > 0) {
+          const refBtn = document.createElement("button");
+          refBtn.type = "button";
+          refBtn.className = "bubble-reply-ref";
+          refBtn.textContent = `↩ #${m.reply_to}`;
+          refBtn.addEventListener("click", () => scrollToMessage(m.reply_to));
+          bubble.appendChild(refBtn);
         }
 
         const body = document.createElement("div");
@@ -284,15 +546,42 @@
 
         const foot = document.createElement("div");
         foot.className = "bubble-foot";
+
+        if (view.can_post) {
+          const actions = document.createElement("div");
+          actions.className = "bubble-actions";
+
+          const replyBtn = document.createElement("button");
+          replyBtn.type = "button";
+          replyBtn.className = "bubble-action-btn";
+          replyBtn.textContent = "Reply";
+          replyBtn.addEventListener("click", () => setReply(m.seq, selfMsg ? "" : senderName, { approve: false }));
+          actions.appendChild(replyBtn);
+
+          if (pinged && !resolved) {
+            const approveBtn = document.createElement("button");
+            approveBtn.type = "button";
+            approveBtn.className = "bubble-action-btn approve";
+            approveBtn.textContent = "Approve";
+            approveBtn.addEventListener("click", () => setReply(m.seq, senderName, { approve: true }));
+            actions.appendChild(approveBtn);
+          }
+
+          foot.appendChild(actions);
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "bubble-foot-meta";
         const seqSpan = document.createElement("span");
         seqSpan.textContent = `#${m.seq}`;
-        foot.appendChild(seqSpan);
+        meta.appendChild(seqSpan);
         if (m.created_at) {
           const ts = document.createElement("span");
           ts.textContent = fmtTime24(m.created_at);
           ts.title = fmtTime24Sec(m.created_at);
-          foot.appendChild(ts);
+          meta.appendChild(ts);
         }
+        foot.appendChild(meta);
         bubble.appendChild(foot);
 
         row.appendChild(bubble);
@@ -473,16 +762,13 @@
 
   async function init() {
     syncDrawer();
+    syncNotifyButton();
     const meta = await apiGet("/api/meta");
     state.mode = meta.mode || "local";
     state.capabilities = meta.capabilities || state.capabilities;
     state.profiles = Array.isArray(meta.profiles) ? meta.profiles : [];
     state.profile = meta.default_profile || (state.profiles[0] ? state.profiles[0].name : "");
     state.board = meta.default_board || (state.profiles[0] && state.profiles[0].board) || "default";
-
-    const modeBadge = $("mode-badge");
-    modeBadge.textContent = state.mode === "remote" ? "Remote viewer" : "Local operator";
-    modeBadge.className = state.mode === "remote" ? "pill pill-warn" : "pill pill-ok";
 
     if (state.mode === "remote") {
       const pWrap = $("profile-wrap");
@@ -491,7 +777,8 @@
       for (const p of state.profiles) {
         const opt = document.createElement("option");
         opt.value = p.name;
-        opt.textContent = p.board ? `${p.name} (${p.board})` : p.name;
+        const roleSuffix = p.role === "human" ? " · human" : "";
+        opt.textContent = p.board ? `${p.name} (${p.board}${roleSuffix})` : `${p.name}${roleSuffix}`;
         if (p.name === state.profile) opt.selected = true;
         pSel.appendChild(opt);
       }
@@ -502,22 +789,19 @@
         if (matched && matched.board) state.board = matched.board;
         state.hasScrolledInitially = false;
         state.lastSeqRendered = -1;
+        clearReply();
         refreshBoard();
         connectSSE();
       });
     }
 
-    if (state.capabilities.post) {
-      $("post-form").classList.remove("hidden");
-    } else {
-      $("readonly-bar").classList.remove("hidden");
-    }
     if (state.capabilities.add_member) $("member-panel").classList.remove("hidden");
 
     $("board-select").addEventListener("change", (e) => {
       state.board = e.target.value;
       state.hasScrolledInitially = false;
       state.lastSeqRendered = -1;
+      clearReply();
       refreshBoard();
     });
 
@@ -525,9 +809,46 @@
       state.board = e.target.value.trim() || "default";
       state.hasScrolledInitially = false;
       state.lastSeqRendered = -1;
+      clearReply();
       refreshBoard();
       connectSSE();
     });
+
+    $("btn-notify").addEventListener("click", async () => {
+      if (!("Notification" in window)) return;
+      if (state.notifyEnabled) {
+        state.notifyEnabled = false;
+        syncNotifyButton();
+        return;
+      }
+      if (Notification.permission === "granted") {
+        state.notifyEnabled = true;
+        syncNotifyButton();
+        return;
+      }
+      try {
+        const perm = await Notification.requestPermission();
+        state.notifyEnabled = perm === "granted";
+        if (perm === "denied") {
+          setBanner("Browser notifications blocked; enable in browser site settings.");
+        }
+      } catch (_) {}
+      syncNotifyButton();
+    });
+
+    $("btn-jump-ping").addEventListener("click", () => {
+      if (state.kindFilter !== "all" && state.kindFilter !== "pings") {
+        state.kindFilter = "all";
+        document.querySelectorAll(".tab").forEach((b) => {
+          b.classList.toggle("active", b.dataset.kind === "all");
+        });
+        renderView();
+      }
+      scrollToMessage(state.latestPingSeq);
+    });
+
+    $("btn-clear-reply").addEventListener("click", () => clearReply());
+    $("post-handle").addEventListener("input", () => { state.handleTouched = true; });
 
     $("btn-refresh").addEventListener("click", () => refreshBoard());
     $("btn-toggle-drawer").addEventListener("click", () => {
@@ -555,13 +876,23 @@
       const bodyEl = $("post-body");
       const text = bodyEl.value.trim();
       if (!text) return;
+      const defaultHandle = (state.view && state.view.human_handle) || (state.mode === "local" ? "Operator" : "Human");
       try {
         await apiPost("/api/post", {
+          profile: state.profile,
           board: state.board,
-          handle: $("post-handle").value.trim() || "Operator",
+          handle: $("post-handle").value.trim() || defaultHandle,
           body: text,
+          kind: $("post-kind").value || "message",
+          to: $("post-to").value || "",
+          reply_to: state.replyTo || 0,
         });
         bodyEl.value = "";
+        $("post-kind").value = "message";
+        if (state.replyTo > 0) {
+          $("post-to").value = "";
+        }
+        clearReply();
         await refreshBoard();
       } catch (err) {
         setBanner(err.message);

@@ -49,8 +49,8 @@ func runTeamBoard(ctx context.Context, workspaceRoot string, rest []string, stdo
 func printTeamBoardUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: gemini-harness [--workspace-root DIR] teamboard <serve|ui|profile|member> [flags]")
 	fmt.Fprintf(w, "  serve   [--listen 127.0.0.1:8767] [--ui-listen 127.0.0.1:8768] [--data-dir DIR] [--max-messages %d] [--default-lease-sec %d]\n", teamboard.DefaultMaxMessages, teamboard.DefaultLeaseTTLSec)
-	fmt.Fprintln(w, "  ui      [--listen 127.0.0.1:8768] [--profile NAME] [--board NAME] [--poll-sec 3]")
-	fmt.Fprintln(w, "  profile set <name> --url URL --token TOKEN [--board BOARD] | list | delete <name>")
+	fmt.Fprintln(w, "  ui      [--listen 127.0.0.1:8768] [--profile NAME] [--board NAME] [--profiles-file PATH] [--writable] [--handle Human] [--poll-sec 3]")
+	fmt.Fprintln(w, "  profile set <name> --url URL --token TOKEN [--board BOARD] [--role viewer|human] [--profiles-file PATH] | list [--profiles-file PATH] | delete <name> [--profiles-file PATH]")
 	fmt.Fprintln(w, "  member  add <board> <principal> [--label LABEL] [--data-dir DIR] | revoke <board> <target> [--data-dir DIR]")
 }
 
@@ -175,13 +175,27 @@ func runTeamBoardServe(ctx context.Context, workspaceRoot string, args []string,
 	return 0, nil
 }
 
+func openProfileStore(workspaceRoot, profilesFile string) (*teamboard.ProfileStore, error) {
+	if p := strings.TrimSpace(profilesFile); p != "" {
+		return teamboard.NewProfileStoreAt(p)
+	}
+	root, err := resolveTeamBoardWorkspace(workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	return teamboard.NewProfileStore(root)
+}
+
 func runTeamBoardUI(ctx context.Context, workspaceRoot string, args []string, stdout, stderr io.Writer) (int, error) {
 	flags := flag.NewFlagSet("gemini-harness teamboard ui", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	listen := flags.String("listen", "127.0.0.1:8768", "loopback HTTP listen address for standalone remote Team Board viewer")
-	profile := flags.String("profile", "", "default credential profile name from teamboard-profiles.json")
+	profile := flags.String("profile", "", "default credential profile name")
 	board := flags.String("board", "", "default board name overriding profile board")
-	pollSec := flags.Int("poll-sec", 3, "remote refresh interval in seconds for SSE stream")
+	profilesFile := flags.String("profiles-file", "", "optional isolated profiles JSON path (e.g. ~/.config/gemini-harness/human-profiles.json)")
+	writable := flags.Bool("writable", false, "enable chat composer even for viewer profiles (profiles with --role human enable composer automatically)")
+	handle := flags.String("handle", "Human", "default display handle when posting from remote human profile")
+	pollSec := flags.Int("poll-sec", 3, "remote refresh/long-poll interval in seconds")
 	allowNonLoopback := flags.Bool("allow-non-loopback", false, "allow binding --listen to a non-loopback interface")
 	if err := flags.Parse(args); err != nil {
 		return flagError(err)
@@ -198,11 +212,7 @@ func runTeamBoardUI(ctx context.Context, workspaceRoot string, args []string, st
 		return 2, errors.New("--poll-sec must be >= 1")
 	}
 
-	root, err := resolveTeamBoardWorkspace(workspaceRoot)
-	if err != nil {
-		return 1, err
-	}
-	store, err := teamboard.NewProfileStore(root)
+	store, err := openProfileStore(workspaceRoot, *profilesFile)
 	if err != nil {
 		return 1, err
 	}
@@ -215,6 +225,8 @@ func runTeamBoardUI(ctx context.Context, workspaceRoot string, args []string, st
 	uiHandler, err := teamboardui.NewRemoteServer(store, teamboardui.RemoteOptions{
 		DefaultProfile: strings.TrimSpace(*profile),
 		DefaultBoard:   strings.TrimSpace(*board),
+		HumanHandle:    strings.TrimSpace(*handle),
+		Writable:       *writable,
 		PollInterval:   time.Duration(*pollSec) * time.Second,
 	}, teamboardui.ServerOptions{
 		Host:             ln.Addr().String(),
@@ -254,14 +266,6 @@ func runTeamBoardProfile(workspaceRoot string, args []string, stdout, stderr io.
 		printTeamBoardUsage(stderr)
 		return 0, nil
 	}
-	root, err := resolveTeamBoardWorkspace(workspaceRoot)
-	if err != nil {
-		return 1, err
-	}
-	store, err := teamboard.NewProfileStore(root)
-	if err != nil {
-		return 1, err
-	}
 	switch args[0] {
 	case "set":
 		flags := flag.NewFlagSet("gemini-harness teamboard profile set", flag.ContinueOnError)
@@ -269,20 +273,36 @@ func runTeamBoardProfile(workspaceRoot string, args []string, stdout, stderr io.
 		rawURL := flags.String("url", "", "remote Team Board base URL (HTTPS or loopback HTTP)")
 		token := flags.String("token", "", "bearer token for remote Team Board authentication")
 		board := flags.String("board", "", "optional default board name for this profile")
+		role := flags.String("role", "", "optional UI profile role: viewer (read-only) or human (enables composer)")
+		profilesFile := flags.String("profiles-file", "", "optional isolated profiles JSON path")
 		pos, flagArgs := splitPositionalAndFlags(args[1:], 1)
 		if err := flags.Parse(flagArgs); err != nil {
 			return flagError(err)
 		}
 		pos = append(pos, flags.Args()...)
 		if len(pos) != 1 {
-			return 2, errors.New("usage: gemini-harness teamboard profile set <name> --url URL --token TOKEN [--board BOARD]")
+			return 2, errors.New("usage: gemini-harness teamboard profile set <name> --url URL --token TOKEN [--board BOARD] [--role viewer|human] [--profiles-file PATH]")
 		}
-		if err := store.SetWithBoard(pos[0], *rawURL, *token, *board); err != nil {
+		store, err := openProfileStore(workspaceRoot, *profilesFile)
+		if err != nil {
+			return 1, err
+		}
+		if err := store.SetFull(pos[0], *rawURL, *token, *board, *role); err != nil {
 			return 1, err
 		}
 		fmt.Fprintf(stdout, "Saved credential profile %q (%s)\n", pos[0], *rawURL)
 		return 0, nil
 	case "list":
+		flags := flag.NewFlagSet("gemini-harness teamboard profile list", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		profilesFile := flags.String("profiles-file", "", "optional isolated profiles JSON path")
+		if err := flags.Parse(args[1:]); err != nil {
+			return flagError(err)
+		}
+		store, err := openProfileStore(workspaceRoot, *profilesFile)
+		if err != nil {
+			return 1, err
+		}
 		profiles := store.List()
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
@@ -291,17 +311,25 @@ func runTeamBoardProfile(workspaceRoot string, args []string, stdout, stderr io.
 		}
 		return 0, nil
 	case "delete":
-		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
-			printTeamBoardUsage(stderr)
-			return 0, nil
+		flags := flag.NewFlagSet("gemini-harness teamboard profile delete", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		profilesFile := flags.String("profiles-file", "", "optional isolated profiles JSON path")
+		pos, flagArgs := splitPositionalAndFlags(args[1:], 1)
+		if err := flags.Parse(flagArgs); err != nil {
+			return flagError(err)
 		}
-		if len(args) != 2 {
-			return 2, errors.New("usage: gemini-harness teamboard profile delete <name>")
+		pos = append(pos, flags.Args()...)
+		if len(pos) != 1 {
+			return 2, errors.New("usage: gemini-harness teamboard profile delete <name> [--profiles-file PATH]")
 		}
-		if err := store.Delete(args[1]); err != nil {
+		store, err := openProfileStore(workspaceRoot, *profilesFile)
+		if err != nil {
 			return 1, err
 		}
-		fmt.Fprintf(stdout, "Deleted credential profile %q\n", args[1])
+		if err := store.Delete(pos[0]); err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(stdout, "Deleted credential profile %q\n", pos[0])
 		return 0, nil
 	default:
 		printTeamBoardUsage(stderr)

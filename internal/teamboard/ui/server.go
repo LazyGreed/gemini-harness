@@ -37,6 +37,7 @@ type Server struct {
 	allowNonLoopback bool
 	token            string
 	provider         Provider
+	poster           PostActions
 	operator         OperatorActions
 	sseClients       atomic.Int32
 }
@@ -54,6 +55,10 @@ func NewServer(provider Provider, opts ServerOptions) (*Server, error) {
 	if _, err := rand.Read(raw); err != nil {
 		return nil, fmt.Errorf("generate csrf token: %w", err)
 	}
+	var poster PostActions
+	if v, ok := provider.(PostActions); ok {
+		poster = v
+	}
 	var op OperatorActions
 	if v, ok := provider.(OperatorActions); ok {
 		op = v
@@ -63,6 +68,7 @@ func NewServer(provider Provider, opts ServerOptions) (*Server, error) {
 		allowNonLoopback: opts.AllowNonLoopback,
 		token:            hex.EncodeToString(raw),
 		provider:         provider,
+		poster:           poster,
 		operator:         op,
 	}, nil
 }
@@ -163,11 +169,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.handleEvents(w, r)
 		}
 	case "/api/post":
-		s.handleOperatorPost(w, r, sameOrigin, func(body map[string]any) (int, any) {
-			board, _ := body["board"].(string)
-			handle, _ := body["handle"].(string)
-			text, _ := body["body"].(string)
-			msg, err := s.operator.Post(board, handle, text)
+		s.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
+			if s.poster == nil {
+				return http.StatusForbidden, map[string]any{"ok": false, "error": "posting is disabled"}
+			}
+			var replyTo int64
+			switch v := body["reply_to"].(type) {
+			case float64:
+				replyTo = int64(v)
+			case json.Number:
+				if n, err := v.Int64(); err == nil {
+					replyTo = n
+				}
+			}
+			req := PostRequest{
+				Profile: strField(body, "profile"),
+				Board:   strField(body, "board"),
+				Handle:  strField(body, "handle"),
+				Body:    strField(body, "body"),
+				Kind:    strField(body, "kind"),
+				To:      strField(body, "to"),
+				ReplyTo: replyTo,
+			}
+			msg, err := s.poster.Post(ctx, req)
 			if err != nil {
 				return mapStatus(err), map[string]any{"ok": false, "error": err.Error()}
 			}
@@ -310,7 +334,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleOperatorPost(w http.ResponseWriter, r *http.Request, sameOrigin bool, fn func(map[string]any) (int, any)) {
+func (s *Server) handleJSONPost(w http.ResponseWriter, r *http.Request, sameOrigin bool, fn func(context.Context, map[string]any) (int, any)) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
@@ -321,10 +345,6 @@ func (s *Server) handleOperatorPost(w http.ResponseWriter, r *http.Request, same
 	csrf := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
 	if subtle.ConstantTimeCompare([]byte(csrf), []byte(s.token)) != 1 {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "invalid CSRF token"})
-		return
-	}
-	if s.operator == nil {
-		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "operator mutations are disabled in remote viewer mode"})
 		return
 	}
 
@@ -338,8 +358,24 @@ func (s *Server) handleOperatorPost(w http.ResponseWriter, r *http.Request, same
 	if body == nil {
 		body = map[string]any{}
 	}
-	status, payload := fn(body)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	status, payload := fn(ctx, body)
 	writeJSON(w, status, payload)
+}
+
+func (s *Server) handleOperatorPost(w http.ResponseWriter, r *http.Request, sameOrigin bool, fn func(map[string]any) (int, any)) {
+	s.handleJSONPost(w, r, sameOrigin, func(_ context.Context, body map[string]any) (int, any) {
+		if s.operator == nil {
+			return http.StatusForbidden, map[string]any{"ok": false, "error": "operator mutations are disabled in remote viewer mode"}
+		}
+		return fn(body)
+	})
+}
+
+func strField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return strings.TrimSpace(v)
 }
 
 func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {

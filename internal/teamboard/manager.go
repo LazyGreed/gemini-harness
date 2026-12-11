@@ -1048,6 +1048,11 @@ func (m *Manager) Summary(projectID string) Summary {
 
 // OperatorPost posts a message directly from the local operator / Control Center.
 func (m *Manager) OperatorPost(board, handle, body string) (Message, error) {
+	return m.OperatorPostEx(board, handle, body, string(MessageKindMessage), "", 0)
+}
+
+// OperatorPostEx posts an operator message with explicit kind, target recipient, and optional reply_to sequence.
+func (m *Manager) OperatorPostEx(board, handle, body, rawKind, to string, replyTo int64) (Message, error) {
 	boardName, err := normalizeBoardName(board)
 	if err != nil {
 		return Message{}, err
@@ -1065,6 +1070,17 @@ func (m *Manager) OperatorPost(board, handle, body string) (Message, error) {
 	if len(body) > MaxBodyBytes {
 		return Message{}, fmt.Errorf("%w: body exceeds %d bytes", ErrInvalidArgument, MaxBodyBytes)
 	}
+	kind, err := ParseMessageKind(rawKind)
+	if err != nil {
+		return Message{}, err
+	}
+	cleanTo := strings.TrimSpace(to)
+	if len(cleanTo) > MaxHandleBytes {
+		return Message{}, fmt.Errorf("%w: to exceeds %d bytes", ErrInvalidArgument, MaxHandleBytes)
+	}
+	if replyTo < 0 {
+		return Message{}, fmt.Errorf("%w: reply_to must be >= 0", ErrInvalidArgument)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1078,8 +1094,10 @@ func (m *Manager) OperatorPost(board, handle, body string) (Message, error) {
 		ParticipantID:              "operator",
 		SenderHandle:               cleanHandle,
 		SenderPrincipal:            "operator",
-		Kind:                       MessageKindMessage,
+		Kind:                       kind,
 		Body:                       body,
+		To:                         cleanTo,
+		ReplyTo:                    replyTo,
 		UntrustedCollaborationData: true,
 		CreatedAt:                  now,
 	}
