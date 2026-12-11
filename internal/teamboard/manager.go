@@ -49,6 +49,8 @@ type Manager struct {
 	subscribers map[chan struct{}]struct{}
 	// remoteParticipants maps participant_id -> remoteBinding for implicit follow-up routing.
 	remoteParticipants map[string]remoteBinding
+	// inbox tracks active local/remote sessions for tool-response ping piggybacking.
+	inbox *pingInbox
 }
 
 // New initializes a persistent Team Board Manager using the system UTC clock.
@@ -126,6 +128,7 @@ func NewWithClock(workspaceRoot string, opts Options, now func() time.Time) (*Ma
 		readWaiters:        make(map[string]map[chan struct{}]struct{}),
 		subscribers:        make(map[chan struct{}]struct{}),
 		remoteParticipants: make(map[string]remoteBinding),
+		inbox:              newPingInbox(),
 	}
 
 	m.mu.Lock()
@@ -152,6 +155,14 @@ func (m *Manager) Profiles() *ProfileStore {
 	return m.profiles
 }
 
+// Close stops background remote ping watchers and waits for them to exit.
+func (m *Manager) Close() error {
+	if m != nil && m.inbox != nil {
+		m.inbox.close()
+	}
+	return nil
+}
+
 // Call dispatches a team_board action (join, leave, status, read, post, claim, release).
 func (m *Manager) Call(ctx context.Context, principal string, idempotencyKey string, args map[string]any) (any, error) {
 	if err := ctx.Err(); err != nil {
@@ -169,7 +180,7 @@ func (m *Manager) Call(ctx context.Context, principal string, idempotencyKey str
 	if remote, ok, err := m.resolveRemoteTarget(args); err != nil {
 		return nil, err
 	} else if ok {
-		return m.callRemote(ctx, action, idempotencyKey, args, remote)
+		return m.callRemote(ctx, principal, action, idempotencyKey, args, remote)
 	}
 
 	cleanPrincipal := strings.TrimSpace(principal)
@@ -226,7 +237,7 @@ func (m *Manager) resolveRemoteTarget(args map[string]any) (remoteBinding, bool,
 	return remoteBinding{}, false, nil
 }
 
-func (m *Manager) callRemote(ctx context.Context, action, idempotencyKey string, args map[string]any, target remoteBinding) (any, error) {
+func (m *Manager) callRemote(ctx context.Context, principal, action, idempotencyKey string, args map[string]any, target remoteBinding) (any, error) {
 	if m.profiles == nil {
 		return nil, fmt.Errorf("%w: credential profile store is not configured", ErrUnauthorized)
 	}
@@ -257,19 +268,55 @@ func (m *Manager) callRemote(ctx context.Context, action, idempotencyKey string,
 	if err != nil {
 		return nil, err
 	}
-	if action == "join" {
+	switch action {
+	case "join":
 		if rm, ok := res.(map[string]any); ok {
 			if pid, ok := rm["participant_id"].(string); ok && pid != "" {
 				m.mu.Lock()
 				m.remoteParticipants[pid] = remoteBinding{URL: remoteURL, ProfileName: target.ProfileName}
 				m.mu.Unlock()
+				boardName := strings.ToLower(strings.TrimSpace(argutil.Str(rm, "board", argutil.Str(args, "board", DefaultBoardName))))
+				if boardName == "" {
+					boardName = DefaultBoardName
+				}
+				handle := strings.TrimSpace(argutil.Str(args, "handle", argutil.Str(args, "name", "")))
+				if partMap, ok := rm["participant"].(map[string]any); ok {
+					if h, ok := partMap["handle"].(string); ok && strings.TrimSpace(h) != "" {
+						handle = strings.TrimSpace(h)
+					}
+				}
+				m.inbox.registerRemote(principal, boardName, pid, handle, remoteURL, target.ProfileName, prof.Token, m.httpClient)
 			}
 		}
-	} else if action == "leave" {
+	case "read":
+		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+			var seen int64
+			if c, err := argutil.ParseInt64(args, "cursor", 0, 0, 1<<62); err == nil && c > seen {
+				seen = c
+			}
+			if rm, ok := res.(map[string]any); ok {
+				if nc, err := argutil.ParseInt64(rm, "next_cursor", 0, 0, 1<<62); err == nil && nc > seen {
+					seen = nc
+				}
+			}
+			m.inbox.markRead(pid, seen)
+		}
+	case "post":
+		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+			if rm, ok := res.(map[string]any); ok {
+				if msgMap, ok := rm["message"].(map[string]any); ok {
+					if seq, err := argutil.ParseInt64(msgMap, "seq", 0, 0, 1<<62); err == nil && seq > 0 {
+						m.inbox.markRead(pid, seq)
+					}
+				}
+			}
+		}
+	case "leave":
 		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
 			m.mu.Lock()
 			delete(m.remoteParticipants, pid)
 			m.mu.Unlock()
+			m.inbox.unregister(pid)
 		}
 	}
 	return res, nil
@@ -341,6 +388,7 @@ func (m *Manager) join(principal, idempotencyKey string, args map[string]any) (a
 	if err := m.store.save(); err != nil {
 		return nil, err
 	}
+	m.inbox.registerLocal(principal, boardName, pid, handle, b.NextSeq)
 	m.notifySubscribersLocked()
 	return resp, nil
 }
@@ -407,6 +455,7 @@ func (m *Manager) leave(principal, idempotencyKey string, args map[string]any) (
 	if err := m.store.save(); err != nil {
 		return nil, err
 	}
+	m.inbox.unregister(pid)
 	m.wakeBoardWaitersLocked(boardName)
 	m.notifySubscribersLocked()
 	return resp, nil
@@ -545,6 +594,7 @@ func (m *Manager) read(ctx context.Context, principal string, args map[string]an
 
 	msgs, nextCursor, hasMore := m.collectMessagesLocked(boardName, cursor, limit)
 	if len(msgs) > 0 || waitSec == 0 {
+		m.recordSeenReceiptLocked(boardName, pid, principal, max(cursor, nextCursor), now)
 		m.mu.Unlock()
 		return buildReadResponse(boardName, cursor, nextCursor, hasMore, msgs), nil
 	}
@@ -593,6 +643,7 @@ func (m *Manager) read(ctx context.Context, principal string, args map[string]an
 				}
 			}
 			msgs, nextCursor, hasMore = m.collectMessagesLocked(boardName, cursor, limit)
+			m.recordSeenReceiptLocked(boardName, pid, principal, max(cursor, nextCursor), m.now())
 			m.mu.Unlock()
 			return buildReadResponse(boardName, cursor, nextCursor, hasMore, msgs), nil
 		case <-waitCh:
@@ -613,12 +664,43 @@ func (m *Manager) read(ctx context.Context, principal string, args map[string]an
 				}
 			}
 			msgs, nextCursor, hasMore = m.collectMessagesLocked(boardName, cursor, limit)
+			if len(msgs) > 0 {
+				m.recordSeenReceiptLocked(boardName, pid, principal, max(cursor, nextCursor), m.now())
+			}
 			m.mu.Unlock()
 			if len(msgs) > 0 {
 				return buildReadResponse(boardName, cursor, nextCursor, hasMore, msgs), nil
 			}
 		}
 	}
+}
+
+func (m *Manager) recordSeenReceiptLocked(boardName, pid, principal string, seenSeq int64, now time.Time) {
+	if pid == "" || seenSeq <= 0 {
+		return
+	}
+	b, ok := m.store.boards[boardName]
+	if !ok {
+		return
+	}
+	p, ok := b.Participants[pid]
+	if !ok || p.BoundPrincipal != principal || p.Status != ParticipantStatusActive {
+		return
+	}
+	if seenSeq > b.NextSeq {
+		seenSeq = b.NextSeq
+	}
+	m.inbox.markRead(pid, seenSeq)
+	if seenSeq <= p.LastSeenSeq {
+		return
+	}
+	p.LastSeenSeq = seenSeq
+	p.LastSeen = now
+	b.Participants[pid] = p
+	if err := m.store.save(); err != nil && m.logf != nil {
+		m.logf("teamboard: save seen receipt: %v", err)
+	}
+	m.notifySubscribersLocked()
 }
 
 func (m *Manager) collectMessagesLocked(boardName string, cursor int64, limit int) ([]Message, int64, bool) {
@@ -718,6 +800,11 @@ func (m *Manager) post(principal, idempotencyKey string, args map[string]any) (a
 	}
 
 	b.NextSeq++
+	if b.NextSeq > p.LastSeenSeq {
+		p.LastSeenSeq = b.NextSeq
+		b.Participants[p.ID] = p
+	}
+	m.inbox.markRead(p.ID, b.NextSeq)
 	msg := Message{
 		Seq:                        b.NextSeq,
 		Board:                      boardName,

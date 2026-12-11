@@ -776,6 +776,22 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 		}
 		rpcError(w, http.StatusOK, call.ID, code, msg)
 	}
+	appendPiggyback := func(reply ToolResponse) ToolResponse {
+		if s.cfg.Piggyback == nil {
+			return reply
+		}
+		notice := strings.TrimSpace(s.cfg.Piggyback(ctx, name))
+		if notice == "" {
+			return reply
+		}
+		switch content := reply.Content.(type) {
+		case []TextContent:
+			reply.Content = append(content, TextContent{Type: "text", Text: notice})
+		case []any:
+			reply.Content = append(content, TextContent{Type: "text", Text: notice})
+		}
+		return reply
+	}
 	result, callErr := s.cfg.Call(ctx, name, args)
 	isError := false
 	if callErr != nil {
@@ -791,7 +807,7 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 			}
 			reply.StructuredContent = structuredObject(encoded)
 		}
-		sendResult(reply)
+		sendResult(appendPiggyback(reply))
 		return
 	} else if status, ok := result.(interface{ ToolFailed() bool }); ok {
 		isError = status.ToolFailed()
@@ -811,7 +827,7 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 			structured = structuredObject(encoded)
 		}
 	}
-	sendResult(ToolResponse{Content: []TextContent{{"text", text}}, StructuredContent: structured, IsError: isError})
+	sendResult(appendPiggyback(ToolResponse{Content: []TextContent{{"text", text}}, StructuredContent: structured, IsError: isError}))
 }
 
 func structuredObject(encoded json.RawMessage) any {

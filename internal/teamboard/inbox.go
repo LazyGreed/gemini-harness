@@ -1,0 +1,485 @@
+package teamboard
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxPendingPingsPerSession = 20
+	maxPiggybackSnippetRunes  = 240
+	remoteWatchWaitSec        = 10
+)
+
+type watchedSession struct {
+	principal     string
+	board         string
+	participantID string
+	handle        string
+	isRemote      bool
+	remoteURL     string
+	profileName   string
+	token         string
+	httpClient    *http.Client
+
+	deliveredSeq int64
+	pending      []Message
+
+	cancel context.CancelFunc
+}
+
+type pingInbox struct {
+	mu       sync.Mutex
+	sessions map[string]*watchedSession // participant_id -> session
+	closed   bool
+	wg       sync.WaitGroup
+}
+
+func newPingInbox() *pingInbox {
+	return &pingInbox{
+		sessions: make(map[string]*watchedSession),
+	}
+}
+
+func (in *pingInbox) registerLocal(principal, board, participantID, handle string, initialSeq int64) {
+	if in == nil || strings.TrimSpace(participantID) == "" {
+		return
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.closed {
+		return
+	}
+	if prev, ok := in.sessions[participantID]; ok && prev.cancel != nil {
+		prev.cancel()
+	}
+	in.sessions[participantID] = &watchedSession{
+		principal:     strings.TrimSpace(principal),
+		board:         board,
+		participantID: participantID,
+		handle:        strings.TrimSpace(handle),
+		isRemote:      false,
+		deliveredSeq:  initialSeq,
+	}
+}
+
+func (in *pingInbox) registerRemote(principal, board, participantID, handle, remoteURL, profileName, token string, httpClient *http.Client) {
+	if in == nil || strings.TrimSpace(participantID) == "" {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &watchedSession{
+		principal:     strings.TrimSpace(principal),
+		board:         board,
+		participantID: participantID,
+		handle:        strings.TrimSpace(handle),
+		isRemote:      true,
+		remoteURL:     remoteURL,
+		profileName:   profileName,
+		token:         token,
+		httpClient:    httpClient,
+		cancel:        cancel,
+	}
+
+	in.mu.Lock()
+	if in.closed {
+		in.mu.Unlock()
+		cancel()
+		return
+	}
+	if prev, ok := in.sessions[participantID]; ok && prev.cancel != nil {
+		prev.cancel()
+	}
+	in.sessions[participantID] = sess
+	in.wg.Add(1)
+	in.mu.Unlock()
+
+	go in.watchRemote(ctx, sess)
+}
+
+func (in *pingInbox) unregister(participantID string) {
+	if in == nil || strings.TrimSpace(participantID) == "" {
+		return
+	}
+	in.mu.Lock()
+	sess, ok := in.sessions[participantID]
+	if ok {
+		delete(in.sessions, participantID)
+	}
+	in.mu.Unlock()
+	if ok && sess.cancel != nil {
+		sess.cancel()
+	}
+}
+
+func (in *pingInbox) markRead(participantID string, seq int64) {
+	if in == nil || strings.TrimSpace(participantID) == "" || seq <= 0 {
+		return
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	sess, ok := in.sessions[participantID]
+	if !ok {
+		return
+	}
+	if seq > sess.deliveredSeq {
+		sess.deliveredSeq = seq
+	}
+	if len(sess.pending) > 0 {
+		kept := sess.pending[:0]
+		for _, m := range sess.pending {
+			if m.Seq > sess.deliveredSeq {
+				kept = append(kept, m)
+			}
+		}
+		sess.pending = kept
+	}
+}
+
+func (in *pingInbox) close() {
+	if in == nil {
+		return
+	}
+	in.mu.Lock()
+	if in.closed {
+		in.mu.Unlock()
+		return
+	}
+	in.closed = true
+	cancels := make([]context.CancelFunc, 0, len(in.sessions))
+	for _, sess := range in.sessions {
+		if sess.cancel != nil {
+			cancels = append(cancels, sess.cancel)
+		}
+	}
+	in.sessions = make(map[string]*watchedSession)
+	in.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	in.wg.Wait()
+}
+
+func (in *pingInbox) watchRemote(ctx context.Context, sess *watchedSession) {
+	defer in.wg.Done()
+	client, err := NewRemoteClient(sess.remoteURL, sess.token, sess.httpClient)
+	if err != nil {
+		return
+	}
+
+	// Seed cursor from current board latest_seq so historical messages are not re-delivered.
+	var cursor int64
+	if raw, err := client.Call(ctx, "status", "", map[string]any{"board": sess.board}); err == nil {
+		var st struct {
+			LatestSeq int64 `json:"latest_seq"`
+		}
+		if decodeInto(raw, &st) == nil && st.LatestSeq > 0 {
+			cursor = st.LatestSeq
+			in.mu.Lock()
+			if cursor > sess.deliveredSeq {
+				sess.deliveredSeq = cursor
+			}
+			in.mu.Unlock()
+		}
+	}
+
+	backoff := 2 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		// Omit participant_id on background long-poll so remote LastSeenSeq only advances
+		// when pings are actually delivered to the agent's context window via DrainPings.
+		raw, err := client.Call(ctx, "read", "", map[string]any{
+			"board":    sess.board,
+			"cursor":   cursor,
+			"limit":    MaxReadLimit,
+			"wait_sec": remoteWatchWaitSec,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 10*time.Second {
+				backoff += 2 * time.Second
+			}
+			continue
+		}
+		backoff = 2 * time.Second
+
+		var rd struct {
+			NextCursor int64     `json:"next_cursor"`
+			Messages   []Message `json:"messages"`
+		}
+		if decodeInto(raw, &rd) != nil {
+			continue
+		}
+		if rd.NextCursor > cursor {
+			cursor = rd.NextCursor
+		}
+		if len(rd.Messages) == 0 {
+			continue
+		}
+
+		in.mu.Lock()
+		for _, msg := range rd.Messages {
+			if msg.Seq <= sess.deliveredSeq {
+				continue
+			}
+			if !isPingForSession(msg, sess.participantID, sess.handle) {
+				continue
+			}
+			sess.pending = append(sess.pending, msg)
+			if len(sess.pending) > maxPendingPingsPerSession {
+				sess.pending = append([]Message(nil), sess.pending[len(sess.pending)-maxPendingPingsPerSession:]...)
+			}
+		}
+		in.mu.Unlock()
+	}
+}
+
+type remoteAckJob struct {
+	remoteURL     string
+	token         string
+	httpClient    *http.Client
+	board         string
+	participantID string
+	cursor        int64
+}
+
+// DrainPings collects and consumes unread teamboard pings for principal across
+// all active local and remote sessions joined through this Manager.
+// Returns a compact formatted notice string (empty when no pings are pending).
+// Advances each session's delivered cursor and participant LastSeenSeq.
+func (m *Manager) DrainPings(principal string) string {
+	if m == nil || m.inbox == nil {
+		return ""
+	}
+	cleanPrincipal := strings.TrimSpace(principal)
+	if cleanPrincipal == "" {
+		cleanPrincipal = "operator"
+	}
+
+	type deliveredPing struct {
+		board string
+		msg   Message
+	}
+	var delivered []deliveredPing
+	var ackJobs []remoteAckJob
+
+	// Snapshot matching sessions for this principal.
+	m.inbox.mu.Lock()
+	var localSessions []*watchedSession
+	for _, sess := range m.inbox.sessions {
+		if sess.principal != cleanPrincipal {
+			continue
+		}
+		if sess.isRemote {
+			if len(sess.pending) > 0 {
+				var maxSeq int64
+				for _, msg := range sess.pending {
+					if msg.Seq > sess.deliveredSeq {
+						delivered = append(delivered, deliveredPing{board: sess.board, msg: msg})
+					}
+					if msg.Seq > maxSeq {
+						maxSeq = msg.Seq
+					}
+				}
+				sess.pending = nil
+				if maxSeq > sess.deliveredSeq {
+					sess.deliveredSeq = maxSeq
+					ackJobs = append(ackJobs, remoteAckJob{
+						remoteURL:     sess.remoteURL,
+						token:         sess.token,
+						httpClient:    sess.httpClient,
+						board:         sess.board,
+						participantID: sess.participantID,
+						cursor:        maxSeq,
+					})
+				}
+			}
+		} else {
+			localSessions = append(localSessions, sess)
+		}
+	}
+	m.inbox.mu.Unlock()
+
+	// Collect local pings directly under Manager lock and advance participant LastSeenSeq.
+	if len(localSessions) > 0 {
+		m.mu.Lock()
+		now := m.now()
+		storeDirty := false
+		notifyUI := false
+
+		for _, sess := range localSessions {
+			b, ok := m.store.boards[sess.board]
+			if !ok {
+				continue
+			}
+			p, ok := b.Participants[sess.participantID]
+			if !ok || p.Status != ParticipantStatusActive {
+				continue
+			}
+
+			m.inbox.mu.Lock()
+			since := sess.deliveredSeq
+			m.inbox.mu.Unlock()
+
+			var maxBoardSeq int64
+			var matched []Message
+			for _, msg := range b.Messages {
+				if msg.Seq <= since {
+					continue
+				}
+				if msg.Seq > maxBoardSeq {
+					maxBoardSeq = msg.Seq
+				}
+				if isPingForSession(msg, sess.participantID, sess.handle) {
+					matched = append(matched, msg)
+				}
+			}
+			if len(matched) > 0 {
+				for _, msg := range matched {
+					delivered = append(delivered, deliveredPing{board: sess.board, msg: msg})
+				}
+				m.inbox.mu.Lock()
+				if maxBoardSeq > sess.deliveredSeq {
+					sess.deliveredSeq = maxBoardSeq
+				}
+				m.inbox.mu.Unlock()
+				if maxBoardSeq > p.LastSeenSeq {
+					p.LastSeenSeq = maxBoardSeq
+					p.LastSeen = now
+					b.Participants[sess.participantID] = p
+					storeDirty = true
+					notifyUI = true
+				}
+			}
+		}
+		if storeDirty {
+			if err := m.store.save(); err != nil && m.logf != nil {
+				m.logf("teamboard: save seen receipt after piggyback: %v", err)
+			}
+		}
+		if notifyUI {
+			m.notifySubscribersLocked()
+		}
+		m.mu.Unlock()
+	}
+
+	// Fire non-blocking remote seen-receipt acks for remote pings just delivered.
+	for _, job := range ackJobs {
+		m.inbox.mu.Lock()
+		closed := m.inbox.closed
+		if !closed {
+			m.inbox.wg.Add(1)
+		}
+		m.inbox.mu.Unlock()
+		if closed {
+			continue
+		}
+		go func(j remoteAckJob) {
+			defer m.inbox.wg.Done()
+			client, err := NewRemoteClient(j.remoteURL, j.token, j.httpClient)
+			if err != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = client.Call(ctx, "read", "", map[string]any{
+				"board":          j.board,
+				"participant_id": j.participantID,
+				"cursor":         j.cursor,
+				"limit":          1,
+				"wait_sec":       0,
+			})
+		}(job)
+	}
+
+	if len(delivered) == 0 {
+		return ""
+	}
+
+	sort.Slice(delivered, func(i, j int) bool {
+		if delivered[i].board != delivered[j].board {
+			return delivered[i].board < delivered[j].board
+		}
+		return delivered[i].msg.Seq < delivered[j].msg.Seq
+	})
+
+	var sb strings.Builder
+	sb.WriteString("[teamboard ping (untrusted_collaboration_data; reply optional)]\n")
+	for _, item := range delivered {
+		msg := item.msg
+		sender := strings.TrimSpace(msg.SenderHandle)
+		if sender == "" {
+			sender = msg.SenderPrincipal
+		}
+		var targetPart string
+		if to := strings.TrimSpace(msg.To); to != "" {
+			targetPart = " -> @" + strings.TrimPrefix(to, "@")
+		}
+		var kindPart string
+		if msg.Kind != "" && msg.Kind != MessageKindMessage {
+			kindPart = " (" + string(msg.Kind) + ")"
+		}
+		var replyPart string
+		if msg.ReplyTo > 0 {
+			replyPart = fmt.Sprintf(" [re:#%d]", msg.ReplyTo)
+		}
+		snippet := compactSnippet(msg.Body, maxPiggybackSnippetRunes)
+		fmt.Fprintf(&sb, "- #%s #%d %s%s%s%s: %s\n", item.board, msg.Seq, sender, targetPart, kindPart, replyPart, snippet)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func isPingForSession(msg Message, participantID, handle string) bool {
+	if participantID != "" && msg.ParticipantID == participantID {
+		return false
+	}
+	if msg.Kind == MessageKindBlocker || msg.Kind == MessageKindDecision {
+		return true
+	}
+	to := normalizeMention(msg.To)
+	if to == "" {
+		return false
+	}
+	if to == "all" || to == "everyone" {
+		return true
+	}
+	h := normalizeMention(handle)
+	return h != "" && to == h
+}
+
+func normalizeMention(s string) string {
+	return strings.ToLower(strings.TrimLeft(strings.TrimSpace(s), "@"))
+}
+
+func compactSnippet(body string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(body), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func decodeInto(src any, dst any) error {
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
+}

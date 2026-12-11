@@ -117,6 +117,7 @@ type Participant struct {
 	Status         ParticipantStatus `json:"status"`
 	JoinedAt       time.Time         `json:"joined_at"`
 	LastSeen       time.Time         `json:"last_seen"`
+	LastSeenSeq    int64             `json:"last_seen_seq,omitempty"`
 	LeftAt         *time.Time        `json:"left_at,omitempty"`
 	RevokedAt      *time.Time        `json:"revoked_at,omitempty"`
 }

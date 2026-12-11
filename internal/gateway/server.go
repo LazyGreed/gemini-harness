@@ -30,6 +30,7 @@ type Config struct {
 	Resources          []Resource
 	ResourceTemplates  []ResourceTemplate
 	Call               func(context.Context, string, map[string]any) (any, error)
+	Piggyback          func(context.Context, string) string
 	ReadResource       func(context.Context, string) (string, error)
 	ListPrompts        func(context.Context) ([]Prompt, error)
 	GetPrompt          func(context.Context, string, map[string]string) (*PromptResult, error)

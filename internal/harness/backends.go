@@ -452,6 +452,17 @@ func (app *Application) callTeamBoard(ctx context.Context, name string, args map
 	return app.teamboard.Call(ctx, principal, dispatch.IdempotencyKey(ctx), args)
 }
 
+func (app *Application) teamBoardPiggyback(ctx context.Context, _ string) string {
+	if app.teamboard == nil {
+		return ""
+	}
+	principal := strings.TrimSpace(gateway.Principal(ctx))
+	if principal == "" {
+		principal = "operator"
+	}
+	return app.teamboard.DrainPings(principal)
+}
+
 func (app *Application) callGitOps(ctx context.Context, name string, args map[string]any) (any, error) {
 	if name != "git_ops" {
 		return nil, fmt.Errorf("unknown gitops tool %q", name)

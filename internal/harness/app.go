@@ -322,7 +322,7 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	var err error
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: GatewayHosts(cfg), Tools: dispatch.GatewayTools(published, cfg.StructuredOutput),
-		Call: app.dispatch.Call, Resources: WorkspaceResources, ResourceTemplates: WorkspaceResourceTemplates,
+		Call: app.dispatch.Call, Piggyback: app.teamBoardPiggyback, Resources: WorkspaceResources, ResourceTemplates: WorkspaceResourceTemplates,
 		ReadResource: app.ReadResource, ListPrompts: app.ListPrompts, GetPrompt: app.GetPrompt, Health: app.Health,
 		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy,
 	})
@@ -503,6 +503,9 @@ func (app *Application) Close() error {
 	var errs []error
 	if app.gateway != nil {
 		errs = append(errs, app.gateway.Close())
+	}
+	if app.teamboard != nil {
+		errs = append(errs, app.teamboard.Close())
 	}
 	if app.pty != nil {
 		errs = append(errs, app.pty.Close())

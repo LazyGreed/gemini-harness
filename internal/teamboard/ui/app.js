@@ -572,6 +572,25 @@
 
         const meta = document.createElement("div");
         meta.className = "bubble-foot-meta";
+        const seenHandles = [];
+        for (const p of parts) {
+          if (p.status !== "active" || !(p.last_seen_seq >= m.seq)) continue;
+          if (m.participant_id && p.participant_id === m.participant_id) continue;
+          if (selfMsg && normTarget(p.handle) === normTarget(m.sender_handle)) continue;
+          const label = (p.handle || p.participant_id || "").trim();
+          if (label && !seenHandles.includes(label)) seenHandles.push(label);
+        }
+        const showSeen = seenHandles.length > 0 && (selfMsg || m.to || m.kind !== "message" || m.seq === latestSeq);
+        if (showSeen) {
+          const seenSpan = document.createElement("span");
+          seenSpan.className = "bubble-seen";
+          const shown = seenHandles.length <= 3
+            ? seenHandles.join(", ")
+            : `${seenHandles.slice(0, 2).join(", ")} +${seenHandles.length - 2}`;
+          seenSpan.textContent = `✓ seen by ${shown}`;
+          seenSpan.title = `Seen by: ${seenHandles.join(", ")}`;
+          meta.appendChild(seenSpan);
+        }
         const seqSpan = document.createElement("span");
         seqSpan.textContent = `#${m.seq}`;
         meta.appendChild(seqSpan);
@@ -617,7 +636,8 @@
         title.textContent = `${p.handle || p.participant_id} (${p.status})`;
         const sub = document.createElement("div");
         sub.className = "row-sub";
-        sub.textContent = `${p.bound_principal || ""} · ${p.participant_id}`;
+        const seenPart = p.last_seen_seq > 0 ? ` · seen #${p.last_seen_seq}` : "";
+        sub.textContent = `${p.bound_principal || ""} · ${p.participant_id}${seenPart}`;
         left.appendChild(title);
         left.appendChild(sub);
         row.appendChild(left);
