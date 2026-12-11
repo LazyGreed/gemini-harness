@@ -114,15 +114,35 @@ func (s *Server) DashboardHandler() http.Handler {
 				eu, status, html.EscapeString(u.LastActive), u.OAuthGrants, csrfTok, eu,
 			))
 		}
-		fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Gemini Harness Hub — Admin</title>
-<style>body{font-family:system-ui,sans-serif;max-width:780px;margin:32px auto;padding:0 16px;background:#0f1419;color:#e6edf3}
-table{width:100%%;border-collapse:collapse;margin-top:16px}th,td{padding:8px 10px;border-bottom:1px solid #26303a;text-align:left}
-button{background:#1d5c42;color:#fff;border:0;border-radius:4px;padding:6px 12px;cursor:pointer}
-.bar{display:flex;gap:12px;align-items:center;margin-top:12px}</style></head><body>
-<h1>Gemini Harness Hub</h1>
+		fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gemini Harness Hub — Admin</title>
+<style>
+:root{--bg:#F5F6F3;--surface:#FFFFFF;--subtle:#EDF0EC;--ink:#18221D;--muted:#59665E;--line:#DCE2DB;--accent:#246447;--link:#1D5C42;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0F1412;--surface:#161D1A;--subtle:#1E2723;--ink:#E8F0EB;--muted:#9AA9A0;--line:#28352F;--accent:#38B07B;--link:#58D19A;color-scheme:dark}}
+:root:has(#theme-light:checked){--bg:#F5F6F3;--surface:#FFFFFF;--subtle:#EDF0EC;--ink:#18221D;--muted:#59665E;--line:#DCE2DB;--accent:#246447;--link:#1D5C42;color-scheme:light}
+:root:has(#theme-dark:checked){--bg:#0F1412;--surface:#161D1A;--subtle:#1E2723;--ink:#E8F0EB;--muted:#9AA9A0;--line:#28352F;--accent:#38B07B;--link:#58D19A;color-scheme:dark}
+body{font-family:system-ui,sans-serif;max-width:820px;margin:32px auto;padding:0 16px;background:var(--bg);color:var(--ink)}
+.head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.theme-switch{display:inline-flex;background:var(--subtle);border:1px solid var(--line);border-radius:6px;padding:2px;gap:2px}
+.theme-switch input{position:absolute;opacity:0;pointer-events:none}
+.theme-switch label{font-size:12px;padding:4px 9px;border-radius:4px;cursor:pointer;color:var(--muted)}
+.theme-switch input:checked+label{background:var(--surface);color:var(--ink);font-weight:600}
+table{width:100%%;border-collapse:collapse;margin-top:16px;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left}
+th{font-size:12px;text-transform:uppercase;color:var(--muted)}
+button{background:var(--accent);color:#fff;border:0;border-radius:5px;padding:6px 12px;cursor:pointer;font-weight:500}
+.bar{display:flex;gap:12px;align-items:center;margin-top:12px}
+a{color:var(--link)}
+code{background:var(--subtle);padding:2px 5px;border-radius:4px}
+</style></head><body>
+<div class="head"><h1>Gemini Harness Hub</h1>
+<div class="theme-switch" role="group" aria-label="Color theme">
+<input type="radio" name="theme" id="theme-sys" checked><label for="theme-sys">System</label>
+<input type="radio" name="theme" id="theme-light"><label for="theme-light">Light</label>
+<input type="radio" name="theme" id="theme-dark"><label for="theme-dark">Dark</label>
+</div></div>
 <p>Listen: <code>%s</code> · Socket Dir: <code>%s</code> · Idle Timeout: <code>%dm</code></p>
 <div class="bar"><form method="POST" action="/action/reload"><input type="hidden" name="csrf_token" value="%s"><button type="submit">Reload hub.toml</button></form>
-<a href="/api/status" style="color:#58a6ff">JSON Status</a></div>
+<a href="/api/status">JSON Status</a></div>
 <table><thead><tr><th>User</th><th>Worker</th><th>Last Active</th><th>OAuth Grants</th><th>Action</th></tr></thead><tbody>%s</tbody></table>
 </body></html>`,
 			html.EscapeString(snap.Listen),

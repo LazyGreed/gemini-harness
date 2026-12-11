@@ -490,3 +490,93 @@ func TestGatewayPiggybackInjectsStructuredContent(t *testing.T) {
 		t.Fatalf("expected _teamboard_pings in structuredContent, got %+v", env.Result.StructuredContent)
 	}
 }
+
+func TestInboxMultiTargetDoublePingAndSeenByTimestamps(t *testing.T) {
+	mgr, err := teamboard.New(t.TempDir(), teamboard.Options{})
+	if err != nil {
+		t.Fatalf("teamboard.New: %v", err)
+	}
+	ctx := context.Background()
+
+	join := func(principal, handle string) string {
+		res, err := mgr.Call(ctx, principal, "", map[string]any{
+			"action": "join",
+			"board":  "ops",
+			"handle": handle,
+		})
+		if err != nil {
+			t.Fatalf("join %s: %v", handle, err)
+		}
+		return res.(map[string]any)["participant_id"].(string)
+	}
+
+	_ = join("alpha@local", "AgentA")
+	_ = join("beta@local", "AgentB")
+	pidC := join("gamma@local", "AgentC")
+
+	// Multi-recipient `to` string ("AgentA, AgentB") and double @mention in body must notify both AgentA and AgentB, but not AgentC.
+	if _, err := mgr.OperatorPostEx("ops", "Human", "@AgentA @AgentB please sync on deploy", "message", "AgentA, AgentB", 0); err != nil {
+		t.Fatalf("OperatorPostEx: %v", err)
+	}
+
+	pingsA := mgr.DrainPings("alpha@local")
+	if !strings.Contains(pingsA, "@AgentA @AgentB please sync on deploy") {
+		t.Fatalf("AgentA missed double ping: %q", pingsA)
+	}
+	pingsB := mgr.DrainPings("beta@local")
+	if !strings.Contains(pingsB, "@AgentA @AgentB please sync on deploy") {
+		t.Fatalf("AgentB missed double ping: %q", pingsB)
+	}
+	if pingsC := mgr.DrainPings("gamma@local"); pingsC != "" {
+		t.Fatalf("AgentC should not receive ping for AgentA/AgentB, got %q", pingsC)
+	}
+
+	// Reading as AgentC must also record SeenBy with timestamp.
+	if _, err := mgr.Call(ctx, "gamma@local", "", map[string]any{
+		"action":         "read",
+		"board":          "ops",
+		"participant_id": pidC,
+	}); err != nil {
+		t.Fatalf("read AgentC: %v", err)
+	}
+
+	fullSnap := mgr.Snapshot()
+	var snap teamboard.BoardSnapshot
+	for _, b := range fullSnap.Boards {
+		if b.Name == "ops" {
+			snap = b
+			break
+		}
+	}
+	if len(snap.Messages) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(snap.Messages))
+	}
+	msg := snap.Messages[0]
+	if len(msg.SeenBy) != 3 {
+		t.Fatalf("expected 3 seen_by receipts (AgentA, AgentB, AgentC), got %d: %+v", len(msg.SeenBy), msg.SeenBy)
+	}
+	for _, receipt := range msg.SeenBy {
+		if receipt.SeenAt.IsZero() {
+			t.Fatalf("expected non-zero SeenAt for %+v", receipt)
+		}
+	}
+	for _, p := range snap.Participants {
+		if p.LastSeenSeq != 1 || p.LastSeenSeqAt == nil || p.LastSeenSeqAt.IsZero() {
+			t.Fatalf("expected LastSeenSeq=1 and non-zero LastSeenSeqAt for %s, got seq=%d at=%v", p.Handle, p.LastSeenSeq, p.LastSeenSeqAt)
+		}
+	}
+
+	// Shared principal with two agent handles must deduplicate a double ping into one line with both targets annotated.
+	_ = join("shared@local", "WorkerOne")
+	_ = join("shared@local", "WorkerTwo")
+	if _, err := mgr.OperatorPostEx("ops", "Human", "@WorkerOne @WorkerTwo check build", "message", "WorkerOne, WorkerTwo", 0); err != nil {
+		t.Fatalf("OperatorPostEx shared: %v", err)
+	}
+	sharedPings := mgr.DrainPings("shared@local")
+	if strings.Count(sharedPings, "check build") != 1 {
+		t.Fatalf("expected deduplicated single ping line for shared principal, got:\n%s", sharedPings)
+	}
+	if !strings.Contains(sharedPings, "@WorkerOne") || !strings.Contains(sharedPings, "@WorkerTwo") {
+		t.Fatalf("expected both handles in shared ping, got:\n%s", sharedPings)
+	}
+}

@@ -348,6 +348,7 @@ func TestMonitorJobAndPTYStreams(t *testing.T) {
 		"kind":        "log",
 		"job_id":      jobID,
 		"pattern":     "JOB_READY_TOKEN_ABC",
+		"from_start":  true,
 		"timeout_sec": 10,
 		"interval_ms": 100,
 	})
@@ -402,6 +403,7 @@ func TestMonitorJobAndPTYStreams(t *testing.T) {
 			"kind":        "log",
 			"session_id":  sessionID,
 			"pattern":     "PTY_READY_TOKEN_XYZ",
+			"from_start":  true,
 			"timeout_sec": 10,
 			"interval_ms": 100,
 		},

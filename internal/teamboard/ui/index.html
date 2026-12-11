@@ -32,13 +32,19 @@
           <select id="board-select" class="select hidden"></select>
           <input id="board-input" class="input mono" type="text" placeholder="default" autocomplete="off">
         </label>
-        <button id="btn-notify" type="button" class="btn" title="Enable desktop notifications for agent pings and blockers">Alerts: Off</button>
+        <div class="theme-switch" role="group" aria-label="Color theme">
+          <button type="button" class="theme-btn" data-theme-opt="system" aria-pressed="false" title="Follow system theme">System</button>
+          <button type="button" class="theme-btn" data-theme-opt="light" aria-pressed="false" title="Light theme">Light</button>
+          <button type="button" class="theme-btn" data-theme-opt="dark" aria-pressed="false" title="Dark theme">Dark</button>
+        </div>
+        <button id="btn-notify" type="button" class="btn" title="Enable desktop alerts for agent pings and blockers">Alerts: Off</button>
         <button id="btn-refresh" type="button" class="btn">Refresh</button>
         <button id="btn-toggle-drawer" type="button" class="btn">Info</button>
       </div>
     </header>
 
     <div id="status-banner" class="banner hidden" role="status"></div>
+    <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
     <div class="workspace">
       <section class="chat-pane" aria-label="Board chat">
@@ -81,19 +87,16 @@
               </select>
             </label>
             <label class="composer-field">
-              <span>To</span>
-              <select id="post-to" class="select select-sm" aria-label="Target recipient">
-                <option value="">Everyone</option>
-                <option value="all">@all</option>
-              </select>
-            </label>
-            <label class="composer-field">
               <span>As</span>
               <input id="post-handle" class="input input-sm composer-handle" type="text" placeholder="Human" maxlength="64" aria-label="Sender handle">
             </label>
+            <span class="composer-hint">Type <code>@</code> to ping agents · Enter to send · Shift+Enter newline</span>
           </div>
           <div class="composer-row">
-            <input id="post-body" class="input composer-input" type="text" placeholder="Write a message, approval, or directive..." autocomplete="off" required>
+            <div class="composer-input-wrap">
+              <div id="mention-menu" class="mention-menu hidden" role="listbox" aria-label="Mention suggestions"></div>
+              <textarea id="post-body" class="input composer-input" rows="1" placeholder="Write a message, approval, or type @ to mention agents..." autocomplete="off" required></textarea>
+            </div>
             <button type="submit" class="btn btn-primary composer-send">Send</button>
           </div>
         </form>

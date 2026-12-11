@@ -40,7 +40,16 @@ func (app *Application) dashboardTeamBoardPost(_ context.Context, payload map[st
 	if strings.TrimSpace(body) == "" {
 		body, _ = payload["message"].(string)
 	}
-	msg, err := app.teamboard.OperatorPost(board, handle, body)
+	kind, _ := payload["kind"].(string)
+	if strings.TrimSpace(kind) == "" {
+		kind = "message"
+	}
+	to, _ := payload["to"].(string)
+	var replyTo int64
+	if v, ok := payload["reply_to"].(float64); ok && v > 0 {
+		replyTo = int64(v)
+	}
+	msg, err := app.teamboard.OperatorPostEx(board, handle, body, kind, to, replyTo)
 	if err != nil {
 		return nil, err
 	}

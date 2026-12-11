@@ -761,13 +761,47 @@ func (m *Manager) recordSeenReceiptLocked(boardName, pid, principal string, seen
 	if seenSeq <= p.LastSeenSeq {
 		return
 	}
+	prevSeq := p.LastSeenSeq
 	p.LastSeenSeq = seenSeq
 	p.LastSeen = now
+	ts := now
+	p.LastSeenSeqAt = &ts
 	b.Participants[pid] = p
+	markMessagesSeenLocked(b, p, prevSeq, seenSeq, now)
 	if err := m.store.save(); err != nil && m.logf != nil {
 		m.logf("teamboard: save seen receipt: %v", err)
 	}
 	m.notifySubscribersLocked()
+}
+
+func markMessagesSeenLocked(b *Board, p Participant, prevSeq, newSeq int64, now time.Time) {
+	if b == nil || p.ID == "" || newSeq <= 0 {
+		return
+	}
+	for i := range b.Messages {
+		msg := &b.Messages[i]
+		if msg.Seq <= prevSeq || msg.Seq > newSeq {
+			continue
+		}
+		if msg.ParticipantID == p.ID {
+			continue
+		}
+		already := false
+		for _, r := range msg.SeenBy {
+			if r.ParticipantID == p.ID {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		msg.SeenBy = append(msg.SeenBy, SeenReceipt{
+			ParticipantID: p.ID,
+			Handle:        p.Handle,
+			SeenAt:        now,
+		})
+	}
 }
 
 func (m *Manager) collectMessagesLocked(boardName string, cursor int64, limit int) ([]Message, int64, bool) {
@@ -868,8 +902,12 @@ func (m *Manager) post(principal, idempotencyKey string, args map[string]any) (a
 
 	b.NextSeq++
 	if b.NextSeq > p.LastSeenSeq {
+		prevSeq := p.LastSeenSeq
 		p.LastSeenSeq = b.NextSeq
+		ts := now
+		p.LastSeenSeqAt = &ts
 		b.Participants[p.ID] = p
+		markMessagesSeenLocked(b, p, prevSeq, b.NextSeq-1, now)
 	}
 	m.inbox.markRead(p.ID, b.NextSeq)
 	msg := Message{
@@ -1125,7 +1163,12 @@ func (m *Manager) Snapshot() Snapshot {
 		sort.Slice(members, func(i, j int) bool { return members[i].Principal < members[j].Principal })
 
 		msgs := make([]Message, len(b.Messages))
-		copy(msgs, b.Messages)
+		for i, msg := range b.Messages {
+			if len(msg.SeenBy) > 0 {
+				msg.SeenBy = append([]SeenReceipt(nil), msg.SeenBy...)
+			}
+			msgs[i] = msg
+		}
 
 		boards = append(boards, BoardSnapshot{
 			Name:         b.Name,
@@ -1229,8 +1272,8 @@ func (m *Manager) OperatorPostEx(board, handle, body, rawKind, to string, replyT
 		return Message{}, err
 	}
 	cleanTo := strings.TrimSpace(to)
-	if len(cleanTo) > MaxHandleBytes {
-		return Message{}, fmt.Errorf("%w: to exceeds %d bytes", ErrInvalidArgument, MaxHandleBytes)
+	if len(cleanTo) > MaxScopeBytes {
+		return Message{}, fmt.Errorf("%w: to exceeds %d bytes", ErrInvalidArgument, MaxScopeBytes)
 	}
 	if replyTo < 0 {
 		return Message{}, fmt.Errorf("%w: reply_to must be >= 0", ErrInvalidArgument)

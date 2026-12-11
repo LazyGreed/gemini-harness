@@ -118,24 +118,33 @@ type Participant struct {
 	JoinedAt       time.Time         `json:"joined_at"`
 	LastSeen       time.Time         `json:"last_seen"`
 	LastSeenSeq    int64             `json:"last_seen_seq,omitempty"`
+	LastSeenSeqAt  *time.Time        `json:"last_seen_seq_at,omitempty"`
 	LeftAt         *time.Time        `json:"left_at,omitempty"`
 	RevokedAt      *time.Time        `json:"revoked_at,omitempty"`
 }
 
+// SeenReceipt records when a specific participant first saw a message.
+type SeenReceipt struct {
+	ParticipantID string    `json:"participant_id"`
+	Handle        string    `json:"handle"`
+	SeenAt        time.Time `json:"seen_at"`
+}
+
 // Message is a sequenced collaboration entry posted to a board.
 type Message struct {
-	Seq                        int64       `json:"seq"`
-	Board                      string      `json:"board"`
-	ParticipantID              string      `json:"participant_id"`
-	SenderHandle               string      `json:"sender_handle"`
-	SenderPrincipal            string      `json:"sender_principal"`
-	Kind                       MessageKind `json:"kind"`
-	Body                       string      `json:"body"`
-	To                         string      `json:"to,omitempty"`
-	ReplyTo                    int64       `json:"reply_to,omitempty"`
-	Refs                       any         `json:"refs,omitempty"`
-	UntrustedCollaborationData bool        `json:"untrusted_collaboration_data"`
-	CreatedAt                  time.Time   `json:"created_at"`
+	Seq                        int64         `json:"seq"`
+	Board                      string        `json:"board"`
+	ParticipantID              string        `json:"participant_id"`
+	SenderHandle               string        `json:"sender_handle"`
+	SenderPrincipal            string        `json:"sender_principal"`
+	Kind                       MessageKind   `json:"kind"`
+	Body                       string        `json:"body"`
+	To                         string        `json:"to,omitempty"`
+	ReplyTo                    int64         `json:"reply_to,omitempty"`
+	Refs                       any           `json:"refs,omitempty"`
+	UntrustedCollaborationData bool          `json:"untrusted_collaboration_data"`
+	CreatedAt                  time.Time     `json:"created_at"`
+	SeenBy                     []SeenReceipt `json:"seen_by,omitempty"`
 }
 
 // Claim represents an exclusive, renewable lease over a normalized scope key.

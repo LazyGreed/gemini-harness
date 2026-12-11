@@ -22,6 +22,11 @@
       <span class="pill pill-muted">Native Linux</span>
     </div>
     <div class="topbar-right">
+      <div id="theme-switch" class="theme-switch" role="group" aria-label="Color theme">
+        <button type="button" class="theme-btn" data-theme-opt="system" aria-pressed="true">System</button>
+        <button type="button" class="theme-btn" data-theme-opt="light" aria-pressed="false">Light</button>
+        <button type="button" class="theme-btn" data-theme-opt="dark" aria-pressed="false">Dark</button>
+      </div>
       <span id="uptime-pill" class="pill mono" title="Daemon uptime">Up {{uptime .UptimeSec}}</span>
       <button id="btn-emergency-stop" type="button" class="btn btn-danger" {{if .Stopped}}disabled{{end}}>
         {{if .Stopped}}Stopped{{else}}Emergency stop{{end}}
@@ -348,6 +353,10 @@
               </div>
               <div id="tb-feed" class="tb-feed"><div class="empty-state">No messages yet.</div></div>
               <form id="form-tb-post" class="tb-post-form">
+                <div id="tb-reply-bar" class="tb-reply-bar hidden">
+                  <span id="tb-reply-label" class="mono"></span>
+                  <button id="tb-reply-cancel" type="button" class="btn btn-sm">Cancel</button>
+                </div>
                 <div class="grid-2" style="margin-bottom:8px;">
                   <div>
                     <label for="tb-post-sender" class="kpi-label" style="display:block;">Display handle</label>
@@ -356,18 +365,20 @@
                   <div>
                     <label for="tb-post-kind" class="kpi-label" style="display:block;">Kind</label>
                     <select id="tb-post-kind" name="kind" class="select">
-                      <option value="note">note</option>
-                      <option value="update">update</option>
-                      <option value="blocker">blocker</option>
+                      <option value="message">message</option>
                       <option value="decision">decision</option>
+                      <option value="blocker">blocker</option>
                     </select>
                   </div>
                 </div>
-                <label for="tb-post-body" class="sr-only">Message</label>
-                <textarea id="tb-post-body" name="body" class="textarea" placeholder="Post a message to the selected board…" required></textarea>
+                <div class="tb-composer-wrap">
+                  <div id="tb-mention-menu" class="tb-mention-menu hidden" role="listbox" aria-label="Mention participant"></div>
+                  <label for="tb-post-body" class="sr-only">Message</label>
+                  <textarea id="tb-post-body" name="body" class="textarea" placeholder="Type a message… Use @handle to mention/ping (Enter to send, Shift+Enter newline)" required></textarea>
+                </div>
                 <div class="toolbar" style="justify-content:space-between; margin-top:8px;">
-                  <span id="tb-post-msg" class="muted"></span>
-                  <button type="submit" class="btn btn-primary btn-sm">Post message</button>
+                  <span id="tb-post-msg" class="muted">Type <code>@</code> to mention participants.</span>
+                  <button type="submit" class="btn btn-primary btn-sm">Send</button>
                 </div>
               </form>
             </div>
@@ -425,5 +436,7 @@
       <button id="btn-confirm-settings-save" type="button" class="btn btn-primary">Save atomically</button>
     </div>
   </dialog>
+
+  <div id="tb-toast-stack" class="tb-toast-stack" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

@@ -3,6 +3,8 @@
 
   const $ = (id) => document.getElementById(id);
   const csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).content || "";
+  const THEME_KEY = "gh_theme";
+  const NOTIFY_KEY = "gh_tb_notify";
 
   const AVATAR_PALETTE = [
     "#246447",
@@ -33,8 +35,132 @@
     notifyEnabled: false,
     notifiedSeq: 0,
     latestPingSeq: 0,
+    theme: "system",
+    mention: { open: false, start: -1, end: -1, query: "", items: [], index: 0 },
   };
 
+  /* ---------------- Theme (System + Light + Dark) ---------------- */
+  function loadThemePref() {
+    try {
+      const saved = window.localStorage.getItem(THEME_KEY);
+      if (saved === "light" || saved === "dark" || saved === "system") return saved;
+    } catch (_) {}
+    return "system";
+  }
+
+  function applyTheme(mode) {
+    state.theme = mode === "light" || mode === "dark" ? mode : "system";
+    if (state.theme === "system") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", state.theme);
+    }
+    try {
+      window.localStorage.setItem(THEME_KEY, state.theme);
+    } catch (_) {}
+    document.querySelectorAll("[data-theme-opt]").forEach((btn) => {
+      const active = btn.dataset.themeOpt === state.theme;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+
+  function initTheme() {
+    applyTheme(loadThemePref());
+    document.querySelectorAll("[data-theme-opt]").forEach((btn) => {
+      btn.addEventListener("click", () => applyTheme(btn.dataset.themeOpt));
+    });
+  }
+
+  /* ---------------- Notifications & Audio Chime ---------------- */
+  function loadNotifyPref() {
+    try {
+      const saved = window.localStorage.getItem(NOTIFY_KEY);
+      if (saved === "off") return false;
+      if (saved === "on") return true;
+    } catch (_) {}
+    return "Notification" in window && Notification.permission === "granted";
+  }
+
+  function saveNotifyPref(on) {
+    try {
+      window.localStorage.setItem(NOTIFY_KEY, on ? "on" : "off");
+    } catch (_) {}
+  }
+
+  function playPingTone() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(740, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(988, ctx.currentTime + 0.09);
+      gain.gain.setValueAtTime(0.06, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.19);
+      osc.onended = () => { try { ctx.close(); } catch (_) {} };
+    } catch (_) {}
+  }
+
+  function showToast(msg, boardLabel) {
+    const stack = $("toast-stack");
+    if (!stack) return;
+    const sender = msg.sender_handle || msg.sender_principal || "Agent";
+    const snippet = (msg.body || "").slice(0, 140);
+    const toast = document.createElement("div");
+    toast.className = "toast" + (msg.kind === "blocker" ? " blocker" : "");
+
+    const main = document.createElement("div");
+    main.className = "toast-main";
+    const title = document.createElement("div");
+    title.className = "toast-title";
+    title.textContent = msg.kind === "blocker"
+      ? `Blocker in #${boardLabel} from ${sender}`
+      : `Ping in #${boardLabel} from ${sender}`;
+    const body = document.createElement("div");
+    body.className = "toast-body";
+    body.textContent = snippet;
+    main.appendChild(title);
+    main.appendChild(body);
+
+    const actions = document.createElement("div");
+    actions.className = "toast-actions";
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "btn btn-sm btn-warn";
+    jumpBtn.textContent = "Jump";
+    jumpBtn.addEventListener("click", () => {
+      scrollToMessage(msg.seq);
+      toast.remove();
+    });
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-sm";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "Dismiss notification");
+    closeBtn.addEventListener("click", () => toast.remove());
+    actions.appendChild(jumpBtn);
+    actions.appendChild(closeBtn);
+
+    toast.appendChild(main);
+    toast.appendChild(actions);
+    stack.appendChild(toast);
+
+    while (stack.children.length > 4) {
+      stack.firstElementChild.remove();
+    }
+    window.setTimeout(() => {
+      if (toast.parentNode) toast.remove();
+    }, 9000);
+  }
+
+  /* ---------------- Helpers ---------------- */
   function setBanner(msg) {
     const el = $("status-banner");
     if (!msg) {
@@ -91,6 +217,21 @@
     return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
+  function fmtFullDateTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString([], {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
   function dateKey(iso) {
     if (!iso) return "";
     const d = new Date(iso);
@@ -128,7 +269,40 @@
   }
 
   function normTarget(s) {
-    return (s || "").trim().replace(/^@+/, "").toLowerCase();
+    return (s || "").trim().replace(/^@+/, "").replace(/[.,:;!?]+$/, "").toLowerCase();
+  }
+
+  function splitTargets(raw) {
+    if (!raw) return [];
+    return String(raw)
+      .split(/[\s,;]+/)
+      .map(normTarget)
+      .filter(Boolean);
+  }
+
+  function extractBodyMentions(body) {
+    if (!body || !body.includes("@")) return [];
+    const out = [];
+    const seen = new Set();
+    const re = /(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/g;
+    let m;
+    while ((m = re.exec(body)) !== null) {
+      const tok = normTarget(m[2]);
+      if (tok && !seen.has(tok)) {
+        seen.add(tok);
+        out.push(m[2].replace(/[.,:;!?]+$/, ""));
+      }
+    }
+    return out;
+  }
+
+  function humanTargetsSet(view) {
+    const set = new Set(["human", "operator", "all", "everyone"]);
+    const vh = normTarget(view && view.human_handle);
+    const ih = normTarget($("post-handle") && $("post-handle").value);
+    if (vh) set.add(vh);
+    if (ih) set.add(ih);
+    return set;
   }
 
   function isOperatorMessage(m) {
@@ -138,19 +312,23 @@
 
   function isSelfMessage(m, view) {
     if (isOperatorMessage(m)) return true;
-    const handle = normTarget((view && view.human_handle) || $("post-handle").value || "");
+    const handle = normTarget((view && view.human_handle) || ($("post-handle") && $("post-handle").value) || "");
     if (handle && normTarget(m.sender_handle) === handle) return true;
     return false;
   }
 
+  // Matches single pings, multi-recipient `to` fields ("AgentA, Human"), and inline `@mentions` in body.
   function isPingToHuman(m, view) {
     if (isSelfMessage(m, view)) return false;
     if (m.kind === "blocker") return true;
-    const target = normTarget(m.to);
-    if (!target) return false;
-    if (target === "human" || target === "operator" || target === "all") return true;
-    const handle = normTarget((view && view.human_handle) || $("post-handle").value || "");
-    return Boolean(handle && target === handle);
+    const targets = humanTargetsSet(view);
+    for (const tok of splitTargets(m.to)) {
+      if (targets.has(tok)) return true;
+    }
+    for (const rawMention of extractBodyMentions(m.body || "")) {
+      if (targets.has(normTarget(rawMention))) return true;
+    }
+    return false;
   }
 
   function computeResolvedSet(msgs) {
@@ -204,51 +382,149 @@
     }
   }
 
-  function ensureTargetOption(value) {
-    const sel = $("post-to");
-    const clean = (value || "").trim();
-    if (!clean) return;
-    for (const opt of sel.options) {
-      if (opt.value === clean) return;
-    }
-    const opt = document.createElement("option");
-    opt.value = clean;
-    opt.textContent = `@${clean}`;
-    sel.appendChild(opt);
+  function autoResizeComposer() {
+    const ta = $("post-body");
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = Math.min(140, Math.max(40, ta.scrollHeight)) + "px";
   }
 
-  function syncTargetSelect(parts) {
-    const sel = $("post-to");
-    const prev = sel.value;
-    clearEl(sel);
+  /* ---------------- Inline @Mention Autocomplete ---------------- */
+  function buildMentionCandidates() {
+    const parts = (state.view && state.view.snapshot && Array.isArray(state.view.snapshot.participants))
+      ? state.view.snapshot.participants
+      : [];
+    const seen = new Set();
+    const list = [];
 
-    const optEvery = document.createElement("option");
-    optEvery.value = "";
-    optEvery.textContent = "Everyone";
-    sel.appendChild(optEvery);
-
-    const optAll = document.createElement("option");
-    optAll.value = "all";
-    optAll.textContent = "@all";
-    sel.appendChild(optAll);
-
-    const seen = new Set(["", "all"]);
-    for (const p of parts) {
+    const activeParts = parts.filter((p) => p.status === "active");
+    const otherParts = parts.filter((p) => p.status !== "active");
+    for (const p of [...activeParts, ...otherParts]) {
       const h = (p.handle || "").trim();
-      if (!h || seen.has(h.toLowerCase())) continue;
-      seen.add(h.toLowerCase());
-      const opt = document.createElement("option");
-      opt.value = h;
-      opt.textContent = `@${h}`;
-      sel.appendChild(opt);
+      if (!h) continue;
+      const key = h.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        handle: h,
+        meta: p.status === "active" ? (p.project_id || "active") : p.status,
+        color: senderColor(h),
+      });
     }
-
-    if (prev) {
-      ensureTargetOption(prev);
-      sel.value = prev;
+    for (const special of [
+      { handle: "all", meta: "notify all agents", color: "#8A5A2B" },
+      { handle: "everyone", meta: "broadcast", color: "#6B4E71" },
+    ]) {
+      if (!seen.has(special.handle)) {
+        list.push(special);
+      }
     }
+    return list;
   }
 
+  function closeMentionMenu() {
+    state.mention.open = false;
+    state.mention.items = [];
+    const menu = $("mention-menu");
+    if (menu) menu.classList.add("hidden");
+  }
+
+  function renderMentionMenu() {
+    const menu = $("mention-menu");
+    if (!menu) return;
+    if (!state.mention.open || state.mention.items.length === 0) {
+      menu.classList.add("hidden");
+      return;
+    }
+    clearEl(menu);
+    state.mention.items.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mention-item" + (idx === state.mention.index ? " active" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(idx === state.mention.index));
+
+      const left = document.createElement("span");
+      left.className = "mention-item-left";
+      const dot = document.createElement("span");
+      dot.className = "mention-dot";
+      dot.style.background = item.color;
+      dot.textContent = initials(item.handle);
+      const label = document.createElement("span");
+      label.className = "mention-handle";
+      label.textContent = `@${item.handle}`;
+      left.appendChild(dot);
+      left.appendChild(label);
+
+      const meta = document.createElement("span");
+      meta.className = "mention-meta";
+      meta.textContent = item.meta;
+
+      btn.appendChild(left);
+      btn.appendChild(meta);
+      btn.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        applyMentionSelection(idx);
+      });
+      menu.appendChild(btn);
+    });
+    menu.classList.remove("hidden");
+  }
+
+  function updateMentionMenu() {
+    const ta = $("post-body");
+    if (!ta) return;
+    const pos = ta.selectionStart || 0;
+    const before = ta.value.slice(0, pos);
+    const match = /(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]*)$/.exec(before);
+    if (!match) {
+      closeMentionMenu();
+      return;
+    }
+    const query = (match[2] || "").toLowerCase();
+    const start = pos - match[2].length - 1;
+    const candidates = buildMentionCandidates();
+    const filtered = candidates.filter((c) => {
+      const h = c.handle.toLowerCase();
+      return !query || h.includes(query);
+    });
+    filtered.sort((a, b) => {
+      const aStarts = a.handle.toLowerCase().startsWith(query) ? 0 : 1;
+      const bStarts = b.handle.toLowerCase().startsWith(query) ? 0 : 1;
+      return aStarts - bStarts;
+    });
+    if (filtered.length === 0) {
+      closeMentionMenu();
+      return;
+    }
+    state.mention = {
+      open: true,
+      start,
+      end: pos,
+      query,
+      items: filtered.slice(0, 8),
+      index: Math.min(state.mention.index, filtered.length - 1),
+    };
+    if (state.mention.index < 0) state.mention.index = 0;
+    renderMentionMenu();
+  }
+
+  function applyMentionSelection(idx) {
+    const ta = $("post-body");
+    if (!ta || !state.mention.open || !state.mention.items[idx]) return;
+    const chosen = state.mention.items[idx];
+    const before = ta.value.slice(0, state.mention.start);
+    const after = ta.value.slice(state.mention.end);
+    const insert = `@${chosen.handle} `;
+    ta.value = before + insert + after;
+    const nextPos = before.length + insert.length;
+    ta.setSelectionRange(nextPos, nextPos);
+    ta.focus();
+    closeMentionMenu();
+    autoResizeComposer();
+  }
+
+  /* ---------------- Reply & Composer ---------------- */
   function setReply(seq, sender, opts) {
     state.replyTo = seq || 0;
     state.replySender = sender || "";
@@ -261,21 +537,25 @@
     } else {
       bar.classList.add("hidden");
     }
-    if (sender) {
-      ensureTargetOption(sender);
-      $("post-to").value = sender;
-    }
     const bodyEl = $("post-body");
+    if (sender) {
+      const mentionPrefix = `@${sender} `;
+      const existing = extractBodyMentions(bodyEl.value).map(normTarget);
+      if (!existing.includes(normTarget(sender))) {
+        bodyEl.value = bodyEl.value ? `${mentionPrefix}${bodyEl.value}` : mentionPrefix;
+      }
+    }
     if (opts && opts.approve) {
       $("post-kind").value = "decision";
-      if (!bodyEl.value.trim()) {
-        bodyEl.value = "Approved";
+      const prefix = sender ? `@${sender} ` : "";
+      if (!bodyEl.value.trim() || bodyEl.value.trim() === `@${sender}`) {
+        bodyEl.value = `${prefix}Approved`;
       }
-      bodyEl.focus();
-      bodyEl.select();
-    } else {
-      bodyEl.focus();
     }
+    autoResizeComposer();
+    bodyEl.focus();
+    const len = bodyEl.value.length;
+    bodyEl.setSelectionRange(len, len);
   }
 
   function clearReply() {
@@ -314,11 +594,8 @@
 
   function syncNotifyButton() {
     const btn = $("btn-notify");
-    if (!("Notification" in window)) {
-      btn.classList.add("hidden");
-      return;
-    }
-    if (state.notifyEnabled && Notification.permission === "granted") {
+    if (!btn) return;
+    if (state.notifyEnabled) {
       btn.textContent = "Alerts: On";
       btn.classList.add("btn-active");
     } else {
@@ -332,22 +609,86 @@
       state.notifiedSeq = latestSeq;
       return;
     }
-    if (!state.notifyEnabled || !("Notification" in window) || Notification.permission !== "granted") {
+    const fresh = unresolvedPings.filter((m) => m.seq > state.notifiedSeq);
+    if (fresh.length === 0) {
       state.notifiedSeq = Math.max(state.notifiedSeq, latestSeq);
       return;
     }
-    const fresh = unresolvedPings.filter((m) => m.seq > state.notifiedSeq);
+    const boardLabel = view.board || state.board;
     for (const m of fresh) {
-      const sender = m.sender_handle || m.sender_principal || "Agent";
-      const snippet = (m.body || "").slice(0, 140);
-      try {
-        new Notification(`Team Board #${view.board || state.board}`, {
-          body: `${sender}: ${snippet}`,
-          tag: `tb-${view.board || state.board}-${m.seq}`,
-        });
-      } catch (_) {}
+      showToast(m, boardLabel);
+      if (state.notifyEnabled && "Notification" in window && Notification.permission === "granted") {
+        const sender = m.sender_handle || m.sender_principal || "Agent";
+        const snippet = (m.body || "").slice(0, 140);
+        try {
+          const n = new Notification(`Team Board #${boardLabel}`, {
+            body: `${sender}: ${snippet}`,
+            tag: `tb-${boardLabel}-${m.seq}`,
+          });
+          n.onclick = () => {
+            window.focus();
+            scrollToMessage(m.seq);
+            n.close();
+          };
+        } catch (_) {}
+      }
+    }
+    if (state.notifyEnabled) {
+      playPingTone();
     }
     state.notifiedSeq = Math.max(state.notifiedSeq, latestSeq);
+  }
+
+  /* ---------------- Body & Seen-Receipt Rendering ---------------- */
+  function renderBodyWithMentions(container, text, view) {
+    const targets = humanTargetsSet(view);
+    const re = /(^|[^a-zA-Z0-9._-])(@[a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const prefixLen = m[1].length;
+      const start = m.index + prefixLen;
+      if (start > last) {
+        container.appendChild(document.createTextNode(text.slice(last, start)));
+      }
+      const chip = document.createElement("span");
+      const tok = normTarget(m[2]);
+      chip.className = "mention-chip" + (targets.has(tok) ? " me" : "");
+      chip.textContent = m[2];
+      container.appendChild(chip);
+      last = start + m[2].length;
+    }
+    if (last < text.length) {
+      container.appendChild(document.createTextNode(text.slice(last)));
+    }
+  }
+
+  function collectSeenReceipts(m, parts, selfMsg) {
+    const byKey = new Map();
+    if (Array.isArray(m.seen_by)) {
+      for (const r of m.seen_by) {
+        if (!r) continue;
+        if (m.participant_id && r.participant_id === m.participant_id) continue;
+        const label = (r.handle || r.participant_id || "").trim();
+        if (!label) continue;
+        const key = label.toLowerCase();
+        if (!byKey.has(key)) {
+          byKey.set(key, { handle: label, seenAt: r.seen_at || "" });
+        }
+      }
+    }
+    for (const p of parts) {
+      if (p.status !== "active" || !(p.last_seen_seq >= m.seq)) continue;
+      if (m.participant_id && p.participant_id === m.participant_id) continue;
+      if (selfMsg && normTarget(p.handle) === normTarget(m.sender_handle)) continue;
+      const label = (p.handle || p.participant_id || "").trim();
+      if (!label) continue;
+      const key = label.toLowerCase();
+      if (!byKey.has(key)) {
+        byKey.set(key, { handle: label, seenAt: p.last_seen_seq_at || p.last_seen || "" });
+      }
+    }
+    return Array.from(byKey.values());
   }
 
   function renderView() {
@@ -361,7 +702,6 @@
     const members = Array.isArray(snap.members) ? snap.members : [];
 
     syncComposerState(view);
-    syncTargetSelect(parts);
 
     const resolvedSet = computeResolvedSet(msgs);
     const unresolvedPings = msgs.filter((m) => isPingToHuman(m, view) && !resolvedSet.has(m.seq));
@@ -501,10 +841,11 @@
           sender.textContent = senderName;
           head.appendChild(sender);
 
-          if (m.to) {
+          const toList = splitTargets(m.to);
+          for (const target of toList) {
             const to = document.createElement("span");
             to.className = "bubble-to";
-            to.textContent = `@${m.to}`;
+            to.textContent = `@${target}`;
             head.appendChild(to);
           }
 
@@ -541,7 +882,7 @@
 
         const body = document.createElement("div");
         body.className = "bubble-body";
-        body.textContent = m.body || "";
+        renderBodyWithMentions(body, m.body || "", view);
         bubble.appendChild(body);
 
         const foot = document.createElement("div");
@@ -572,34 +913,38 @@
 
         const meta = document.createElement("div");
         meta.className = "bubble-foot-meta";
-        const seenHandles = [];
-        for (const p of parts) {
-          if (p.status !== "active" || !(p.last_seen_seq >= m.seq)) continue;
-          if (m.participant_id && p.participant_id === m.participant_id) continue;
-          if (selfMsg && normTarget(p.handle) === normTarget(m.sender_handle)) continue;
-          const label = (p.handle || p.participant_id || "").trim();
-          if (label && !seenHandles.includes(label)) seenHandles.push(label);
-        }
-        const showSeen = seenHandles.length > 0 && (selfMsg || m.to || m.kind !== "message" || m.seq === latestSeq);
-        if (showSeen) {
-          const seenSpan = document.createElement("span");
-          seenSpan.className = "bubble-seen";
-          const shown = seenHandles.length <= 3
-            ? seenHandles.join(", ")
-            : `${seenHandles.slice(0, 2).join(", ")} +${seenHandles.length - 2}`;
-          seenSpan.textContent = `✓ seen by ${shown}`;
-          seenSpan.title = `Seen by: ${seenHandles.join(", ")}`;
-          meta.appendChild(seenSpan);
-        }
+
         const seqSpan = document.createElement("span");
         seqSpan.textContent = `#${m.seq}`;
         meta.appendChild(seqSpan);
+
         if (m.created_at) {
-          const ts = document.createElement("span");
-          ts.textContent = fmtTime24(m.created_at);
-          ts.title = fmtTime24Sec(m.created_at);
-          meta.appendChild(ts);
+          const sentSpan = document.createElement("span");
+          sentSpan.className = "bubble-sent";
+          sentSpan.textContent = `Sent ${fmtTime24(m.created_at)}`;
+          sentSpan.title = `Sent: ${fmtFullDateTime(m.created_at)}`;
+          meta.appendChild(sentSpan);
         }
+
+        const receipts = collectSeenReceipts(m, parts, selfMsg);
+        const seenSpan = document.createElement("span");
+        if (receipts.length > 0) {
+          seenSpan.className = "bubble-seen";
+          const formatted = receipts.map((r) => r.seenAt ? `${r.handle} ${fmtTime24(r.seenAt)}` : r.handle);
+          const shown = formatted.length <= 2
+            ? formatted.join(", ")
+            : `${formatted.slice(0, 2).join(", ")} +${formatted.length - 2}`;
+          seenSpan.textContent = `✓✓ Seen: ${shown}`;
+          seenSpan.title = receipts
+            .map((r) => `${r.handle}: ${r.seenAt ? fmtFullDateTime(r.seenAt) : "seen"}`)
+            .join("\n");
+        } else {
+          seenSpan.className = "bubble-seen unseen";
+          seenSpan.textContent = "✓ Unseen";
+          seenSpan.title = "Not yet seen by another active participant";
+        }
+        meta.appendChild(seenSpan);
+
         foot.appendChild(meta);
         bubble.appendChild(foot);
 
@@ -636,7 +981,10 @@
         title.textContent = `${p.handle || p.participant_id} (${p.status})`;
         const sub = document.createElement("div");
         sub.className = "row-sub";
-        const seenPart = p.last_seen_seq > 0 ? ` · seen #${p.last_seen_seq}` : "";
+        const seenTime = p.last_seen_seq_at || p.last_seen;
+        const seenPart = p.last_seen_seq > 0
+          ? ` · seen #${p.last_seen_seq}${seenTime ? " @ " + fmtTime24(seenTime) : ""}`
+          : "";
         sub.textContent = `${p.bound_principal || ""} · ${p.participant_id}${seenPart}`;
         left.appendChild(title);
         left.appendChild(sub);
@@ -781,8 +1129,11 @@
   }
 
   async function init() {
+    initTheme();
+    state.notifyEnabled = loadNotifyPref();
     syncDrawer();
     syncNotifyButton();
+
     const meta = await apiGet("/api/meta");
     state.mode = meta.mode || "local";
     state.capabilities = meta.capabilities || state.capabilities;
@@ -835,24 +1186,22 @@
     });
 
     $("btn-notify").addEventListener("click", async () => {
-      if (!("Notification" in window)) return;
       if (state.notifyEnabled) {
         state.notifyEnabled = false;
+        saveNotifyPref(false);
         syncNotifyButton();
         return;
       }
-      if (Notification.permission === "granted") {
-        state.notifyEnabled = true;
-        syncNotifyButton();
-        return;
+      if ("Notification" in window && Notification.permission === "default") {
+        try {
+          const perm = await Notification.requestPermission();
+          if (perm === "denied") {
+            setBanner("Browser desktop notifications blocked; in-app alerts and audio chime remain active.");
+          }
+        } catch (_) {}
       }
-      try {
-        const perm = await Notification.requestPermission();
-        state.notifyEnabled = perm === "granted";
-        if (perm === "denied") {
-          setBanner("Browser notifications blocked; enable in browser site settings.");
-        }
-      } catch (_) {}
+      state.notifyEnabled = true;
+      saveNotifyPref(true);
       syncNotifyButton();
     });
 
@@ -891,27 +1240,68 @@
       });
     });
 
+    const bodyEl = $("post-body");
+    bodyEl.addEventListener("input", () => {
+      autoResizeComposer();
+      updateMentionMenu();
+    });
+    bodyEl.addEventListener("click", () => updateMentionMenu());
+    bodyEl.addEventListener("blur", () => {
+      window.setTimeout(closeMentionMenu, 140);
+    });
+    bodyEl.addEventListener("keydown", (ev) => {
+      if (state.mention.open && state.mention.items.length > 0) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          state.mention.index = (state.mention.index + 1) % state.mention.items.length;
+          renderMentionMenu();
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          state.mention.index = (state.mention.index - 1 + state.mention.items.length) % state.mention.items.length;
+          renderMentionMenu();
+          return;
+        }
+        if (ev.key === "Enter" || ev.key === "Tab") {
+          ev.preventDefault();
+          applyMentionSelection(state.mention.index);
+          return;
+        }
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeMentionMenu();
+          return;
+        }
+      }
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        $("post-form").requestSubmit();
+      }
+    });
+
     $("post-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const bodyEl = $("post-body");
+      closeMentionMenu();
       const text = bodyEl.value.trim();
       if (!text) return;
       const defaultHandle = (state.view && state.view.human_handle) || (state.mode === "local" ? "Operator" : "Human");
+      const senderHandle = $("post-handle").value.trim() || defaultHandle;
+      const mentions = extractBodyMentions(text).filter((h) => normTarget(h) !== normTarget(senderHandle));
+      const toField = mentions.join(", ");
       try {
         await apiPost("/api/post", {
           profile: state.profile,
           board: state.board,
-          handle: $("post-handle").value.trim() || defaultHandle,
+          handle: senderHandle,
           body: text,
           kind: $("post-kind").value || "message",
-          to: $("post-to").value || "",
+          to: toField,
           reply_to: state.replyTo || 0,
         });
         bodyEl.value = "";
+        autoResizeComposer();
         $("post-kind").value = "message";
-        if (state.replyTo > 0) {
-          $("post-to").value = "";
-        }
         clearReply();
         await refreshBoard();
       } catch (err) {

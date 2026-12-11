@@ -304,10 +304,35 @@ func (m *Manager) DrainPings(principal string) string {
 	}
 
 	type deliveredPing struct {
-		board string
-		msg   Message
+		board   string
+		msg     Message
+		targets []string
 	}
+	type pingKey struct {
+		board string
+		seq   int64
+	}
+	deliveredIdx := make(map[pingKey]int)
 	var delivered []deliveredPing
+	addDelivered := func(board string, msg Message, targetHandle string) {
+		key := pingKey{board: board, seq: msg.Seq}
+		idx, ok := deliveredIdx[key]
+		if !ok {
+			idx = len(delivered)
+			deliveredIdx[key] = idx
+			delivered = append(delivered, deliveredPing{board: board, msg: msg})
+		}
+		h := strings.TrimSpace(targetHandle)
+		if h == "" {
+			return
+		}
+		for _, existing := range delivered[idx].targets {
+			if strings.EqualFold(existing, h) {
+				return
+			}
+		}
+		delivered[idx].targets = append(delivered[idx].targets, h)
+	}
 	var ackJobs []remoteAckJob
 
 	// Snapshot matching sessions for this principal.
@@ -322,7 +347,7 @@ func (m *Manager) DrainPings(principal string) string {
 				var maxSeq int64
 				for _, msg := range sess.pending {
 					if msg.Seq > sess.deliveredSeq {
-						delivered = append(delivered, deliveredPing{board: sess.board, msg: msg})
+						addDelivered(sess.board, msg, sess.handle)
 					}
 					if msg.Seq > maxSeq {
 						maxSeq = msg.Seq
@@ -383,7 +408,7 @@ func (m *Manager) DrainPings(principal string) string {
 			}
 			if len(matched) > 0 {
 				for _, msg := range matched {
-					delivered = append(delivered, deliveredPing{board: sess.board, msg: msg})
+					addDelivered(sess.board, msg, sess.handle)
 				}
 				m.inbox.mu.Lock()
 				if maxBoardSeq > sess.deliveredSeq {
@@ -391,9 +416,13 @@ func (m *Manager) DrainPings(principal string) string {
 				}
 				m.inbox.mu.Unlock()
 				if maxBoardSeq > p.LastSeenSeq {
+					prevSeq := p.LastSeenSeq
 					p.LastSeenSeq = maxBoardSeq
 					p.LastSeen = now
+					ts := now
+					p.LastSeenSeqAt = &ts
 					b.Participants[sess.participantID] = p
+					markMessagesSeenLocked(b, p, prevSeq, maxBoardSeq, now)
 					storeDirty = true
 					notifyUI = true
 				}
@@ -459,8 +488,24 @@ func (m *Manager) DrainPings(principal string) string {
 			sender = msg.SenderPrincipal
 		}
 		var targetPart string
-		if to := strings.TrimSpace(msg.To); to != "" {
-			targetPart = " -> @" + strings.TrimPrefix(to, "@")
+		if len(item.targets) > 1 {
+			sort.Strings(item.targets)
+			prefixed := make([]string, len(item.targets))
+			for i, t := range item.targets {
+				prefixed[i] = "@" + strings.TrimPrefix(t, "@")
+			}
+			targetPart = " -> " + strings.Join(prefixed, ", ")
+		} else if to := strings.TrimSpace(msg.To); to != "" {
+			targets := splitMentionTargets(to)
+			if len(targets) > 0 {
+				prefixed := make([]string, len(targets))
+				for i, t := range targets {
+					prefixed[i] = "@" + t
+				}
+				targetPart = " -> " + strings.Join(prefixed, ", ")
+			} else {
+				targetPart = " -> @" + strings.TrimPrefix(to, "@")
+			}
 		}
 		var kindPart string
 		if msg.Kind != "" && msg.Kind != MessageKindMessage {
@@ -484,7 +529,7 @@ func isPingForSession(msg Message, participantID, handle string) bool {
 		return true
 	}
 	h := normalizeMention(handle)
-	if to := normalizeMention(msg.To); to != "" {
+	for _, to := range splitMentionTargets(msg.To) {
 		if to == "all" || to == "everyone" {
 			return true
 		}
@@ -493,6 +538,24 @@ func isPingForSession(msg Message, participantID, handle string) bool {
 		}
 	}
 	return bodyMentions(msg.Body, h)
+}
+
+func splitMentionTargets(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		tok := strings.TrimRight(normalizeMention(p), ".,:;!?")
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
 }
 
 func bodyMentions(body, normalizedHandle string) bool {

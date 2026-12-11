@@ -26,9 +26,36 @@
     tbData: null,
     selectedBoardId: "",
     tbLastRefresh: 0,
+    tbReplyTo: 0,
+    tbParticipants: [],
+    tbMaxSeqByBoard: {},
+    tbSeenInit: false,
+    tbMentionItems: [],
+    tbMentionIdx: 0,
+    tbMentionRange: null,
     lastKey: null,
     lastKeyAt: 0,
   };
+
+  /* ---------------- Theme Switcher (System / Light / Dark) ---------------- */
+  function applyTheme(mode) {
+    const valid = mode === "light" || mode === "dark" ? mode : "system";
+    if (valid === "system") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", valid);
+    }
+    try { localStorage.setItem("gh_theme", valid); } catch (_) {}
+    document.querySelectorAll("#theme-switch [data-theme-opt]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.themeOpt === valid ? "true" : "false");
+    });
+  }
+
+  function initTheme() {
+    let saved = "system";
+    try { saved = localStorage.getItem("gh_theme") || "system"; } catch (_) {}
+    applyTheme(saved);
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -917,6 +944,7 @@
     const participants = (Array.isArray(activeBoardObj && activeBoardObj.participants) ? activeBoardObj.participants : (Array.isArray(d.participants) ? d.participants.filter(matchBoard) : []));
     const claims = (Array.isArray(activeBoardObj && activeBoardObj.claims) ? activeBoardObj.claims : (Array.isArray(d.claims) ? d.claims.filter(matchBoard) : []));
     const messages = (Array.isArray(activeBoardObj && activeBoardObj.messages) ? activeBoardObj.messages : (Array.isArray(d.messages) ? d.messages.filter(matchBoard) : []));
+    state.tbParticipants = participants;
 
     if ($("nav-teamboard-count")) $("nav-teamboard-count").textContent = String(participants.length);
     if ($("tb-feed-count")) $("tb-feed-count").textContent = String(messages.length);
@@ -931,25 +959,125 @@
         '<div class="panel"><div class="kpi-label">Active Claims</div><div class="kpi-value">' + claims.length + '</div><div class="kpi-sub">' + messages.length + ' message(s) in feed</div></div>';
     }
 
+    const myHandle = (($("tb-post-sender") && $("tb-post-sender").value) || "operator").trim().toLowerCase();
+    const fmtClock = (iso) => {
+      if (!iso) return "";
+      const dt = new Date(iso);
+      if (isNaN(dt.getTime())) return String(iso);
+      return dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    };
+    const fmtFull = (iso) => {
+      if (!iso) return "";
+      const dt = new Date(iso);
+      if (isNaN(dt.getTime())) return String(iso);
+      return dt.toLocaleString();
+    };
+    const isHumanTarget = (tok) => {
+      const t = String(tok || "").replace(/^@+/, "").toLowerCase();
+      return t === "human" || t === "operator" || t === "all" || t === "everyone" || (myHandle && t === myHandle);
+    };
+    const isPingMsg = (m) => {
+      if (!m) return false;
+      if (m.kind === "blocker") return true;
+      if (m.to) {
+        for (const tok of String(m.to).split(/[\s,;]+/)) {
+          if (isHumanTarget(tok)) return true;
+        }
+      }
+      const body = String(m.body || m.text || "");
+      const re = /(?:^|[^A-Za-z0-9_.\-])@([A-Za-z0-9_.\-]+)/g;
+      let match;
+      while ((match = re.exec(body)) !== null) {
+        if (isHumanTarget(match[1])) return true;
+      }
+      return false;
+    };
+    const renderRichBody = (text) => {
+      const escaped = esc(text);
+      return escaped.replace(/(^|[^A-Za-z0-9_.\-])@([A-Za-z0-9_.\-]+)/g, (_, lead, handle) => {
+        const cls = isHumanTarget(handle) ? "tb-mention-chip me" : "tb-mention-chip";
+        return lead + '<span class="' + cls + '">@' + handle + '</span>';
+      });
+    };
+
+    const boardKey = state.selectedBoardId || "default";
+    const prevMax = state.tbMaxSeqByBoard[boardKey] || 0;
+    let curMax = prevMax;
+    for (const m of messages) {
+      const seq = Number(m.seq || 0);
+      if (seq > curMax) curMax = seq;
+      if (state.tbSeenInit && seq > prevMax && m.participant_id !== "human" && isPingMsg(m)) {
+        showTBToast(m, boardKey);
+      }
+    }
+    state.tbMaxSeqByBoard[boardKey] = curMax;
+    state.tbSeenInit = true;
+
     const feedEl = $("tb-feed");
     if (feedEl) {
       if (messages.length === 0) {
         feedEl.innerHTML = '<div class="empty-state">No messages on this board yet.</div>';
       } else {
         feedEl.innerHTML = messages.map((m) => {
+          const seq = Number(m.seq || 0);
           const sender = m.handle || m.sender || m.participant_id || "unknown";
           const principal = m.principal || m.bound_principal || "";
-          const kind = m.kind || m.type || "note";
+          const kind = m.kind || m.type || "message";
           const ts = m.created_at || m.timestamp || m.ts || "";
           const text = m.body || m.text || m.message || "";
           const refs = Array.isArray(m.refs) ? m.refs : [];
-          return '<div class="tb-msg">' +
+          const isHuman = m.participant_id === "human" || sender.toLowerCase() === myHandle;
+          const ping = !isHuman && isPingMsg(m);
+
+          const seenList = [];
+          const seenMap = new Set();
+          if (Array.isArray(m.seen_by)) {
+            for (const s of m.seen_by) {
+              if (!s || s.participant_id === m.participant_id) continue;
+              const label = (s.handle || s.participant_id || "agent") + (s.seen_at ? " " + fmtClock(s.seen_at) : "");
+              seenList.push({ label, title: (s.handle || s.participant_id) + (s.seen_at ? " at " + fmtFull(s.seen_at) : "") });
+              seenMap.add(s.participant_id);
+            }
+          }
+          for (const p of participants) {
+            const pid = p.participant_id || p.id || "";
+            if (!pid || pid === m.participant_id || seenMap.has(pid)) continue;
+            if (seq > 0 && Number(p.last_seen_seq || 0) >= seq) {
+              const seenTs = p.last_seen_seq_at || p.last_seen || "";
+              const label = (p.handle || pid) + (seenTs ? " " + fmtClock(seenTs) : "");
+              seenList.push({ label, title: (p.handle || pid) + (seenTs ? " at " + fmtFull(seenTs) : "") });
+            }
+          }
+          const seenHtml = seenList.length > 0
+            ? '<span class="tb-seen-pill" title="' + esc(seenList.map((x) => x.title).join("\n")) + '">✓✓ Seen: ' + esc(seenList.map((x) => x.label).join(", ")) + '</span>'
+            : '<span class="muted">✓ Unseen</span>';
+
+          const classes = ["tb-msg"];
+          if (isHuman) classes.push("tb-msg-human");
+          if (ping) classes.push("tb-msg-ping");
+          if (kind === "blocker") classes.push("tb-msg-blocker");
+          else if (kind === "decision") classes.push("tb-msg-decision");
+
+          return '<div class="' + classes.join(" ") + '" data-tb-seq="' + seq + '">' +
             '<div class="tb-msg-head">' +
-              '<div><strong>' + esc(sender) + '</strong>' + (principal ? ' <span class="mono muted">(' + esc(principal) + ')</span>' : '') + ' <span class="pill pill-muted">' + esc(kind) + '</span></div>' +
-              '<span class="mono muted">' + esc(ts) + '</span>' +
+              '<div class="tb-msg-meta">' +
+                (seq ? '<span class="mono muted">#' + seq + '</span>' : '') +
+                '<strong>' + esc(sender) + '</strong>' +
+                (principal ? '<span class="mono muted">(' + esc(principal) + ')</span>' : '') +
+                '<span class="pill ' + (kind === "blocker" ? "pill-danger" : kind === "decision" ? "pill-warn" : "pill-muted") + '">' + esc(kind) + '</span>' +
+                (m.to ? '<span class="pill pill-ok">→ ' + esc(m.to) + '</span>' : '') +
+                (m.reply_to ? '<span class="pill pill-muted">↩ #' + esc(m.reply_to) + '</span>' : '') +
+              '</div>' +
+              (seq ? '<button type="button" class="btn btn-sm" data-tb-reply="' + seq + '" data-tb-reply-handle="' + esc(sender) + '">Reply</button>' : '') +
             '</div>' +
-            '<div class="tb-msg-body">' + esc(text) + '</div>' +
+            '<div class="tb-msg-body">' + renderRichBody(text) + '</div>' +
             (refs.length ? '<div class="mono muted" style="margin-top:4px;">Refs: ' + esc(refs.join(", ")) + '</div>' : '') +
+            '<div class="tb-msg-foot">' +
+              '<div class="tb-msg-times">' +
+                '<span title="' + esc(fmtFull(ts)) + '">Sent ' + esc(fmtClock(ts) || ts) + '</span>' +
+                seenHtml +
+              '</div>' +
+            '</div>' +
           '</div>';
         }).join("");
       }
@@ -998,6 +1126,129 @@
           }).join("") + '</tbody></table>';
       }
     }
+  }
+
+  function showTBToast(msg, boardKey) {
+    const stack = $("tb-toast-stack");
+    if (!stack) return;
+    const toast = document.createElement("div");
+    toast.className = "tb-toast";
+    const sender = msg.handle || msg.participant_id || "agent";
+    const snippet = String(msg.body || "").slice(0, 120);
+    toast.innerHTML =
+      '<div class="tb-toast-head"><strong>' + esc(sender) + ' · #' + esc(boardKey) + '</strong><span class="pill pill-ok">' + esc(msg.kind || "message") + '</span></div>' +
+      '<div>' + esc(snippet) + '</div>' +
+      '<div class="tb-toast-actions">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-toast-jump="' + esc(msg.seq || 0) + '">View</button>' +
+        '<button type="button" class="btn btn-sm" data-toast-dismiss="1">Dismiss</button>' +
+      '</div>';
+    toast.querySelector("[data-toast-jump]").addEventListener("click", () => {
+      setPage("teamboard");
+      const el = document.querySelector('[data-tb-seq="' + (msg.seq || 0) + '"]');
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      toast.remove();
+    });
+    toast.querySelector("[data-toast-dismiss]").addEventListener("click", () => toast.remove());
+    stack.appendChild(toast);
+    setTimeout(() => { if (toast.parentNode) toast.remove(); }, 9000);
+  }
+
+  function setTBReply(seq, handle) {
+    state.tbReplyTo = seq || 0;
+    const bar = $("tb-reply-bar");
+    const lbl = $("tb-reply-label");
+    if (!bar || !lbl) return;
+    if (state.tbReplyTo > 0) {
+      lbl.textContent = "Replying to #" + state.tbReplyTo + (handle ? " (" + handle + ")" : "");
+      bar.classList.remove("hidden");
+      const bodyEl = $("tb-post-body");
+      if (bodyEl) {
+        if (handle && !bodyEl.value.includes("@" + handle)) {
+          bodyEl.value = "@" + handle + " " + bodyEl.value;
+        }
+        bodyEl.focus();
+      }
+    } else {
+      bar.classList.add("hidden");
+    }
+  }
+
+  function closeTBMentionMenu() {
+    state.tbMentionItems = [];
+    state.tbMentionRange = null;
+    const menu = $("tb-mention-menu");
+    if (menu) menu.classList.add("hidden");
+  }
+
+  function updateTBMentionMenu() {
+    const bodyEl = $("tb-post-body");
+    const menu = $("tb-mention-menu");
+    if (!bodyEl || !menu) return;
+    const pos = bodyEl.selectionStart || 0;
+    const before = bodyEl.value.slice(0, pos);
+    const m = before.match(/(^|[\s,(])@([A-Za-z0-9_.\-]*)$/);
+    if (!m) {
+      closeTBMentionMenu();
+      return;
+    }
+    const query = (m[2] || "").toLowerCase();
+    const start = pos - m[2].length - 1;
+    const seen = new Set();
+    const candidates = [];
+    for (const p of state.tbParticipants || []) {
+      const h = (p.handle || "").trim();
+      if (!h || seen.has(h.toLowerCase())) continue;
+      seen.add(h.toLowerCase());
+      candidates.push({ handle: h, meta: p.role || p.principal || "participant" });
+    }
+    for (const special of [{ handle: "all", meta: "broadcast to all" }, { handle: "everyone", meta: "broadcast to everyone" }]) {
+      if (!seen.has(special.handle)) candidates.push(special);
+    }
+    const filtered = candidates.filter((c) => c.handle.toLowerCase().includes(query)).slice(0, 8);
+    if (filtered.length === 0) {
+      closeTBMentionMenu();
+      return;
+    }
+    state.tbMentionItems = filtered;
+    state.tbMentionIdx = Math.min(state.tbMentionIdx, filtered.length - 1);
+    state.tbMentionRange = { start, end: pos };
+    menu.innerHTML = filtered.map((c, idx) =>
+      '<button type="button" class="tb-mention-item' + (idx === state.tbMentionIdx ? ' active' : '') + '" data-tb-mention-idx="' + idx + '">' +
+        '<span><strong>@' + esc(c.handle) + '</strong></span>' +
+        '<span class="mono muted">' + esc(c.meta) + '</span>' +
+      '</button>'
+    ).join("");
+    menu.classList.remove("hidden");
+  }
+
+  function applyTBMention(idx) {
+    const bodyEl = $("tb-post-body");
+    const item = state.tbMentionItems[idx];
+    const range = state.tbMentionRange;
+    if (!bodyEl || !item || !range) return;
+    const val = bodyEl.value;
+    const inserted = "@" + item.handle + " ";
+    bodyEl.value = val.slice(0, range.start) + inserted + val.slice(range.end);
+    const nextPos = range.start + inserted.length;
+    bodyEl.setSelectionRange(nextPos, nextPos);
+    bodyEl.focus();
+    closeTBMentionMenu();
+  }
+
+  function extractMentionsForTo(text) {
+    const out = [];
+    const seen = new Set();
+    const re = /(?:^|[^A-Za-z0-9_.\-])@([A-Za-z0-9_.\-]+)/g;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const h = m[1];
+      const key = h.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(h);
+      }
+    }
+    return out.join(", ");
   }
 
   async function loadTeamBoard(quiet) {
@@ -1142,11 +1393,66 @@
 
     $("btn-conn-refresh").addEventListener("click", loadConnections);
 
+    document.querySelectorAll("#theme-switch [data-theme-opt]").forEach((btn) => {
+      btn.addEventListener("click", () => applyTheme(btn.dataset.themeOpt));
+    });
     if ($("btn-tb-refresh")) $("btn-tb-refresh").addEventListener("click", () => loadTeamBoard(false));
     if ($("tb-board-select")) {
       $("tb-board-select").addEventListener("change", (ev) => {
         state.selectedBoardId = ev.target.value;
+        setTBReply(0, "");
         renderTeamBoard();
+      });
+    }
+    if ($("tb-reply-cancel")) {
+      $("tb-reply-cancel").addEventListener("click", () => setTBReply(0, ""));
+    }
+    if ($("tb-feed")) {
+      $("tb-feed").addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-tb-reply]");
+        if (!btn) return;
+        setTBReply(Number(btn.dataset.tbReply || 0), btn.dataset.tbReplyHandle || "");
+      });
+    }
+    if ($("tb-mention-menu")) {
+      $("tb-mention-menu").addEventListener("mousedown", (ev) => {
+        const item = ev.target.closest("[data-tb-mention-idx]");
+        if (!item) return;
+        ev.preventDefault();
+        applyTBMention(Number(item.dataset.tbMentionIdx));
+      });
+    }
+    if ($("tb-post-body")) {
+      $("tb-post-body").addEventListener("input", () => updateTBMentionMenu());
+      $("tb-post-body").addEventListener("keydown", (ev) => {
+        if (state.tbMentionItems.length > 0) {
+          if (ev.key === "ArrowDown") {
+            ev.preventDefault();
+            state.tbMentionIdx = (state.tbMentionIdx + 1) % state.tbMentionItems.length;
+            updateTBMentionMenu();
+            return;
+          }
+          if (ev.key === "ArrowUp") {
+            ev.preventDefault();
+            state.tbMentionIdx = (state.tbMentionIdx - 1 + state.tbMentionItems.length) % state.tbMentionItems.length;
+            updateTBMentionMenu();
+            return;
+          }
+          if (ev.key === "Enter" || ev.key === "Tab") {
+            ev.preventDefault();
+            applyTBMention(state.tbMentionIdx);
+            return;
+          }
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeTBMentionMenu();
+            return;
+          }
+        }
+        if (ev.key === "Enter" && !ev.shiftKey) {
+          ev.preventDefault();
+          if ($("form-tb-post")) $("form-tb-post").requestSubmit();
+        }
       });
     }
     if ($("form-tb-post")) {
@@ -1156,11 +1462,15 @@
         const bodyEl = $("tb-post-body");
         const text = (bodyEl.value || "").trim();
         if (!text) return;
-        msgEl.textContent = "Posting…";
+        closeTBMentionMenu();
+        msgEl.textContent = "Sending…";
+        const toField = extractMentionsForTo(text);
         const r = await apiPost("/api/teamboard/post", {
           board: state.selectedBoardId || "default",
           handle: ($("tb-post-sender").value || "operator").trim(),
-          kind: $("tb-post-kind").value || "note",
+          kind: $("tb-post-kind").value || "message",
+          to: toField,
+          reply_to: state.tbReplyTo || 0,
           body: text,
         });
         if (!r.ok) {
@@ -1168,7 +1478,8 @@
           return;
         }
         bodyEl.value = "";
-        msgEl.textContent = "Posted.";
+        setTBReply(0, "");
+        msgEl.textContent = "Sent.";
         loadTeamBoard(false);
       });
     }
@@ -1252,6 +1563,7 @@
   }
 
   function init() {
+    initTheme();
     bindEvents();
     connectSSE();
     const initial = location.hash.replace(/^#/, "");
