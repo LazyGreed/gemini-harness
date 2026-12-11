@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -288,6 +289,11 @@ func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls i
 	if err != nil {
 		return "", nil, fmt.Errorf("start codemode rpc bridge: %w", err)
 	}
+	var port uint16
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 && tcpAddr.Port <= 65535 {
+		port = uint16(tcpAddr.Port)
+		netguard.RegisterBlockedLoopbackPort(port)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", func(w http.ResponseWriter, req *http.Request) {
 		r.handleRPC(runCtx, w, req, token, maxCalls, callsUsed, vars, defaultProjectID)
@@ -295,9 +301,15 @@ func (r *Runner) startRPCBridge(runCtx context.Context, token string, maxCalls i
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 
+	var closeOnce sync.Once
 	shutdown := func() {
-		_ = srv.Close()
-		_ = ln.Close()
+		closeOnce.Do(func() {
+			_ = srv.Close()
+			_ = ln.Close()
+			if port != 0 {
+				netguard.UnregisterBlockedLoopbackPort(port)
+			}
+		})
 	}
 	return "http://" + ln.Addr().String() + "/rpc", shutdown, nil
 }

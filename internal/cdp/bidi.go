@@ -701,6 +701,19 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		}
 		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "selector": sel}, nil
 	case "screenshot":
+		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		inlineImage := argutil.Bool(args, "inline_image", false)
+		var outPath, displayPath string
+		if rawPath == "" {
+			outPath = filepath.Join(c.root, ".harness", "screenshots", fmt.Sprintf("bidi-%d.png", time.Now().UnixNano()))
+			displayPath = outPath
+		} else {
+			var err error
+			outPath, displayPath, err = c.resolveScreenshotPath(rawPath)
+			if err != nil {
+				return nil, err
+			}
+		}
 		ctxID, err := sess.ensureContext(ctx, targetID)
 		if err != nil {
 			return nil, err
@@ -715,14 +728,6 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		if err != nil {
 			return nil, fmt.Errorf("decode screenshot: %w", err)
 		}
-		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
-		inlineImage := argutil.Bool(args, "inline_image", false)
-		outPath := rawPath
-		if outPath == "" {
-			outPath = filepath.Join(c.root, ".harness", "screenshots", fmt.Sprintf("bidi-%d.png", time.Now().UnixNano()))
-		} else if !filepath.IsAbs(outPath) {
-			outPath = filepath.Join(c.root, outPath)
-		}
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return nil, err
 		}
@@ -734,13 +739,13 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 				OK:       true,
 				Protocol: "bidi",
 				TargetID: ctxID,
-				Path:     outPath,
+				Path:     displayPath,
 				Bytes:    len(rawBytes),
 				MIMEType: "image/png",
 				Data:     base64.StdEncoding.EncodeToString(rawBytes),
 			}, nil
 		}
-		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "path": outPath, "bytes": len(rawBytes)}, nil
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "path": displayPath, "bytes": len(rawBytes)}, nil
 	case "resize":
 		ctxID, err := sess.ensureContext(ctx, targetID)
 		if err != nil {

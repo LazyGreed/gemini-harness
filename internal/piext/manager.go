@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -44,6 +45,7 @@ type Manager struct {
 	tcpURL     string
 
 	tcpListener net.Listener
+	tcpPort     uint16
 	httpServer  *http.Server
 
 	pkgMu    sync.Mutex
@@ -149,6 +151,10 @@ func New(cfg Config) (*Manager, error) {
 		return nil, fmt.Errorf("piext: loopback listener: %w", err)
 	}
 	m.tcpListener = tcpListener
+	if tcpAddr, ok := tcpListener.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 && tcpAddr.Port <= 65535 {
+		m.tcpPort = uint16(tcpAddr.Port)
+		netguard.RegisterBlockedLoopbackPort(m.tcpPort)
+	}
 	m.tcpURL = "http://" + tcpListener.Addr().String() + "/rpc"
 	go func() { _ = m.httpServer.Serve(tcpListener) }()
 
@@ -395,6 +401,10 @@ func (m *Manager) Close() error {
 	}
 	if m.httpServer != nil {
 		_ = m.httpServer.Close()
+	}
+	if m.tcpPort != 0 {
+		netguard.UnregisterBlockedLoopbackPort(m.tcpPort)
+		m.tcpPort = 0
 	}
 	if m.runtimeDir != "" {
 		_ = os.RemoveAll(m.runtimeDir)

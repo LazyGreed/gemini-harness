@@ -251,10 +251,14 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 	if !ok {
 		return nil, fmt.Errorf("%w: credential profile %q", ErrNotFound, target.ProfileName)
 	}
-	remoteURL := target.URL
-	if remoteURL == "" {
-		remoteURL = prof.URL
+	profURL := strings.TrimRight(strings.TrimSpace(prof.URL), "/")
+	if target.URL != "" {
+		reqURL := strings.TrimRight(strings.TrimSpace(target.URL), "/")
+		if reqURL != profURL {
+			return nil, fmt.Errorf("%w: url %q does not match credential profile %q url", ErrInvalidArgument, target.URL, target.ProfileName)
+		}
 	}
+	remoteURL := profURL
 	client, err := NewRemoteClient(remoteURL, prof.Token, m.httpClient)
 	if err != nil {
 		return nil, err

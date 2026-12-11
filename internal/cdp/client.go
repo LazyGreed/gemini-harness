@@ -161,6 +161,29 @@ func (c *Client) SetHostMode(fn func() bool) {
 	c.mu.Unlock()
 }
 
+func (c *Client) isHostMode() bool {
+	c.mu.RLock()
+	fn := c.hostMode
+	c.mu.RUnlock()
+	return fn != nil && fn()
+}
+
+func (c *Client) resolveScreenshotPath(rawPath string) (fullPath, displayPath string, err error) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return "", "", nil
+	}
+	isHost := c.isHostMode()
+	resolved, err := hostpath.Resolve(c.root, rawPath, isHost)
+	if err != nil {
+		return "", "", err
+	}
+	if isHost {
+		return resolved, resolved, nil
+	}
+	return resolved, filepath.Clean(rawPath), nil
+}
+
 // BridgeHandler returns the loopback WebSocket handler for the browser-bridge extension.
 func (c *Client) BridgeHandler() http.Handler {
 	return c.bridge
@@ -639,18 +662,10 @@ func (c *Client) callScreenshot(ctx context.Context, targetID, projectID string,
 	inlineImage := argutil.Bool(args, "inline_image", false)
 	var fullPath, displayPath string
 	if outPath != "" && c.root != "" {
-		c.mu.RLock()
-		isHost := c.hostMode != nil && c.hostMode()
-		c.mu.RUnlock()
-		resolved, err := hostpath.Resolve(c.root, outPath, isHost)
+		var err error
+		fullPath, displayPath, err = c.resolveScreenshotPath(outPath)
 		if err != nil {
 			return nil, err
-		}
-		fullPath = resolved
-		if isHost {
-			displayPath = resolved
-		} else {
-			displayPath = filepath.Clean(outPath)
 		}
 	}
 	if err := c.ensureConnected(ctx); err != nil {

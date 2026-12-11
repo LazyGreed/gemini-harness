@@ -142,6 +142,14 @@ func (s *HTTPServer) handleCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for k := range req.Args {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "url", "credential_profile":
+			writeJSONError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("remote routing field %q is not allowed on HTTP server calls", k))
+			return
+		}
+	}
+
 	res, err := s.mgr.Call(r.Context(), principal, req.IdempotencyKey, req.Args)
 	if err != nil {
 		writeMappedError(w, err)

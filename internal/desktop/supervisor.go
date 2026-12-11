@@ -63,18 +63,24 @@ func RunInternal(args []string) (bool, error) {
 }
 
 type supervisor struct {
-	display       string
-	width, height int
-	token         string
-	runtimeDir    string
-	ipcDir        string
-	driverPath    string
-	fixturesDir   string
-	socket        string
-	services      map[string]*desktopProcess
-	wmDone        chan error
-	listener      *net.UnixListener
-	browserURL    string
+	display        string
+	width, height  int
+	token          string
+	runtimeDir     string
+	ipcDir         string
+	driverPath     string
+	fixturesDir    string
+	socket         string
+	services       map[string]*desktopProcess
+	wmDone         chan error
+	listener       *net.UnixListener
+	xauthCookie    []byte
+	browserURL     string
+	browserCDPPort int
+}
+
+func (s *supervisor) xauthPath() string {
+	return filepath.Join(s.runtimeDir, xauthFileName)
 }
 
 func (s *supervisor) dbusSocket() string {
@@ -94,6 +100,7 @@ func (s *supervisor) env() []string {
 		"XDG_RUNTIME_DIR=" + filepath.Join(s.runtimeDir, "xdg-runtime"),
 		"XDG_DATA_DIRS=/usr/share",
 		"DISPLAY=" + s.display,
+		"XAUTHORITY=" + s.xauthPath(),
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + s.dbusSocket(),
 		"ATSPI_DBUS_IMPLEMENTATION=dbus-daemon",
 		"CUA_DRIVER_RS_HOME=" + filepath.Join(s.runtimeDir, "cua-driver"),
@@ -175,20 +182,38 @@ func (s *supervisor) run(ctx context.Context) error {
 	return nil
 }
 
+func (s *supervisor) xvfbArgs(xvfbBin string) []string {
+	dimensions := fmt.Sprintf("%dx%dx24", s.width, s.height)
+	return []string{
+		xvfbBin, s.display,
+		"-screen", "0", dimensions,
+		"-auth", s.xauthPath(),
+		"-nolisten", "tcp",
+		"+extension", "XTEST",
+		"+extension", "RANDR",
+		"+extension", "COMPOSITE",
+		"-extension", "GLX",
+	}
+}
+
 func (s *supervisor) startServices(start, run context.Context) error {
 	xvfb, err := systemFile("/usr/bin/Xvfb", "/bin/Xvfb")
 	if err != nil {
 		return err
 	}
-	dimensions := fmt.Sprintf("%dx%dx24", s.width, s.height)
-	if err := s.startService(start, "xvfb", []string{xvfb, s.display, "-screen", "0", dimensions, "-nolisten", "tcp", "-ac", "+extension", "XTEST", "+extension", "RANDR", "+extension", "COMPOSITE", "-extension", "GLX"}, func(ctx context.Context) error {
+	if _, cookie, err := createXauthority(s.runtimeDir, s.display); err != nil {
+		return err
+	} else {
+		s.xauthCookie = cookie
+	}
+	if err := s.startService(start, "xvfb", s.xvfbArgs(xvfb), func(ctx context.Context) error {
 		return socketReady(ctx, xSocket(s.display))
 	}); err != nil {
 		return err
 	}
 	wmReady := make(chan error, 1)
 	s.wmDone = make(chan error, 1)
-	go func() { s.wmDone <- runWM(run, s.display, wmReady) }()
+	go func() { s.wmDone <- runWM(run, s.display, s.xauthCookie, wmReady) }()
 	select {
 	case err := <-wmReady:
 		if err != nil {
@@ -321,7 +346,7 @@ func (s *supervisor) status() map[string]any {
 	}
 	browser := map[string]any{"running": false, "pid": nil}
 	if pid, ok := pids["chromium"]; ok {
-		browser = map[string]any{"running": true, "pid": pid, "cdp_port": 9222, "url": s.browserURL}
+		browser = map[string]any{"running": true, "pid": pid, "cdp_port": s.browserCDPPort, "url": s.browserURL}
 	}
 	return map[string]any{"ok": true, "pids": pids, "browser": browser}
 }
@@ -390,6 +415,43 @@ func NormalizeDoctorReport(fields map[string]any, xvfbRunning bool) {
 	}
 }
 
+func pickEphemeralLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("allocate loopback CDP port: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		return 0, err
+	}
+	return port, nil
+}
+
+func (s *supervisor) browserArgs(browserBin, target string, cdpPort int) []string {
+	argv := []string{
+		browserBin,
+		"--user-data-dir=" + filepath.Join(s.runtimeDir, "browser-profile"),
+		"--disable-dev-shm-usage",
+		"--disable-gpu",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--password-store=basic",
+		"--disable-background-networking",
+		"--force-renderer-accessibility",
+	}
+	if cdpPort > 0 {
+		argv = append(argv,
+			"--remote-debugging-address=127.0.0.1",
+			fmt.Sprintf("--remote-debugging-port=%d", cdpPort),
+		)
+	}
+	argv = append(argv,
+		fmt.Sprintf("--window-size=%d,%d", s.width, s.height),
+		"--", target,
+	)
+	return argv
+}
+
 func (s *supervisor) browser(ctx context.Context, target string) (map[string]any, error) {
 	target, err := browserURL(target)
 	if err != nil {
@@ -402,16 +464,15 @@ func (s *supervisor) browser(ctx context.Context, target string) (map[string]any
 		if err != nil {
 			return nil, err
 		}
-		argv := []string{
-			browserBin, "--user-data-dir=" + filepath.Join(s.runtimeDir, "browser-profile"), "--disable-dev-shm-usage",
-			"--disable-gpu", "--no-first-run", "--no-default-browser-check", "--password-store=basic",
-			"--disable-background-networking", "--force-renderer-accessibility", "--remote-debugging-port=9222",
-			fmt.Sprintf("--window-size=%d,%d", s.width, s.height), "--", target,
+		cdpPort, err := pickEphemeralLoopbackPort()
+		if err != nil {
+			return nil, err
 		}
+		argv := s.browserArgs(browserBin, target, cdpPort)
 		if err := s.spawnService("chromium", argv); err != nil {
 			return nil, err
 		}
-		proc, s.browserURL = s.services["chromium"], target
+		proc, s.browserURL, s.browserCDPPort = s.services["chromium"], target, cdpPort
 	}
 	var windowID any
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -419,8 +480,10 @@ func (s *supervisor) browser(ctx context.Context, target string) (map[string]any
 	cdp := &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer cdp.CloseIdleConnections()
 	pid := proc.cmd.Process.Pid
+	cdpPort := s.browserCDPPort
+	cdpURL := fmt.Sprintf("http://127.0.0.1:%d/json/version", cdpPort)
 	err = waitReady(ctx, proc, "Chromium CDP and X11 window", func(ctx context.Context) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9222/json/version", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cdpURL, nil)
 		if err != nil {
 			return err
 		}
@@ -449,10 +512,11 @@ func (s *supervisor) browser(ctx context.Context, target string) (map[string]any
 	if err != nil {
 		if !alreadyRunning {
 			terminate(proc)
+			s.browserCDPPort = 0
 		}
 		return nil, err
 	}
-	return map[string]any{"ok": true, "already_running": alreadyRunning, "pid": pid, "cdp_port": 9222, "url": s.browserURL, "window_id": windowID}, nil
+	return map[string]any{"ok": true, "already_running": alreadyRunning, "pid": pid, "cdp_port": cdpPort, "url": s.browserURL, "window_id": windowID}, nil
 }
 
 func terminate(p *desktopProcess) {
@@ -488,6 +552,7 @@ func (s *supervisor) shutdown() {
 	_ = os.Remove(s.socket)
 	_ = os.Remove(s.dbusSocket())
 	_ = os.Remove(s.pidFile())
+	_ = os.Remove(s.xauthPath())
 	if s.listener != nil {
 		_ = os.Remove(filepath.Join(s.ipcDir, controlName))
 	}

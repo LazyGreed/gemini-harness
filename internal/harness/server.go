@@ -23,6 +23,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
@@ -219,18 +220,21 @@ func Serve(ctx context.Context, cfg config.Config, configPath, version string, n
 
 // ServeWithOverrides starts the MCP gateway and loopback dashboard HTTP servers while recording startup CLI overrides.
 func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, version string, noDesktop, resetJobStop bool, level string, cliOverrides map[string]config.CLIOverride, out io.Writer, ready *os.File) (err error) {
-	gatewayListener, cleanupSocket, err := listenMCP(cfg)
+	gatewayListener, cleanupGateway, err := listenMCP(cfg)
 	if err != nil {
 		return err
+	}
+	if cleanupGateway != nil {
+		defer cleanupGateway()
 	}
 	defer gatewayListener.Close()
-	if cleanupSocket != nil {
-		defer cleanupSocket()
-	}
 
-	dashboardListener, err := listenDashboard(cfg)
+	dashboardListener, cleanupDashboard, err := listenDashboard(cfg)
 	if err != nil {
 		return err
+	}
+	if cleanupDashboard != nil {
+		defer cleanupDashboard()
 	}
 	defer dashboardListener.Close()
 
@@ -297,7 +301,7 @@ func listenMCP(cfg config.Config) (net.Listener, func(), error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("listen for MCP: %w", err)
 		}
-		return l, nil, nil
+		return l, registerLoopbackListener(l), nil
 	}
 	if err := os.MkdirAll(filepath.Dir(cfg.UnixSocket), 0o750); err != nil {
 		return nil, nil, fmt.Errorf("create unix socket dir: %w", err)
@@ -315,16 +319,32 @@ func listenMCP(cfg config.Config) (net.Listener, func(), error) {
 	return l, func() { _ = os.Remove(cfg.UnixSocket) }, nil
 }
 
-func listenDashboard(cfg config.Config) (net.Listener, error) {
+func listenDashboard(cfg config.Config) (net.Listener, func(), error) {
 	dashboardPort := cfg.DashboardPort
 	if cfg.UnixSocket != "" {
 		dashboardPort = 0
 	}
 	l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(dashboardPort)))
 	if err != nil {
-		return nil, fmt.Errorf("listen for loopback dashboard: %w", err)
+		return nil, nil, fmt.Errorf("listen for loopback dashboard: %w", err)
 	}
-	return l, nil
+	return l, registerLoopbackListener(l), nil
+}
+
+func registerLoopbackListener(l net.Listener) func() {
+	if l == nil {
+		return nil
+	}
+	tcpAddr, ok := l.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.Port <= 0 || tcpAddr.Port > 65535 {
+		return nil
+	}
+	if tcpAddr.IP != nil && !tcpAddr.IP.IsLoopback() && !tcpAddr.IP.IsUnspecified() {
+		return nil
+	}
+	port := uint16(tcpAddr.Port)
+	netguard.RegisterBlockedLoopbackPort(port)
+	return func() { netguard.UnregisterBlockedLoopbackPort(port) }
 }
 
 func watchSIGHUP(base context.Context, app *Application, level string) func() {

@@ -16,6 +16,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // MaxEditBackupBytes is the per-file size limit for pre-edit rollback snapshots.
@@ -187,7 +188,7 @@ func RestoreEditBackups(backups []FileBackup) error {
 			}
 			continue
 		}
-		if err := os.WriteFile(b.absPath(), b.Data, b.Mode); err != nil {
+		if err := safefs.WriteFileAtomic(b.absPath(), b.Data, b.Mode); err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", b.Rel, err))
 		}
 	}

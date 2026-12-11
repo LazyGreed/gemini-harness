@@ -89,23 +89,27 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 		if err != nil {
 			return nil, err
 		}
-		switch name {
-		case "file_read":
-			start, limit, maxEntries, err := fileReadRange(a)
-			if err != nil {
-				return nil, err
+		if rel, inside := e.workspaceRel(abs); inside {
+			path = rel
+		} else {
+			switch name {
+			case "file_read":
+				start, limit, maxEntries, err := fileReadRange(a)
+				if err != nil {
+					return nil, err
+				}
+				return e.externalFileRead(abs, start, limit, maxEntries)
+			case "file_tree":
+				depth, limit, includeIgnored, format, err := fileTreeArgs(a)
+				if err != nil {
+					return nil, err
+				}
+				return e.externalFileTree(ctx, abs, depth, limit, includeIgnored, format)
+			case "file_search":
+				return e.externalFileSearch(ctx, abs, a)
+			default:
+				return e.externalFileChange(ctx, name, abs, a)
 			}
-			return e.externalFileRead(abs, start, limit, maxEntries)
-		case "file_tree":
-			depth, limit, includeIgnored, format, err := fileTreeArgs(a)
-			if err != nil {
-				return nil, err
-			}
-			return e.externalFileTree(ctx, abs, depth, limit, includeIgnored, format)
-		case "file_search":
-			return e.externalFileSearch(ctx, abs, a)
-		default:
-			return e.externalFileChange(ctx, name, abs, a)
 		}
 	}
 	rel, err := e.relative(path)
@@ -1009,6 +1013,19 @@ func (e *Engine) isOutsideWorkspace(raw string) bool {
 	return cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator))
 }
 
+func (e *Engine) workspaceRel(abs string) (string, bool) {
+	rel, err := filepath.Rel(e.cfg.Root, filepath.Clean(abs))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+func (e *Engine) isProtectedWorkspacePath(abs string) bool {
+	rel, ok := e.workspaceRel(abs)
+	return ok && protected(rel)
+}
+
 func (e *Engine) resolveHostPath(raw string) (string, error) {
 	return hostpath.Resolve(e.cfg.Root, raw, true)
 }
@@ -1024,11 +1041,10 @@ func (e *Engine) externalFileRead(abs string, start, limit, maxEntries int) (any
 			return nil, err
 		}
 		skipIgnored := !pathHasIgnoredDir(abs)
-		harnessDir := filepath.Join(e.cfg.Root, ".harness")
 		filtered := all[:0]
 		for _, child := range all {
 			name := child.Name()
-			if filepath.Join(abs, name) == harnessDir {
+			if e.isProtectedWorkspacePath(filepath.Join(abs, name)) {
 				continue
 			}
 			if skipIgnored && (child.IsDir() || name == ".git") && isDefaultIgnoredDir(name) {
@@ -1077,7 +1093,6 @@ func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, lim
 	entries := make([]map[string]any, 0)
 	lines := []string{abs + "/"}
 	truncated := false
-	harnessDir := filepath.Join(e.cfg.Root, ".harness")
 	var walk func(string, int, string) error
 	walk = func(dir string, depth int, prefix string) error {
 		if err := ctx.Err(); err != nil || depth > maxDepth {
@@ -1091,7 +1106,7 @@ func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, lim
 		for _, ch := range all {
 			name := ch.Name()
 			full := filepath.Join(dir, name)
-			if full == harnessDir {
+			if e.isProtectedWorkspacePath(full) {
 				continue
 			}
 			if skipIgnored && (ch.IsDir() || name == ".git") && isDefaultIgnoredDir(name) {
@@ -1154,7 +1169,6 @@ func (e *Engine) externalFileSearch(ctx context.Context, abs string, a *argument
 	matches := make([]map[string]any, 0)
 	visited, remaining := 0, maxSearchBytes
 	truncated := false
-	harnessDir := filepath.Join(e.cfg.Root, ".harness")
 
 	var walk func(string, int) error
 	walk = func(p string, depth int) error {
@@ -1165,7 +1179,7 @@ func (e *Engine) externalFileSearch(ctx context.Context, abs string, a *argument
 			truncated = true
 			return nil
 		}
-		if p == harnessDir || strings.HasPrefix(p, harnessDir+string(filepath.Separator)) {
+		if e.isProtectedWorkspacePath(p) {
 			return nil
 		}
 		info, err := os.Stat(p)

@@ -7,11 +7,12 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"time"
 )
 
-// The window manager uses core X11 requests over the namespace-local socket.
-// Xvfb runs without Xauthority because no host display endpoint is mounted.
+// The window manager uses core X11 requests over the local Unix socket,
+// authenticating to Xvfb with the per-session MIT-MAGIC-COOKIE-1 secret.
 var xOrder = binary.LittleEndian
 
 const (
@@ -38,6 +39,7 @@ func xSocket(display string) string { return "/tmp/.X11-unix/X" + display[1:] }
 
 type windowManager struct {
 	conn                       net.Conn
+	authCookie                 []byte
 	seq                        uint16
 	pending                    [][]byte
 	want, firstError           error
@@ -47,7 +49,7 @@ type windowManager struct {
 	active                     uint32
 }
 
-func runWM(ctx context.Context, display string, ready chan<- error) error {
+func runWM(ctx context.Context, display string, authCookie []byte, ready chan<- error) error {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", xSocket(display))
 	if err != nil {
 		ready <- err
@@ -56,7 +58,7 @@ func runWM(ctx context.Context, display string, ready chan<- error) error {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	wm := &windowManager{conn: conn, atoms: make(map[string]uint32)}
+	wm := &windowManager{conn: conn, authCookie: authCookie, atoms: make(map[string]uint32)}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	err = wm.setup()
 	_ = conn.SetDeadline(time.Time{})
@@ -83,9 +85,25 @@ func runWM(ctx context.Context, display string, ready chan<- error) error {
 	return ctx.Err()
 }
 
+func buildX11ClientSetup(authName string, authData []byte) []byte {
+	namePad := align4(len(authName))
+	dataPad := align4(len(authData))
+	hello := make([]byte, 12+namePad+dataPad)
+	hello[0] = 'l'
+	xOrder.PutUint16(hello[2:], 11)
+	xOrder.PutUint16(hello[6:], uint16(len(authName)))
+	xOrder.PutUint16(hello[8:], uint16(len(authData)))
+	copy(hello[12:], authName)
+	copy(hello[12+namePad:], authData)
+	return hello
+}
+
 func (x *windowManager) setup() error {
-	// Client setup has no auth name or data. Protocol major version is 11.
-	hello := []byte{'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	var authName string
+	if len(x.authCookie) > 0 {
+		authName = xauthProtoName
+	}
+	hello := buildX11ClientSetup(authName, x.authCookie)
 	if _, err := x.conn.Write(hello); err != nil {
 		return err
 	}
@@ -98,6 +116,12 @@ func (x *windowManager) setup() error {
 		return err
 	}
 	if setup[0] != 1 || len(body) < 32 || body[20] == 0 {
+		if setup[0] == 0 {
+			reasonLen := min(int(setup[1]), len(body))
+			if reason := strings.TrimSpace(string(body[:reasonLen])); reason != "" {
+				return fmt.Errorf("Xvfb refused the X11 connection: %s", reason)
+			}
+		}
 		return fmt.Errorf("Xvfb refused the X11 connection")
 	}
 	screen := 32 + align4(int(x16(body[16:]))) + int(body[21])*8

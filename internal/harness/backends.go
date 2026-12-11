@@ -291,18 +291,24 @@ func preEditPathsForOp(name string, args map[string]any) []string {
 			return []string{p}
 		}
 	case "apply_patch":
-		patch := argutil.Str(args, "patch", "")
+		patch := strings.ReplaceAll(argutil.Str(args, "patch", ""), "\r\n", "\n")
+		cleanHeader := func(s, prefix string) string {
+			s = strings.TrimSpace(s)
+			if tab := strings.IndexByte(s, '\t'); tab >= 0 {
+				s = s[:tab]
+			}
+			s = strings.TrimPrefix(s, prefix)
+			return s
+		}
 		var paths []string
 		for _, line := range strings.Split(patch, "\n") {
 			if strings.HasPrefix(line, "+++ ") {
-				p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
-				p = strings.TrimPrefix(p, "b/")
+				p := cleanHeader(line[4:], "b/")
 				if p != "" && p != "/dev/null" {
 					paths = append(paths, p)
 				}
 			} else if strings.HasPrefix(line, "--- ") {
-				p := strings.TrimSpace(strings.TrimPrefix(line, "--- "))
-				p = strings.TrimPrefix(p, "a/")
+				p := cleanHeader(line[4:], "a/")
 				if p != "" && p != "/dev/null" {
 					paths = append(paths, p)
 				}

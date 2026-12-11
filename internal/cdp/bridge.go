@@ -300,6 +300,19 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 	}
 
 	if action == "screenshot" {
+		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		inlineImage := argutil.Bool(args, "inline_image", false)
+		var outPath, displayPath string
+		if rawPath == "" {
+			outPath = filepath.Join(c.root, ".harness", "screenshots", fmt.Sprintf("bridge-%d.png", time.Now().UnixNano()))
+			displayPath = outPath
+		} else {
+			var err error
+			outPath, displayPath, err = c.resolveScreenshotPath(rawPath)
+			if err != nil {
+				return nil, err
+			}
+		}
 		var shot struct {
 			DataURL string `json:"data_url"`
 			TabID   any    `json:"target_id"`
@@ -321,14 +334,6 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 		if len(rawBytes) == 0 {
 			return nil, errors.New("bridge screenshot decoded to 0 bytes")
 		}
-		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
-		inlineImage := argutil.Bool(args, "inline_image", false)
-		outPath := rawPath
-		if outPath == "" {
-			outPath = filepath.Join(c.root, ".harness", "screenshots", fmt.Sprintf("bridge-%d.png", time.Now().UnixNano()))
-		} else if !filepath.IsAbs(outPath) {
-			outPath = filepath.Join(c.root, outPath)
-		}
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return nil, err
 		}
@@ -340,13 +345,13 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 				OK:       true,
 				Protocol: "bridge",
 				TargetID: shot.TabID,
-				Path:     outPath,
+				Path:     displayPath,
 				Bytes:    len(rawBytes),
 				MIMEType: "image/png",
 				Data:     base64.StdEncoding.EncodeToString(rawBytes),
 			}, nil
 		}
-		return map[string]any{"ok": true, "protocol": "bridge", "target_id": shot.TabID, "path": outPath, "bytes": len(rawBytes)}, nil
+		return map[string]any{"ok": true, "protocol": "bridge", "target_id": shot.TabID, "path": displayPath, "bytes": len(rawBytes)}, nil
 	}
 
 	if action == "dom_snapshot" {

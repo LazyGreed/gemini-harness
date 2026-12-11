@@ -94,6 +94,8 @@ func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) 
 			if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
 				literalAbs = filepath.Join(home, literalAbs[2:])
 			}
+		} else if !filepath.IsAbs(literalAbs) {
+			literalAbs = filepath.Join(e.cfg.Root, literalAbs)
 		}
 		resolved, rErr := e.resolveHostPath(target)
 		if rErr != nil {
@@ -113,10 +115,12 @@ func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) 
 		abs = resolved
 	}
 	// Enforce protected-path rules canonically after symlink resolution.
-	if !outside {
-		canonRel, rErr := filepath.Rel(e.cfg.Root, abs)
-		if rErr != nil || !filepath.IsLocal(canonRel) || protected(canonRel) {
+	if canonRel, inside := e.workspaceRel(abs); !outside || inside {
+		if !inside || !filepath.IsLocal(canonRel) || protected(canonRel) {
 			return "", "", fmt.Errorf("patch cannot modify protected path %q", target)
+		}
+		if outside {
+			rel = canonRel
 		}
 	} else {
 		for _, part := range strings.Split(filepath.Clean(abs), string(filepath.Separator)) {

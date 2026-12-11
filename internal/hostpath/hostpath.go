@@ -10,7 +10,8 @@ import (
 
 // Resolve resolves raw relative to workspaceRoot (or across the host when allowHost is true).
 // It walks up to the deepest existing ancestor to evaluate symlinks, then re-appends the
-// non-existent tail, and ALWAYS blocks access to canonical <workspaceRoot>/.harness.
+// non-existent tail, and ALWAYS blocks access to canonical <workspaceRoot>/.harness, .git,
+// and (for paths resolving inside workspaceRoot) .wt.
 func Resolve(workspaceRoot, raw string, allowHost bool) (string, error) {
 	if strings.ContainsRune(raw, 0) {
 		return "", errors.New("path contains a NUL byte")
@@ -62,11 +63,12 @@ func Resolve(workspaceRoot, raw string, allowHost bool) (string, error) {
 	if seg := hasProtectedSegment(canonical, false); seg == ".git" {
 		return "", errors.New("path cannot access protected .git directory")
 	}
-	if !allowHost {
-		rel, err := filepath.Rel(root, canonical)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return "", errors.New("path symlink escapes workspace root")
-		}
+	rel, relErr := filepath.Rel(root, canonical)
+	insideRoot := relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	if !allowHost && !insideRoot {
+		return "", errors.New("path symlink escapes workspace root")
+	}
+	if insideRoot {
 		if seg := hasProtectedSegment(rel, true); seg != "" {
 			return "", fmt.Errorf("path cannot access protected %s directory", seg)
 		}

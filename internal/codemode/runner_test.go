@@ -3,11 +3,15 @@ package codemode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 func newTestRunner(t *testing.T, invoke InvokeFunc) *Runner {
@@ -203,5 +207,34 @@ text(res)
 	}
 	if maxInFlight.Load() < 2 {
 		t.Fatalf("expected concurrent python execution (maxInFlight >= 2), got %d", maxInFlight.Load())
+	}
+}
+
+func TestStartRPCBridgeRegistersAndUnregistersLoopbackPort(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+
+	var callsUsed atomic.Int32
+	rpcURL, shutdown, err := r.startRPCBridge(ctx, "test-token", 4, &callsUsed, NewVarStore(nil), "")
+	if err != nil {
+		t.Fatalf("startRPCBridge: %v", err)
+	}
+	defer shutdown()
+
+	u, err := url.Parse(rpcURL)
+	if err != nil {
+		t.Fatalf("parse rpcURL %q: %v", rpcURL, err)
+	}
+
+	if err := netguard.DefaultFetchPolicy.ValidateURL(ctx, u); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Fatalf("ValidateURL(%q) while registered = %v, want ErrBlockedPort", u, err)
+	}
+
+	shutdown()
+
+	if err := netguard.DefaultFetchPolicy.ValidateURL(ctx, u); err != nil {
+		t.Fatalf("ValidateURL(%q) after shutdown = %v, want nil", u, err)
 	}
 }
