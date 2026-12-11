@@ -48,6 +48,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           NOTES_ARGS=(--generate-notes)
           if [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME" 2>/dev/null || true)" = "tag" ]; then
             TAG_BODY="$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")"
