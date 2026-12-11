@@ -4,6 +4,17 @@
   const $ = (id) => document.getElementById(id);
   const csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).content || "";
 
+  const AVATAR_PALETTE = [
+    "#246447",
+    "#2E5D7B",
+    "#6B4E71",
+    "#8A5A2B",
+    "#3B6E5C",
+    "#4B5D7A",
+    "#7A4949",
+    "#4E6B3A",
+  ];
+
   const state = {
     mode: "local",
     capabilities: { post: false, revoke_claim: false, revoke_member: false, add_member: false },
@@ -13,6 +24,9 @@
     kindFilter: "all",
     view: null,
     sse: null,
+    lastSeqRendered: -1,
+    hasScrolledInitially: false,
+    drawerOpen: window.innerWidth > 1050,
   };
 
   function setBanner(msg) {
@@ -61,7 +75,55 @@
     if (!iso) return "";
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit" });
+  }
+
+  function fmtTime24Sec(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
     return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  function dateKey(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  }
+
+  function formatDateDivider(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+    const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const yestKey = `${yest.getFullYear()}-${yest.getMonth()}-${yest.getDate()}`;
+    const key = dateKey(iso);
+    if (key === todayKey) return "Today";
+    if (key === yestKey) return "Yesterday";
+    return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  }
+
+  function senderColor(name) {
+    let hash = 0;
+    for (let i = 0; i < name.length; i++) {
+      hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
+    }
+    return AVATAR_PALETTE[Math.abs(hash) % AVATAR_PALETTE.length];
+  }
+
+  function initials(name) {
+    const clean = (name || "?").trim();
+    if (!clean) return "?";
+    const parts = clean.split(/[\s._-]+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return clean.slice(0, 2).toUpperCase();
+  }
+
+  function isOperatorMessage(m) {
+    const p = (m.sender_principal || "").toLowerCase();
+    return p === "operator" || (m.participant_id || "").startsWith("operator");
   }
 
   function clearEl(el) {
@@ -75,6 +137,27 @@
     return d;
   }
 
+  function isNearBottom(el) {
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+  }
+
+  function scrollToBottom(el) {
+    el.scrollTop = el.scrollHeight;
+    $("btn-jump-bottom").classList.add("hidden");
+  }
+
+  function syncDrawer() {
+    const ws = document.querySelector(".workspace");
+    const drawer = $("info-drawer");
+    if (state.drawerOpen) {
+      drawer.classList.remove("hidden");
+      ws.classList.remove("drawer-closed");
+    } else {
+      drawer.classList.add("hidden");
+      ws.classList.add("drawer-closed");
+    }
+  }
+
   function renderView() {
     const view = state.view;
     if (!view || !view.snapshot) return;
@@ -85,13 +168,13 @@
     const claims = Array.isArray(snap.claims) ? snap.claims : [];
     const members = Array.isArray(snap.members) ? snap.members : [];
 
-    $("board-heading").textContent = `Team Board · ${view.board || state.board}`;
+    $("board-heading").textContent = `# ${view.board || state.board}`;
     $("board-subtitle").textContent = view.profile
-      ? `Remote board via profile "${view.profile}" (read-only).`
-      : "Local operator board with live SSE stream and controls.";
+      ? `Remote profile "${view.profile}" · ${parts.length} active · ${claims.length} claims`
+      : `Local board · ${parts.length} active · ${claims.length} claims`;
 
     $("kpi-messages").textContent = String(msgs.length);
-    $("kpi-seq").textContent = `seq ${snap.next_seq || 0}`;
+    if ($("kpi-seq")) $("kpi-seq").textContent = `seq ${snap.next_seq || 0}`;
     $("kpi-blockers").textContent = String(blockers.length);
     $("kpi-participants").textContent = String(parts.length);
     $("kpi-claims").textContent = String(claims.length);
@@ -123,56 +206,113 @@
     }
 
     const feed = $("messages-list");
+    const wasNearBottom = !state.hasScrolledInitially || isNearBottom(feed);
+    const prevScrollTop = feed.scrollTop;
+    const latestSeq = msgs.length > 0 ? msgs[msgs.length - 1].seq : 0;
+    const hasNewMessages = state.lastSeqRendered >= 0 && latestSeq > state.lastSeqRendered;
+
     clearEl(feed);
     const filtered = msgs.filter((m) => state.kindFilter === "all" || m.kind === state.kindFilter);
     if (filtered.length === 0) {
-      feed.appendChild(emptyNote("No messages."));
+      feed.appendChild(emptyNote("No messages yet."));
     } else {
+      let lastDate = "";
+      let lastSenderKey = "";
+      let lastTimeMs = 0;
+
       for (const m of filtered) {
-        const card = document.createElement("div");
-        card.className = "tb-msg" + (m.kind === "blocker" ? " blocker" : m.kind === "decision" ? " decision" : "");
-
-        const head = document.createElement("div");
-        head.className = "tb-msg-head";
-
-        const sender = document.createElement("span");
-        sender.className = "tb-msg-sender";
-        sender.textContent = m.sender_handle || m.sender_principal || "unknown";
-        head.appendChild(sender);
-
-        const meta = document.createElement("div");
-        meta.className = "tb-msg-meta";
-
-        const kindPill = document.createElement("span");
-        kindPill.className = "pill " + (m.kind === "blocker" ? "pill-danger" : m.kind === "decision" ? "pill-ok" : "pill-muted");
-        kindPill.textContent = m.kind || "message";
-        meta.appendChild(kindPill);
-
-        const seq = document.createElement("span");
-        seq.textContent = `#${m.seq}`;
-        meta.appendChild(seq);
-
-        if (m.to) {
-          const to = document.createElement("span");
-          to.textContent = `-> ${m.to}`;
-          meta.appendChild(to);
+        const dKey = dateKey(m.created_at);
+        if (dKey && dKey !== lastDate) {
+          const div = document.createElement("div");
+          div.className = "date-divider";
+          div.textContent = formatDateDivider(m.created_at);
+          feed.appendChild(div);
+          lastDate = dKey;
+          lastSenderKey = "";
         }
+
+        const senderName = m.sender_handle || m.sender_principal || "unknown";
+        const senderKey = `${m.participant_id || senderName}|${m.sender_principal || ""}`;
+        const tMs = m.created_at ? new Date(m.created_at).getTime() : 0;
+        const grouped = senderKey === lastSenderKey && tMs > 0 && lastTimeMs > 0 && (tMs - lastTimeMs) < 180000 && m.kind === "message";
+        const selfMsg = isOperatorMessage(m);
+
+        const row = document.createElement("div");
+        row.className = "msg-row" + (selfMsg ? " self" : "") + (grouped ? " grouped" : "");
+
+        const avatar = document.createElement("div");
+        avatar.className = "msg-avatar" + (grouped ? " spacer" : "");
+        if (!grouped) {
+          avatar.textContent = initials(senderName);
+          avatar.style.background = senderColor(senderName);
+          avatar.title = m.sender_principal ? `${senderName} (${m.sender_principal})` : senderName;
+        }
+        row.appendChild(avatar);
+
+        const bubble = document.createElement("div");
+        bubble.className = "bubble" + (m.kind === "blocker" ? " blocker" : m.kind === "decision" ? " decision" : "");
+
+        if (!grouped || m.kind !== "message" || m.to) {
+          const head = document.createElement("div");
+          head.className = "bubble-head";
+
+          const sender = document.createElement("span");
+          sender.className = "bubble-sender";
+          sender.textContent = senderName;
+          head.appendChild(sender);
+
+          if (m.to) {
+            const to = document.createElement("span");
+            to.className = "bubble-to";
+            to.textContent = `@${m.to}`;
+            head.appendChild(to);
+          }
+
+          if (m.kind === "blocker" || m.kind === "decision") {
+            const kind = document.createElement("span");
+            kind.className = `bubble-kind ${m.kind}`;
+            kind.textContent = m.kind;
+            head.appendChild(kind);
+          }
+          bubble.appendChild(head);
+        }
+
+        const body = document.createElement("div");
+        body.className = "bubble-body";
+        body.textContent = m.body || "";
+        bubble.appendChild(body);
+
+        const foot = document.createElement("div");
+        foot.className = "bubble-foot";
+        const seqSpan = document.createElement("span");
+        seqSpan.textContent = `#${m.seq}`;
+        foot.appendChild(seqSpan);
         if (m.created_at) {
           const ts = document.createElement("span");
           ts.textContent = fmtTime24(m.created_at);
-          meta.appendChild(ts);
+          ts.title = fmtTime24Sec(m.created_at);
+          foot.appendChild(ts);
         }
-        head.appendChild(meta);
+        bubble.appendChild(foot);
 
-        const body = document.createElement("div");
-        body.className = "tb-msg-body";
-        body.textContent = m.body || "";
+        row.appendChild(bubble);
+        feed.appendChild(row);
 
-        card.appendChild(head);
-        card.appendChild(body);
-        feed.appendChild(card);
+        lastSenderKey = senderKey;
+        lastTimeMs = tMs;
       }
     }
+
+    if (wasNearBottom) {
+      scrollToBottom(feed);
+      state.hasScrolledInitially = true;
+    } else {
+      feed.scrollTop = prevScrollTop;
+      if (hasNewMessages) {
+        $("btn-jump-bottom").classList.remove("hidden");
+      }
+    }
+    state.lastSeqRendered = latestSeq;
 
     const pList = $("participants-list");
     clearEl(pList);
@@ -226,7 +366,7 @@
         title.textContent = c.scope;
         const sub = document.createElement("div");
         sub.className = "row-sub";
-        const exp = fmtTime24(c.expires_at);
+        const exp = fmtTime24Sec(c.expires_at);
         sub.textContent = `${c.holder_handle || c.holder_principal}${c.note ? " · " + c.note : ""}${exp ? " · exp " + exp : ""}`;
         left.appendChild(title);
         left.appendChild(sub);
@@ -318,8 +458,12 @@
     }
     const es = new EventSource(`/api/events?${boardQuery()}`);
     state.sse = es;
-    es.addEventListener("update", () => {
+    es.addEventListener("update", (ev) => {
       setSSEStatus("Live", "ok");
+      try {
+        const parsed = JSON.parse(ev.data || "{}");
+        if (parsed.kind === "connected" && state.view) return;
+      } catch (_) {}
       refreshBoard();
     });
     es.onerror = () => {
@@ -328,6 +472,7 @@
   }
 
   async function init() {
+    syncDrawer();
     const meta = await apiGet("/api/meta");
     state.mode = meta.mode || "local";
     state.capabilities = meta.capabilities || state.capabilities;
@@ -355,26 +500,46 @@
         state.profile = pSel.value;
         const matched = state.profiles.find((p) => p.name === state.profile);
         if (matched && matched.board) state.board = matched.board;
+        state.hasScrolledInitially = false;
+        state.lastSeqRendered = -1;
         refreshBoard();
         connectSSE();
       });
     }
 
-    if (state.capabilities.post) $("post-form").classList.remove("hidden");
+    if (state.capabilities.post) {
+      $("post-form").classList.remove("hidden");
+    } else {
+      $("readonly-bar").classList.remove("hidden");
+    }
     if (state.capabilities.add_member) $("member-panel").classList.remove("hidden");
 
     $("board-select").addEventListener("change", (e) => {
       state.board = e.target.value;
+      state.hasScrolledInitially = false;
+      state.lastSeqRendered = -1;
       refreshBoard();
     });
 
     $("board-input").addEventListener("change", (e) => {
       state.board = e.target.value.trim() || "default";
+      state.hasScrolledInitially = false;
+      state.lastSeqRendered = -1;
       refreshBoard();
       connectSSE();
     });
 
     $("btn-refresh").addEventListener("click", () => refreshBoard());
+    $("btn-toggle-drawer").addEventListener("click", () => {
+      state.drawerOpen = !state.drawerOpen;
+      syncDrawer();
+    });
+    $("btn-jump-bottom").addEventListener("click", () => scrollToBottom($("messages-list")));
+    $("messages-list").addEventListener("scroll", () => {
+      if (isNearBottom($("messages-list"))) {
+        $("btn-jump-bottom").classList.add("hidden");
+      }
+    });
 
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.addEventListener("click", () => {

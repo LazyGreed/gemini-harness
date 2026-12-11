@@ -316,29 +316,117 @@ func (p *RemoteProvider) Snapshot(ctx context.Context, profileName, boardName st
 	}, nil
 }
 
-func (p *RemoteProvider) Subscribe(ctx context.Context, _, _ string) (<-chan struct{}, func()) {
+func (p *RemoteProvider) Subscribe(ctx context.Context, profileName, boardName string) (<-chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
-	stop := make(chan struct{})
+	subCtx, cancel := context.WithCancel(ctx)
 	var once sync.Once
+	notify := func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+
+	prof, err := p.resolveProfile(profileName)
+	if err != nil {
+		close(ch)
+		cancel()
+		return ch, func() {}
+	}
+	board := p.resolveBoard(prof, boardName)
+	client, err := teamboard.NewRemoteClient(prof.URL, prof.Token, p.httpClient)
+	if err != nil {
+		close(ch)
+		cancel()
+		return ch, func() {}
+	}
+
+	waitSec := 10
+	if sec := int(p.pollInterval / time.Second); sec >= 1 && sec < waitSec {
+		waitSec = sec
+	}
+
+	var lastSeq int64
+	var lastStatusDigest string
+
+	checkStatus := func() bool {
+		raw, err := client.Call(subCtx, "status", "", map[string]any{"board": board})
+		if err != nil {
+			return false
+		}
+		var st struct {
+			LatestSeq    int64 `json:"latest_seq"`
+			Participants any   `json:"participants"`
+			ActiveClaims any   `json:"active_claims"`
+		}
+		if err := remarshal(raw, &st); err != nil {
+			return false
+		}
+		digestBytes, _ := json.Marshal(map[string]any{
+			"p": st.Participants,
+			"c": st.ActiveClaims,
+		})
+		digest := string(digestBytes)
+		changed := st.LatestSeq != lastSeq || (lastStatusDigest != "" && digest != lastStatusDigest)
+		if st.LatestSeq > lastSeq {
+			lastSeq = st.LatestSeq
+		}
+		lastStatusDigest = digest
+		return changed
+	}
+
+	// Seed initial cursor & status digest synchronously before SSE sends "connected"
+	// so any message arriving immediately after connect triggers an instant long-poll wakeup.
+	_ = checkStatus()
+
 	go func() {
-		ticker := time.NewTicker(p.pollInterval)
-		defer ticker.Stop()
+		defer close(ch)
 		for {
-			select {
-			case <-ctx.Done():
+			if subCtx.Err() != nil {
 				return
-			case <-stop:
-				return
-			case <-ticker.C:
-				select {
-				case ch <- struct{}{}:
-				default:
+			}
+			// True real-time push: remote :8767 read() wakes immediately via readWaiters on new message/revoke/leave.
+			raw, err := client.Call(subCtx, "read", "", map[string]any{
+				"board":    board,
+				"cursor":   lastSeq,
+				"limit":    teamboard.MaxReadLimit,
+				"wait_sec": waitSec,
+			})
+			if err != nil {
+				if subCtx.Err() != nil {
+					return
 				}
+				select {
+				case <-subCtx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+				continue
+			}
+
+			var rd struct {
+				NextCursor int64               `json:"next_cursor"`
+				Messages   []teamboard.Message `json:"messages"`
+			}
+			if err := remarshal(raw, &rd); err == nil {
+				if rd.NextCursor > lastSeq {
+					lastSeq = rd.NextCursor
+				}
+				if len(rd.Messages) > 0 {
+					notify()
+					continue
+				}
+			}
+
+			// Long-poll timed out with no new messages: check for claim/participant changes.
+			if checkStatus() {
+				notify()
 			}
 		}
 	}()
+
 	return ch, func() {
-		once.Do(func() { close(stop) })
+		once.Do(cancel)
 	}
 }
 

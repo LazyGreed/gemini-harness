@@ -314,4 +314,45 @@ func TestTeamBoardUIRemoteViewerProxiesAndBlocksMutations(t *testing.T) {
 			t.Fatalf("remote %s: want 403, got %d (%s)", path, rec.Code, rec.Body.String())
 		}
 	}
+
+	// Verify true real-time SSE wakeup on remote message arrival via long-poll read().
+	ts := httptest.NewUnstartedServer(nil)
+	uiLive, err := teamboardui.NewRemoteServer(store, teamboardui.RemoteOptions{
+		DefaultProfile: "lab",
+		PollInterval:   10 * time.Second,
+		HTTPClient:     remoteAPI.Client(),
+	}, teamboardui.ServerOptions{Host: ts.Listener.Addr().String()})
+	if err != nil {
+		t.Fatalf("NewRemoteServer live: %v", err)
+	}
+	ts.Config.Handler = uiLive
+	ts.Start()
+	defer ts.Close()
+
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/events?profile=lab&board=research", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("remote GET /api/events: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	reader := bufio.NewReader(sseResp.Body)
+	if line, err := reader.ReadString('\n'); err != nil || !strings.HasPrefix(line, "event: update") {
+		t.Fatalf("expected initial remote SSE event, got %q err=%v", line, err)
+	}
+	_, _ = reader.ReadString('\n')
+	_, _ = reader.ReadString('\n')
+
+	// Post a new message on the remote server; long-poll should wake SSE well before 10s pollInterval.
+	start := time.Now()
+	if _, err := remoteMgr.OperatorPost("research", "Host", "Instant push"); err != nil {
+		t.Fatalf("remote OperatorPost: %v", err)
+	}
+	if line, err := reader.ReadString('\n'); err != nil || !strings.HasPrefix(line, "event: update") {
+		t.Fatalf("expected real-time remote SSE change event, got %q err=%v", line, err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("remote SSE wakeup too slow (%v), expected instant long-poll wakeup", elapsed)
+	}
 }

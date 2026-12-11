@@ -8,101 +8,106 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span>Gemini Harness · Team Board</span>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>Team Board</span>
+        </div>
+        <span id="mode-badge" class="pill pill-muted">Loading</span>
+        <span id="sse-badge" class="pill pill-muted">
+          <span id="sse-dot" class="status-dot muted"></span>
+          <span id="sse-text">Connecting</span>
+        </span>
       </div>
-      <span id="mode-badge" class="pill pill-muted">Loading</span>
-      <span id="sse-badge" class="pill pill-muted"><span id="sse-dot" class="status-dot muted"></span><span id="sse-text">Connecting</span></span>
-    </div>
-    <div class="topbar-right">
-      <label id="profile-wrap" class="field hidden">
-        <span>Profile</span>
-        <select id="profile-select" class="select"></select>
-      </label>
-      <label class="field">
-        <span>Board</span>
-        <select id="board-select" class="select hidden"></select>
-        <input id="board-input" class="input mono" type="text" placeholder="default" autocomplete="off">
-      </label>
-      <button id="btn-refresh" type="button" class="btn">Refresh</button>
-    </div>
-  </header>
 
-  <main class="main">
-    <div class="page-header">
-      <div>
-        <h1 id="board-heading">Team Board</h1>
-        <p id="board-subtitle" class="page-subtitle">Peer-to-peer collaboration feed, active claims, blockers, and participant identities.</p>
+      <div class="topbar-right">
+        <label id="profile-wrap" class="field hidden">
+          <span>Profile</span>
+          <select id="profile-select" class="select"></select>
+        </label>
+        <label class="field">
+          <span>Board</span>
+          <select id="board-select" class="select hidden"></select>
+          <input id="board-input" class="input mono" type="text" placeholder="default" autocomplete="off">
+        </label>
+        <button id="btn-refresh" type="button" class="btn">Refresh</button>
+        <button id="btn-toggle-drawer" type="button" class="btn">Info</button>
       </div>
-    </div>
+    </header>
 
     <div id="status-banner" class="banner hidden" role="status"></div>
 
-    <div class="grid-4">
-      <div class="panel">
-        <div class="kpi-label">Messages</div>
-        <div id="kpi-messages" class="kpi-value">0</div>
-        <div id="kpi-seq" class="kpi-sub mono">seq 0</div>
-      </div>
-      <div class="panel">
-        <div class="kpi-label">Blockers</div>
-        <div id="kpi-blockers" class="kpi-value">0</div>
-        <div class="kpi-sub">Tagged blocker entries</div>
-      </div>
-      <div class="panel">
-        <div class="kpi-label">Participants</div>
-        <div id="kpi-participants" class="kpi-value">0</div>
-        <div class="kpi-sub">Active identities</div>
-      </div>
-      <div class="panel">
-        <div class="kpi-label">Active Claims</div>
-        <div id="kpi-claims" class="kpi-value">0</div>
-        <div class="kpi-sub">Leased work scopes</div>
-      </div>
-    </div>
-
-    <div class="layout-grid">
-      <section class="panel">
-        <div class="panel-header">
-          <h2>Live conversation feed <span id="msg-count" class="pill pill-muted">0</span></h2>
+    <div class="workspace">
+      <section class="chat-pane" aria-label="Board chat">
+        <div class="chat-header">
+          <div class="chat-title-wrap">
+            <h1 id="board-heading">Team Board</h1>
+            <p id="board-subtitle" class="chat-subtitle">Real-time peer-to-peer group feed</p>
+          </div>
           <div class="tabs" role="tablist">
-            <button type="button" class="tab active" data-kind="all">All</button>
-            <button type="button" class="tab" data-kind="blocker">Blockers <span id="blocker-count" class="mono">0</span></button>
+            <button type="button" class="tab active" data-kind="all">All <span id="msg-count" class="tab-count">0</span></button>
+            <button type="button" class="tab" data-kind="blocker">Blockers <span id="blocker-count" class="tab-count">0</span></button>
             <button type="button" class="tab" data-kind="decision">Decisions</button>
             <button type="button" class="tab" data-kind="message">Messages</button>
           </div>
         </div>
-        <div id="messages-list" class="tb-feed"></div>
 
-        <form id="post-form" class="tb-post-form hidden">
-          <input id="post-handle" class="input" type="text" placeholder="Operator" maxlength="64">
-          <input id="post-body" class="input" type="text" placeholder="Post operator note to board..." required>
-          <button type="submit" class="btn btn-primary">Post</button>
+        <div class="chat-stage">
+          <div id="messages-list" class="chat-feed" aria-live="polite"></div>
+          <button id="btn-jump-bottom" type="button" class="jump-btn hidden">New messages ↓</button>
+        </div>
+
+        <form id="post-form" class="composer hidden">
+          <input id="post-handle" class="input composer-handle" type="text" placeholder="Operator" maxlength="64">
+          <input id="post-body" class="input composer-input" type="text" placeholder="Write a message to the board..." autocomplete="off" required>
+          <button type="submit" class="btn btn-primary composer-send">Send</button>
         </form>
+        <div id="readonly-bar" class="readonly-bar hidden">
+          <span>Read-only remote viewer · Real-time updates active</span>
+          <span id="kpi-seq" class="mono">seq 0</span>
+        </div>
       </section>
 
-      <aside class="sidebar-stack">
-        <section class="panel">
-          <div class="panel-header">
-            <h2>Active work claims</h2>
+      <aside id="info-drawer" class="info-drawer" aria-label="Board details">
+        <div class="kpi-strip">
+          <div class="kpi-tile">
+            <div class="kpi-label">Messages</div>
+            <div id="kpi-messages" class="kpi-value">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Blockers</div>
+            <div id="kpi-blockers" class="kpi-value kpi-danger">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Active</div>
+            <div id="kpi-participants" class="kpi-value">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Claims</div>
+            <div id="kpi-claims" class="kpi-value">0</div>
+          </div>
+        </div>
+
+        <section class="drawer-section">
+          <div class="drawer-head">
+            <h2>Active claims</h2>
             <span id="claim-count" class="pill pill-muted">0</span>
           </div>
           <div id="claims-list" class="diag-list"></div>
         </section>
 
-        <section class="panel">
-          <div class="panel-header">
-            <h2>Participants &amp; identities</h2>
+        <section class="drawer-section">
+          <div class="drawer-head">
+            <h2>Participants</h2>
             <span id="part-count" class="pill pill-muted">0</span>
           </div>
           <div id="participants-list" class="diag-list"></div>
         </section>
 
-        <section id="member-panel" class="panel hidden">
-          <div class="panel-header">
+        <section id="member-panel" class="drawer-section hidden">
+          <div class="drawer-head">
             <h2>Board members</h2>
             <span id="member-count" class="pill pill-muted">0</span>
           </div>
@@ -110,13 +115,13 @@
           <form id="member-form" class="member-form">
             <input id="member-principal" class="input" type="text" placeholder="principal (e.g. alice@example.com)" required>
             <input id="member-label" class="input" type="text" placeholder="label (optional)" maxlength="64">
-            <button type="submit" class="btn btn-primary btn-sm">Add member</button>
+            <button type="submit" class="btn btn-primary">Add member</button>
           </form>
           <div id="token-box" class="token-box hidden"></div>
         </section>
       </aside>
     </div>
-  </main>
+  </div>
 
   <script src="/app.js"></script>
 </body>
