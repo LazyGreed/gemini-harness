@@ -13,114 +13,99 @@
   <a href="https://m8ven.ai/mcp/lazygreed-gemini-harness-c9pwt8?s=readme"><img alt="M8ven Score" src="https://m8ven.ai/badge/mcp/lazygreed-gemini-harness-c9pwt8?v=ade3aada9d39d67bdae379414d035b26"></a>
 </p>
 
-[Quick Start](#quick-start) · [Capabilities](#capabilities) · [Native Linux Runtime](#native-linux-runtime--output-discipline) · [Multi-User Hub](#multi-user-hub--tailscale) · [Docs](#documentation)
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Which Mode Do I Need?](#which-mode-do-i-need) · [Team Board](#team-board-collaboration) · [Documentation](#documentation)
 
 </div>
 
 ---
 
-Gemini Harness exposes 6 compact MCP entrypoints (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) over Streamable HTTP (`POST /mcp`, OAuth 2.1 + PKCE) backed by 35 core operations and 35 canonical configuration keys (29 active in host mode). It runs a direct `Gemini Web -> MCP -> native Linux runtime` architecture with deterministic, zero-inference context discipline: Gemini receives actionable, masked excerpts and compact receipts while full outputs stay locally retrievable.
+Gemini Harness connects Gemini Web (or any Streamable HTTP MCP client) directly to a Linux machine over OAuth 2.1 + PKCE, without containers, VMs, or cloud middleboxes. Instead of dumping 35+ tool schemas and raw megabyte logs into the chat context window, it exposes **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) backed by **35 core operations** and a deterministic output pipeline that masks noise, indexes oversized logs on disk, and returns bounded, verifiable excerpts.
+
+## How It Works
+
+Every request follows a single, auditable path on the host:
 
 ```mermaid
 flowchart LR
-  G["Gemini Web / MCP Client"] -->|"Cloudflare Tunnel or Tailscale"| GW["Go MCP Gateway (:8765)<br/>OAuth 2.1 · PKCE · Audit"]
-  GW --> CTX["Context & Output Discipline<br/>context_mode · masking · artifacts · receipts"]
-  GW --> CODE["Code & Semantic Nav<br/>semantic_nav · repo_map · multi_edit · apply_patch · test_run"]
-  GW --> EXEC["Native Linux Runtime & Routing<br/>adaptive · code_run · PTY · LSP · Jobs · machine_route"]
-  GW --> WEB["Browser & Pi Compat<br/>browser_cdp (AX/DOM/Responsive) · pi_extensions"]
-  GW --> WF["Workflow, Git & Collaboration<br/>git_ops · Worktrees · Checkpoints · team_board · session_handoff"]
-  UI["Control Center (:8766)<br/>Loopback SSE Dashboard (6 Core + Team Board)"] -.-> GW
+  G["Gemini Web / MCP Client"] -->|"HTTPS (Cloudflare Tunnel / Tailscale)"| GW["MCP Gateway (:8765)\nOAuth 2.1 · PKCE · Audit"]
+  GW --> DISP["6 Compact Tools -> 35 Core Ops\ndescribe · inspect · act · batch_read · batch · code_run"]
+  DISP --> RT["Native Linux Runtime\nSetpgid · safefs · PTY · LSP · Jobs · Git"]
+  DISP --> OUT["Deterministic Output Pipeline\nmasking · context_mode · artifacts · receipts"]
+  DISP --> WEB["Browser & Extensions\nCDP / BiDi / Bridge · pi_extensions"]
+  DISP -.->|"Optional Remote/Standalone"| TB["Team Board Server (:8767)\n/v1/teamboard/call"]
+  UI["Control Center (:8766)\nLoopback SSE UI"] -.-> GW
+  TBUI["Team Board UI (:8768)\nLoopback Dashboard"] -.-> TB
 ```
+
+Three architectural invariants govern every call:
+
+1. **Deterministic actionable output (zero extra inference):** Raw outputs pass through rule-based masking (`internal/masking`: ANSI stripping, carriage-return collapse, duplicate-line folding) and local chunk indexing (`internal/contextmode`). Gemini sees bounded excerpts and SHA-256 verifiable receipts; full ground-truth logs stay on disk and are queried on demand.
+2. **Process-group and path confinement:** Every child process runs in its own Linux process group (`Setpgid: true`). Timeouts, MCP cancellation (`notifications/cancelled`), HTTP disconnects, and Control Center **Emergency Stop** terminate the entire process tree (`Kill(-pgid)`). File operations pass through `internal/safefs` and `internal/hostpath` for symlink-safe confinement and `.harness` protection.
+3. **Explicit read/write separation:** Read-only operations route through `inspect` or parallel `batch_read` (no confirmation prompts in Gemini Web). State-changing operations route through `act` (with optional `idempotency_key`), `batch`, or `code_run`, and are logged to `.harness/go-app/tool-audit.jsonl` (`0600`).
+
+## Which Mode Do I Need?
+
+Pick the deployment topology that matches how you run Gemini:
+
+| Scenario | Command / Mode | Ports Used | Guide |
+| :--- | :--- | :--- | :--- |
+| **Local testing or local MCP client** | `gemini-harness serve --no-desktop` | `127.0.0.1:8765` (MCP), `127.0.0.1:8766` (UI) | [CLI Reference](docs/cli-reference.md) |
+| **Single user on Gemini Web (Cloudflare)** | `gemini-harness start --tunnel` | `:8765`, `:8766` + Cloudflare Tunnel | [Hosting & Networking](docs/hosting-and-networking.md) |
+| **Single user on Gemini Web (Tailscale)** | `gemini-harness start --tailscale-funnel` | `:8765`, `:8766` + Tailscale Funnel | [Hosting & Networking](docs/hosting-and-networking.md) |
+| **Multiple Gemini chats on 1 machine** | `enable_team_board = true` in `.harness/config.toml` | Same `:8765` / `:8766` (7th UI tab) | [Team Board Guide](docs/teamboard-guide.md) |
+| **Multiple accounts or multiple MCP hosts sharing a board** | `gemini-harness teamboard serve` | `127.0.0.1:8767` (HTTP), `127.0.0.1:8768` (UI) | [Team Board Guide](docs/teamboard-guide.md) |
+| **Multiple Linux users on 1 server** | `gemini-harness install-system` + `gemini-harness hub` | Single `127.0.0.1:8765` hub + per-user Unix sockets | [Multi-User Hub](docs/multi-user-hub.md) |
 
 ## Quick Start
 
-Requires **Linux (`amd64` or `arm64`)**, `git`, and `curl` (no container runtime required).
+Requires **Linux (`amd64` or `arm64`)**, `git`, and `curl`. No Docker or container runtime is needed.
 
 ```sh
-# 1. Install
+# 1. Install the latest release binary to ~/.local/bin
 curl -fsSL https://github.com/LazyGreed/gemini-harness/releases/latest/download/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
-# 2. Initialize a workspace and start
+# 2. Initialize a workspace (mode 0700)
 mkdir -p -m 700 "$HOME/gemini-workspace" && cd "$HOME/gemini-workspace"
 GEMINI_HARNESS_PUBLIC_URL=http://127.0.0.1:8765 gemini-harness --workspace-root "$PWD" init
+
+# 3. Start the gateway and Control Center
 gemini-harness serve --no-desktop
 
-# 3. Verify health in a second terminal
+# 4. Verify health in a second terminal
 gemini-harness doctor --no-desktop
 ```
 
-Open `http://127.0.0.1:8766/` for the local Control Center (6 core pages: Overview, Projects, Jobs, Extensions, Connections, Settings, plus an optional 7th Team Board tab when `enable_team_board = true`). To connect Gemini Web over HTTPS, run `gemini-harness start --tunnel` (Cloudflare) or `gemini-harness start --tailscale-funnel` (Tailscale).
+Open `http://127.0.0.1:8766/` for the local Control Center (Overview, Projects, Jobs, Extensions, Connections, Settings, plus Team Board when `enable_team_board = true`).
 
-## Capabilities
+To connect Gemini Web over HTTPS, expose port `8765` with either Cloudflare Tunnel (`gemini-harness start --tunnel`) or Tailscale Funnel (`gemini-harness start --tailscale-funnel`), set `public_url` to the HTTPS origin, and link `<public_url>/mcp` in Gemini Web. Full walkthrough: [Setup & Tunnel Guide](docs/gemini-setup.md) and [Hosting & Networking](docs/hosting-and-networking.md).
 
-| Area | Operations / Packages | What it does |
+## Core Capabilities
+
+| Domain | Operations | Key Mechanisms |
 | :--- | :--- | :--- |
-| **Native Linux Runtime** | `internal/compute`, `internal/desktop`, `internal/safefs`, `internal/hostpath` | Direct native Linux execution (`Setpgid` process-group cancellation, emergency stop, path confinement protecting `.harness`, atomic writes, and `0600` JSONL audit logging) under a unified native Linux runtime. |
-| **Context Mode & Masking** | `context_mode`, `internal/contextmode`, `internal/masking` | Indexes large tool outputs locally into bounded, queryable chunks (`index`, `query`, `read_range`, `list`, `get`, `delete`) and strips ANSI codes, progress-bar noise, duplicates, and boilerplate deterministically with zero LLM inference. |
-| **Artifact Store** | `artifact_manage`, `internal/artifacts` | Persists typed artifacts (`report`, `screenshot`, `binary`, `log`, `diff`, `other`) atomically with SHA-256 integrity and retrieves them on demand by `ArtifactID`. |
-| **Adaptive Exec & Receipts** | `internal/adaptive`, `internal/receipts` | Deterministically selects `sync`, `background`, or `batched` execution from typed policies, and emits compact, SHA-256 verifiable execution receipts (`edit`, `test`, `command`, `batch`) backed by local ground-truth logs. |
-| **Advanced Code Mode** | `code_run`, `internal/codemode` | Runs structured plans or JS/Python scripts with `$var`/`${var.path}` variable stores, `when` conditions, bounded `parallel_read`, and deterministic `select_fields` under strict timeout and `max_tool_calls` budgets. |
-| **Semantic Code Nav** | `semantic_nav`, `internal/semantic`, `repo_map` | Incremental symbol index (`Go` AST + TS/JS/Python extractors), reference lookup, forward/reverse dependency graphs, and `affected_files` impact analysis persisted atomically via `safefs`. |
-| **Browser Intelligence** | `browser_cdp`, `internal/cdp`, `extensions/browser-bridge` | Multi-backend browser automation (Chromium CDP, LibreWolf/Firefox WebDriver BiDi with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`, and WebExtension Bridge) with unified `dom_snapshot`, pruned `accessibility_snapshot`, deterministic DOM diffs (`capture_dom_snapshot`, `dom_diff`), `console_errors`, and `responsive_verify`. |
-| **Code Editing & Testing** | `file_edit`, `apply_patch`, `test_run`, `git_ops` | Atomic single- and multi-file edits (`edits[]`) with rollback and inline LSP diagnostics, auto-detected or custom `test_run`, and structured Git operations with force-push protection. |
-| **Team Board Collaboration** | `team_board`, `internal/teamboard` | Persistent peer-to-peer board (`join`, `leave`, `status`, `read`, `post`, `claim`, `release`) with atomic scope leases, bounded cursor polling (`wait_sec <= 15s`), named `.harness/private/teamboard-profiles.json` credentials, standalone `teamboard` server, and optional Control Center tab. |
-| **Universal Pi Compat** | `pi_extensions`, `internal/piext` | Runs Pi packages/extensions in native Node/Bun sidecars with Tier 1 & 2 hooks, package management (`pkg_install`/`pkg_update`/`pkg_remove`), and explicit capability compatibility auditing (`VerifyPackageCompat`). |
-| **Multi-Machine Routing** | `machine_route`, `internal/routing` | Explicit typed routing to registered local or remote Linux machines (`local` native or non-interactive `ssh` with `BatchMode=yes` and `ConnectTimeout`), plus per-call `project_id` isolation. |
-| **Dev Runtime & Hooks** | `pty_session`, `lsp_query`, `monitor`, `web_fetch`, `job_start`, `hooks.toml` | Persistent `/dev/ptmx` terminals, stdio LSP clients, bounded condition waiter, SSRF-hardened fetch, priority GPU/CPU job queues, declarative edit/commit hooks, checkpoints, and `SIGHUP`/`config_reload` live policy updates. |
+| **Workspace & Context** | `workspace_bootstrap`, `session_handoff`, `project_manage`, `skill_manage`, `config_reload` | Multi-project `project_id` isolation, effective `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` loading, `SIGHUP`/chat policy hot-reload. |
+| **Code Navigation & Editing** | `file_read`, `file_tree`, `file_search`, `repo_map`, `semantic_nav`, `file_write`, `file_edit`, `apply_patch`, `checkpoint_manage` | Go AST + TS/JS/Python symbol index and impact analysis, atomic multi-file `edits[]` with rollback, SHA-256 optimistic locking, declarative `.harness/hooks.toml` gates. |
+| **Execution, Jobs & Dev Runtime** | `shell_exec`, `code_run`, `codemode`, `job_start`, `job_inspect`, `job_control`, `gpu_status`, `test_run`, `pty_session`, `lsp_query`, `monitor`, `adaptive_plan`, `machine_route` | `Setpgid` process groups, priority CPU/GPU background queues with `wait_for_exit`, persistent `/dev/ptmx` PTYs, lazy stdio LSP clients, bounded read-only `monitor`, local/SSH `machine_route`. |
+| **Output Discipline & Storage** | `context_mode`, `artifact_manage`, `web_fetch` | Deterministic ANSI/CR/duplicate masking, local line/byte chunk indexing (`query`, `read_range`), SHA-256 artifact store, SSRF-checked HTTP fetch. |
+| **Browser & Pi Extensions** | `browser_cdp`, `pi_extensions` | Multi-backend automation (Chromium CDP, LibreWolf/Firefox BiDi, WebExtension Bridge) with `dom_snapshot`, `accessibility_snapshot`, `dom_diff`, `responsive_verify`; native Node/Bun `.pi` sidecar with compatibility auditing. |
+| **Git, Tasks & Collaboration** | `git_ops`, `task_manage`, `team_board`, `resource_lock` | Force-push and published-amend guards, persistent task checkpoints, peer-to-peer Team Board with atomic scope leases, advisory TTL resource locks. |
 
-## Native Linux Runtime & Output Discipline
-
-### Direct Native Linux Architecture (Neon)
-
-v0.3.1 runs every command, test runner, hook, desktop process, and Pi sidecar directly on the Linux host under a single unified native runtime:
-
-- **Path confinement:** `internal/safefs` and `internal/hostpath` enforce symlink-safe operations, atomic writes, and strict `.harness` protection.
-- **Process-group lifecycle:** Child processes run in dedicated process groups (`Setpgid: true`) so timeouts, MCP cancellation (`notifications/cancelled`), HTTP disconnects, and Control Center **Emergency Stop** terminate entire process trees (`Kill(-pgid)`).
-- **Audit & reliability:** Every call is logged to `.harness/go-app/tool-audit.jsonl` (`0600`) with `resp_bytes`; mutating calls support `idempotency_key` coalescing and `checkpoint_manage` SHA-256 rollback snapshots.
-
-### Deterministic Actionable-Output Invariant
-
-Gemini receives only actionable information; full output remains locally retrievable; there is **zero** model-based summarization, conversation compaction, or additional inference:
-
-1. **Rule-based masking (`internal/masking`)** strips ANSI sequences, progress-bar `\r` overwrites, consecutive duplicates, and configured boilerplate deterministically.
-2. **Local indexing (`internal/contextmode`)** stores oversized outputs locally in line/byte-bounded chunks and returns a compact excerpt plus an `EntryID` handle for on-demand `query` or `read_range` retrieval.
-3. **Typed artifacts & receipts (`internal/artifacts`, `internal/receipts`)** keep large blobs and full logs on disk while surfacing compact, SHA-256 verifiable evidence.
-
-```toml
-# Recommended single-user developer config (.harness/config.toml)
-allow_git = true
-allow_network = true
-allow_gpu = true
-disable_desktop = true
-enable_pi_extensions = true
-```
+See [Operations Catalog](docs/operations-catalog.md) for every argument, default, and enum across all 35 core operations and optional Workflow v2 operations.
 
 ## Team Board Collaboration
 
-Enable `enable_team_board = true` in `.harness/config.toml` for local boards, or host a standalone board server for cross-account and multi-MCP collaboration:
+Team Board (`RFC-0007`) lets multiple autonomous Gemini chats coordinate on shared work with persistent message threads, `@handle` mentions, and exclusive file/scope leases (`claim` / `release`).
 
-```sh
-# Start standalone Team Board HTTP server (/healthz and /v1/teamboard/call)
-gemini-harness teamboard serve --listen 127.0.0.1:8767 --max-messages 500 --default-lease-sec 900
+- **In-process local board (1 host, 1 MCP server):** Set `enable_team_board = true` in `.harness/config.toml` and restart `gemini-harness`. Multiple Gemini chats connected to that MCP server join with distinct `handle` values (`Denia`, `Worker-B`) and omit `url`.
+- **Standalone server (cross-account or multi-MCP):** Run `gemini-harness teamboard serve --listen 127.0.0.1:8767`, issue per-member tokens (`teamboard member add`), and save credentials locally on each client (`teamboard profile set`). In Gemini Web, reference only the profile name and never paste raw tokens in chat.
+- **Process ownership rule:** Never point both `gemini-harness serve` and `gemini-harness teamboard serve` at the same `--data-dir`. Each process must own its own board storage directory.
 
-# Issue or revoke per-member bearer tokens
-gemini-harness teamboard member add fintech-ocr alice --label "Alice"
-gemini-harness teamboard member revoke fintech-ocr alice
+Full architecture, 1-account vs multi-account caveats, worktree coordination, and merge-conflict protocol: **[Team Board Guide](docs/teamboard-guide.md)**.
 
-# Save a remote credential profile locally under .harness/private/teamboard-profiles.json (0600)
-gemini-harness teamboard profile set research-team --url https://board.example.com --token tb_...
-gemini-harness teamboard profile list
-gemini-harness teamboard profile delete research-team
-```
+## Multi-User Hub and Tailscale
 
-In Gemini Web, reference only the profile name (never paste raw tokens in chat):
-
-> Join Team Board at `https://board.example.com`, board `fintech-ocr`, credential profile `research-team`. Identify yourself as Denia.
-
-## Multi-User Hub & Tailscale
-
-Host **one port** (`127.0.0.1:8765`) for multiple Linux users with kernel-enforced OS-user isolation (`User=%i`, `ProtectHome=tmpfs`, `BindPaths=/home/%i`, `/home/%i/gemini-workspace`, `0660` Unix sockets, OAuth 2.1 + PKCE, idle worker reaping, and a loopback Admin Dashboard):
+Host one HTTPS port (`127.0.0.1:8765`) for multiple Linux users with kernel-enforced OS-user isolation (`User=%i`, `ProtectHome=tmpfs`, `BindPaths=/home/%i`, `0660` Unix sockets, idle worker reaping, and a loopback Admin Dashboard):
 
 ```sh
 sudo groupadd --system gemini-harness-hub
@@ -130,12 +115,12 @@ sudo systemctl daemon-reload && sudo systemctl enable --now gemini-harness-hub.s
 sudo tailscale funnel --bg http://127.0.0.1:8765
 ```
 
-Full setup, `hub` CLI commands (`add-user`, `rotate-token`, `revoke-user`), and clean removal steps: **[docs/multi-user-hub.md](docs/multi-user-hub.md)**.
+Full setup, `hub` CLI commands (`add-user`, `rotate-token`, `revoke-user`), and clean removal steps: **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)**.
 
-## Updating & Building from Source
+## Updating and Building from Source
 
 ```sh
-# Self-update from GitHub Releases (verifies SHA256SUMS)
+# Self-update from GitHub Releases (checks SHA-256 first, downloads .gz with parallel ranges)
 gemini-harness update
 
 # Or build locally (Go 1.25+, zero CGO)
@@ -145,18 +130,29 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 
 ## Documentation
 
+### Core Reference
 | Guide | Covers |
 | :--- | :--- |
-| **[Features Guide](docs/features.md)** | Usage reference for all 35 core operations: `team_board`, `context_mode`, `artifact_manage`, `semantic_nav`, `file_tree`, `repo_map`, `browser_cdp` (CDP/BiDi/Bridge), `machine_route`, `session_handoff`, `code_run`, `pi_extensions`, PTY, LSP, hooks, and jobs. |
-| **[v0.3.1 Migration Guide](docs/migration-v0.3.1.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |
+| **[CLI Reference](docs/cli-reference.md)** | Every command, subcommand, flag, default, workspace-root resolution order, and exit code (`serve`, `start`, `init`, `doctor`, `update`, `teamboard`, `hub`, `install-system`, `bench`, `ops`). |
+| **[Configuration Reference](docs/configuration.md)** | Precedence rules, all 35 canonical `.harness/config.toml` keys (29 active in host mode), `GEMINI_HARNESS_*` env vars, hot-reload vs restart table, `.harness/hooks.toml`, and workspace directory layout. |
+| **[Operations Catalog](docs/operations-catalog.md)** | All 6 top-level MCP tools, all 35 core operations with exact read/write actions and arguments, optional Workflow v2 / desktop ops, and deprecated aliases. |
+| **[Team Board Guide](docs/teamboard-guide.md)** | In-process local, standalone local (`:8767`/`:8768`), and remote cross-account topologies, `--data-dir` ownership rule, Git worktree coordination, 1-account ping caveat, and `v0.3.5` reconnect resilience. |
+| **[Hosting & Networking](docs/hosting-and-networking.md)** | Port map (`8765`/`8766`/`8767`/`8768`/`9222`), Cloudflare Tunnel + systemd, Tailscale Serve/Funnel, standalone Team Board hosting, OAuth `public_url` rules, and `gemini-harness update` internals. |
+| **[FAQ & Troubleshooting](docs/faq.md)** | Direct answers for real failure modes: Team Board port/profile errors, Gemini Web `@<MCP>` drops, `job_inspect` `wait_for_exit`, 60s timeout/`background=true`, Emergency Stop recovery, `chmod go-w`, Cloudflare `530`, and OAuth mismatch. |
+
+### Guides, Architecture, and Policies
+| Guide | Covers |
+| :--- | :--- |
+| **[Features Guide](docs/features.md)** | Narrative tour of all major subsystems (`v0.3.5`). |
+| **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Step-by-step first-time setup and Gemini Web linking. |
+| **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port multi-user Linux hub, systemd isolation, `hub` CLI, and uninstall steps. |
+| **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |
 | **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0007`). |
-| **[Architecture](docs/architecture.md)** | Direct native Linux runtime, deterministic actionable-output pipeline, DDD package boundaries, catalog modes, Control Center endpoints, and persistent state paths. |
-| **[Roadmap](docs/roadmap.md)** | Completed milestones (including Team Board / RFC-0007) and planned engineering priorities. |
-| **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port admin hub, systemd isolation, `hub` CLI, Tailscale Serve/Funnel, and uninstall steps. |
-| **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Prerequisites, workspace init, Cloudflare Tunnel, Team Board setup, and linking Gemini Web. |
-| **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and automated compatibility checks for `.pi` packages and extensions. |
-| **[Security Policy](SECURITY.md)** | Trust model, OAuth 2.1/PKCE, CSRF/rate limiting, and Emergency Stop. |
-| **[Configuration Template](config.example.toml)** | Host-first `.harness/config.toml` starter template (35 canonical keys / 29 active in host mode, plus `GEMINI_HARNESS_*` overrides editable in Control Center Settings). |
+| **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and compatibility verifier for `.pi` packages. |
+| **[v0.3.1 Migration Guide](docs/migration-v0.3.1.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |
 | **[Local Benchmarks](docs/bench.md)** | Local MCP latency, payload-size, and throughput benchmark driver (`gemini-harness bench`). |
+| **[Roadmap](docs/roadmap.md)** | Completed milestones and planned engineering priorities. |
+| **[Configuration Template](config.example.toml)** | Starter `.harness/config.toml` template. |
+| **[Security Policy](SECURITY.md)** | Trust model, OAuth 2.1/PKCE, CSRF/rate limiting, and Emergency Stop. |
 
 [License](LICENSE)

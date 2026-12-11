@@ -1,6 +1,8 @@
-# Features Guide (`v0.3.1`)
+# Features Guide (`v0.3.5`)
 
-Usage reference for the 35 core Gemini Harness operations on the native Linux runtime (6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). Call read-only operations through `inspect` (or `batch_read`, which spills individual results >= `MinBatchSpillBytes` = 1024 bytes to `context_mode` when envelopes exceed budget) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
+Narrative overview of the 35 core Gemini Harness operations on the native Linux runtime (6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). For exhaustive argument tables, see [Operations Catalog](operations-catalog.md). For CLI flags, config keys, hosting, and troubleshooting, see [CLI Reference](cli-reference.md), [Configuration Reference](configuration.md), [Hosting & Networking](hosting-and-networking.md), and [FAQ & Troubleshooting](faq.md).
+
+Call read-only operations through `inspect` (or `batch_read`, which spills individual results >= `MinBatchSpillBytes` = 1024 bytes to `context_mode` when envelopes exceed budget) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
 
 ---
 
@@ -18,7 +20,7 @@ Gemini Harness enforces the deterministic actionable-output invariant: Gemini re
 
 - **Adaptive execution (`internal/adaptive`):** Deterministic `Planner` that selects `sync`, `background` (via `internal/jobs`), or `batched` execution based on typed `Policy` thresholds, `RequestProfile`, and caller `Hint` (`interactive`, `long_running`, `server`, `bulk_read`, `bulk_check`) with explicit override and fallback support.
 - **Execution receipts (`internal/receipts`):** Compact, verifiable typed `ExecutionReceipt` records (`KindEdit`, `KindTest`, `KindCommand`, `KindBatch`) classifying outcomes (`success`, `failed`, `uncertain`, `timeout`, `cancelled`) with SHA-256 digests (`ComputeDigest`/`VerifyDigest`) and pointers to full local ground-truth logs in `LogStore`.
-- **Advanced Code Mode (`code_run` / `internal/codemode`):** Run either a JavaScript (`node`) / Python script over an ephemeral authenticated loopback RPC bridge, or a structured declarative `Plan` supporting:
+- **Advanced Code Mode (`codemode` / `code_run` / `internal/codemode`):** Run either a JavaScript (`node`) / Python script over an ephemeral authenticated loopback RPC bridge, or a structured declarative `Plan` supporting:
   - Intermediate variables (`$var` and `${var.path}` via `VarStore`).
   - Conditional steps (`when` predicates).
   - Bounded `parallel_read` fan-out.
@@ -56,7 +58,6 @@ Enabled by default (`enable_pi_extensions = true` in `.harness/config.toml`; set
 - **Universal compatibility verifier (`VerifyPackageCompat`):** Inspects Pi packages against actual supported Tier 1/2/3 harness APIs and returns a structured `CompatReport` (`CapabilityStatus`, `CapabilityCheck`) reporting unsupported capabilities explicitly instead of failing silently.
 - Direct dispatch: invoke loaded Pi tools directly via `act` with `name: "pi:<tool>"` or inspect schemas via `describe(name: "pi:<tool>")`. See [Pi Compatibility Matrix](pi-compatibility-matrix.md).
 
-
 ## Multi-Machine Routing
 
 - **`machine_route` (`internal/routing`):** Explicit typed routing across registered local or remote Linux machines (`MachineID`, `MachineSpec`, `MachineRegistry` with atomic `safefs` persistence).
@@ -65,20 +66,21 @@ Enabled by default (`enable_pi_extensions = true` in `.harness/config.toml`; set
 
 ## Team Board Collaboration (`team_board` / `internal/teamboard`)
 
-Persistent peer-to-peer collaboration plane for autonomous Gemini conversations across accounts, MCP instances, machines, and projects (`RFC-0007`). Enable with `enable_team_board = true` in `.harness/config.toml` (defaults: `team_board_max_messages = 500`, `team_board_default_lease_sec = 900`).
+Persistent peer-to-peer collaboration plane for autonomous Gemini conversations across accounts, MCP instances, machines, and projects (`RFC-0007`). Enable with `enable_team_board = true` in `.harness/config.toml` (defaults: `team_board_max_messages = 500`, `team_board_default_lease_sec = 900`). See **[Team Board Guide](teamboard-guide.md)** for full topologies, process ownership rules, and multi-chat Git worktree workflows.
 
 - **MCP operation (`team_board`):**
   - Read actions (`inspect`): `status`, `read` (cursor-based incremental retrieval with bounded `wait_sec <= 15s`; `wait_sec > 0` is rejected inside `batch_read` and does not hold `Dispatcher.reads`).
   - Mutating actions (`act`, supporting `idempotency_key`): `join`, `leave`, `post` (`kind`: `message`, `blocker`, `decision`), `claim` (atomic exclusive scope lease with implicit renewal on caller activity), and `release`.
+  - `v0.3.5` resilience: piggybacked unread pings on ordinary tool responses, restart-resilient re-registration, and explicit `participant_id` scoping.
 - **Standalone CLI (`gemini-harness teamboard`):**
-  - `gemini-harness teamboard serve [--listen 127.0.0.1:8767] [--data-dir DIR] [--max-messages 500] [--default-lease-sec 600]` (serves `/healthz` and `/v1/teamboard/call`).
+  - `gemini-harness teamboard serve [--listen 127.0.0.1:8767] [--ui-listen 127.0.0.1:8768] [--data-dir DIR] [--max-messages 500] [--default-lease-sec 900]` (serves `/healthz`, `/v1/teamboard/call`, and loopback UI).
   - `gemini-harness teamboard profile set <name> --url URL --token TOKEN | list | delete <name>` (stored in `.harness/private/teamboard-profiles.json`, mode `0600`).
   - `gemini-harness teamboard member add <board> <principal> [--label LABEL] [--data-dir DIR] | revoke <board> <target> [--data-dir DIR]`.
 - **Control Center:** Adds an optional 7th `Team Board` tab when `enable_team_board = true` for inspecting participants, live feed, active claims, human posting, and claim/member revocation.
 
 ## First-Class Git, Hooks & Discovery
 
-- **`git_ops`:** Structured Git commands with optional `repo_path` for nested repositories (`status`, `diff`, `log`, `branch`, `commit` refusing amending published commits, `fetch`, `pull`, `push` rejecting force-push, `tag`, `stash`).
+- **`git_ops`:** Structured Git commands with optional `repo_path` for nested repositories (`status`, `diff`, `log`, `show`, `blame`, `branch`, `commit` refusing amending published commits, `fetch`, `pull`, `push` rejecting force-push, `tag`, `stash`).
 - **`file_search`:** Literal, regex, glob, and Go AST symbol search (`mode="go"|"auto"`, `kinds`); `symbol_search` remains callable as a hidden deprecated alias.
 - **Declarative hooks (`.harness/hooks.toml`):** Runs deterministic `[[on_edit]]` (with automatic file rollback on `block_on_fail = true`) and `[[on_commit]]` shell gates directly through `compute.Engine`:
 
@@ -105,9 +107,9 @@ block_on_fail = true
 
 ## Dev Runtime: PTY, LSP, Jobs & Checkpoints
 
-- **`pty_session`:** Persistent Linux `/dev/ptmx` terminals (`open`, `write`, `read`, `resize`, `close`, `list`) with `project_id`, `expect_regex`, and `settle_ms`.
+- **`pty_session`:** Persistent Linux `/dev/ptmx` terminals (`open`, `write`, `read`, `exec`, `attach`, `resize`, `close`, `list`) with `project_id`, `expect_regex`, and `settle_ms`.
 - **`lsp_query`:** Lazy stdio LSP clients auto-detecting `gopls`, `ruff`, `rust-analyzer`, `typescript-language-server`, and `clangd`, or arbitrary `server_cmd`.
-- **`job_start` / `job_inspect` / `job_control`:** Detached background jobs with `dedupe_key`, `priority` queuing, `project_id` routing and filtering, `metric_regex` extraction, and `gpu_status` telemetry (`job_stop` and `job_progress` remain callable as hidden deprecated aliases for `job_control(action="stop")` and `job_inspect(mode="progress")`).
+- **`job_start` / `job_inspect` / `job_control`:** Detached background jobs with `dedupe_key`, `priority` queuing, `project_id` routing and filtering, `wait_for_exit` long-polling, `metric_regex` extraction, and `gpu_status` telemetry (`job_stop` and `job_progress` remain callable as hidden deprecated aliases for `job_control(action="stop")` and `job_inspect(mode="progress")`).
 - **`checkpoint_manage`:** Create, list, restore, or delete SHA-256 file rollback checkpoints (supports `project_id`).
 
 ## Multi-User Hub & Tailscale

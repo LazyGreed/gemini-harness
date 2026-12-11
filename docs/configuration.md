@@ -1,0 +1,130 @@
+# Configuration Reference
+
+Gemini Harness uses a single strict TOML configuration file per workspace (`<workspace>/.harness/config.toml`). Unknown keys fail validation on startup rather than being silently ignored.
+
+## Precedence Rules
+
+Configuration values resolve from highest to lowest priority:
+
+1. **CLI flags** on `serve` (`--workspace-root`, `--host`, `--port`, `--dashboard-port`, `--no-desktop`).
+2. **Environment variables** prefixed with `GEMINI_HARNESS_` + uppercase TOML key (for example `GEMINI_HARNESS_ENABLE_TEAM_BOARD=true`).
+3. **TOML file** at `--config FILE` or `<workspace>/.harness/config.toml`.
+4. **Built-in defaults** from `internal/config/config.go` (`config.Default()`).
+
+Boolean environment variables accept `1`, `true`, `yes`, `on` (true) and `0`, `false`, `no`, `off` (false). String-slice environment variables are comma-separated (`a,b,c`).
+
+---
+
+## Complete Configuration Key Table
+
+All 35 canonical keys accepted by `config.Config` (`internal/config/config.go`):
+
+### Gateway, Network, and OAuth
+
+| TOML Key | Env Override | Type | Default | Validation / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `workspace_root` | `GEMINI_HARNESS_WORKSPACE_ROOT` | string | Auto-detected | Confined root directory; symlinks resolved on load. |
+| `host` | `GEMINI_HARNESS_HOST` | string | `"127.0.0.1"` | Hostname or IP address for MCP listener. |
+| `port` | `GEMINI_HARNESS_PORT` | int | `8765` | `1` to `65535`. |
+| `public_url` | `GEMINI_HARNESS_PUBLIC_URL` | string | `"https://sub.domain.com"` | Must be an `https://` origin or a loopback `http://` origin (`127.0.0.1`/`localhost`) with no path, query, fragment, or userinfo. |
+| `static_redirect_uris` | `GEMINI_HARNESS_STATIC_REDIRECT_URIS` | []string | `[]` | Optional extra OAuth redirect URIs allowed during authorization. |
+| `trust_cloudflare` | `GEMINI_HARNESS_TRUST_CLOUDFLARE` | bool | `true` | Trust `CF-Connecting-IP` headers when behind Cloudflare Tunnel. Set `false` for pure local setups. |
+| `tunnel_name` | `GEMINI_HARNESS_TUNNEL_NAME` | string | `""` | Optional named Cloudflare Tunnel identifier used by `start --tunnel`. |
+| `dashboard_port` | `GEMINI_HARNESS_DASHBOARD_PORT` | int | `8766` | Loopback Control Center port (`0` to `65535`; `0` picks an ephemeral port). |
+
+### MCP Surface and Output Limits
+
+| TOML Key | Env Override | Type | Default | Validation / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `tool_mode` | `GEMINI_HARNESS_TOOL_MODE` | string | `"compact"` | Must be `compact` (6 tools, recommended), `legacy`, or `antigravity`. |
+| `structured_output` | `GEMINI_HARNESS_STRUCTURED_OUTPUT` | bool | `false` | Opt into structured JSON output schemas alongside text content. |
+| `default_timeout_sec` | `GEMINI_HARNESS_DEFAULT_TIMEOUT_SEC` | int | `60` | Positive integer; default foreground command timeout. |
+| `max_timeout_sec` | `GEMINI_HARNESS_MAX_TIMEOUT_SEC` | int | `14400` | Must be `>= default_timeout_sec` (default 4 hours). |
+| `max_output_chars` | `GEMINI_HARNESS_MAX_OUTPUT_CHARS` | int | `12000` | Positive integer; output truncation/indexing threshold per tool response. |
+| `repository_roots` | `GEMINI_HARNESS_REPOSITORY_ROOTS` | []string | `[]` | Workspace-relative subdirectories registered as repository roots (`filepath.IsLocal`). |
+| `audit_max_bytes` | `GEMINI_HARNESS_AUDIT_MAX_BYTES` | int | `10485760` (10 MiB) | Positive integer; rotation size for `.harness/go-app/tool-audit.jsonl`. |
+| `enable_secret_masking` | `GEMINI_HARNESS_ENABLE_SECRET_MASKING` | bool | `true` | Redact detected secret patterns before returning tool output. |
+
+### Runtime Capabilities and Job Queue
+
+| TOML Key | Env Override | Type | Default | Validation / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `allow_gpu` | `GEMINI_HARNESS_ALLOW_GPU` | bool | `true` | Allow GPU access in commands and jobs. **Hot-reloadable** via `config_reload` / `SIGHUP`. |
+| `allow_network` | `GEMINI_HARNESS_ALLOW_NETWORK` | bool | `true` | Allow outbound network access in commands and jobs. **Hot-reloadable**. |
+| `allow_git` | `GEMINI_HARNESS_ALLOW_GIT` | bool | `true` | Enable `git_ops` mutations and repository operations. **Hot-reloadable**. |
+| `max_running_jobs` | `GEMINI_HARNESS_MAX_RUNNING_JOBS` | int | `16` | Maximum concurrently executing background jobs. |
+| `max_queued_jobs` | `GEMINI_HARNESS_MAX_QUEUED_JOBS` | int | `64` | Maximum queued background jobs waiting for a slot. |
+| `enable_workflow_v2` | `GEMINI_HARNESS_ENABLE_WORKFLOW_V2` | *bool | `nil` (`false`) | Exposes the 6 Quintet Workflow v2 operations (`v2_stream_plan`, `v2_verify_stream`, `v2_verify_integration`, `v2_record_verdict`, `recovery_ledger`, `worktree_manage`). |
+
+### Team Board Collaboration (RFC-0007)
+
+| TOML Key | Env Override | Type | Default | Validation / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `enable_team_board` | `GEMINI_HARNESS_ENABLE_TEAM_BOARD` | bool | `false` | Enables the **in-process local** Team Board and the 7th Control Center tab. Does **not** open ports `8767`/`8768` and does **not** affect remote boards (`url` + `credential_profile`). |
+| `team_board_max_messages` | `GEMINI_HARNESS_TEAM_BOARD_MAX_MESSAGES` | int | `500` | `50` to `5000`. Ring cap per local board. |
+| `team_board_default_lease_sec` | `GEMINI_HARNESS_TEAM_BOARD_DEFAULT_LEASE_SEC` | int | `900` | `30` to `86400`. Default TTL for exclusive `claim` leases. |
+
+### Browser Automation, Desktop, and Pi Extensions
+
+| TOML Key | Env Override | Type | Default | Validation / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `cdp_url` | `GEMINI_HARNESS_CDP_URL` | string | `"http://127.0.0.1:9222"` | Loopback HTTP URL for Chromium CDP / Firefox BiDi. **Hot-reloadable**. |
+| `enable_pi_extensions` | `GEMINI_HARNESS_ENABLE_PI_EXTENSIONS` | bool | `true` | Enable native Node/Bun Pi extension sidecars and package install/invocation. When `false`, `pi_extensions` retains read-only `status` and `compat`. |
+| `pi_extension_paths` | `GEMINI_HARNESS_PI_EXTENSION_PATHS` | []string | `[]` | Additional directories to scan for Pi extensions/skills beyond default `.pi/` paths. |
+| `disable_desktop` | `GEMINI_HARNESS_DISABLE_DESKTOP` | bool | `true` | Prunes `desktop_manage` from the catalog and skips Xvfb/CUA startup. |
+| `desktop_display` | `GEMINI_HARNESS_DESKTOP_DISPLAY` | string | `":99"` | X11 display identifier when desktop mode is enabled. |
+| `desktop_resolution` | `GEMINI_HARNESS_DESKTOP_RESOLUTION` | string | `"1280x800"` | Virtual framebuffer resolution (`WxH`). |
+| `cua_image_mode` | `GEMINI_HARNESS_CUA_IMAGE_MODE` | string | `"multimodal"` | Must be `multimodal` or `text_only`. |
+| `cua_jpeg_quality` | `GEMINI_HARNESS_CUA_JPEG_QUALITY` | int | `75` | `1` to `100`. |
+| `cua_max_image_width` | `GEMINI_HARNESS_CUA_MAX_IMAGE_WIDTH` | int | `1280` | Positive integer (pixels). |
+| `cua_socket_path` | `GEMINI_HARNESS_CUA_SOCKET_PATH` | string | `""` | Optional Unix socket path for the CUA desktop driver (relative paths resolve against `workspace_root`). |
+
+---
+
+## Hot Reloading vs. Restart
+
+Calling `act(name="config_reload")` from chat or sending `SIGHUP` to `gemini-harness serve` reloads only the four runtime policy fields:
+- `allow_git`
+- `allow_network`
+- `allow_gpu`
+- `cdp_url`
+
+All other keys (including `enable_team_board`, `port`, `public_url`, `tool_mode`, `enable_workflow_v2`, and `enable_pi_extensions`) require restarting `gemini-harness serve` (or `systemctl --user restart gemini-harness.service`).
+
+---
+
+## Declarative Hooks (`.harness/hooks.toml`)
+
+Hooks execute deterministically through the native compute engine on file edits and Git commits.
+
+```toml
+[[on_edit]]
+name = "gofmt"
+glob = "*.go"
+command = "gofmt -w {{path}}"
+timeout_sec = 15
+block_on_fail = false
+
+[[on_commit]]
+name = "unit-tests"
+command = "go test ./..."
+timeout_sec = 60
+block_on_fail = true
+```
+
+- `[[on_edit]]`: Matches edited file paths against `glob`. When `block_on_fail = true` and the hook exits non-zero, the file edit is automatically rolled back.
+- `[[on_commit]]`: Runs before `git_ops(action="commit")` finalizes. Non-zero exit with `block_on_fail = true` aborts the commit.
+
+---
+
+## Workspace On-Disk State Layout
+
+`internal/safefs` and `internal/hostpath` protect `.harness/` from direct agent file edits or reads:
+
+| Path | Mode | Purpose |
+| :--- | :--- | :--- |
+| `<workspace>/.harness/config.toml` | `0600` | Workspace configuration. |
+| `<workspace>/.harness/hooks.toml` | `0600` | Optional declarative edit/commit hooks. |
+| `<workspace>/.harness/go-app/` | `0700` | OAuth state, jobs metadata/logs, receipts, checkpoints, `tool-audit.jsonl` (`0600`), semantic index, context_mode chunks, artifacts. |
+| `<workspace>/.harness/private/teamboard/` | `0700` | Local in-process Team Board JSON state and member token hashes. |
+| `<workspace>/.harness/private/teamboard-profiles.json` | `0600` | Named remote Team Board credential profiles (`url`, `token`, `board`, `role`). |
