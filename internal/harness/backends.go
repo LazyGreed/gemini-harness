@@ -154,7 +154,19 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 	}
 	if !isEditOp {
 		started := time.Now()
+		var stopProgress func(string)
+		if name == "shell_exec" || name == "code_run" {
+			stopProgress = gateway.StartProgressHeartbeat(ctx, 0, name)
+			defer stopProgress("")
+		}
 		res, err := app.compute.Call(ctx, name, forwardArgs)
+		if stopProgress != nil {
+			if err != nil {
+				stopProgress("failed")
+			} else {
+				stopProgress("completed")
+			}
+		}
 		if err == nil && name == "shell_exec" {
 			app.attachCommandReceipt(name, argutil.Str(forwardArgs, "command", ""), time.Since(started), res)
 		}

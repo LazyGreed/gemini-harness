@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 )
 
 const (
@@ -281,6 +283,18 @@ func (m *Manager) inspect(ctx context.Context, owner string, args map[string]any
 
 func (m *Manager) inspectJob(ctx context.Context, owner string, req inspectRequest) (map[string]any, error) {
 	deadline := time.Now().Add(req.wait)
+	progressEnabled := req.wait > 0 && gateway.HasProgressReporter(ctx)
+	progressInterval := gateway.ProgressInterval(ctx)
+	waitStart := time.Now()
+	lastProgress := waitStart
+	totalSec := req.wait.Seconds()
+	if progressEnabled {
+		gateway.ReportProgress(ctx, gateway.ProgressUpdate{
+			Progress: 0,
+			Total:    &totalSec,
+			Message:  fmt.Sprintf("job_inspect %s: waiting for output", req.jobID),
+		})
+	}
 	for {
 		m.mu.Lock()
 		j, err := m.findProject(owner, req.jobID, req.projectID)
@@ -302,9 +316,26 @@ func (m *Manager) inspectJob(ctx context.Context, owner string, req inspectReque
 		if req.cursor == nil || log.nextCursor > *req.cursor || !r.active() || !time.Now().Before(deadline) {
 			view := m.buildInspectView(j, r, log, stats, req, owner)
 			m.mu.Unlock()
+			if progressEnabled {
+				elapsed := min(time.Since(waitStart).Seconds(), totalSec)
+				gateway.ReportProgress(ctx, gateway.ProgressUpdate{
+					Progress: elapsed,
+					Total:    &totalSec,
+					Message:  fmt.Sprintf("job_inspect %s: %s", req.jobID, r.Status),
+				})
+			}
 			return view, nil
 		}
 		m.mu.Unlock()
+		if progressEnabled && time.Since(lastProgress) >= progressInterval {
+			lastProgress = time.Now()
+			elapsed := min(time.Since(waitStart).Seconds(), totalSec)
+			gateway.ReportProgress(ctx, gateway.ProgressUpdate{
+				Progress: elapsed,
+				Total:    &totalSec,
+				Message:  fmt.Sprintf("job_inspect %s: %s (%.1fs)", req.jobID, r.Status, elapsed),
+			})
+		}
 		if err := m.waitPoll(ctx, deadline); err != nil {
 			return nil, err
 		}

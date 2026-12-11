@@ -309,12 +309,12 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
 		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id"), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),
 		deprecatedAlias(signature("devtools", "multi_edit", "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)), "file_edit(edits=...)"),
-		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", "."), s("project_id"), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "custom"), s("command"), s("target"), s("filter"), d("timeout_sec", 120)),
+		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", ".").withAlias("path", false), s("project_id"), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "custom"), s("command"), s("target"), s("filter"), d("timeout_sec", 120)),
 		signature("devtools", "web_fetch", "Fetch an HTTP(S) URL (including local loopback dev servers) and return readable stripped text or pretty JSON.", true, r("url"), d("max_chars", 12000), d("timeout_sec", 15)),
 		signature("devtools", "monitor", "Wait until a condition is met (http, tcp, file, log regex, or pid exit) with bounded polling and early return on match.", true, r("kind").choices("", "http", "tcp", "file", "log", "pid"), r("target"), s("project_id"), s("pattern"), d("status_code", 0), d("invert", false), d("from_start", false), d("on_change", false), d("timeout_sec", 20), d("interval_ms", 250)),
-		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id"), d("start_line", 1), i("end_line"), i("max_lines")),
+		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id"), d("start_line", 1), i("end_line"), d("max_lines", 400)),
 		signature("compute", "file_search", "Search workspace files and symbols (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds).", true, s("pattern"), s("query"), d("path", "."), s("project_id"), d("mode", "text").choices("", "text", "auto", "go"), d("regex", false), optional("case_sensitive", "boolean"), s("glob"), csvArray("kinds", 0), csvArray("extensions", 0), d("max_results", 50)),
-		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id"), d("max_depth", 3), d("max_entries", 200)),
+		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id"), d("max_depth", 3), d("max_entries", 200), d("include_ignored", false)),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
 		signature("jobs", "job_inspect", "List recent jobs or inspect one job (status, cursor logs, metrics; use mode=progress for compact RSS/GPU/tail polling).", true, s("job_id"), d("mode", "full").choices("", "full", "progress"), i("tail_lines"), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), d("include_gpu", true), s("project_id")),
 		deprecatedAlias(signature("jobs", "job_progress", "Read a compact, low-token progress snapshot for one job (status, elapsed_sec, process-group RSS, cached GPU VRAM/util, latest metrics, and last N log lines).", true, r("job_id"), d("tail_lines", 15), d("include_gpu", true), s("project_id")), "job_inspect(mode=progress)"),
@@ -329,14 +329,14 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		signature("compute", "file_edit", "Apply single or multi-file exact-text edits atomically with optional expected SHA-256, dry_run preview, rollback reporting, execution receipt, and inline LSP diagnostics.", false,
 			s("path"), s("old_text"), s("new_text"), array("edits", "object", 0, 64), s("project_id"), d("replace_all", false), s("expected_sha256"), d("dry_run", false), d("diagnostics", false)),
 		signature("compute", "shell_exec", "Run a foreground shell command directly on the native Linux host.", false,
-			r("command"), d("cwd", "."), s("project_id"), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("credential_profile").described(profileDescription)),
+			r("command"), d("cwd", ".").withAlias("path", false), s("project_id"), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("credential_profile").described(profileDescription)),
 		signature("jobs", "job_start", "Start a native Linux background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate.", false,
 			r("command"), d("cwd", "."), s("name"), s("dedupe_key"), d("allow_gpu", false), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id")),
 		actions(signature("jobs", "job_control", "Stop, kill, wait for a background job, or resume job admission.", false,
 			s("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill resume_admission"),
 		deprecatedAlias(signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")), "job_control(action=stop)"),
 		actions(signature("workflow", "project_manage", "List, get, add, refresh, or delete workspace project registrations. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url and omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name. Refresh requires project_id on a GitHub-imported project and fast-forwards a clean checkout from origin. Delete requires project_id and preserves checkout files and task history.", false,
-			d("action", "list"), s("project_id"), s("name"), s("root_path"), s("repo_url"), s("description")), "list get", "upsert delete refresh"),
+			d("action", "list"), s("project_id"), s("name"), s("root_path").withAlias("path", false), s("repo_url"), s("description")), "list get", "upsert delete refresh"),
 		actions(signature("workflow", "task_manage", "Manage workspace tasks, checkpoints, and worker sessions.", false,
 			d("action", "list"), s("task_id"), s("project_id"), s("title"), s("status"), s("goal"), s("label"), s("git_ref"), optional("state", "object").withAlias("state_json", true), s("root_path"),
 			s("stream_id"), s("session_id"), s("expected_ref"), s("command"), s("handoff"), i("timeout_sec"), i("cursor"), i("limit"), s("result").choices("complete_handoff", "reported_complete", "reported_failed"), s("summary")),
@@ -368,7 +368,7 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		deprecatedAlias(signature("search", "symbol_search", "Search workspace symbols and text with Go AST indexing, ripgrep, or a bounded native walker.", true,
 			r("query"), d("regex", false), d("case_sensitive", false), d("mode", "auto").choices("", "auto", "go", "text"), csvArray("kinds", 0), csvArray("extensions", 0), d("path", "."), s("project_id"), d("max_results", 100)), "file_search(mode=auto|go)"),
 		actions(signature("gitops", "git_ops", "Inspect or update a workspace Git checkout with bounded, workspace-confined commands.", false,
-			d("action", "status"), d("repo_path", "."), s("project_id"), csvArray("paths", 0), d("staged", false), s("ref"), d("context", 3), d("stat", false), i("max_count"),
+			d("action", "status"), d("repo_path", ".").withAlias("path", false), s("project_id"), csvArray("paths", 0), d("staged", false), s("ref"), d("context", 3), d("stat", false), i("max_count"),
 			d("branch_action", "list").choices("", "list", "create", "delete"), s("name"), s("start"), s("message"), d("amend", false), d("allow_empty", false), d("no_verify", false),
 			s("remote"), csvArray("refspecs", 0), d("set_upstream", false), d("prune", false), d("tags", false), d("rebase", false),
 			d("tag_action", "list").choices("", "list", "create", "delete"),
@@ -475,7 +475,7 @@ func ReadFileSignature() Operation {
 // CodeSignature returns the code_run published tool signature.
 func CodeSignature() Operation {
 	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed. Set background=true for long-running commands (>45s) to launch a managed background job and return job_id immediately.", false,
-		required("code", "string"), defaulted("language", "python"), defaulted("cwd", "."), optional("timeout_sec", "integer"), defaulted("background", false))
+		required("code", "string"), defaulted("language", "python"), defaulted("cwd", ".").withAlias("path", false), optional("timeout_sec", "integer"), defaulted("background", false))
 }
 
 // SortedOperations returns all operations in catalog sorted by Name.
@@ -546,6 +546,11 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 			return nil, false, fmt.Errorf("%s: missing argument %q", op.Name, name)
 		}
 		if spec.Default != nil {
+			if op.Name == "file_read" && name == "max_lines" {
+				if _, hasEndLine := args["end_line"]; hasEndLine {
+					continue
+				}
+			}
 			args[name] = spec.Default
 		}
 	}

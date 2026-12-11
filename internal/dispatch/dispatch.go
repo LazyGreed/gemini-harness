@@ -23,7 +23,7 @@ const (
 	// MaxBatchCalls caps the number of calls in a single batch/batch_read invocation.
 	MaxBatchCalls = 16
 	// MaxParallelReads caps concurrent read operations inside batch_read or parallel batch.
-	MaxParallelReads = 4
+	MaxParallelReads = 8
 	// MaxArgumentJSON caps serialized JSON size for packed/native arguments.
 	MaxArgumentJSON = 256 << 10
 	// MaxBatchResult caps serialized JSON size for a single batch item result.
@@ -780,43 +780,66 @@ type BatchResponse struct {
 	Results        []BatchItem `json:"results"`
 }
 
-func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnError bool) (BatchResponse, error) {
-	calls := make([]PreparedCall, len(entries))
-	for i, entry := range entries {
-		object, err := asObject(entry)
-		if err != nil {
-			return BatchResponse{}, fmt.Errorf("call %d: %w", i+1, err)
-		}
-		for key := range object {
-			if key != "name" && key != "args" {
-				return BatchResponse{}, fmt.Errorf("call %d: unknown field %q", i+1, key)
-			}
-		}
-		name, ok := object["name"].(string)
-		if !ok || name == "" {
-			return BatchResponse{}, fmt.Errorf("call %d: name must be a nonempty string", i+1)
-		}
-		var args map[string]any
-		if value, present := object["args"]; present {
-			args, err = asObject(value)
-			if err != nil {
-				return BatchResponse{}, fmt.Errorf("call %d args: %w", i+1, err)
-			}
-		}
-		calls[i], err = d.Prepare(name, args)
-		if err != nil {
-			return BatchResponse{}, fmt.Errorf("call %d: %w", i+1, err)
-		}
-		if parallel && !calls[i].ReadOnly {
-			return BatchResponse{}, fmt.Errorf("call %d: parallel batches require read-only operations", i+1)
+func (d *Dispatcher) validateBatchEntry(entry any, index int, parallel bool) (PreparedCall, string, error) {
+	object, err := asObject(entry)
+	if err != nil {
+		return PreparedCall{}, "", fmt.Errorf("call %d: %w", index+1, err)
+	}
+	name, _ := object["name"].(string)
+	for key := range object {
+		if key != "name" && key != "args" {
+			return PreparedCall{}, name, fmt.Errorf("call %d: unknown field %q", index+1, key)
 		}
 	}
-	results := make([]BatchItem, len(calls))
+	if name == "" {
+		return PreparedCall{}, "", fmt.Errorf("call %d: name must be a nonempty string", index+1)
+	}
+	var args map[string]any
+	if value, present := object["args"]; present {
+		args, err = asObject(value)
+		if err != nil {
+			return PreparedCall{}, name, fmt.Errorf("call %d args: %w", index+1, err)
+		}
+	}
+	call, err := d.Prepare(name, args)
+	if err != nil {
+		return PreparedCall{}, name, fmt.Errorf("call %d: %w", index+1, err)
+	}
+	if parallel && !call.ReadOnly {
+		return PreparedCall{}, name, fmt.Errorf("call %d: parallel batches require read-only operations", index+1)
+	}
+	return call, call.Op.Name, nil
+}
+
+func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnError bool) (BatchResponse, error) {
+	calls := make([]PreparedCall, len(entries))
+	results := make([]BatchItem, len(entries))
+	valid := make([]bool, len(entries))
+	for i, entry := range entries {
+		call, name, err := d.validateBatchEntry(entry, i, parallel)
+		if err != nil {
+			if !parallel {
+				return BatchResponse{}, err
+			}
+			msg := err.Error()
+			if len(msg) > 2048 {
+				msg = msg[:2048]
+			}
+			results[i] = BatchItem{Name: name, OK: false, Error: msg}
+			continue
+		}
+		calls[i] = call
+		valid[i] = true
+	}
 	if parallel {
 		var workers sync.WaitGroup
-		for worker := 0; worker < min(len(calls), MaxParallelReads); worker++ {
+		workerCount := min(len(calls), MaxParallelReads)
+		for worker := 0; worker < workerCount; worker++ {
 			workers.Go(func() {
-				for i := worker; i < len(calls); i += min(len(calls), MaxParallelReads) {
+				for i := worker; i < len(calls); i += workerCount {
+					if !valid[i] {
+						continue
+					}
 					select {
 					case d.reads <- struct{}{}:
 						results[i] = d.batchResult(ctx, calls[i])

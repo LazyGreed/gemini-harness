@@ -421,7 +421,7 @@ func TestFileReadEndLine(t *testing.T) {
 		fmt.Fprintf(&tenLines, "line%d\n", i)
 	}
 	var manyLines strings.Builder
-	for i := 1; i <= 260; i++ {
+	for i := 1; i <= 460; i++ {
 		fmt.Fprintf(&manyLines, "row%d\n", i)
 	}
 
@@ -454,9 +454,14 @@ func TestFileReadEndLine(t *testing.T) {
 			t.Fatalf("unexpected end_line-smaller result: %v", r)
 		}
 
-		r = call(t, e, "file_read", map[string]any{"path": "many.txt", "start_line": 1, "end_line": 250})
-		if r["start_line"] != 1 || r["end_line"] != 250 || r["total_lines"] != 260 || r["next_start_line"] != 251 {
-			t.Fatalf("unexpected >200 end_line result: start=%v end=%v total=%v next=%v", r["start_line"], r["end_line"], r["total_lines"], r["next_start_line"])
+		r = call(t, e, "file_read", map[string]any{"path": "many.txt"})
+		if r["start_line"] != 1 || r["end_line"] != 400 || r["total_lines"] != 460 || r["next_start_line"] != 401 {
+			t.Fatalf("unexpected default 400-line result: start=%v end=%v total=%v next=%v", r["start_line"], r["end_line"], r["total_lines"], r["next_start_line"])
+		}
+
+		r = call(t, e, "file_read", map[string]any{"path": "many.txt", "start_line": 1, "end_line": 450})
+		if r["start_line"] != 1 || r["end_line"] != 450 || r["total_lines"] != 460 || r["next_start_line"] != 451 {
+			t.Fatalf("unexpected >400 end_line result: start=%v end=%v total=%v next=%v", r["start_line"], r["end_line"], r["total_lines"], r["next_start_line"])
 		}
 
 		r = call(t, e, "file_read", map[string]any{"path": "ten.txt", "start_line": 2, "max_lines": 2})
@@ -475,9 +480,16 @@ func TestFileReadEndLine(t *testing.T) {
 		e := engine(t, nil)
 		outsideDir := t.TempDir()
 		outsideFile := filepath.Join(outsideDir, "ten.txt")
+		outsideMany := filepath.Join(outsideDir, "many.txt")
 		writeFixture(t, outsideFile, tenLines.String())
+		writeFixture(t, outsideMany, manyLines.String())
 
-		r := call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 3, "end_line": 6})
+		r := call(t, e, "file_read", map[string]any{"path": outsideMany})
+		if r["start_line"] != 1 || r["end_line"] != 400 || r["total_lines"] != 460 || r["next_start_line"] != 401 {
+			t.Fatalf("unexpected external default 400-line result: start=%v end=%v total=%v next=%v", r["start_line"], r["end_line"], r["total_lines"], r["next_start_line"])
+		}
+
+		r = call(t, e, "file_read", map[string]any{"path": outsideFile, "start_line": 3, "end_line": 6})
 		if r["content"] != "3: line3\n4: line4\n5: line5\n6: line6" || r["start_line"] != 3 || r["end_line"] != 6 || r["total_lines"] != 10 || r["next_start_line"] != 7 {
 			t.Fatalf("unexpected external start_line+end_line result: %v", r)
 		}
@@ -544,4 +556,94 @@ for i in range(1, 501):
 	if len(payload.Stderr) <= 12000 || !strings.Contains(payload.Stderr, "err-0500") {
 		t.Fatalf("expected full stderr >12KB with err-0500 in spill file, got len=%d", len(payload.Stderr))
 	}
+}
+
+func TestFileTreeDefaultIgnoreAndIncludeIgnored(t *testing.T) {
+	ignoredDirs := []string{"node_modules", ".git", "dist", "target", ".venv", "__pycache__"}
+
+	seedTree := func(t *testing.T, base string) {
+		t.Helper()
+		writeFixture(t, filepath.Join(base, "src/main.go"), "package main\n")
+		writeFixture(t, filepath.Join(base, "node_modules/pkg/index.js"), "module.exports = 1\n")
+		writeFixture(t, filepath.Join(base, ".git/config"), "[core]\n")
+		writeFixture(t, filepath.Join(base, "dist/bundle.js"), "console.log(1)\n")
+		writeFixture(t, filepath.Join(base, "target/release.bin"), "ok\n")
+		writeFixture(t, filepath.Join(base, ".venv/pyvenv.cfg"), "home=/usr\n")
+		writeFixture(t, filepath.Join(base, "__pycache__/mod.pyc"), "pyc\n")
+	}
+
+	t.Run("Workspace", func(t *testing.T) {
+		e := engine(t, nil)
+		seedTree(t, e.Root())
+
+		tree := call(t, e, "file_tree", nil)
+		text := tree["tree"].(string)
+		if !strings.Contains(text, "main.go") {
+			t.Fatalf("expected src/main.go in default workspace tree: %s", text)
+		}
+		for _, dir := range ignoredDirs {
+			if strings.Contains(text, dir) {
+				t.Fatalf("expected %q omitted from default workspace tree: %s", dir, text)
+			}
+		}
+
+		included := call(t, e, "file_tree", map[string]any{"include_ignored": true})
+		incText := included["tree"].(string)
+		for _, dir := range []string{"node_modules", "dist", "target", ".venv", "__pycache__"} {
+			if !strings.Contains(incText, dir) {
+				t.Fatalf("expected %q in workspace tree with include_ignored=true: %s", dir, incText)
+			}
+		}
+		if strings.Contains(incText, ".harness") {
+			t.Fatalf("expected .harness to remain hidden even with include_ignored=true: %s", incText)
+		}
+
+		// Explicitly targeting or descending inside an ignored dir lists its contents by default.
+		nmTree := call(t, e, "file_tree", map[string]any{"path": "node_modules"})
+		if !strings.Contains(nmTree["tree"].(string), "index.js") {
+			t.Fatalf("expected explicit node_modules root to list contents: %s", nmTree["tree"])
+		}
+		pkgTree := call(t, e, "file_tree", map[string]any{"path": "node_modules/pkg"})
+		if !strings.Contains(pkgTree["tree"].(string), "index.js") {
+			t.Fatalf("expected root inside node_modules to list contents: %s", pkgTree["tree"])
+		}
+
+		failCall(t, e, "file_tree", map[string]any{"include_ignored": "yes"})
+	})
+
+	t.Run("ExternalPath", func(t *testing.T) {
+		e := engine(t, nil)
+		outsideDir := t.TempDir()
+		seedTree(t, outsideDir)
+
+		tree := call(t, e, "file_tree", map[string]any{"path": outsideDir})
+		text := tree["tree"].(string)
+		if !strings.Contains(text, "main.go") {
+			t.Fatalf("expected src/main.go in default external tree: %s", text)
+		}
+		for _, dir := range ignoredDirs {
+			if strings.Contains(text, dir) {
+				t.Fatalf("expected %q omitted from default external tree: %s", dir, text)
+			}
+		}
+
+		included := call(t, e, "file_tree", map[string]any{"path": outsideDir, "include_ignored": true})
+		incText := included["tree"].(string)
+		for _, dir := range ignoredDirs {
+			if !strings.Contains(incText, dir) {
+				t.Fatalf("expected %q in external tree with include_ignored=true: %s", dir, incText)
+			}
+		}
+
+		distTree := call(t, e, "file_tree", map[string]any{"path": filepath.Join(outsideDir, "dist")})
+		if !strings.Contains(distTree["tree"].(string), "bundle.js") {
+			t.Fatalf("expected explicit external dist root to list contents: %s", distTree["tree"])
+		}
+		pkgTree := call(t, e, "file_tree", map[string]any{"path": filepath.Join(outsideDir, "node_modules/pkg")})
+		if !strings.Contains(pkgTree["tree"].(string), "index.js") {
+			t.Fatalf("expected external root inside node_modules to list contents: %s", pkgTree["tree"])
+		}
+
+		failCall(t, e, "file_tree", map[string]any{"path": outsideDir, "include_ignored": 123})
+	})
 }

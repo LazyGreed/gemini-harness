@@ -41,7 +41,6 @@ func TestDispatchPreflightAndOrder(t *testing.T) {
 	})
 	ctx := context.Background()
 	for _, check := range []struct{ tool, input string }{
-		{"batch_read", `[{"name":"file_read","args":{"path":"ok"}},{"name":"file_write","args":{"path":"file","content":"write"}}]`},
 		{"batch", `[{"name":"file_write","args":{"path":"file","content":"write"}},{"name":"file_read","args":{"path":"first","path":"second"}}]`},
 		{"batch", `[{"name":"file_write","args":{"path":"file","content":"write"}},{"name":"inspect","args":{"name":"file_read"}}]`},
 	} {
@@ -49,6 +48,18 @@ func TestDispatchPreflightAndOrder(t *testing.T) {
 			t.Fatalf("expected preflight error before side effects, got %v with calls %v", err, called)
 		}
 	}
+	// Parallel batch_read validates per-item: valid read executes, mutating item fails without executing.
+	brVal, err := d.Call(ctx, "batch_read", map[string]any{
+		"calls_json": `[{"name":"file_read","args":{"path":"ok"}},{"name":"file_write","args":{"path":"file","content":"write"}}]`,
+	})
+	if err != nil {
+		t.Fatalf("expected per-item batch_read response, got top-level error %v", err)
+	}
+	brResp := brVal.(dispatch.BatchResponse)
+	if brResp.OK || !brResp.PartialOK || brResp.SucceededCount != 1 || brResp.FailedCount != 1 || len(called) != 1 || called[0] != "file_read" || !brResp.Results[0].OK || brResp.Results[1].OK || !strings.Contains(brResp.Results[1].Error, "read-only") {
+		t.Fatalf("unexpected per-item batch_read response %+v, calls %v", brResp, called)
+	}
+	called = nil
 	for _, check := range []struct{ name, input string }{
 		{"file_write", `{"path":"test","content":"write"}`},
 		{"file_read", `{"path":"test","other":1}`},
@@ -102,7 +113,8 @@ func TestDispatchNativeValidationAndPreflight(t *testing.T) {
 		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": map[string]any{"path": 3}}}}},
 		{"batch", map[string]any{"calls": []any{first, map[string]any{"name": "file_read", "args": map[string]any{"path": strings.Repeat("x", dispatch.MaxArgumentJSON)}}}}},
 		{"batch", map[string]any{"calls": make([]any, dispatch.MaxBatchCalls+1)}},
-		{"batch_read", map[string]any{"calls": []any{first}}},
+		{"batch_read", map[string]any{"calls": []any{}}},
+		{"batch_read", map[string]any{"calls": make([]any, dispatch.MaxBatchCalls+1)}},
 		{"act", map[string]any{"name": "task_manage", "args": map[string]any{"action": "create", "title": "fixture", "state": []any{}}}},
 		{"act", map[string]any{"name": "task_manage", "args": map[string]any{"action": "create", "title": "fixture", "state": map[string]any{}, "state_json": `{}`}}},
 		{"act", map[string]any{"name": "v2_verify_integration", "args": map[string]any{"task_id": "fixture", "integration_ref": "ref", "check_commands": []any{"true", 4}}}},
@@ -518,5 +530,201 @@ func TestRecordValueByteCountMatchesJSONMarshalAndSkipsNilAudit(t *testing.T) {
 	}
 	if entries[0].RespBytes != len(wantRaw) {
 		t.Fatalf("RespBytes = %d, want %d", entries[0].RespBytes, len(wantRaw))
+	}
+}
+
+func TestBatchReadPerItemValidation(t *testing.T) {
+	var executed atomic.Int32
+	d := testDispatcher(t, func(_ context.Context, _ string, args map[string]any) (any, error) {
+		executed.Add(1)
+		return map[string]any{"ok": true, "path": args["path"]}, nil
+	})
+	ctx := context.Background()
+
+	// Mixed valid and invalid items in batch_read: valid reads still run, invalid items record per-slot errors.
+	calls := []any{
+		map[string]any{"name": "file_read", "args": map[string]any{"path": "a.go"}},
+		map[string]any{"name": "no_such_op"},
+		map[string]any{"name": "file_read", "extra": true},
+		map[string]any{"name": ""},
+		map[string]any{"name": "file_read", "args": "not-an-object"},
+		map[string]any{"name": "file_read", "args": map[string]any{"path": "b.go", "bogus": 1}},
+		map[string]any{"name": "file_write", "args": map[string]any{"path": "c.go", "content": "nope"}},
+		map[string]any{"name": "file_read", "args": map[string]any{"path": "d.go"}},
+	}
+	val, err := d.Call(ctx, "batch_read", map[string]any{"calls": calls})
+	if err != nil {
+		t.Fatalf("batch_read returned unexpected top-level error: %v", err)
+	}
+	resp := val.(dispatch.BatchResponse)
+	if resp.OK || !resp.PartialOK || resp.SucceededCount != 2 || resp.FailedCount != 6 || len(resp.Results) != 8 {
+		t.Fatalf("unexpected batch_read summary: %+v", resp)
+	}
+	if !resp.Results[0].OK || !resp.Results[7].OK {
+		t.Fatalf("expected valid slots 0 and 7 to succeed: %+v", resp.Results)
+	}
+	for _, idx := range []int{1, 2, 3, 4, 5, 6} {
+		if resp.Results[idx].OK || resp.Results[idx].Error == "" {
+			t.Fatalf("expected slot %d to fail with error, got %+v", idx, resp.Results[idx])
+		}
+	}
+	if resp.Results[6].Name != "file_write" || !strings.Contains(resp.Results[6].Error, "read-only") {
+		t.Fatalf("expected slot 6 read-only error, got %+v", resp.Results[6])
+	}
+	if executed.Load() != 2 {
+		t.Fatalf("expected only 2 valid calls executed, got %d", executed.Load())
+	}
+
+	// batch with parallel=true behaves identically to batch_read for per-item validation.
+	executed.Store(0)
+	val, err = d.Call(ctx, "batch", map[string]any{
+		"parallel": true,
+		"calls": []any{
+			map[string]any{"name": "file_write", "args": map[string]any{"path": "x", "content": "y"}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "ok.go"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("parallel batch returned unexpected top-level error: %v", err)
+	}
+	resp = val.(dispatch.BatchResponse)
+	if resp.OK || !resp.PartialOK || resp.SucceededCount != 1 || resp.FailedCount != 1 || !resp.Results[1].OK || resp.Results[0].OK {
+		t.Fatalf("unexpected parallel batch response: %+v", resp)
+	}
+
+	// All-invalid batch_read sets OK=false, PartialOK=false, FailedCount=len, SucceededCount=0.
+	val, err = d.Call(ctx, "batch_read", map[string]any{
+		"calls": []any{
+			map[string]any{"name": "file_write", "args": map[string]any{"path": "x", "content": "y"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("all-invalid batch_read returned top-level error: %v", err)
+	}
+	resp = val.(dispatch.BatchResponse)
+	if resp.OK || resp.PartialOK || resp.SucceededCount != 0 || resp.FailedCount != 1 {
+		t.Fatalf("unexpected all-invalid batch_read summary: %+v", resp)
+	}
+}
+
+func TestPathArgAliasesAndSchemaDefaults(t *testing.T) {
+	ops := dispatch.HarnessCatalog(60)
+	var lastArgs map[string]any
+	backend := func(_ context.Context, _ string, args map[string]any) (any, error) {
+		lastArgs = args
+		return args, nil
+	}
+	d := dispatch.New(ops, dispatch.ToolSignatures("compact", nil), map[string]dispatch.CallBackend{
+		"compute": backend, "workflow": backend, "code": backend, "gitops": backend,
+	}, nil, nil)
+
+	// 1. Path-arg aliases normalize path -> canonical key across all 4 operations.
+	for _, tc := range []struct {
+		op        string
+		canonical string
+		baseArgs  map[string]any
+	}{
+		{"git_ops", "repo_path", map[string]any{"action": "status"}},
+		{"test_run", "repo_path", map[string]any{}},
+		{"shell_exec", "cwd", map[string]any{"command": "pwd"}},
+		{"code_run", "cwd", map[string]any{"code": "print(1)"}},
+		{"project_manage", "root_path", map[string]any{"action": "upsert", "name": "demo"}},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			withPath := make(map[string]any, len(tc.baseArgs)+1)
+			for k, v := range tc.baseArgs {
+				withPath[k] = v
+			}
+			withPath["path"] = "/tmp/demo"
+			call, err := d.Prepare(tc.op, withPath)
+			if err != nil {
+				t.Fatalf("Prepare(%s) with path alias failed: %v", tc.op, err)
+			}
+			if call.Args[tc.canonical] != "/tmp/demo" {
+				t.Fatalf("%s: expected %s=/tmp/demo, got %+v", tc.op, tc.canonical, call.Args)
+			}
+			if _, hasPath := call.Args["path"]; hasPath {
+				t.Fatalf("%s: alias key path should not remain in bound args: %+v", tc.op, call.Args)
+			}
+
+			// Conflict when both canonical and path are supplied.
+			withBoth := make(map[string]any, len(withPath)+1)
+			for k, v := range withPath {
+				withBoth[k] = v
+			}
+			withBoth[tc.canonical] = "/tmp/other"
+			if _, err := d.Prepare(tc.op, withBoth); err == nil || !strings.Contains(err.Error(), "supply only one") {
+				t.Fatalf("%s: expected conflict error when both %s and path provided, got %v", tc.op, tc.canonical, err)
+			}
+
+			// Arbitrary unknown args still rejected.
+			withUnknown := make(map[string]any, len(withPath)+1)
+			for k, v := range withPath {
+				withUnknown[k] = v
+			}
+			withUnknown["bogus_flag"] = true
+			if _, err := d.Prepare(tc.op, withUnknown); err == nil || !strings.Contains(err.Error(), "unknown argument") {
+				t.Fatalf("%s: expected unknown argument rejection, got %v", tc.op, err)
+			}
+		})
+	}
+
+	// Published code_run direct Call also normalizes path -> cwd.
+	lastArgs = nil
+	if _, err := d.Call(context.Background(), "code_run", map[string]any{"code": "print(1)", "path": "/tmp/code"}); err != nil {
+		t.Fatalf("published code_run with path alias failed: %v", err)
+	}
+	if lastArgs["cwd"] != "/tmp/code" {
+		t.Fatalf("published code_run did not normalize path -> cwd: %+v", lastArgs)
+	}
+
+	// 2. MaxParallelReads bumped to 8.
+	if dispatch.MaxParallelReads != 8 {
+		t.Fatalf("MaxParallelReads = %d, want 8", dispatch.MaxParallelReads)
+	}
+
+	// 3. file_read max_lines schema default is 400; omitted when end_line is provided.
+	fileReadOp, ok := d.CatalogOperation("file_read")
+	if !ok {
+		t.Fatal("file_read missing from catalog")
+	}
+	var frSchema map[string]any
+	if err := json.Unmarshal(fileReadOp.Schema(), &frSchema); err != nil {
+		t.Fatal(err)
+	}
+	frProps := frSchema["properties"].(map[string]any)
+	maxLinesProp := frProps["max_lines"].(map[string]any)
+	if maxLinesProp["default"] != float64(400) {
+		t.Fatalf("file_read max_lines schema default = %v, want 400", maxLinesProp["default"])
+	}
+	boundDefault, err := d.Prepare("file_read", map[string]any{"path": "a.go"})
+	if err != nil || boundDefault.Args["max_lines"] != 400 {
+		t.Fatalf("file_read default max_lines = %v (err=%v), want 400", boundDefault.Args["max_lines"], err)
+	}
+	boundEndLine, err := d.Prepare("file_read", map[string]any{"path": "a.go", "start_line": 1, "end_line": 500})
+	if err != nil {
+		t.Fatalf("file_read with end_line failed: %v", err)
+	}
+	if _, present := boundEndLine.Args["max_lines"]; present {
+		t.Fatalf("file_read with end_line should not inject default max_lines, got %+v", boundEndLine.Args)
+	}
+
+	// 4. file_tree schema includes include_ignored boolean defaulting to false.
+	fileTreeOp, ok := d.CatalogOperation("file_tree")
+	if !ok {
+		t.Fatal("file_tree missing from catalog")
+	}
+	var ftSchema map[string]any
+	if err := json.Unmarshal(fileTreeOp.Schema(), &ftSchema); err != nil {
+		t.Fatal(err)
+	}
+	ftProps := ftSchema["properties"].(map[string]any)
+	incProp, ok := ftProps["include_ignored"].(map[string]any)
+	if !ok || incProp["type"] != "boolean" || incProp["default"] != false {
+		t.Fatalf("file_tree include_ignored schema = %+v, want boolean default false", incProp)
+	}
+	boundTree, err := d.Prepare("file_tree", map[string]any{"include_ignored": true})
+	if err != nil || boundTree.Args["include_ignored"] != true {
+		t.Fatalf("file_tree include_ignored bind failed: %+v, err=%v", boundTree.Args, err)
 	}
 }

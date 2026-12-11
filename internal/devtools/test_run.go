@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
@@ -119,6 +120,8 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 	}
 
 	start := time.Now()
+	stopProgress := gateway.StartProgressHeartbeat(ctx, 0, "test_run ("+runner+")")
+	defer stopProgress("")
 	var (
 		exitCode int
 		raw      string
@@ -170,6 +173,7 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 	if exitCode != 0 {
 		res.FailureTail = tailChars(raw, 4000)
 	}
+	stopProgress(fmt.Sprintf("finished (%d passed, %d failed)", passed, failed))
 	return res, nil
 }
 

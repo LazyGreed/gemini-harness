@@ -52,10 +52,11 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 		case "file_tree":
 			depth := a.integer("max_depth", 3, 0, 64)
 			limit := a.integer("max_entries", 200, 1, maxListEntries)
+			includeIgnored := a.boolean("include_ignored", false)
 			if a.err != nil {
 				return nil, a.err
 			}
-			return e.externalFileTree(ctx, abs, depth, limit)
+			return e.externalFileTree(ctx, abs, depth, limit, includeIgnored)
 		case "file_search":
 			return e.externalFileSearch(ctx, abs, a)
 		default:
@@ -76,10 +77,11 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 	case "file_tree":
 		depth := a.integer("max_depth", 3, 0, 64)
 		limit := a.integer("max_entries", 200, 1, maxListEntries)
+		includeIgnored := a.boolean("include_ignored", false)
 		if a.err != nil {
 			return nil, a.err
 		}
-		return e.fileTree(ctx, rel, depth, limit)
+		return e.fileTree(ctx, rel, depth, limit, includeIgnored)
 	case "file_search":
 		return e.fileSearch(ctx, rel, a)
 	default:
@@ -89,7 +91,7 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 
 func fileReadRange(a *arguments) (int, int, error) {
 	start := a.integer("start_line", 1, 1, 1<<30)
-	limit := a.integer("max_lines", 200, 1, maxListEntries)
+	limit := a.integer("max_lines", 400, 1, maxListEntries)
 	hasMaxLines := a.values["max_lines"] != nil
 	hasEndLine := a.values["end_line"] != nil
 	var endLine int
@@ -197,7 +199,25 @@ func formatTextFileRead(displayPath string, data []byte, start, limit int) map[s
 		"content": strings.Join(lines, "\n"), "truncated": truncated}
 }
 
-func directoryEntries(dir *os.File, rel string, tree bool) ([]os.DirEntry, bool, error) {
+func isDefaultIgnoredDir(name string) bool {
+	switch name {
+	case "node_modules", ".git", "dist", "target", ".venv", "__pycache__":
+		return true
+	default:
+		return false
+	}
+}
+
+func pathHasIgnoredDir(p string) bool {
+	for part := range strings.SplitSeq(filepath.ToSlash(filepath.Clean(p)), "/") {
+		if isDefaultIgnoredDir(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func directoryEntries(dir *os.File, rel string, skipIgnored bool) ([]os.DirEntry, bool, error) {
 	all, err := dir.ReadDir(maxListEntries + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, false, err
@@ -206,7 +226,10 @@ func directoryEntries(dir *os.File, rel string, tree bool) ([]os.DirEntry, bool,
 	entries := all[:0]
 	for _, child := range all[:min(len(all), maxListEntries)] {
 		name := child.Name()
-		if protected(filepath.Join(rel, name)) || tree && (name == ".git" || name == ".venv" || name == "__pycache__") {
+		if protected(filepath.Join(rel, name)) {
+			continue
+		}
+		if skipIgnored && (child.IsDir() || name == ".git") && isDefaultIgnoredDir(name) {
 			continue
 		}
 		entries = append(entries, child)
@@ -234,12 +257,13 @@ func entry(rel string, child os.DirEntry) map[string]any {
 	return map[string]any{"path": filepath.Join(rel, child.Name()), "name": child.Name(), "type": kind}
 }
 
-func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int) (any, error) {
+func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int, includeIgnored bool) (any, error) {
 	root, err := e.openDir(rel, false)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
+	skipIgnored := !includeIgnored && !pathHasIgnoredDir(rel)
 	entries := make([]map[string]any, 0)
 	lines := []string{rel + "/"}
 	truncated := false
@@ -248,7 +272,7 @@ func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int) 
 		if err := ctx.Err(); err != nil || depth > maxDepth {
 			return err
 		}
-		children, omitted, err := directoryEntries(dir, path, true)
+		children, omitted, err := directoryEntries(dir, path, skipIgnored)
 		if err != nil {
 			return err
 		}
@@ -778,11 +802,12 @@ func (e *Engine) externalFileRead(abs string, start, limit int) (any, error) {
 	return formatTextFileRead(abs, data, start, limit), nil
 }
 
-func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, limit int) (any, error) {
+func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, limit int, includeIgnored bool) (any, error) {
 	info, err := os.Stat(abs)
 	if err != nil || !info.IsDir() {
 		return nil, errors.New("path must be an existing directory")
 	}
+	skipIgnored := !includeIgnored && !pathHasIgnoredDir(abs)
 	entries := make([]map[string]any, 0)
 	lines := []string{abs + "/"}
 	truncated := false
@@ -800,7 +825,10 @@ func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, lim
 		for _, ch := range all {
 			name := ch.Name()
 			full := filepath.Join(dir, name)
-			if full == harnessDir || name == ".git" || name == ".venv" || name == "__pycache__" || name == "node_modules" {
+			if full == harnessDir {
+				continue
+			}
+			if skipIgnored && (ch.IsDir() || name == ".git") && isDefaultIgnoredDir(name) {
 				continue
 			}
 			children = append(children, ch)

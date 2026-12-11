@@ -23,6 +23,17 @@ const (
 	currentProtocol = "2025-11-25"
 	// MaxMCPBody is the maximum accepted JSON-RPC request body size in bytes.
 	MaxMCPBody = 1 << 20
+	// initializeInstructions is the compact operational cheat sheet returned in MCP initialize.
+	initializeInstructions = "Native Linux workspace gateway. Use inspect/act for registered ops, batch_read for parallel reads (partial-OK on per-item errors), describe(name=...) for full schemas, and code_run(code, language?, background?) for scripts or background jobs.\n" +
+		"Top ops:\n" +
+		"- file_read(path, start_line?, end_line?, max_lines=400)\n" +
+		"- file_edit(path, old_text, new_text | edits[])\n" +
+		"- file_search(pattern|query, path?, mode?)\n" +
+		"- file_tree(path?, max_depth=3, include_ignored=false)\n" +
+		"- git_ops(action, repo_path|path?)\n" +
+		"- shell_exec(command, cwd|path?, timeout_sec?)\n" +
+		"- test_run(repo_path|path?, command?)\n" +
+		"- workspace_bootstrap(path?)"
 )
 
 // Tool describes the arguments and side effects of a callable MCP tool.
@@ -611,7 +622,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call RPCMessag
 		rpcResult(w, call.ID, map[string]any{
 			"protocolVersion": version, "capabilities": capabilities,
 			"serverInfo":   map[string]string{"name": "gemini-harness", "version": "1.0"},
-			"instructions": "The gateway provides access to an isolated Linux workspace and its registered tools and resources.",
+			"instructions": initializeInstructions,
 		})
 	case "ping":
 		rpcResult(w, call.ID, struct{}{})
@@ -671,6 +682,27 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 		return
 	}
 	ctx := context.WithValue(r.Context(), principalKey{}, principal)
+	var sse *sseResponder
+	if token, ok := extractProgressToken(params); ok && acceptsEventStream(r.Header.Values("Accept")) {
+		if flusher, canFlush := w.(http.Flusher); canFlush {
+			sse = newSSEResponder(w, flusher, token)
+			ctx = WithProgressReporter(ctx, sse.emitProgress)
+		}
+	}
+	sendResult := func(payload any) {
+		if sse != nil {
+			sse.writeResult(call.ID, payload)
+			return
+		}
+		rpcResult(w, call.ID, payload)
+	}
+	sendError := func(code int, msg string) {
+		if sse != nil {
+			sse.writeError(call.ID, code, msg)
+			return
+		}
+		rpcError(w, http.StatusOK, call.ID, code, msg)
+	}
 	result, callErr := s.cfg.Call(ctx, name, args)
 	isError := false
 	if callErr != nil {
@@ -681,12 +713,12 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 		if len(spec.OutputSchema) != 0 {
 			encoded, err := json.Marshal(reply.StructuredContent)
 			if err != nil {
-				rpcError(w, http.StatusOK, call.ID, -32603, "Tool response could not be encoded")
+				sendError(-32603, "Tool response could not be encoded")
 				return
 			}
 			reply.StructuredContent = structuredObject(encoded)
 		}
-		rpcResult(w, call.ID, reply)
+		sendResult(reply)
 		return
 	} else if status, ok := result.(interface{ ToolFailed() bool }); ok {
 		isError = status.ToolFailed()
@@ -696,7 +728,7 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 	if !isString || len(spec.OutputSchema) != 0 {
 		encoded, err := json.Marshal(result)
 		if err != nil {
-			rpcError(w, http.StatusOK, call.ID, -32603, "Tool response could not be encoded")
+			sendError(-32603, "Tool response could not be encoded")
 			return
 		}
 		if !isString {
@@ -706,7 +738,7 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 			structured = structuredObject(encoded)
 		}
 	}
-	rpcResult(w, call.ID, ToolResponse{Content: []TextContent{{"text", text}}, StructuredContent: structured, IsError: isError})
+	sendResult(ToolResponse{Content: []TextContent{{"text", text}}, StructuredContent: structured, IsError: isError})
 }
 
 func structuredObject(encoded json.RawMessage) any {
