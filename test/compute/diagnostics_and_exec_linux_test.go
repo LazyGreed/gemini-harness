@@ -182,7 +182,8 @@ func TestShellExecBashDefaultGracefulTimeoutAndMergeStderr(t *testing.T) {
 		}
 	}
 
-	// 2. Command with TimeoutSec uses timeout --foreground --kill-after=2s --signal=TERM.
+	// 2. Command with TimeoutSec uses timeout --kill-after=2s --signal=TERM without --foreground
+	// so process-group children are also terminated on timeout.
 	cmd, err := e.Command(context.Background(), compute.Request{
 		Command:    "echo hi",
 		TimeoutSec: 5,
@@ -190,8 +191,8 @@ func TestShellExecBashDefaultGracefulTimeoutAndMergeStderr(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(cmd.Args, "--kill-after=2s") || !slices.Contains(cmd.Args, "--signal=TERM") {
-		t.Fatalf("expected --kill-after=2s and --signal=TERM in timeout args, got: %v", cmd.Args)
+	if !slices.Contains(cmd.Args, "--kill-after=2s") || !slices.Contains(cmd.Args, "--signal=TERM") || slices.Contains(cmd.Args, "--foreground") {
+		t.Fatalf("expected --kill-after=2s and --signal=TERM without --foreground in timeout args, got: %v", cmd.Args)
 	}
 
 	// 3. merge_stderr interleaves stdout and stderr into stdout with empty stderr.

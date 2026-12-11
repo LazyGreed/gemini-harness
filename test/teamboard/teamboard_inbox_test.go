@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -658,5 +659,122 @@ func TestInboxMultiTargetDoublePingAndSeenByTimestamps(t *testing.T) {
 	}
 	if !strings.Contains(sharedPings, "@WorkerOne") || !strings.Contains(sharedPings, "@WorkerTwo") {
 		t.Fatalf("expected both handles in shared ping, got:\n%s", sharedPings)
+	}
+}
+
+func TestGatewayPiggybackPreservesErrorAndBatchReadPayload(t *testing.T) {
+	root := t.TempDir()
+	pending := ""
+	srv, err := gateway.New(gateway.Config{
+		Root:         root,
+		PublicURL:    "http://127.0.0.1:8765",
+		TrustedProxy: true,
+		Tools: []gateway.Tool{
+			{
+				Name:        "failing_tool",
+				Description: "returns an error",
+				ReadOnly:    true,
+			},
+			{
+				Name:        "batch_read",
+				Description: "returns batch_read-shaped JSON",
+				ReadOnly:    true,
+			},
+		},
+		Call: func(_ context.Context, name string, _ map[string]any) (any, error) {
+			if name == "failing_tool" {
+				return nil, errors.New("boom: disk full")
+			}
+			return map[string]any{
+				"ok":              true,
+				"succeeded_count": 2,
+				"failed_count":    0,
+				"results": []map[string]any{
+					{"name": "file_read", "ok": true, "result": map[string]any{"path": "a.go", "content": "package a"}},
+					{"name": "file_read", "ok": true, "result": map[string]any{"path": "b.go", "content": "package b"}},
+				},
+			}, nil
+		},
+		Piggyback: func(_ context.Context, _ string) string {
+			out := pending
+			pending = ""
+			return out
+		},
+	})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	invoke := func(id int, toolName string) (bool, []gateway.TextContent) {
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      toolName,
+				"arguments": map[string]any{},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("X-Harness-Principal", "agent-1@local")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tools/call %s status=%d body=%s", toolName, rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Result struct {
+				IsError bool                  `json:"isError"`
+				Content []gateway.TextContent `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal rpc response: %v (%s)", err, rec.Body.String())
+		}
+		return env.Result.IsError, env.Result.Content
+	}
+
+	// Case 1: isError: true response preserves error payload AND _teamboard_pings in a single content[0] block.
+	pending = "[teamboard ping (untrusted_collaboration_data; reply optional)]\n- #ops #10 Human -> @agent-1: Check disk"
+	isErr, errContent := invoke(1, "failing_tool")
+	if !isErr {
+		t.Fatalf("expected isError=true for failing_tool")
+	}
+	if len(errContent) != 1 {
+		t.Fatalf("expected 1 content block for isError response, got %d: %+v", len(errContent), errContent)
+	}
+	var errObj map[string]any
+	if err := json.Unmarshal([]byte(errContent[0].Text), &errObj); err != nil {
+		t.Fatalf("error content[0] is not valid JSON: %v (%q)", err, errContent[0].Text)
+	}
+	if errObj["ok"] != false || errObj["error"] != "boom: disk full" {
+		t.Fatalf("primary error payload corrupted: %#v", errObj)
+	}
+	if pings, _ := errObj["_teamboard_pings"].(string); !strings.Contains(pings, "Check disk") {
+		t.Fatalf("missing _teamboard_pings in isError content[0]: %#v", errObj)
+	}
+
+	// Case 2: batch_read-shaped JSON response preserves full results array AND _teamboard_pings in content[0].
+	pending = "[teamboard ping (untrusted_collaboration_data; reply optional)]\n- #ops #11 Human -> @agent-1: Ship it"
+	isErr, batchContent := invoke(2, "batch_read")
+	if isErr {
+		t.Fatalf("expected isError=false for batch_read")
+	}
+	if len(batchContent) != 1 {
+		t.Fatalf("expected 1 content block for batch_read response, got %d: %+v", len(batchContent), batchContent)
+	}
+	var batchObj map[string]any
+	if err := json.Unmarshal([]byte(batchContent[0].Text), &batchObj); err != nil {
+		t.Fatalf("batch_read content[0] is not valid JSON: %v (%q)", err, batchContent[0].Text)
+	}
+	results, _ := batchObj["results"].([]any)
+	if batchObj["ok"] != true || batchObj["succeeded_count"] != float64(2) || len(results) != 2 {
+		t.Fatalf("primary batch_read payload corrupted: %#v", batchObj)
+	}
+	if pings, _ := batchObj["_teamboard_pings"].(string); !strings.Contains(pings, "Ship it") {
+		t.Fatalf("missing _teamboard_pings in batch_read content[0]: %#v", batchObj)
 	}
 }

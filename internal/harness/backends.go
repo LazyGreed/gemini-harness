@@ -854,6 +854,9 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 }
 
 func (app *Application) callMultiEdit(ctx context.Context, opName, workspaceRoot string, isHost bool, args map[string]any) (any, error) {
+	topPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+	topReplaceAll := argutil.Bool(args, "replace_all", false)
+	topExpectedSHA := strings.TrimSpace(argutil.Str(args, "expected_sha256", ""))
 	rawEdits, _ := args["edits"].([]any)
 	specs := make([]devtools.EditSpec, 0, len(rawEdits))
 	prePaths := make([]string, 0, len(rawEdits))
@@ -862,14 +865,25 @@ func (app *Application) callMultiEdit(ctx context.Context, opName, workspaceRoot
 		if !ok {
 			return nil, errors.New("multi_edit: each edit must be an object")
 		}
-		path := argutil.Str(m, "path", "")
+		path := strings.TrimSpace(argutil.Str(m, "path", ""))
+		if path == "" && topPath != "" {
+			path = topPath
+		}
+		replaceAll := argutil.Bool(m, "replace_all", false)
+		if _, hasRA := m["replace_all"]; !hasRA {
+			replaceAll = topReplaceAll
+		}
+		expectedSHA := strings.TrimSpace(argutil.Str(m, "expected_sha256", ""))
+		if expectedSHA == "" && topExpectedSHA != "" && path == topPath {
+			expectedSHA = topExpectedSHA
+		}
 		prePaths = append(prePaths, path)
 		specs = append(specs, devtools.EditSpec{
 			Path:           path,
 			OldText:        argutil.Str(m, "old_text", ""),
 			NewText:        argutil.Str(m, "new_text", ""),
-			ReplaceAll:     argutil.Bool(m, "replace_all", false),
-			ExpectedSHA256: argutil.Str(m, "expected_sha256", ""),
+			ReplaceAll:     replaceAll,
+			ExpectedSHA256: expectedSHA,
 		})
 	}
 	dryRun := argutil.Bool(args, "dry_run", false)

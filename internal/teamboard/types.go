@@ -27,6 +27,7 @@ const (
 	MaxHandleBytes               = 64
 	MaxScopeBytes                = 128
 	DefaultMaxIdempotencyEntries = 512
+	DefaultParticipantIdleTTL    = 2 * time.Hour
 )
 
 var (
@@ -85,6 +86,8 @@ type Options struct {
 	DefaultLeaseTTLSec int
 	// MaxIdempotencyEntries bounds cached idempotency responses (default 512).
 	MaxIdempotencyEntries int
+	// ParticipantIdleTTL reaps inactive participants with no active claims after this duration (default 2h).
+	ParticipantIdleTTL time.Duration
 	// ProfileStore optionally injects a pre-configured named credential profile store.
 	ProfileStore *ProfileStore
 	// HTTPClient optionally overrides the HTTP client used for remote board requests.

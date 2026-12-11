@@ -816,3 +816,570 @@ func TestLongPollRevokeAndLeaveWakeup(t *testing.T) {
 		t.Fatalf("expected ErrForbidden on long-poll leave wakeup, got %v", gotErr)
 	}
 }
+
+func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
+	ws := t.TempDir()
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	mgr, err := teamboard.NewWithClock(ws, teamboard.Options{}, clock)
+	if err != nil {
+		t.Fatalf("NewWithClock: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	ctx := context.Background()
+
+	// First join creates a new participant.
+	j1, err := mgr.Call(ctx, "alice", "", map[string]any{
+		"action":       "join",
+		"board":        "ops",
+		"handle":       "Denia",
+		"project_id":   "proj-1",
+		"machine_id":   "host-1",
+		"mcp_instance": "mcp-1",
+	})
+	if err != nil {
+		t.Fatalf("join 1: %v", err)
+	}
+	j1Map := mustMap(t, j1)
+	pid1 := mustStr(t, j1Map, "participant_id")
+	if reused, _ := j1Map["reused"].(bool); reused {
+		t.Fatalf("first join should not be marked reused: %#v", j1Map)
+	}
+
+	// Post a ping to @Denia, drain it (deliveredSeq=1), then post a second unread ping (seq=2).
+	if _, err := mgr.OperatorPostEx("ops", "Human", "first ping", "message", "Denia", 0); err != nil {
+		t.Fatalf("OperatorPostEx 1: %v", err)
+	}
+	if got := mgr.DrainPings("alice"); !strings.Contains(got, "first ping") {
+		t.Fatalf("expected first ping, got %q", got)
+	}
+	if _, err := mgr.OperatorPostEx("ops", "Human", "second unread ping", "message", "Denia", 0); err != nil {
+		t.Fatalf("OperatorPostEx 2: %v", err)
+	}
+
+	// Second join with same (board, principal, handle) case-insensitively reuses participant_id.
+	advance(5 * time.Minute)
+	j2, err := mgr.Call(ctx, "alice", "", map[string]any{
+		"action":       "join",
+		"board":        "ops",
+		"handle":       "denia",
+		"project_id":   "proj-2",
+		"machine_id":   "host-2",
+		"mcp_instance": "mcp-2",
+	})
+	if err != nil {
+		t.Fatalf("join 2: %v", err)
+	}
+	j2Map := mustMap(t, j2)
+	if gotPID := mustStr(t, j2Map, "participant_id"); gotPID != pid1 {
+		t.Fatalf("expected reused participant_id %q, got %q", pid1, gotPID)
+	}
+	if reused, _ := j2Map["reused"].(bool); !reused {
+		t.Fatalf("expected reused=true on rejoin, got %#v", j2Map)
+	}
+	p2 := toJSONMap(t, j2Map["participant"])
+	if p2["handle"] != "denia" || p2["project_id"] != "proj-2" || p2["machine_id"] != "host-2" || p2["mcp_instance"] != "mcp-2" {
+		t.Fatalf("expected updated participant metadata on rejoin, got %#v", p2)
+	}
+
+	// Rejoining must not drop unread ping #2 or replay already-delivered ping #1.
+	unread := mgr.DrainPings("alice")
+	if !strings.Contains(unread, "second unread ping") || strings.Contains(unread, "first ping") {
+		t.Fatalf("expected only unread ping #2 after rejoin, got %q", unread)
+	}
+
+	// Simulate legacy state file containing two active duplicates for (ops, alice, denia),
+	// where the older duplicate holds an unexpired claim.
+	storePath := mgr.StorePath()
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read store: %v", err)
+	}
+	var persisted map[string]any
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatalf("unmarshal store: %v", err)
+	}
+	boards := persisted["boards"].(map[string]any)
+	opsBoard := boards["ops"].(map[string]any)
+	parts := opsBoard["participants"].(map[string]any)
+	legacyOldPID := "p_legacy_old_dup"
+	olderTime := now.Add(-10 * time.Minute)
+	parts[legacyOldPID] = map[string]any{
+		"participant_id":  legacyOldPID,
+		"board":           "ops",
+		"handle":          "DENIA",
+		"bound_principal": "alice",
+		"status":          "active",
+		"joined_at":       olderTime.Format(time.RFC3339Nano),
+		"last_seen":       olderTime.Format(time.RFC3339Nano),
+	}
+	claims := opsBoard["claims"].(map[string]any)
+	claims["task:legacy-migrated"] = map[string]any{
+		"scope":            "task:legacy-migrated",
+		"board":            "ops",
+		"participant_id":   legacyOldPID,
+		"holder_handle":    "DENIA",
+		"holder_principal": "alice",
+		"ttl_sec":          600,
+		"acquired_at":      olderTime.Format(time.RFC3339Nano),
+		"updated_at":       olderTime.Format(time.RFC3339Nano),
+		"expires_at":       now.Add(10 * time.Minute).Format(time.RFC3339Nano),
+	}
+	patched, err := json.MarshalIndent(persisted, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal patched store: %v", err)
+	}
+	if err := os.WriteFile(storePath, patched, 0o600); err != nil {
+		t.Fatalf("write patched store: %v", err)
+	}
+
+	mgr2, err := teamboard.NewWithClock(ws, teamboard.Options{}, clock)
+	if err != nil {
+		t.Fatalf("reopen manager: %v", err)
+	}
+	defer func() { _ = mgr2.Close() }()
+
+	advance(1 * time.Minute)
+	j3, err := mgr2.Call(ctx, "alice", "", map[string]any{
+		"action": "join",
+		"board":  "ops",
+		"handle": "Denia",
+	})
+	if err != nil {
+		t.Fatalf("join 3 (legacy cleanup): %v", err)
+	}
+	j3Map := mustMap(t, j3)
+	if gotPID := mustStr(t, j3Map, "participant_id"); gotPID != pid1 {
+		t.Fatalf("expected most recently seen participant %q to be reused, got %q", pid1, gotPID)
+	}
+	if reused, _ := j3Map["reused"].(bool); !reused {
+		t.Fatalf("expected reused=true on legacy cleanup join")
+	}
+
+	snap := mgr2.Snapshot()
+	var opsSnap teamboard.BoardSnapshot
+	for _, b := range snap.Boards {
+		if b.Name == "ops" {
+			opsSnap = b
+		}
+	}
+	activeCount := 0
+	var oldDup teamboard.Participant
+	for _, p := range opsSnap.Participants {
+		if p.Status == teamboard.ParticipantStatusActive {
+			activeCount++
+		}
+		if p.ID == legacyOldPID {
+			oldDup = p
+		}
+	}
+	if activeCount != 1 {
+		t.Fatalf("expected exactly 1 active participant after legacy dedupe, got %d", activeCount)
+	}
+	if oldDup.Status != teamboard.ParticipantStatusLeft || oldDup.LeftAt == nil {
+		t.Fatalf("expected legacy duplicate marked left with LeftAt, got %+v", oldDup)
+	}
+	if len(opsSnap.Claims) != 1 || opsSnap.Claims[0].ParticipantID != pid1 || opsSnap.Claims[0].HolderHandle != "Denia" {
+		t.Fatalf("expected claim migrated to reused pid %q with handle Denia, got %+v", pid1, opsSnap.Claims)
+	}
+}
+
+func TestIdleParticipantTTLReaping(t *testing.T) {
+	ws := t.TempDir()
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	mgr, err := teamboard.NewWithClock(ws, teamboard.Options{
+		ParticipantIdleTTL: 30 * time.Minute,
+	}, clock)
+	if err != nil {
+		t.Fatalf("NewWithClock: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	ctx := context.Background()
+
+	jA, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "join", "handle": "Alice"})
+	if err != nil {
+		t.Fatalf("join Alice: %v", err)
+	}
+	pidA := mustStr(t, mustMap(t, jA), "participant_id")
+
+	jB, err := mgr.Call(ctx, "bob", "", map[string]any{"action": "join", "handle": "Bob"})
+	if err != nil {
+		t.Fatalf("join Bob: %v", err)
+	}
+	pidB := mustStr(t, mustMap(t, jB), "participant_id")
+
+	// Bob acquires a 60-minute claim; Alice holds no claims.
+	if _, err := mgr.Call(ctx, "bob", "", map[string]any{
+		"action":         "claim",
+		"participant_id": pidB,
+		"scope":          "task:long-work",
+		"ttl_sec":        3600,
+	}); err != nil {
+		t.Fatalf("claim Bob: %v", err)
+	}
+
+	// Advance 35m: Alice exceeds idle TTL with no claims -> reaped. Bob holds unexpired claim -> preserved.
+	advance(35 * time.Minute)
+	stRes, err := mgr.Call(ctx, "observer", "", map[string]any{"action": "status"})
+	if err != nil {
+		t.Fatalf("status at +35m: %v", err)
+	}
+	activeParts, _ := toJSONMap(t, stRes)["participants"].([]any)
+	if len(activeParts) != 1 || activeParts[0].(map[string]any)["participant_id"] != pidB {
+		t.Fatalf("expected only Bob active at +35m, got %#v", activeParts)
+	}
+
+	snap := mgr.Snapshot()
+	for _, p := range snap.Boards[0].Participants {
+		if p.ID == pidA && (p.Status != teamboard.ParticipantStatusLeft || p.LeftAt == nil) {
+			t.Fatalf("expected Alice reaped with status=left and LeftAt, got %+v", p)
+		}
+		if p.ID == pidB && p.Status != teamboard.ParticipantStatusActive {
+			t.Fatalf("expected Bob preserved while holding unexpired claim, got %+v", p)
+		}
+	}
+
+	// Alice was unregistered from inbox when reaped -> pings to @Alice are not drained.
+	if _, err := mgr.OperatorPostEx("default", "Human", "ping after reap", "message", "Alice", 0); err != nil {
+		t.Fatalf("OperatorPostEx: %v", err)
+	}
+	if got := mgr.DrainPings("alice"); got != "" {
+		t.Fatalf("expected no pings for reaped participant Alice, got %q", got)
+	}
+
+	// Advance another 30m (+65m total): Bob's 60m claim expires -> Bob is now also reaped.
+	advance(30 * time.Minute)
+	snap2 := mgr.Snapshot()
+	if len(snap2.Boards[0].Claims) != 0 {
+		t.Fatalf("expected Bob's claim expired at +65m, got %+v", snap2.Boards[0].Claims)
+	}
+	for _, p := range snap2.Boards[0].Participants {
+		if p.ID == pidB && (p.Status != teamboard.ParticipantStatusLeft || p.LeftAt == nil) {
+			t.Fatalf("expected Bob reaped after claim expiry, got %+v", p)
+		}
+	}
+}
+
+func TestAutoDefaultParticipantIDLocalAndRemote(t *testing.T) {
+	ctx := context.Background()
+
+	// Local auto-default tests.
+	mgr, err := teamboard.New(t.TempDir(), teamboard.Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	// 0 active participants -> ErrInvalidArgument with join hint.
+	if _, err := mgr.Call(ctx, "alice", "", map[string]any{
+		"action": "post",
+		"board":  "ops",
+		"body":   "before join",
+	}); !errors.Is(err, teamboard.ErrInvalidArgument) || !strings.Contains(err.Error(), "join") {
+		t.Fatalf("expected ErrInvalidArgument mentioning join, got %v", err)
+	}
+
+	// Single active participant -> post, claim, release, leave omit participant_id.
+	j1, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "join", "board": "ops", "handle": "WorkerA"})
+	if err != nil {
+		t.Fatalf("join WorkerA: %v", err)
+	}
+	pidA := mustStr(t, mustMap(t, j1), "participant_id")
+
+	postRes, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "post", "board": "ops", "body": "auto post"})
+	if err != nil {
+		t.Fatalf("auto post: %v", err)
+	}
+	if msg := toJSONMap(t, mustMap(t, postRes)["message"]); msg["participant_id"] != pidA {
+		t.Fatalf("expected auto post from %q, got %#v", pidA, msg)
+	}
+	if _, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "claim", "board": "ops", "scope": "task:auto"}); err != nil {
+		t.Fatalf("auto claim: %v", err)
+	}
+	if _, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "release", "board": "ops", "scope": "task:auto"}); err != nil {
+		t.Fatalf("auto release: %v", err)
+	}
+
+	// Second distinct handle for same principal -> ambiguous without handle/participant_id.
+	j2, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "join", "board": "ops", "handle": "WorkerB"})
+	if err != nil {
+		t.Fatalf("join WorkerB: %v", err)
+	}
+	pidB := mustStr(t, mustMap(t, j2), "participant_id")
+
+	_, err = mgr.Call(ctx, "alice", "", map[string]any{"action": "post", "board": "ops", "body": "ambiguous"})
+	if !errors.Is(err, teamboard.ErrInvalidArgument) || !strings.Contains(err.Error(), pidA) || !strings.Contains(err.Error(), pidB) || !strings.Contains(err.Error(), "WorkerA") || !strings.Contains(err.Error(), "WorkerB") {
+		t.Fatalf("expected ErrInvalidArgument listing both active participants, got %v", err)
+	}
+
+	// Disambiguate via handle on post, claim, release, leave.
+	postB, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "post", "board": "ops", "handle": "WorkerB", "body": "from B"})
+	if err != nil {
+		t.Fatalf("post with handle disambiguation: %v", err)
+	}
+	if msg := toJSONMap(t, mustMap(t, postB)["message"]); msg["participant_id"] != pidB {
+		t.Fatalf("expected post from %q, got %#v", pidB, msg)
+	}
+	if _, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "leave", "board": "ops", "handle": "WorkerB"}); err != nil {
+		t.Fatalf("leave with handle disambiguation: %v", err)
+	}
+	// Back to 1 active participant (WorkerA) -> leave without participant_id or handle succeeds.
+	leaveA, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "leave", "board": "ops"})
+	if err != nil {
+		t.Fatalf("auto leave WorkerA: %v", err)
+	}
+	if gotPID := mustStr(t, mustMap(t, leaveA), "participant_id"); gotPID != pidA {
+		t.Fatalf("expected auto leave for %q, got %q", pidA, gotPID)
+	}
+
+	// Remote auto-default tests.
+	remoteMgr, err := teamboard.New(t.TempDir(), teamboard.Options{})
+	if err != nil {
+		t.Fatalf("New remoteMgr: %v", err)
+	}
+	defer func() { _ = remoteMgr.Close() }()
+	const remoteTok = "tb_remote_autodefault_token_012345"
+	if _, err := remoteMgr.AddMemberWithToken("ops", "alice@remote", "Alice", remoteTok); err != nil {
+		t.Fatalf("AddMemberWithToken: %v", err)
+	}
+	ts := httptest.NewServer(teamboard.NewHTTPServer(remoteMgr, teamboard.ServerConfig{}))
+	defer ts.Close()
+
+	localRoot := t.TempDir()
+	localMgr, err := teamboard.New(localRoot, teamboard.Options{HTTPClient: ts.Client()})
+	if err != nil {
+		t.Fatalf("New localMgr: %v", err)
+	}
+	defer func() { _ = localMgr.Close() }()
+	if err := localMgr.Profiles().SetWithBoard("remote-ops", ts.URL, remoteTok, "ops"); err != nil {
+		t.Fatalf("SetWithBoard: %v", err)
+	}
+
+	rJoin, err := localMgr.Call(ctx, "local-alice", "", map[string]any{
+		"action":             "join",
+		"board":              "ops",
+		"handle":             "RemoteA",
+		"credential_profile": "remote-ops",
+	})
+	if err != nil {
+		t.Fatalf("remote join: %v", err)
+	}
+	rPID := mustStr(t, mustMap(t, rJoin), "participant_id")
+
+	if !localMgr.IsRemoteCall(map[string]any{"action": "post", "board": "ops", "body": "check"}) {
+		t.Fatalf("expected IsRemoteCall=true for active remote session when participant_id omitted")
+	}
+
+	// Omit participant_id, url, and credential_profile -> auto-routes to remote server.
+	rPost, err := localMgr.Call(ctx, "local-alice", "", map[string]any{
+		"action": "post",
+		"board":  "ops",
+		"body":   "remote auto post",
+	})
+	if err != nil {
+		t.Fatalf("remote auto post: %v", err)
+	}
+	if msg := toJSONMap(t, mustMap(t, rPost)["message"]); msg["participant_id"] != rPID {
+		t.Fatalf("expected remote auto post from %q, got %#v", rPID, msg)
+	}
+	if _, err := localMgr.Call(ctx, "local-alice", "", map[string]any{
+		"action": "claim",
+		"board":  "ops",
+		"scope":  "task:remote-auto",
+	}); err != nil {
+		t.Fatalf("remote auto claim: %v", err)
+	}
+	if _, err := localMgr.Call(ctx, "local-alice", "", map[string]any{
+		"action": "release",
+		"board":  "ops",
+		"scope":  "task:remote-auto",
+	}); err != nil {
+		t.Fatalf("remote auto release: %v", err)
+	}
+	if _, err := localMgr.Call(ctx, "local-alice", "", map[string]any{
+		"action": "leave",
+		"board":  "ops",
+	}); err != nil {
+		t.Fatalf("remote auto leave: %v", err)
+	}
+	if localMgr.IsRemoteCall(map[string]any{"action": "post", "board": "ops", "body": "after leave"}) {
+		t.Fatalf("expected IsRemoteCall=false after remote leave")
+	}
+}
+
+func TestAtomicMultiScopeClaimAndRelease(t *testing.T) {
+	mgr, err := teamboard.New(t.TempDir(), teamboard.Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	ctx := context.Background()
+
+	jA, err := mgr.Call(ctx, "alice", "", map[string]any{"action": "join", "handle": "Alice"})
+	if err != nil {
+		t.Fatalf("join Alice: %v", err)
+	}
+	pidA := mustStr(t, mustMap(t, jA), "participant_id")
+
+	jB, err := mgr.Call(ctx, "bob", "", map[string]any{"action": "join", "handle": "Bob"})
+	if err != nil {
+		t.Fatalf("join Bob: %v", err)
+	}
+	pidB := mustStr(t, mustMap(t, jB), "participant_id")
+
+	// Multi-scope claim deduplicates preserving order and acquires all scopes atomically.
+	claimA, err := mgr.Call(ctx, "alice", "", map[string]any{
+		"action":         "claim",
+		"participant_id": pidA,
+		"scopes":         []any{"task:a", "task:b", "task:a"},
+		"note":           "batch work",
+	})
+	if err != nil {
+		t.Fatalf("multi claim Alice: %v", err)
+	}
+	claimAMap := toJSONMap(t, claimA)
+	if claimAMap["ok"] != true || claimAMap["acquired"] != true || claimAMap["renewed"] != false {
+		t.Fatalf("unexpected multi claim response: %#v", claimAMap)
+	}
+	claimsList, _ := claimAMap["claims"].([]any)
+	if len(claimsList) != 2 {
+		t.Fatalf("expected 2 deduplicated claims, got %#v", claimsList)
+	}
+
+	// Bob attempts multi-scope claim where task:c is free and task:b is held by Alice -> atomic conflict, task:c NOT acquired.
+	conflictB, err := mgr.Call(ctx, "bob", "", map[string]any{
+		"action":         "claim",
+		"participant_id": pidB,
+		"scopes":         []any{"task:c", "task:b"},
+	})
+	if err != nil {
+		t.Fatalf("multi claim Bob: %v", err)
+	}
+	conflictBMap := toJSONMap(t, conflictB)
+	if conflictBMap["ok"] != false || conflictBMap["acquired"] != false || conflictBMap["conflict"] != true {
+		t.Fatalf("expected conflict response, got %#v", conflictBMap)
+	}
+	conflicts, _ := conflictBMap["conflicts"].([]any)
+	if len(conflicts) != 1 || conflicts[0].(map[string]any)["scope"] != "task:b" {
+		t.Fatalf("expected single conflict on task:b, got %#v", conflicts)
+	}
+	snap := mgr.Snapshot()
+	for _, c := range snap.Boards[0].Claims {
+		if c.Scope == "task:c" {
+			t.Fatalf("atomic multi-scope claim leaked partial acquisition of task:c")
+		}
+	}
+
+	// Alice renews both scopes atomically.
+	renewA, err := mgr.Call(ctx, "alice", "", map[string]any{
+		"action":         "claim",
+		"participant_id": pidA,
+		"scopes":         []string{"task:a", "task:b"},
+	})
+	if err != nil {
+		t.Fatalf("renew Alice: %v", err)
+	}
+	if toJSONMap(t, renewA)["renewed"] != true {
+		t.Fatalf("expected renewed=true, got %#v", renewA)
+	}
+
+	// Single-scope claim preserves legacy "claim" key, and single-scope conflict preserves "scope" and "holder".
+	claimC, err := mgr.Call(ctx, "bob", "", map[string]any{
+		"action":         "claim",
+		"participant_id": pidB,
+		"scope":          "task:c",
+	})
+	if err != nil {
+		t.Fatalf("single claim Bob: %v", err)
+	}
+	if _, hasLegacyClaim := toJSONMap(t, claimC)["claim"]; !hasLegacyClaim {
+		t.Fatalf("expected legacy claim key on single-scope claim: %#v", claimC)
+	}
+	singleConflict, err := mgr.Call(ctx, "bob", "", map[string]any{
+		"action":         "claim",
+		"participant_id": pidB,
+		"scope":          "task:a",
+	})
+	if err != nil {
+		t.Fatalf("single conflict Bob: %v", err)
+	}
+	scMap := toJSONMap(t, singleConflict)
+	if scMap["scope"] != "task:a" || scMap["holder"] == nil {
+		t.Fatalf("expected legacy scope and holder on single-scope conflict: %#v", scMap)
+	}
+
+	// Atomic multi-scope release: Alice tries to release task:a (hers) and task:c (Bob's) -> ErrForbidden, task:a NOT released.
+	if _, err := mgr.Call(ctx, "alice", "", map[string]any{
+		"action":         "release",
+		"participant_id": pidA,
+		"scopes":         []any{"task:a", "task:c"},
+	}); !errors.Is(err, teamboard.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden on mixed-ownership multi-release, got %v", err)
+	}
+	snap = mgr.Snapshot()
+	foundA := false
+	for _, c := range snap.Boards[0].Claims {
+		if c.Scope == "task:a" && c.ParticipantID == pidA {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Fatalf("atomic multi-scope release partially released task:a on ErrForbidden")
+	}
+
+	// Multi-scope release of Alice's held scopes + an unheld scope succeeds and reports both lists.
+	relA, err := mgr.Call(ctx, "alice", "", map[string]any{
+		"action":         "release",
+		"participant_id": pidA,
+		"scopes":         []any{"task:a", "task:b", "task:missing"},
+	})
+	if err != nil {
+		t.Fatalf("multi release Alice: %v", err)
+	}
+	relAMap := toJSONMap(t, relA)
+	if relAMap["ok"] != true || relAMap["released"] != true {
+		t.Fatalf("unexpected multi release response: %#v", relAMap)
+	}
+	if gotRel, _ := relAMap["released_scopes"].([]any); len(gotRel) != 2 {
+		t.Fatalf("expected 2 released_scopes, got %#v", relAMap["released_scopes"])
+	}
+	if gotNotHeld, _ := relAMap["not_held_scopes"].([]any); len(gotNotHeld) != 1 || gotNotHeld[0] != "task:missing" {
+		t.Fatalf("expected not_held_scopes=[task:missing], got %#v", relAMap["not_held_scopes"])
+	}
+
+	// Single-scope release preserves legacy "scope" key.
+	relC, err := mgr.Call(ctx, "bob", "", map[string]any{
+		"action":         "release",
+		"participant_id": pidB,
+		"scope":          "task:c",
+	})
+	if err != nil {
+		t.Fatalf("single release Bob: %v", err)
+	}
+	if toJSONMap(t, relC)["scope"] != "task:c" {
+		t.Fatalf("expected legacy scope key on single-scope release: %#v", relC)
+	}
+}

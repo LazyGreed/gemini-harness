@@ -56,8 +56,14 @@ func (in *pingInbox) registerLocal(principal, board, participantID, handle strin
 	if in.closed {
 		return
 	}
-	if prev, ok := in.sessions[participantID]; ok && prev.cancel != nil {
-		prev.cancel()
+	deliveredSeq := initialSeq
+	if prev, ok := in.sessions[participantID]; ok {
+		if prev.cancel != nil {
+			prev.cancel()
+		}
+		if prev.deliveredSeq > deliveredSeq {
+			deliveredSeq = prev.deliveredSeq
+		}
 	}
 	in.sessions[participantID] = &watchedSession{
 		principal:     strings.TrimSpace(principal),
@@ -65,7 +71,7 @@ func (in *pingInbox) registerLocal(principal, board, participantID, handle strin
 		participantID: participantID,
 		handle:        strings.TrimSpace(handle),
 		isRemote:      false,
-		deliveredSeq:  initialSeq,
+		deliveredSeq:  deliveredSeq,
 	}
 }
 
@@ -104,8 +110,16 @@ func (in *pingInbox) registerRemote(principal, board, participantID, handle, rem
 		cancel()
 		return
 	}
-	if prev, ok := in.sessions[participantID]; ok && prev.cancel != nil {
-		prev.cancel()
+	if prev, ok := in.sessions[participantID]; ok {
+		if prev.cancel != nil {
+			prev.cancel()
+		}
+		if prev.deliveredSeq > sess.deliveredSeq {
+			sess.deliveredSeq = prev.deliveredSeq
+		}
+		if len(prev.pending) > 0 {
+			sess.pending = append([]Message(nil), prev.pending...)
+		}
 	}
 	in.sessions[participantID] = sess
 	in.wg.Add(1)

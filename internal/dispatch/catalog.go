@@ -329,7 +329,7 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 			d("action", "status"), d("board", "default"), s("participant_id"), s("handle").withAlias("name", false),
 			s("url").withAlias("board_url", false), s("credential_profile"), s("body").withAlias("message", false), s("to"),
 			i("reply_to"), d("kind", "message").choices("", "message", "blocker", "decision"),
-			optional("refs", "object"), s("scope"), i("ttl_sec"), s("note"),
+			optional("refs", "object"), s("scope"), array("scopes", "string", 0, 32), i("ttl_sec"), s("note"),
 			i("cursor"), d("limit", 50), d("wait_sec", 0),
 			s("project_id").withAlias("project", false), s("machine_id"), s("mcp_instance")),
 			"status read", "join leave post claim release"),

@@ -223,3 +223,59 @@ func TestJoinProjectPathAvoidsDoublePrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectRoutingFileEditInheritsTopLevelPath(t *testing.T) {
+	ctx := context.Background()
+	resolve := func(_ context.Context, pid string) (string, error) {
+		return filepath.Join("projects", pid), nil
+	}
+
+	editOut, err := routing.ApplyProjectRouting(ctx, "file_edit", map[string]any{
+		"project_id": "alpha",
+		"path":       "a.go",
+		"edits": []any{
+			map[string]any{"old_text": "x", "new_text": "y"},
+			map[string]any{"path": "pkg/b.go", "old_text": "1", "new_text": "2"},
+		},
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasPID := editOut["project_id"]; hasPID {
+		t.Fatalf("expected project_id stripped: %#v", editOut)
+	}
+	wantA := filepath.Join("projects", "alpha", "a.go")
+	wantB := filepath.Join("projects", "alpha", "pkg", "b.go")
+	if editOut["path"] != wantA {
+		t.Fatalf("expected top-level path=%q, got %#v", wantA, editOut["path"])
+	}
+	edits, ok := editOut["edits"].([]any)
+	if !ok || len(edits) != 2 {
+		t.Fatalf("expected 2 routed edits, got %#v", editOut["edits"])
+	}
+	if edits[0].(map[string]any)["path"] != wantA {
+		t.Fatalf("expected edits[0].path=%q, got %#v", wantA, edits[0].(map[string]any)["path"])
+	}
+	if edits[1].(map[string]any)["path"] != wantB {
+		t.Fatalf("expected edits[1].path=%q, got %#v", wantB, edits[1].(map[string]any)["path"])
+	}
+
+	multiOut, err := routing.ApplyProjectRouting(ctx, "multi_edit", map[string]any{
+		"project_id": "alpha",
+		"path":       "c.go",
+		"edits": []any{
+			map[string]any{"old_text": "m", "new_text": "n"},
+		},
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantC := filepath.Join("projects", "alpha", "c.go")
+	if multiOut["path"] != wantC {
+		t.Fatalf("expected multi_edit top-level path=%q, got %#v", wantC, multiOut["path"])
+	}
+	mEdits := multiOut["edits"].([]any)
+	if mEdits[0].(map[string]any)["path"] != wantC {
+		t.Fatalf("expected multi_edit edits[0].path=%q, got %#v", wantC, mEdits[0].(map[string]any)["path"])
+	}
+}

@@ -27,8 +27,12 @@ var (
 )
 
 type remoteBinding struct {
-	URL         string
-	ProfileName string
+	URL           string
+	ProfileName   string
+	Principal     string
+	Board         string
+	Handle        string
+	ParticipantID string
 }
 
 // Manager coordinates local Team Board state, remote board routing, bounded
@@ -40,6 +44,7 @@ type Manager struct {
 	httpClient         *http.Client
 	maxMessages        int
 	defaultLeaseTTLSec int
+	participantIdleTTL time.Duration
 	now                func() time.Time
 	logf               func(format string, args ...any)
 
@@ -96,6 +101,10 @@ func NewWithClock(workspaceRoot string, opts Options, now func() time.Time) (*Ma
 	if maxIdemp <= 0 {
 		maxIdemp = DefaultMaxIdempotencyEntries
 	}
+	idleTTL := opts.ParticipantIdleTTL
+	if idleTTL <= 0 {
+		idleTTL = DefaultParticipantIdleTTL
+	}
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
@@ -123,6 +132,7 @@ func NewWithClock(workspaceRoot string, opts Options, now func() time.Time) (*Ma
 		httpClient:         opts.HTTPClient,
 		maxMessages:        maxMessages,
 		defaultLeaseTTLSec: defaultTTL,
+		participantIdleTTL: idleTTL,
 		now:                now,
 		logf:               logf,
 		readWaiters:        make(map[string]map[chan struct{}]struct{}),
@@ -180,7 +190,7 @@ func (m *Manager) Call(ctx context.Context, principal string, idempotencyKey str
 	}
 
 	// Route to remote board server if url/credential_profile is specified or participant_id is remote-bound.
-	if remote, ok, err := m.resolveRemoteTarget(args); err != nil {
+	if remote, ok, err := m.resolveRemoteTarget(principal, action, args); err != nil {
 		return nil, err
 	} else if ok {
 		return m.callRemote(ctx, principal, action, idempotencyKey, args, remote)
@@ -218,11 +228,50 @@ func (m *Manager) IsRemoteCall(args map[string]any) bool {
 	if args == nil {
 		return false
 	}
-	_, ok, _ := m.resolveRemoteTarget(args)
+	action := strings.ToLower(strings.TrimSpace(argutil.Str(args, "action", "")))
+	if action == "poll" {
+		action = "read"
+	}
+	_, ok, _ := m.resolveRemoteTarget("", action, args)
 	return ok
 }
 
-func (m *Manager) resolveRemoteTarget(args map[string]any) (remoteBinding, bool, error) {
+func (m *Manager) findRemoteMatchesLocked(principal, boardName, profileName, handle string) []remoteBinding {
+	cleanPrincipal := strings.TrimSpace(principal)
+	matches := make([]remoteBinding, 0)
+	for pid, rb := range m.remoteParticipants {
+		if rb.Board != "" && rb.Board != boardName {
+			continue
+		}
+		if profileName != "" && rb.ProfileName != profileName {
+			continue
+		}
+		if cleanPrincipal != "" && rb.Principal != cleanPrincipal {
+			continue
+		}
+		if handle != "" && !strings.EqualFold(rb.Handle, handle) {
+			continue
+		}
+		if rb.ParticipantID == "" {
+			rb.ParticipantID = pid
+		}
+		matches = append(matches, rb)
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		return matches[i].ParticipantID < matches[j].ParticipantID
+	})
+	return matches
+}
+
+func formatMultipleRemoteParticipantsErr(boardName string, matches []remoteBinding) error {
+	parts := make([]string, 0, len(matches))
+	for _, rb := range matches {
+		parts = append(parts, fmt.Sprintf("%s (%s)", rb.ParticipantID, rb.Handle))
+	}
+	return fmt.Errorf("%w: multiple active participants on board %q (%s); specify participant_id or handle", ErrInvalidArgument, boardName, strings.Join(parts, ", "))
+}
+
+func (m *Manager) resolveRemoteTarget(principal, action string, args map[string]any) (remoteBinding, bool, error) {
 	rawURL := strings.TrimSpace(argutil.Str(args, "url", ""))
 	profileName := strings.TrimSpace(argutil.Str(args, "credential_profile", ""))
 	if rawURL != "" || profileName != "" {
@@ -234,7 +283,37 @@ func (m *Manager) resolveRemoteTarget(args map[string]any) (remoteBinding, bool,
 		rb, ok := m.remoteParticipants[pid]
 		m.mu.Unlock()
 		if ok {
+			if rb.ParticipantID == "" {
+				rb.ParticipantID = pid
+			}
 			return rb, true, nil
+		}
+		return remoteBinding{}, false, nil
+	}
+	if action == "join" {
+		return remoteBinding{}, false, nil
+	}
+	boardName, err := normalizeBoardName(argutil.Str(args, "board", DefaultBoardName))
+	if err != nil {
+		return remoteBinding{}, false, nil
+	}
+	handle := strings.TrimSpace(argutil.Str(args, "handle", ""))
+	if handle == "" {
+		handle = strings.TrimSpace(argutil.Str(args, "name", ""))
+	}
+	m.mu.Lock()
+	matches := m.findRemoteMatchesLocked(principal, boardName, "", handle)
+	m.mu.Unlock()
+	if len(matches) == 1 {
+		return matches[0], true, nil
+	}
+	if len(matches) > 1 {
+		if strings.TrimSpace(principal) == "" {
+			return matches[0], true, nil
+		}
+		switch action {
+		case "post", "claim", "release", "leave":
+			return remoteBinding{}, false, formatMultipleRemoteParticipantsErr(boardName, matches)
 		}
 	}
 	return remoteBinding{}, false, nil
@@ -271,6 +350,33 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 		}
 		fwdArgs[k] = v
 	}
+
+	effectivePID := strings.TrimSpace(argutil.Str(fwdArgs, "participant_id", ""))
+	if effectivePID == "" {
+		switch action {
+		case "post", "claim", "release", "leave":
+			if target.ParticipantID != "" {
+				effectivePID = target.ParticipantID
+			} else if boardName, err := normalizeBoardName(argutil.Str(args, "board", DefaultBoardName)); err == nil {
+				handle := strings.TrimSpace(argutil.Str(args, "handle", ""))
+				if handle == "" {
+					handle = strings.TrimSpace(argutil.Str(args, "name", ""))
+				}
+				m.mu.Lock()
+				matches := m.findRemoteMatchesLocked(principal, boardName, target.ProfileName, handle)
+				m.mu.Unlock()
+				if len(matches) == 1 {
+					effectivePID = matches[0].ParticipantID
+				} else if len(matches) > 1 {
+					return nil, formatMultipleRemoteParticipantsErr(boardName, matches)
+				}
+			}
+			if effectivePID != "" {
+				fwdArgs["participant_id"] = effectivePID
+			}
+		}
+	}
+
 	res, err := client.Call(ctx, action, idempotencyKey, fwdArgs)
 	if err != nil {
 		return nil, err
@@ -279,9 +385,6 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 	case "join":
 		if rm, ok := res.(map[string]any); ok {
 			if pid, ok := rm["participant_id"].(string); ok && pid != "" {
-				m.mu.Lock()
-				m.remoteParticipants[pid] = remoteBinding{URL: remoteURL, ProfileName: target.ProfileName}
-				m.mu.Unlock()
 				boardName := strings.ToLower(strings.TrimSpace(argutil.Str(rm, "board", argutil.Str(args, "board", DefaultBoardName))))
 				if boardName == "" {
 					boardName = DefaultBoardName
@@ -292,11 +395,21 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 						handle = strings.TrimSpace(h)
 					}
 				}
+				m.mu.Lock()
+				m.remoteParticipants[pid] = remoteBinding{
+					URL:           remoteURL,
+					ProfileName:   target.ProfileName,
+					Principal:     strings.TrimSpace(principal),
+					Board:         boardName,
+					Handle:        handle,
+					ParticipantID: pid,
+				}
+				m.mu.Unlock()
 				m.inbox.registerRemote(principal, boardName, pid, handle, remoteURL, target.ProfileName, prof.Token, m.httpClient, 0)
 			}
 		}
 	case "read":
-		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+		if pid := effectivePID; pid != "" {
 			var seen int64
 			if c, err := argutil.ParseInt64(args, "cursor", 0, 0, 1<<62); err == nil && c > seen {
 				seen = c
@@ -310,22 +423,26 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 			m.inbox.markRead(pid, seen)
 		}
 	case "post":
-		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
-			var seq int64
-			if rm, ok := res.(map[string]any); ok {
-				if msgMap, ok := rm["message"].(map[string]any); ok {
-					if s, err := argutil.ParseInt64(msgMap, "seq", 0, 0, 1<<62); err == nil && s > 0 {
-						seq = s
-					}
+		pid := effectivePID
+		var seq int64
+		if rm, ok := res.(map[string]any); ok {
+			if msgMap, ok := rm["message"].(map[string]any); ok {
+				if pid == "" {
+					pid = strings.TrimSpace(argutil.Str(msgMap, "participant_id", ""))
+				}
+				if s, err := argutil.ParseInt64(msgMap, "seq", 0, 0, 1<<62); err == nil && s > 0 {
+					seq = s
 				}
 			}
+		}
+		if pid != "" {
 			m.ensureRemoteInbox(principal, pid, remoteURL, target.ProfileName, prof.Token, args, res, seq)
 			if seq > 0 {
 				m.inbox.markRead(pid, seq)
 			}
 		}
 	case "status", "claim", "release":
-		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+		if pid := effectivePID; pid != "" {
 			var seen int64
 			if rm, ok := res.(map[string]any); ok {
 				if ls, err := argutil.ParseInt64(rm, "latest_seq", 0, 0, 1<<62); err == nil && ls > 0 {
@@ -335,7 +452,13 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 			m.ensureRemoteInbox(principal, pid, remoteURL, target.ProfileName, prof.Token, args, res, seen)
 		}
 	case "leave":
-		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+		pid := effectivePID
+		if pid == "" {
+			if rm, ok := res.(map[string]any); ok {
+				pid = strings.TrimSpace(argutil.Str(rm, "participant_id", ""))
+			}
+		}
+		if pid != "" {
 			m.mu.Lock()
 			delete(m.remoteParticipants, pid)
 			m.mu.Unlock()
@@ -347,14 +470,6 @@ func (m *Manager) callRemote(ctx context.Context, principal, action, idempotency
 
 func (m *Manager) ensureRemoteInbox(principal, pid, remoteURL, profileName, token string, args map[string]any, res any, initialSeq int64) {
 	if pid == "" {
-		return
-	}
-	m.mu.Lock()
-	if _, ok := m.remoteParticipants[pid]; !ok {
-		m.remoteParticipants[pid] = remoteBinding{URL: remoteURL, ProfileName: profileName}
-	}
-	m.mu.Unlock()
-	if m.inbox.hasSession(pid) {
 		return
 	}
 	boardName := strings.ToLower(strings.TrimSpace(argutil.Str(args, "board", DefaultBoardName)))
@@ -389,6 +504,35 @@ func (m *Manager) ensureRemoteInbox(principal, pid, remoteURL, profileName, toke
 	}
 	if boardName == "" {
 		boardName = DefaultBoardName
+	}
+	m.mu.Lock()
+	if existing, ok := m.remoteParticipants[pid]; !ok {
+		m.remoteParticipants[pid] = remoteBinding{
+			URL:           remoteURL,
+			ProfileName:   profileName,
+			Principal:     strings.TrimSpace(principal),
+			Board:         boardName,
+			Handle:        handle,
+			ParticipantID: pid,
+		}
+	} else {
+		if existing.Principal == "" {
+			existing.Principal = strings.TrimSpace(principal)
+		}
+		if existing.Board == "" {
+			existing.Board = boardName
+		}
+		if existing.Handle == "" && handle != "" {
+			existing.Handle = handle
+		}
+		if existing.ParticipantID == "" {
+			existing.ParticipantID = pid
+		}
+		m.remoteParticipants[pid] = existing
+	}
+	m.mu.Unlock()
+	if m.inbox.hasSession(pid) {
+		return
 	}
 	m.inbox.registerRemote(principal, boardName, pid, handle, remoteURL, profileName, token, m.httpClient, initialSeq)
 }
@@ -428,23 +572,76 @@ func (m *Manager) join(principal, idempotencyKey string, args map[string]any) (a
 	b := m.store.getOrCreateBoard(boardName, now)
 	m.pruneBoardExpiredLocked(b, now)
 
-	pid, err := generateParticipantID()
-	if err != nil {
-		return nil, err
+	// Dedupe / reuse active participants matching (board, principal, handle).
+	activeMatches := make([]Participant, 0)
+	for _, existing := range b.Participants {
+		if existing.Status == ParticipantStatusActive &&
+			existing.BoundPrincipal == principal &&
+			strings.EqualFold(existing.Handle, handle) {
+			activeMatches = append(activeMatches, existing)
+		}
 	}
-	p := Participant{
-		ID:             pid,
-		Board:          boardName,
-		Handle:         handle,
-		BoundPrincipal: principal,
-		ProjectID:      projectID,
-		MachineID:      machineID,
-		MCPInstance:    mcpInstance,
-		Status:         ParticipantStatusActive,
-		JoinedAt:       now,
-		LastSeen:       now,
+
+	var pid string
+	var p Participant
+	reused := false
+	initialSeq := b.NextSeq
+
+	if len(activeMatches) > 0 {
+		sort.Slice(activeMatches, func(i, j int) bool {
+			if !activeMatches[i].LastSeen.Equal(activeMatches[j].LastSeen) {
+				return activeMatches[i].LastSeen.After(activeMatches[j].LastSeen)
+			}
+			if !activeMatches[i].JoinedAt.Equal(activeMatches[j].JoinedAt) {
+				return activeMatches[i].JoinedAt.After(activeMatches[j].JoinedAt)
+			}
+			return activeMatches[i].ID > activeMatches[j].ID
+		})
+		p = activeMatches[0]
+		pid = p.ID
+		p.Handle = handle
+		p.ProjectID = projectID
+		p.MachineID = machineID
+		p.MCPInstance = mcpInstance
+		p.LastSeen = now
+		b.Participants[pid] = p
+		reused = true
+		initialSeq = p.LastSeenSeq
+
+		for _, dup := range activeMatches[1:] {
+			leftAt := now
+			dup.Status = ParticipantStatusLeft
+			dup.LeftAt = &leftAt
+			b.Participants[dup.ID] = dup
+			for scope, c := range b.Claims {
+				if c.ParticipantID == dup.ID {
+					c.ParticipantID = pid
+					c.HolderHandle = p.Handle
+					c.UpdatedAt = now
+					b.Claims[scope] = c
+				}
+			}
+			m.inbox.unregister(dup.ID)
+		}
+	} else {
+		pid, err = generateParticipantID()
+		if err != nil {
+			return nil, err
+		}
+		p = Participant{
+			ID:             pid,
+			Board:          boardName,
+			Handle:         handle,
+			BoundPrincipal: principal,
+			ProjectID:      projectID,
+			MachineID:      machineID,
+			MCPInstance:    mcpInstance,
+			Status:         ParticipantStatusActive,
+			JoinedAt:       now,
+			LastSeen:       now,
+		}
+		b.Participants[pid] = p
 	}
-	b.Participants[pid] = p
 	b.UpdatedAt = now
 
 	resp := map[string]any{
@@ -453,13 +650,16 @@ func (m *Manager) join(principal, idempotencyKey string, args map[string]any) (a
 		"participant_id": pid,
 		"participant":    p,
 	}
+	if reused {
+		resp["reused"] = true
+	}
 	if err := m.store.recordIdempotency(principal, idempotencyKey, "join", resp, now); err != nil {
 		return nil, err
 	}
 	if err := m.store.save(); err != nil {
 		return nil, err
 	}
-	m.inbox.registerLocal(principal, boardName, pid, handle, b.NextSeq)
+	m.inbox.registerLocal(principal, boardName, pid, handle, initialSeq)
 	m.notifySubscribersLocked()
 	return resp, nil
 }
@@ -470,8 +670,9 @@ func (m *Manager) leave(principal, idempotencyKey string, args map[string]any) (
 		return nil, err
 	}
 	pid := strings.TrimSpace(argutil.Str(args, "participant_id", ""))
-	if pid == "" {
-		return nil, fmt.Errorf("%w: participant_id is required", ErrInvalidArgument)
+	handle := strings.TrimSpace(argutil.Str(args, "handle", ""))
+	if handle == "" {
+		handle = strings.TrimSpace(argutil.Str(args, "name", ""))
 	}
 
 	m.mu.Lock()
@@ -489,14 +690,18 @@ func (m *Manager) leave(principal, idempotencyKey string, args map[string]any) (
 	now := m.now()
 	b, ok := m.store.boards[boardName]
 	if !ok {
+		if pid == "" {
+			return nil, fmt.Errorf("%w: no active participant for principal on board %q; call team_board(action=\"join\") first", ErrInvalidArgument, boardName)
+		}
 		return nil, fmt.Errorf("%w: board %q", ErrNotFound, boardName)
 	}
 	m.pruneBoardExpiredLocked(b, now)
 
-	p, err := m.verifyParticipantLocked(b, pid, principal)
+	p, err := m.resolveParticipantLocked(b, pid, handle, principal)
 	if err != nil {
 		return nil, err
 	}
+	pid = p.ID
 
 	released := make([]string, 0)
 	for scope, c := range b.Claims {
@@ -850,8 +1055,9 @@ func (m *Manager) post(principal, idempotencyKey string, args map[string]any) (a
 		return nil, err
 	}
 	pid := strings.TrimSpace(argutil.Str(args, "participant_id", ""))
-	if pid == "" {
-		return nil, fmt.Errorf("%w: participant_id is required", ErrInvalidArgument)
+	handle := strings.TrimSpace(argutil.Str(args, "handle", ""))
+	if handle == "" {
+		handle = strings.TrimSpace(argutil.Str(args, "name", ""))
 	}
 	body := argutil.Str(args, "body", "")
 	if body == "" {
@@ -894,12 +1100,19 @@ func (m *Manager) post(principal, idempotencyKey string, args map[string]any) (a
 
 	b, ok := m.store.boards[boardName]
 	if !ok {
+		if pid == "" {
+			return nil, fmt.Errorf("%w: no active participant for principal on board %q; call team_board(action=\"join\") first", ErrInvalidArgument, boardName)
+		}
 		return nil, fmt.Errorf("%w: board %q", ErrNotFound, boardName)
 	}
 	now := m.now()
 	m.pruneBoardExpiredLocked(b, now)
 
-	p, err := m.touchParticipantAndRenewLocked(b, pid, principal, now)
+	resolved, err := m.resolveParticipantLocked(b, pid, handle, principal)
+	if err != nil {
+		return nil, err
+	}
+	p, err := m.touchParticipantAndRenewLocked(b, resolved.ID, principal, now)
 	if err != nil {
 		return nil, err
 	}
@@ -956,10 +1169,11 @@ func (m *Manager) claim(principal, idempotencyKey string, args map[string]any) (
 		return nil, err
 	}
 	pid := strings.TrimSpace(argutil.Str(args, "participant_id", ""))
-	if pid == "" {
-		return nil, fmt.Errorf("%w: participant_id is required", ErrInvalidArgument)
+	handle := strings.TrimSpace(argutil.Str(args, "handle", ""))
+	if handle == "" {
+		handle = strings.TrimSpace(argutil.Str(args, "name", ""))
 	}
-	scope, err := normalizeScope(argutil.Str(args, "scope", ""))
+	scopes, multi, err := parseScopes(args)
 	if err != nil {
 		return nil, err
 	}
@@ -986,25 +1200,44 @@ func (m *Manager) claim(principal, idempotencyKey string, args map[string]any) (
 
 	b, ok := m.store.boards[boardName]
 	if !ok {
+		if pid == "" {
+			return nil, fmt.Errorf("%w: no active participant for principal on board %q; call team_board(action=\"join\") first", ErrInvalidArgument, boardName)
+		}
 		return nil, fmt.Errorf("%w: board %q", ErrNotFound, boardName)
 	}
 	now := m.now()
 	m.pruneBoardExpiredLocked(b, now)
 
-	p, err := m.touchParticipantAndRenewLocked(b, pid, principal, now)
+	resolved, err := m.resolveParticipantLocked(b, pid, handle, principal)
+	if err != nil {
+		return nil, err
+	}
+	p, err := m.touchParticipantAndRenewLocked(b, resolved.ID, principal, now)
 	if err != nil {
 		return nil, err
 	}
 
-	existing, held := b.Claims[scope]
-	if held && existing.ParticipantID != p.ID {
+	// Atomic conflict check across all scopes before mutating b.Claims.
+	conflicts := make([]map[string]any, 0)
+	for _, scope := range scopes {
+		if existing, held := b.Claims[scope]; held && existing.ParticipantID != p.ID {
+			conflicts = append(conflicts, map[string]any{
+				"scope":  scope,
+				"holder": existing,
+			})
+		}
+	}
+	if len(conflicts) > 0 {
 		resp := map[string]any{
-			"ok":       false,
-			"acquired": false,
-			"conflict": true,
-			"board":    boardName,
-			"scope":    scope,
-			"holder":   existing,
+			"ok":        false,
+			"acquired":  false,
+			"conflict":  true,
+			"board":     boardName,
+			"conflicts": conflicts,
+		}
+		if !multi && len(conflicts) == 1 {
+			resp["scope"] = conflicts[0]["scope"]
+			resp["holder"] = conflicts[0]["holder"]
 		}
 		if err := m.store.recordIdempotency(principal, idempotencyKey, "claim", resp, now); err != nil {
 			return nil, err
@@ -1015,34 +1248,43 @@ func (m *Manager) claim(principal, idempotencyKey string, args map[string]any) (
 		return resp, nil
 	}
 
-	acquiredAt := now
-	renewed := false
-	if held && existing.ParticipantID == p.ID {
-		acquiredAt = existing.AcquiredAt
-		renewed = true
+	claims := make([]Claim, 0, len(scopes))
+	allRenewed := len(scopes) > 0
+	for _, scope := range scopes {
+		existing, held := b.Claims[scope]
+		acquiredAt := now
+		if held && existing.ParticipantID == p.ID {
+			acquiredAt = existing.AcquiredAt
+		} else {
+			allRenewed = false
+		}
+		c := Claim{
+			Scope:           scope,
+			Board:           boardName,
+			ParticipantID:   p.ID,
+			HolderHandle:    p.Handle,
+			HolderPrincipal: p.BoundPrincipal,
+			ProjectID:       p.ProjectID,
+			Note:            note,
+			TTLSec:          ttlSec,
+			AcquiredAt:      acquiredAt,
+			UpdatedAt:       now,
+			ExpiresAt:       now.Add(time.Duration(ttlSec) * time.Second),
+		}
+		b.Claims[scope] = c
+		claims = append(claims, c)
 	}
-	c := Claim{
-		Scope:           scope,
-		Board:           boardName,
-		ParticipantID:   p.ID,
-		HolderHandle:    p.Handle,
-		HolderPrincipal: p.BoundPrincipal,
-		ProjectID:       p.ProjectID,
-		Note:            note,
-		TTLSec:          ttlSec,
-		AcquiredAt:      acquiredAt,
-		UpdatedAt:       now,
-		ExpiresAt:       now.Add(time.Duration(ttlSec) * time.Second),
-	}
-	b.Claims[scope] = c
 	b.UpdatedAt = now
 
 	resp := map[string]any{
 		"ok":       true,
 		"acquired": true,
-		"renewed":  renewed,
+		"renewed":  allRenewed,
 		"board":    boardName,
-		"claim":    c,
+		"claims":   claims,
+	}
+	if !multi && len(claims) == 1 {
+		resp["claim"] = claims[0]
 	}
 	if err := m.store.recordIdempotency(principal, idempotencyKey, "claim", resp, now); err != nil {
 		return nil, err
@@ -1060,10 +1302,11 @@ func (m *Manager) release(principal, idempotencyKey string, args map[string]any)
 		return nil, err
 	}
 	pid := strings.TrimSpace(argutil.Str(args, "participant_id", ""))
-	if pid == "" {
-		return nil, fmt.Errorf("%w: participant_id is required", ErrInvalidArgument)
+	handle := strings.TrimSpace(argutil.Str(args, "handle", ""))
+	if handle == "" {
+		handle = strings.TrimSpace(argutil.Str(args, "name", ""))
 	}
-	scope, err := normalizeScope(argutil.Str(args, "scope", ""))
+	scopes, multi, err := parseScopes(args)
 	if err != nil {
 		return nil, err
 	}
@@ -1082,44 +1325,54 @@ func (m *Manager) release(principal, idempotencyKey string, args map[string]any)
 
 	b, ok := m.store.boards[boardName]
 	if !ok {
+		if pid == "" {
+			return nil, fmt.Errorf("%w: no active participant for principal on board %q; call team_board(action=\"join\") first", ErrInvalidArgument, boardName)
+		}
 		return nil, fmt.Errorf("%w: board %q", ErrNotFound, boardName)
 	}
 	now := m.now()
 	m.pruneBoardExpiredLocked(b, now)
 
-	p, err := m.touchParticipantAndRenewLocked(b, pid, principal, now)
+	resolved, err := m.resolveParticipantLocked(b, pid, handle, principal)
+	if err != nil {
+		return nil, err
+	}
+	p, err := m.touchParticipantAndRenewLocked(b, resolved.ID, principal, now)
 	if err != nil {
 		return nil, err
 	}
 
-	existing, held := b.Claims[scope]
-	if !held {
-		resp := map[string]any{
-			"ok":       true,
-			"released": false,
-			"board":    boardName,
-			"scope":    scope,
+	// Verify ownership of all held scopes atomically before deleting any.
+	released := make([]string, 0, len(scopes))
+	notHeld := make([]string, 0)
+	for _, scope := range scopes {
+		existing, held := b.Claims[scope]
+		if !held {
+			notHeld = append(notHeld, scope)
+			continue
 		}
-		if err := m.store.recordIdempotency(principal, idempotencyKey, "release", resp, now); err != nil {
-			return nil, err
+		if existing.ParticipantID != p.ID || existing.HolderPrincipal != principal {
+			return nil, fmt.Errorf("%w: scope %q is held by %q, not %q", ErrForbidden, scope, existing.ParticipantID, p.ID)
 		}
-		if err := m.store.save(); err != nil {
-			return nil, err
-		}
-		return resp, nil
-	}
-	if existing.ParticipantID != p.ID || existing.HolderPrincipal != principal {
-		return nil, fmt.Errorf("%w: scope %q is held by %q, not %q", ErrForbidden, scope, existing.ParticipantID, p.ID)
+		released = append(released, scope)
 	}
 
-	delete(b.Claims, scope)
-	b.UpdatedAt = now
+	for _, scope := range released {
+		delete(b.Claims, scope)
+	}
+	if len(released) > 0 {
+		b.UpdatedAt = now
+	}
 
 	resp := map[string]any{
-		"ok":       true,
-		"released": true,
-		"board":    boardName,
-		"scope":    scope,
+		"ok":              true,
+		"released":        len(released) > 0,
+		"board":           boardName,
+		"released_scopes": released,
+		"not_held_scopes": notHeld,
+	}
+	if !multi && len(scopes) == 1 {
+		resp["scope"] = scopes[0]
 	}
 	if err := m.store.recordIdempotency(principal, idempotencyKey, "release", resp, now); err != nil {
 		return nil, err
@@ -1127,7 +1380,9 @@ func (m *Manager) release(principal, idempotencyKey string, args map[string]any)
 	if err := m.store.save(); err != nil {
 		return nil, err
 	}
-	m.notifySubscribersLocked()
+	if len(released) > 0 {
+		m.notifySubscribersLocked()
+	}
 	return resp, nil
 }
 
@@ -1531,6 +1786,40 @@ func (m *Manager) checkPrincipalAllowedLocked(boardName, principal string) error
 	return nil
 }
 
+func (m *Manager) resolveParticipantLocked(b *Board, pid, handle, principal string) (Participant, error) {
+	if pid != "" {
+		return m.verifyParticipantLocked(b, pid, principal)
+	}
+	cleanHandle := strings.TrimSpace(handle)
+	matches := make([]Participant, 0)
+	for _, p := range b.Participants {
+		if p.BoundPrincipal != principal || p.Status != ParticipantStatusActive {
+			continue
+		}
+		if cleanHandle != "" && !strings.EqualFold(p.Handle, cleanHandle) {
+			continue
+		}
+		matches = append(matches, p)
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) == 0 {
+		return Participant{}, fmt.Errorf("%w: no active participant for principal on board %q; call team_board(action=\"join\") first", ErrInvalidArgument, b.Name)
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if !matches[i].JoinedAt.Equal(matches[j].JoinedAt) {
+			return matches[i].JoinedAt.Before(matches[j].JoinedAt)
+		}
+		return matches[i].ID < matches[j].ID
+	})
+	parts := make([]string, 0, len(matches))
+	for _, p := range matches {
+		parts = append(parts, fmt.Sprintf("%s (%s)", p.ID, p.Handle))
+	}
+	return Participant{}, fmt.Errorf("%w: multiple active participants on board %q (%s); specify participant_id or handle", ErrInvalidArgument, b.Name, strings.Join(parts, ", "))
+}
+
 func (m *Manager) verifyParticipantLocked(b *Board, pid, principal string) (Participant, error) {
 	p, ok := b.Participants[pid]
 	if !ok {
@@ -1591,6 +1880,28 @@ func (m *Manager) pruneBoardExpiredLocked(b *Board, now time.Time) bool {
 			changed = true
 		}
 	}
+	if m.participantIdleTTL > 0 {
+		claimHolders := make(map[string]struct{}, len(b.Claims))
+		for _, c := range b.Claims {
+			claimHolders[c.ParticipantID] = struct{}{}
+		}
+		for pid, p := range b.Participants {
+			if p.Status != ParticipantStatusActive {
+				continue
+			}
+			if _, holdsClaim := claimHolders[pid]; holdsClaim {
+				continue
+			}
+			if now.Sub(p.LastSeen) >= m.participantIdleTTL {
+				leftAt := now
+				p.Status = ParticipantStatusLeft
+				p.LeftAt = &leftAt
+				b.Participants[pid] = p
+				m.inbox.unregister(pid)
+				changed = true
+			}
+		}
+	}
 	return changed
 }
 
@@ -1630,6 +1941,57 @@ func normalizeBoardName(raw string) (string, error) {
 		return "", fmt.Errorf("%w: invalid board name %q (use 1-64 chars: a-z, 0-9, ., _, -)", ErrInvalidArgument, raw)
 	}
 	return name, nil
+}
+
+func parseScopes(args map[string]any) (scopes []string, multi bool, err error) {
+	const maxScopes = 32
+	rawList := make([]string, 0)
+	if rawScope := strings.TrimSpace(argutil.Str(args, "scope", "")); rawScope != "" {
+		rawList = append(rawList, rawScope)
+	}
+	if rawScopes, ok := args["scopes"]; ok && rawScopes != nil {
+		multi = true
+		switch v := rawScopes.(type) {
+		case []string:
+			if len(v) > maxScopes {
+				return nil, false, fmt.Errorf("%w: scopes exceeds maximum of %d items", ErrInvalidArgument, maxScopes)
+			}
+			rawList = append(rawList, v...)
+		case []any:
+			if len(v) > maxScopes {
+				return nil, false, fmt.Errorf("%w: scopes exceeds maximum of %d items", ErrInvalidArgument, maxScopes)
+			}
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return nil, false, fmt.Errorf("%w: scopes entries must be strings", ErrInvalidArgument)
+				}
+				rawList = append(rawList, s)
+			}
+		default:
+			return nil, false, fmt.Errorf("%w: scopes must be an array of strings", ErrInvalidArgument)
+		}
+	}
+	if len(rawList) == 0 {
+		return nil, false, fmt.Errorf("%w: scope is required", ErrInvalidArgument)
+	}
+	seen := make(map[string]struct{}, len(rawList))
+	out := make([]string, 0, len(rawList))
+	for _, raw := range rawList {
+		norm, err := normalizeScope(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+		if len(out) > maxScopes {
+			return nil, false, fmt.Errorf("%w: scopes exceeds maximum of %d items", ErrInvalidArgument, maxScopes)
+		}
+	}
+	return out, multi, nil
 }
 
 func normalizeScope(raw string) (string, error) {

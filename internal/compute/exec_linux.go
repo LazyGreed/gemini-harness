@@ -126,7 +126,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string)
 		if timeout == "" {
 			timeout = "/usr/bin/timeout"
 		}
-		argv = append([]string{timeout, "--foreground", "--kill-after=2s", "--signal=TERM", strconv.Itoa(seconds)}, program...)
+		argv = append([]string{timeout, "--kill-after=2s", "--signal=TERM", strconv.Itoa(seconds)}, program...)
 	}
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -152,17 +152,30 @@ func (e *Engine) command(ctx context.Context, request Request, program []string)
 	return cmd, nil
 }
 
+// killProcessGroup unconditionally sends SIGKILL to process group pgid.
+// Because every command is started with Setpgid: true, its process group ID
+// equals the leader PID even after the leader exits or becomes a zombie.
+func killProcessGroup(pgid int) error {
+	if pgid <= 1 {
+		return nil
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
+}
+
 // killProcessTree terminates a command and every descendant in its process group.
 func killProcessTree(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	pid := cmd.Process.Pid
-	if pgid, err := syscall.Getpgid(pid); err == nil && pgid == pid {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-	}
-	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	pgErr := killProcessGroup(cmd.Process.Pid)
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
 		return err
+	}
+	if pgErr != nil {
+		return pgErr
 	}
 	return os.ErrProcessDone
 }
@@ -359,9 +372,13 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start command execution: %w", err)
 	}
+	pgid := cmd.Process.Pid
 	err = cmd.Wait()
 	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	canceled := errors.Is(runCtx.Err(), context.Canceled)
+	if timedOut || canceled || ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
+		_ = killProcessGroup(pgid)
+	}
 	exitCode := 0
 	if timedOut {
 		exitCode = 124

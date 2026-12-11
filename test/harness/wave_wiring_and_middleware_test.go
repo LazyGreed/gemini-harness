@@ -2,6 +2,8 @@ package harness_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -705,5 +707,119 @@ func TestSessionHandoffFullOmitsPerExtConfinementAndDedupsWarnings(t *testing.T)
 			}
 			seen[key] = true
 		}
+	}
+}
+
+func TestFileEditEditsInheritTopLevelDefaults(t *testing.T) {
+	cfg := config.Default()
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = false
+	app := runtimeFixture(t, cfg)
+	ctx := context.Background()
+	ws := app.Config().WorkspaceRoot
+
+	// 1. Top-level path + edits[] with omitted per-edit path, plus replace_all and expected_sha256 inheritance.
+	alphaPath := filepath.Join(ws, "alpha.txt")
+	alphaInit := "foo bar foo\nkeep stay\n"
+	if err := os.WriteFile(alphaPath, []byte(alphaInit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(alphaInit))
+	alphaSHA := hex.EncodeToString(sum[:])
+
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "file_edit",
+		"args": map[string]any{
+			"path":            "alpha.txt",
+			"replace_all":     true,
+			"expected_sha256": alphaSHA,
+			"edits": []any{
+				map[string]any{"old_text": "foo", "new_text": "FOO"},
+				map[string]any{"old_text": "keep", "new_text": "KEEP", "replace_all": false},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("file_edit inheriting top-level path/defaults: %v", err)
+	}
+	gotAlpha, err := os.ReadFile(alphaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotAlpha) != "FOO bar FOO\nKEEP stay\n" {
+		t.Fatalf("unexpected alpha.txt after inherited multi-edit: %q", string(gotAlpha))
+	}
+
+	// 2. Top-level path + edits[] mixing omitted per-edit path and explicit per-edit path.
+	betaPath := filepath.Join(ws, "beta.txt")
+	if err := os.WriteFile(betaPath, []byte("beta one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum2 := sha256.Sum256(gotAlpha)
+	alphaSHA2 := hex.EncodeToString(sum2[:])
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "file_edit",
+		"args": map[string]any{
+			"path":            "alpha.txt",
+			"expected_sha256": alphaSHA2,
+			"edits": []any{
+				map[string]any{"old_text": "stay", "new_text": "STAY"},
+				map[string]any{"path": "beta.txt", "old_text": "one", "new_text": "TWO"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("file_edit mixed inherited and explicit paths: %v", err)
+	}
+	gotAlpha2, _ := os.ReadFile(alphaPath)
+	gotBeta, _ := os.ReadFile(betaPath)
+	if string(gotAlpha2) != "FOO bar FOO\nKEEP STAY\n" {
+		t.Fatalf("unexpected alpha.txt after mixed edit: %q", string(gotAlpha2))
+	}
+	if string(gotBeta) != "beta TWO\n" {
+		t.Fatalf("unexpected beta.txt after mixed edit: %q", string(gotBeta))
+	}
+
+	// 3. project_id + top-level path + edits[] omitting per-edit path resolves under project root.
+	projRel := filepath.Join("projects", "subproj")
+	projAbs := filepath.Join(ws, projRel)
+	if err := os.MkdirAll(projAbs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "project_manage",
+		"args": map[string]any{
+			"action":     "upsert",
+			"project_id": "subproj",
+			"name":       "subproj",
+			"root_path":  projRel,
+		},
+	}); err != nil {
+		t.Fatalf("project_manage upsert: %v", err)
+	}
+	projFile := filepath.Join(projAbs, "main.go")
+	projInit := "package main\nvar a = 1\nvar b = 2\n"
+	if err := os.WriteFile(projFile, []byte(projInit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	projSum := sha256.Sum256([]byte(projInit))
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "file_edit",
+		"args": map[string]any{
+			"project_id":      "subproj",
+			"path":            "main.go",
+			"expected_sha256": hex.EncodeToString(projSum[:]),
+			"edits": []any{
+				map[string]any{"old_text": "var a = 1", "new_text": "var a = 10"},
+				map[string]any{"old_text": "var b = 2", "new_text": "var b = 20"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("project-routed file_edit inheriting top-level path: %v", err)
+	}
+	gotProj, err := os.ReadFile(projFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotProj) != "package main\nvar a = 10\nvar b = 20\n" {
+		t.Fatalf("unexpected project main.go: %q", string(gotProj))
 	}
 }

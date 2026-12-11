@@ -173,22 +173,7 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 		out["path"] = JoinProjectPath(projectRoot, argutil.Str(out, "path", ""))
 		delete(out, "project_id")
 	case "file_edit":
-		if rawEdits, ok := out["edits"].([]any); ok {
-			rewritten := make([]any, len(rawEdits))
-			for i, item := range rawEdits {
-				if m, ok := item.(map[string]any); ok {
-					cp := make(map[string]any, len(m))
-					for k, v := range m {
-						cp[k] = v
-					}
-					cp["path"] = JoinProjectPath(projectRoot, argutil.Str(cp, "path", ""))
-					rewritten[i] = cp
-				} else {
-					rewritten[i] = item
-				}
-			}
-			out["edits"] = rewritten
-		} else {
+		if !rewriteEditPaths(out, projectRoot) {
 			out["path"] = JoinProjectPath(projectRoot, argutil.Str(out, "path", ""))
 		}
 		delete(out, "project_id")
@@ -218,22 +203,7 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 		}
 		delete(out, "project_id")
 	case "multi_edit":
-		if rawEdits, ok := out["edits"].([]any); ok {
-			rewritten := make([]any, len(rawEdits))
-			for i, item := range rawEdits {
-				if m, ok := item.(map[string]any); ok {
-					cp := make(map[string]any, len(m))
-					for k, v := range m {
-						cp[k] = v
-					}
-					cp["path"] = JoinProjectPath(projectRoot, argutil.Str(cp, "path", ""))
-					rewritten[i] = cp
-				} else {
-					rewritten[i] = item
-				}
-			}
-			out["edits"] = rewritten
-		}
+		rewriteEditPaths(out, projectRoot)
 		delete(out, "project_id")
 	case "checkpoint_manage":
 		if paths := StringValues(out["paths"]); len(paths) > 0 {
@@ -251,6 +221,36 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 		delete(out, "project_id")
 	}
 	return out, nil
+}
+
+func rewriteEditPaths(out map[string]any, projectRoot string) bool {
+	rawEdits, ok := out["edits"].([]any)
+	if !ok {
+		return false
+	}
+	topPath := strings.TrimSpace(argutil.Str(out, "path", ""))
+	rewritten := make([]any, len(rawEdits))
+	for i, item := range rawEdits {
+		if m, ok := item.(map[string]any); ok {
+			cp := make(map[string]any, len(m))
+			for k, v := range m {
+				cp[k] = v
+			}
+			editPath := strings.TrimSpace(argutil.Str(cp, "path", ""))
+			if editPath == "" && topPath != "" {
+				editPath = topPath
+			}
+			cp["path"] = JoinProjectPath(projectRoot, editPath)
+			rewritten[i] = cp
+		} else {
+			rewritten[i] = item
+		}
+	}
+	out["edits"] = rewritten
+	if topPath != "" {
+		out["path"] = JoinProjectPath(projectRoot, topPath)
+	}
+	return true
 }
 
 // PrefixPatchPaths prefixes unified-diff header paths with projectRoot.
