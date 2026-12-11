@@ -39,10 +39,11 @@ jobs:
         run: |
           go vet ./...
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/gemini-harness_linux_amd64 ./cmd/gemini-harness
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/gemini-harness_linux_arm64 ./cmd/gemini-harness
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/gemini-harness_linux_amd64 ./cmd/gemini-harness
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/gemini-harness_linux_arm64 ./cmd/gemini-harness
+          gzip -9 -k dist/gemini-harness_linux_amd64 dist/gemini-harness_linux_arm64
           cp install.sh LICENSE dist/
-          (cd dist && sha256sum gemini-harness_linux_amd64 gemini-harness_linux_arm64 > SHA256SUMS)
+          (cd dist && sha256sum gemini-harness_linux_amd64 gemini-harness_linux_arm64 gemini-harness_linux_amd64.gz gemini-harness_linux_arm64.gz > SHA256SUMS)
 
       - name: Publish GitHub Release
         env:
@@ -60,6 +61,8 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             dist/gemini-harness_linux_amd64 \
             dist/gemini-harness_linux_arm64 \
+            dist/gemini-harness_linux_amd64.gz \
+            dist/gemini-harness_linux_arm64.gz \
             dist/install.sh \
             dist/LICENSE \
             dist/SHA256SUMS \

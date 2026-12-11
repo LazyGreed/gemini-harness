@@ -2,15 +2,20 @@ package release_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/release"
 )
@@ -114,8 +119,15 @@ func TestUpdateReportsAlreadyUpToDate(t *testing.T) {
 	target := writeExecutable(t, current, 0o755)
 	manifest := checksum(current) + "  gemini-harness_linux_amd64\n"
 	var out bytes.Buffer
+	fetch := func(_ context.Context, url string, _ int64) ([]byte, error) {
+		if strings.HasSuffix(url, "/SHA256SUMS") {
+			return []byte(manifest), nil
+		}
+		t.Fatalf("unexpected binary download when already up to date: %s", url)
+		return nil, nil
+	}
 
-	if err := release.UpdateWithConfig(context.Background(), &out, testConfig(target, fixtureFetch(current, manifest))); err != nil {
+	if err := release.UpdateWithConfig(context.Background(), &out, testConfig(target, fetch)); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if got := readFile(t, target); !bytes.Equal(got, current) {
@@ -149,7 +161,7 @@ func TestUpdatePreservesExecutableWhenDownloadFails(t *testing.T) {
 	target := writeExecutable(t, old, 0o755)
 	fetch := func(_ context.Context, url string, _ int64) ([]byte, error) {
 		if strings.HasSuffix(url, "/SHA256SUMS") {
-			return []byte(checksum(old) + "  gemini-harness_linux_amd64\n"), nil
+			return []byte(checksum([]byte("new binary")) + "  gemini-harness_linux_amd64\n"), nil
 		}
 		return nil, errors.New("connection reset")
 	}
@@ -266,5 +278,89 @@ func TestManifestDigest(t *testing.T) {
 func TestFetchHTTPSRejectsPlainHTTP(t *testing.T) {
 	if _, err := release.FetchHTTPS(context.Background(), "http://example.invalid/SHA256SUMS", release.MaxManifestSize); err == nil || !strings.Contains(err.Error(), "HTTPS is required") {
 		t.Fatalf("error = %v, want an HTTPS refusal", err)
+	}
+}
+
+func TestUpdatePrefersGzipAssetWhenListed(t *testing.T) {
+	old := []byte("old binary")
+	next := bytes.Repeat([]byte("new-elf-payload-"), 2048)
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	if _, err := zw.Write(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	compressed := gzBuf.Bytes()
+
+	target := writeExecutable(t, old, 0o700)
+	manifest := checksum(next) + "  gemini-harness_linux_amd64\n" + checksum(compressed) + "  gemini-harness_linux_amd64.gz\n"
+	var fetchedGz bool
+	fetch := func(_ context.Context, url string, _ int64) ([]byte, error) {
+		switch {
+		case strings.HasSuffix(url, "/SHA256SUMS"):
+			return []byte(manifest), nil
+		case strings.HasSuffix(url, "/gemini-harness_linux_amd64.gz"):
+			fetchedGz = true
+			return compressed, nil
+		default:
+			return nil, fmt.Errorf("unexpected URL %s", url)
+		}
+	}
+
+	var out bytes.Buffer
+	if err := release.UpdateWithConfig(context.Background(), &out, testConfig(target, fetch)); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if !fetchedGz {
+		t.Fatal("expected gzip asset to be downloaded")
+	}
+	if got := readFile(t, target); !bytes.Equal(got, next) {
+		t.Fatalf("installed payload mismatch: got %d bytes, want %d", len(got), len(next))
+	}
+}
+
+func TestFetchHTTPSWithClientParallelRangeAndFallback(t *testing.T) {
+	payload := make([]byte, 3<<20+123)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+
+	var rangeCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ranged" {
+			if r.Header.Get("Range") != "" {
+				rangeCalls.Add(1)
+			}
+			http.ServeContent(w, r, "asset", time.Unix(0, 0), bytes.NewReader(payload))
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload[:1024])
+	}))
+	defer srv.Close()
+
+	got, err := release.FetchHTTPSWithClient(context.Background(), srv.Client(), srv.URL+"/ranged", int64(len(payload)+1024))
+	if err != nil {
+		t.Fatalf("parallel fetch: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("parallel payload mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+	if rangeCalls.Load() < 2 {
+		t.Fatalf("rangeCalls = %d, want >= 2 parallel range requests", rangeCalls.Load())
+	}
+
+	fallback, err := release.FetchHTTPSWithClient(context.Background(), srv.Client(), srv.URL+"/plain", 8<<20)
+	if err != nil {
+		t.Fatalf("fallback fetch: %v", err)
+	}
+	if !bytes.Equal(fallback, payload[:1024]) {
+		t.Fatalf("fallback payload mismatch: got %d bytes, want 1024", len(fallback))
 	}
 }

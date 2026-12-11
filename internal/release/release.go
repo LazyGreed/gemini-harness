@@ -3,6 +3,8 @@
 package release
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,6 +37,11 @@ const (
 	MaxManifestSize = 1 << 20
 	maxBinarySize   = 256 << 20
 	maxRedirects    = 5
+	rangeMinSize    = 2 << 20
+	rangeWorkers    = 4
+	headTimeout     = 15 * time.Second
+	chunkTimeout    = 60 * time.Second
+	fetchTimeout    = 5 * time.Minute
 )
 
 // FetchFunc downloads one release asset, reading at most limit bytes.
@@ -87,14 +95,6 @@ func UpdateWithConfig(ctx context.Context, out io.Writer, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	binary, err := cfg.Fetch(ctx, cfg.BaseURL+"/"+asset, maxBinarySize)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", asset, err)
-	}
-	downloaded := sha256.Sum256(binary)
-	if hex.EncodeToString(downloaded[:]) != expected {
-		return fmt.Errorf("downloaded %s does not match its SHA256SUMS digest", asset)
-	}
 
 	current, err := fileDigest(target)
 	if err != nil {
@@ -104,11 +104,71 @@ func UpdateWithConfig(ctx context.Context, out io.Writer, cfg Config) error {
 		fmt.Fprintf(out, "gemini-harness %s is already up to date at %s\n", Version, target)
 		return nil
 	}
+
+	binary, err := fetchVerifiedBinary(ctx, out, cfg, manifest, asset, expected)
+	if err != nil {
+		return err
+	}
 	if err := install(target, mode, binary); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Updated gemini-harness at %s\n", target)
 	return nil
+}
+
+func fetchVerifiedBinary(ctx context.Context, out io.Writer, cfg Config, manifest []byte, asset, expected string) ([]byte, error) {
+	gzAsset := asset + ".gz"
+	if gzExpected, err := ManifestDigest(manifest, gzAsset); err == nil {
+		if out != nil {
+			fmt.Fprintf(out, "Downloading %s...\n", gzAsset)
+		}
+		compressed, err := cfg.Fetch(ctx, cfg.BaseURL+"/"+gzAsset, maxBinarySize)
+		if err != nil {
+			return nil, fmt.Errorf("download %s: %w", gzAsset, err)
+		}
+		gzSum := sha256.Sum256(compressed)
+		if hex.EncodeToString(gzSum[:]) != gzExpected {
+			return nil, fmt.Errorf("downloaded %s does not match its SHA256SUMS digest", gzAsset)
+		}
+		binary, err := gunzipLimited(compressed, maxBinarySize)
+		if err != nil {
+			return nil, fmt.Errorf("decompress %s: %w", gzAsset, err)
+		}
+		downloaded := sha256.Sum256(binary)
+		if hex.EncodeToString(downloaded[:]) != expected {
+			return nil, fmt.Errorf("decompressed %s does not match its SHA256SUMS digest", asset)
+		}
+		return binary, nil
+	}
+
+	if out != nil {
+		fmt.Fprintf(out, "Downloading %s...\n", asset)
+	}
+	binary, err := cfg.Fetch(ctx, cfg.BaseURL+"/"+asset, maxBinarySize)
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", asset, err)
+	}
+	downloaded := sha256.Sum256(binary)
+	if hex.EncodeToString(downloaded[:]) != expected {
+		return nil, fmt.Errorf("downloaded %s does not match its SHA256SUMS digest", asset)
+	}
+	return binary, nil
+}
+
+func gunzipLimited(compressed []byte, limit int64) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	data, err := io.ReadAll(io.LimitReader(zr, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("decompressed payload exceeds %d bytes", limit)
+	}
+	return data, nil
 }
 
 // inspectExecutable validates the running executable and every ancestor
@@ -286,21 +346,37 @@ func install(target string, mode os.FileMode, binary []byte) error {
 	return nil
 }
 
-var httpClient = &http.Client{
-	Timeout: 2 * time.Minute,
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" {
-			return errors.New("refusing a redirect away from HTTPS")
-		}
-		if len(via) >= maxRedirects {
-			return errors.New("too many redirects")
-		}
-		return nil
-	},
+func checkHTTPSRedirect(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return errors.New("refusing a redirect away from HTTPS")
+	}
+	if len(via) >= maxRedirects {
+		return errors.New("too many redirects")
+	}
+	return nil
 }
 
+func newDefaultHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = rangeWorkers * 2
+	return &http.Client{
+		Transport:     transport,
+		Timeout:       fetchTimeout,
+		CheckRedirect: checkHTTPSRedirect,
+	}
+}
+
+var httpClient = newDefaultHTTPClient()
+
 // FetchHTTPS downloads release assets over HTTPS only, with bounded bodies.
+// Large assets use parallel HTTP range requests when supported by the server.
 func FetchHTTPS(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
+	return FetchHTTPSWithClient(ctx, httpClient, rawURL, limit)
+}
+
+// FetchHTTPSWithClient downloads a release asset using client while enforcing
+// HTTPS-only redirects and bounded body sizes.
+func FetchHTTPSWithClient(ctx context.Context, client *http.Client, rawURL string, limit int64) ([]byte, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid release URL: %w", err)
@@ -308,11 +384,29 @@ func FetchHTTPS(ctx context.Context, rawURL string, limit int64) ([]byte, error)
 	if parsed.Scheme != "https" {
 		return nil, fmt.Errorf("refusing to download %s: HTTPS is required", rawURL)
 	}
+	if client == nil {
+		client = httpClient
+	}
+	guarded := *client
+	guarded.CheckRedirect = checkHTTPSRedirect
+	if guarded.Timeout == 0 {
+		guarded.Timeout = fetchTimeout
+	}
+
+	if limit > MaxManifestSize {
+		if data, ok, err := fetchHTTPSParallel(ctx, &guarded, rawURL, limit); ok {
+			return data, err
+		}
+	}
+	return fetchHTTPSSingle(ctx, &guarded, rawURL, limit)
+}
+
+func fetchHTTPSSingle(ctx context.Context, client *http.Client, rawURL string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -328,4 +422,103 @@ func FetchHTTPS(ctx context.Context, rawURL string, limit int64) ([]byte, error)
 		return nil, fmt.Errorf("%s: response exceeds %d bytes", rawURL, limit)
 	}
 	return body, nil
+}
+
+func fetchHTTPSParallel(ctx context.Context, client *http.Client, rawURL string, limit int64) ([]byte, bool, error) {
+	headCtx, cancel := context.WithTimeout(ctx, headTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(headCtx, http.MethodHead, rawURL, nil)
+	if err != nil {
+		return nil, false, nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false, nil
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, nil
+	}
+	total := resp.ContentLength
+	if total > limit {
+		return nil, true, fmt.Errorf("%s: response exceeds %d bytes", rawURL, limit)
+	}
+	if total < rangeMinSize || !strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes") {
+		return nil, false, nil
+	}
+	finalURL := resp.Request.URL.String()
+	if !strings.HasPrefix(finalURL, "https://") {
+		return nil, false, nil
+	}
+
+	buf := make([]byte, total)
+	chunkSize := (total + rangeWorkers - 1) / rangeWorkers
+	dlCtx, dlCancel := context.WithCancel(ctx)
+	defer dlCancel()
+
+	var (
+		wg       sync.WaitGroup
+		firstErr error
+		errOnce  sync.Once
+	)
+	for i := range rangeWorkers {
+		start := int64(i) * chunkSize
+		if start >= total {
+			break
+		}
+		end := min(start+chunkSize-1, total-1)
+		wg.Add(1)
+		go func(start, end int64) {
+			defer wg.Done()
+			if err := fetchHTTPSRange(dlCtx, client, finalURL, start, end, buf[start:end+1]); err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					dlCancel()
+				})
+			}
+		}(start, end)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		return nil, false, nil
+	}
+	return buf, true, nil
+}
+
+func fetchHTTPSRange(ctx context.Context, client *http.Client, targetURL string, start, end int64, dst []byte) error {
+	var lastErr error
+	for range 2 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, chunkTimeout)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			cancel()
+			return err
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			cancel()
+			return fmt.Errorf("range %d-%d: unexpected status %s", start, end, resp.Status)
+		}
+		_, err = io.ReadFull(resp.Body, dst)
+		resp.Body.Close()
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+	}
+	return lastErr
 }
