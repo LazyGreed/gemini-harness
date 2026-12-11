@@ -57,6 +57,13 @@
     return data;
   }
 
+  function fmtTime24(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
   function clearEl(el) {
     while (el.firstChild) el.removeChild(el.firstChild);
   }
@@ -152,7 +159,7 @@
         }
         if (m.created_at) {
           const ts = document.createElement("span");
-          ts.textContent = new Date(m.created_at).toLocaleTimeString();
+          ts.textContent = fmtTime24(m.created_at);
           meta.appendChild(ts);
         }
         head.appendChild(meta);
@@ -219,7 +226,7 @@
         title.textContent = c.scope;
         const sub = document.createElement("div");
         sub.className = "row-sub";
-        const exp = c.expires_at ? new Date(c.expires_at).toLocaleTimeString() : "";
+        const exp = fmtTime24(c.expires_at);
         sub.textContent = `${c.holder_handle || c.holder_principal}${c.note ? " · " + c.note : ""}${exp ? " · exp " + exp : ""}`;
         left.appendChild(title);
         left.appendChild(sub);
