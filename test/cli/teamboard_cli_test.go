@@ -111,4 +111,37 @@ func TestTeamBoardCLIHelpAndValidation(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("teamboard serve extra-arg: expected exit 2, got %d (stderr=%s)", code, errBuf.String())
 	}
+
+	// Non-loopback --ui-listen on serve and --listen on ui must fail with exit 2.
+	for _, argv := range [][]string{
+		{"--workspace-root", root, "teamboard", "serve", "--ui-listen", "0.0.0.0:8768"},
+		{"--workspace-root", root, "teamboard", "ui", "--listen", "0.0.0.0:8768"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		code, _ = cli.Run(context.Background(), argv, info, &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("%v: expected exit 2, got %d (stderr=%s)", argv, code, errBuf.String())
+		}
+	}
+
+	// teamboard profile set --board persists default board and appears in list.
+	out.Reset()
+	errBuf.Reset()
+	code, err = cli.Run(context.Background(), []string{
+		"--workspace-root", root,
+		"teamboard", "profile", "set", "with-board",
+		"--url", "https://board.kosal.dev",
+		"--token", "tok-secret-123",
+		"--board", "ops",
+	}, info, &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("profile set --board failed: code=%d err=%v stderr=%s", code, err, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code, err = cli.Run(context.Background(), []string{"--workspace-root", root, "teamboard", "profile", "list"}, info, &out, &errBuf)
+	if err != nil || code != 0 || !strings.Contains(out.String(), `"board": "ops"`) {
+		t.Fatalf("profile list missing board ops: code=%d err=%v out=%s", code, err, out.String())
+	}
 }

@@ -77,6 +77,11 @@ func (ps *ProfileStore) FilePath() string {
 
 // Set creates or updates a named credential profile and persists it atomically (0600).
 func (ps *ProfileStore) Set(name, rawURL, token string) error {
+	return ps.SetWithBoard(name, rawURL, token, "")
+}
+
+// SetWithBoard creates or updates a named credential profile with an optional default board name.
+func (ps *ProfileStore) SetWithBoard(name, rawURL, token, board string) error {
 	cleanName := strings.TrimSpace(name)
 	if !validProfileName.MatchString(cleanName) {
 		return fmt.Errorf("%w: invalid profile name %q (use 1-64 chars: a-z, A-Z, 0-9, ., _, -)", ErrInvalidArgument, name)
@@ -92,6 +97,14 @@ func (ps *ProfileStore) Set(name, rawURL, token string) error {
 	if cleanToken == "" {
 		return fmt.Errorf("%w: profile token is required", ErrInvalidArgument)
 	}
+	cleanBoard := strings.TrimSpace(board)
+	if cleanBoard != "" {
+		normalized, err := normalizeBoardName(cleanBoard)
+		if err != nil {
+			return fmt.Errorf("%w: invalid profile board: %w", ErrInvalidArgument, err)
+		}
+		cleanBoard = normalized
+	}
 
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -101,6 +114,7 @@ func (ps *ProfileStore) Set(name, rawURL, token string) error {
 		Name:      cleanName,
 		URL:       cleanURL,
 		Token:     cleanToken,
+		Board:     cleanBoard,
 		UpdatedAt: ps.now(),
 	}
 	if err := ps.saveLocked(); err != nil {
@@ -131,6 +145,7 @@ func (ps *ProfileStore) List() []CredentialProfileSummary {
 		out = append(out, CredentialProfileSummary{
 			Name:      p.Name,
 			URL:       p.URL,
+			Board:     p.Board,
 			HasToken:  p.Token != "",
 			UpdatedAt: p.UpdatedAt,
 		})

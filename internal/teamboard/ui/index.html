@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{.Token}}">
+  <title>Team Board</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Team Board</h1>
+      <span id="mode-badge" class="badge">LOADING</span>
+      <span id="sse-badge" class="badge badge-muted">SSE: connecting</span>
+    </div>
+    <div class="controls">
+      <label id="profile-wrap" class="field hidden">
+        <span>Profile</span>
+        <select id="profile-select"></select>
+      </label>
+      <label class="field">
+        <span>Board</span>
+        <select id="board-select" class="hidden"></select>
+        <input id="board-input" type="text" placeholder="default" autocomplete="off">
+      </label>
+      <button id="btn-refresh" type="button" class="btn">Refresh</button>
+    </div>
+  </header>
+
+  <div id="status-banner" class="banner hidden" role="status"></div>
+
+  <main class="grid">
+    <section class="panel panel-messages">
+      <div class="panel-head">
+        <h2>Messages <span id="msg-count" class="count">0</span></h2>
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab active" data-kind="all">All</button>
+          <button type="button" class="tab" data-kind="blocker">Blockers <span id="blocker-count" class="count">0</span></button>
+          <button type="button" class="tab" data-kind="decision">Decisions</button>
+          <button type="button" class="tab" data-kind="message">Messages</button>
+        </div>
+      </div>
+      <div id="messages-list" class="feed"></div>
+
+      <form id="post-form" class="composer hidden">
+        <input id="post-handle" type="text" placeholder="Operator" maxlength="64">
+        <input id="post-body" type="text" placeholder="Post operator note to board..." required>
+        <button type="submit" class="btn btn-primary">Post</button>
+      </form>
+    </section>
+
+    <aside class="sidebar">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Participants <span id="part-count" class="count">0</span></h2>
+        </div>
+        <div id="participants-list" class="list"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Active Claims <span id="claim-count" class="count">0</span></h2>
+        </div>
+        <div id="claims-list" class="list"></div>
+      </section>
+
+      <section id="member-panel" class="panel hidden">
+        <div class="panel-head">
+          <h2>Members <span id="member-count" class="count">0</span></h2>
+        </div>
+        <div id="members-list" class="list"></div>
+        <form id="member-form" class="member-form">
+          <input id="member-principal" type="text" placeholder="principal (e.g. alice@example.com)" required>
+          <input id="member-label" type="text" placeholder="label (optional)" maxlength="64">
+          <button type="submit" class="btn btn-primary">Add Member</button>
+        </form>
+        <div id="token-box" class="token-box hidden"></div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

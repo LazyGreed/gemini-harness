@@ -168,6 +168,7 @@ type CredentialProfile struct {
 	Name      string    `json:"name"`
 	URL       string    `json:"url"`
 	Token     string    `json:"token"`
+	Board     string    `json:"board,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -175,6 +176,7 @@ type CredentialProfile struct {
 type CredentialProfileSummary struct {
 	Name      string    `json:"name"`
 	URL       string    `json:"url"`
+	Board     string    `json:"board,omitempty"`
 	HasToken  bool      `json:"has_token"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
