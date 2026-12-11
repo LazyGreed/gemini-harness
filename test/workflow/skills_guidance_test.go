@@ -464,14 +464,24 @@ func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 	// 1. Guidance project bootstrap: AGENTS.md, GEMINI.md, CLAUDE.md + nested src/nested guidance.
 	boot := call(t, m, "workspace_bootstrap", map[string]any{"project_id": "guidance"})
 	eff := getRow(boot, "effective_context")
-	if got := strField(getRow(eff, "CLAUDE.md"), "content"); !strings.Contains(got, "Project CLAUDE.md") {
-		t.Fatalf("expected project CLAUDE.md override, got %v", eff)
+	merged := strField(eff, "merged_content")
+	if !strings.Contains(merged, "Project CLAUDE.md") {
+		t.Fatalf("expected project CLAUDE.md override in merged_content, got %v", eff)
 	}
-	if got := strField(getRow(eff, "AGENTS.md"), "content"); !strings.Contains(got, "Project AGENTS.md") {
-		t.Fatalf("expected project AGENTS.md, got %v", eff)
+	if !strings.Contains(merged, "Project AGENTS.md") {
+		t.Fatalf("expected project AGENTS.md in merged_content, got %v", eff)
 	}
-	if got := strField(getRow(eff, "GEMINI.md"), "content"); !strings.Contains(got, "Project GEMINI.md") {
-		t.Fatalf("expected project GEMINI.md, got %v", eff)
+	if !strings.Contains(merged, "Project GEMINI.md") {
+		t.Fatalf("expected project GEMINI.md in merged_content, got %v", eff)
+	}
+	for _, docName := range []string{"AGENTS.md", "GEMINI.md", "CLAUDE.md"} {
+		docRow := getRow(eff, docName)
+		if strField(docRow, "source") != "project" {
+			t.Fatalf("expected %s source=project, got %v", docName, docRow)
+		}
+		if got := strField(docRow, "content"); got != "" {
+			t.Fatalf("expected deduplicated %s content omitted when merged_content is populated, got %q", docName, got)
+		}
 	}
 
 	nestedRaw, ok := boot["nested_guidance"].([]any)
@@ -515,8 +525,11 @@ func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 	// 2. Project B: CLAUDE.md-only fallback and zero nested leakage from guidance project.
 	bootB := call(t, m, "workspace_bootstrap", map[string]any{"project_id": "project_b"})
 	effB := getRow(bootB, "effective_context")
-	if got := strField(getRow(effB, "CLAUDE.md"), "content"); !strings.Contains(got, "Project B CLAUDE-ONLY") {
-		t.Fatalf("expected project_b CLAUDE.md fallback, got %v", effB)
+	if got := strField(effB, "merged_content"); !strings.Contains(got, "Project B CLAUDE-ONLY") {
+		t.Fatalf("expected project_b CLAUDE.md fallback in merged_content, got %v", effB)
+	}
+	if strField(getRow(effB, "CLAUDE.md"), "source") != "project" || strField(getRow(effB, "CLAUDE.md"), "content") != "" {
+		t.Fatalf("expected deduplicated CLAUDE.md metadata for project_b, got %v", effB)
 	}
 	if _, exists := effB["AGENTS.md"]; exists {
 		t.Fatalf("project_b should not have AGENTS.md: %v", effB)
@@ -642,5 +655,116 @@ func TestPiPackageSkillDiscoveryAndCompactSkillList(t *testing.T) {
 	readRef := call(t, m, "skill_manage", map[string]any{"action": "read_file", "project_id": "p", "name": "ws-pkg-root", "path": "notes.txt"})
 	if !strings.Contains(strField(readRef, "content"), "package ref note") {
 		t.Fatalf("expected package reference file content, got %v", readRef)
+	}
+}
+
+func TestWorkspaceBootstrapAutoResolveProjectAndGuidanceStatErr(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, repo, _ := fixture(t)
+
+	testutil.WriteFile(t, filepath.Join(repo, "AGENTS.md"), "# AutoProject AGENTS\n")
+	testutil.WriteFile(t, filepath.Join(repo, "src", "nested", "AGENTS.md"), "# Nested Rule\n")
+	testutil.WriteFile(t, filepath.Join(repo, "src", "nested", "helper.go"), "package nested\n")
+	writeSkill(t, filepath.Join(repo, "skills"), "proj-auto-skill", "auto-resolved project skill", "BODY_AUTO")
+
+	// Nested sub-project to verify longest-prefix match wins over parent project.
+	subRepo := filepath.Join(repo, "subproj")
+	testutil.WriteFile(t, filepath.Join(subRepo, "AGENTS.md"), "# SubProject AGENTS\n")
+	testutil.WriteFile(t, filepath.Join(subRepo, "main.go"), "package main\n")
+
+	m := start(t, root, nil)
+	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "auto-proj", "name": "Auto Project", "root_path": "p"})
+	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "sub-proj", "name": "Sub Project", "root_path": "p/subproj"})
+
+	// 1. workspace_bootstrap(path=...) without project_id auto-resolves project, effective_context, and skills.
+	boot := call(t, m, "workspace_bootstrap", map[string]any{"path": "p/src/nested/helper.go"})
+	if strField(boot, "project_id") != "auto-proj" || strField(boot, "project_dir") != "p" {
+		t.Fatalf("expected auto-resolved project_id=auto-proj project_dir=p, got %v / %v", boot["project_id"], boot["project_dir"])
+	}
+	if !strings.Contains(strField(getRow(boot, "effective_context"), "merged_content"), "AutoProject AGENTS") {
+		t.Fatalf("expected AutoProject AGENTS in effective_context, got %v", boot["effective_context"])
+	}
+	byDir := skillMapByDir(t, boot)
+	if _, ok := byDir["proj-auto-skill"]; !ok {
+		t.Fatalf("expected project-local skill proj-auto-skill in auto-resolved bootstrap, got %v", byDir)
+	}
+
+	// 2. Longest-prefix match picks sub-proj over auto-proj.
+	subBoot := call(t, m, "workspace_bootstrap", map[string]any{"path": "p/subproj/main.go"})
+	if strField(subBoot, "project_id") != "sub-proj" || strField(subBoot, "project_dir") != "p/subproj" {
+		t.Fatalf("expected longest-prefix match sub-proj, got %v / %v", subBoot["project_id"], subBoot["project_dir"])
+	}
+
+	// 3. Project name / case-insensitive name / normalized root_path resolution.
+	for _, ref := range []string{"Auto Project", "auto project", "./p/"} {
+		b := call(t, m, "workspace_bootstrap", map[string]any{"project_id": ref})
+		if strField(b, "project_id") != "auto-proj" {
+			t.Fatalf("expected bootstrap(%q) to resolve to auto-proj, got %v", ref, b["project_id"])
+		}
+		gotProj := call(t, m, "project_manage", map[string]any{"action": "get", "project_id": ref})
+		if strField(getRow(gotProj, "project"), "project_id") != "auto-proj" {
+			t.Fatalf("expected project_manage(get, %q) to resolve to auto-proj, got %v", ref, gotProj)
+		}
+	}
+
+	// 4. guidanceForPath with non-existent future file succeeds (no shadowed %!w(<nil>) error),
+	//    while non-ENOENT stat error (file-as-directory ENOTDIR) returns a real wrapped error.
+	futureDocs, err := m.GuidanceForPath("auto-proj", "src/nested/not_created_yet.go")
+	if err != nil {
+		t.Fatalf("expected missing target file to resolve ancestor guidance, got err: %v", err)
+	}
+	if len(futureDocs) != 2 {
+		t.Fatalf("expected 2 ancestor guidance docs for missing file, got %d: %+v", len(futureDocs), futureDocs)
+	}
+	_, statErr := m.GuidanceForPath("auto-proj", "src/nested/helper.go/impossible")
+	if statErr == nil {
+		t.Fatal("expected non-ENOENT stat error for path through regular file")
+	}
+	if strings.Contains(statErr.Error(), "%!w(<nil>)") {
+		t.Fatalf("guidanceForPath returned shadowed nil error: %v", statErr)
+	}
+}
+
+func TestSkillManageListQueryScopeAndCompact(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, repo, _ := fixture(t)
+
+	longDesc := "Comprehensive verification and deployment playbook covering end-to-end automated testing, rollback safety, and production canary gates."
+	writeSkill(t, filepath.Join(repo, "skills"), "deploy-guard", longDesc, "PROJ_BODY")
+	writeSkill(t, filepath.Join(root, "skills"), "ws-helper", "Workspace linting helper", "WS_BODY")
+	writeSkill(t, filepath.Join(home, ".agents", "skills"), "user-notes", "Personal deployment notes", "USER_BODY")
+
+	m := start(t, root, nil)
+	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
+
+	// Query matches case-insensitively against name and description.
+	qRes := call(t, m, "skill_manage", map[string]any{"action": "list", "project_id": "p", "query": "DEPLOYMENT"})
+	qMap := skillMapByDir(t, qRes)
+	if len(qMap) != 2 || qMap["deploy-guard"] == nil || qMap["user-notes"] == nil {
+		t.Fatalf("expected query=DEPLOYMENT to match deploy-guard and user-notes, got %v", qMap)
+	}
+
+	// Scope filter restricts to requested scope.
+	sRes := call(t, m, "skill_manage", map[string]any{"action": "list", "project_id": "p", "scope": "workspace"})
+	sMap := skillMapByDir(t, sRes)
+	if len(sMap) != 1 || sMap["ws-helper"] == nil {
+		t.Fatalf("expected scope=workspace to return only ws-helper, got %v", sMap)
+	}
+	rejected(t, m, "skill_manage", map[string]any{"action": "list", "project_id": "p", "scope": "invalid"}, "unsupported skill scope")
+
+	// Compact mode truncates description to <=80 runes and omits full host path.
+	cRes := call(t, m, "skill_manage", map[string]any{"action": "list", "project_id": "p", "compact": true})
+	cMap := skillMapByDir(t, cRes)
+	guard := cMap["deploy-guard"]
+	if guard == nil {
+		t.Fatalf("missing deploy-guard in compact list: %v", cMap)
+	}
+	if desc := strField(guard, "description"); len([]rune(desc)) > 80 || !strings.HasSuffix(desc, "...") {
+		t.Fatalf("expected compact description <=80 runes ending in ..., got len=%d %q", len([]rune(desc)), desc)
+	}
+	if p := strField(guard, "path"); p != "" {
+		t.Fatalf("expected compact skill_list to omit path, got %q", p)
 	}
 }

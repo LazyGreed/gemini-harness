@@ -102,8 +102,12 @@ func TestWorkspaceBootstrapLeanIncludesAgentsMD(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected AGENTS.md in effective_context on full=false, got %+v", res)
 	}
-	if !strings.Contains(agents["content"].(string), "Stay deterministic.") {
-		t.Fatalf("unexpected AGENTS.md content: %+v", agents)
+	if agents["source"] != "root" {
+		t.Fatalf("unexpected AGENTS.md source: %+v", agents)
+	}
+	merged, _ := eff["merged_content"].(string)
+	if !strings.Contains(merged, "Stay deterministic.") {
+		t.Fatalf("unexpected AGENTS.md merged_content: %+v", eff)
 	}
 }
 

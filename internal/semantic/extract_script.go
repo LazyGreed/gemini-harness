@@ -85,7 +85,9 @@ func extractScript(relPath string, src []byte) extractedFile {
 			continue
 		}
 
+		indent := leadingIndent(cleanLine)
 		declaredName := ""
+		openedClass := false
 
 		switch {
 		case reScriptFunc.MatchString(trimmed):
@@ -105,6 +107,7 @@ func extractScript(relPath string, src []byte) extractedFile {
 			declaredName = m[4]
 			currentClass = declaredName
 			classBraceDepth = strings.Count(cleanLine, "{") - strings.Count(cleanLine, "}")
+			openedClass = true
 			out.Symbols = append(out.Symbols, Symbol{
 				Name:     declaredName,
 				Kind:     KindClass,
@@ -137,26 +140,32 @@ func extractScript(relPath string, src []byte) extractedFile {
 			})
 		case reScriptConst.MatchString(trimmed):
 			m := reScriptConst.FindStringSubmatch(trimmed)
-			declaredName = m[2]
-			out.Symbols = append(out.Symbols, Symbol{
-				Name:     declaredName,
-				Kind:     KindConst,
-				File:     relPath,
-				Package:  out.Package,
-				Line:     lineNum,
-				Exported: strings.TrimSpace(m[1]) != "",
-			})
+			exported := strings.TrimSpace(m[1]) != ""
+			if indent == 0 || exported {
+				declaredName = m[2]
+				out.Symbols = append(out.Symbols, Symbol{
+					Name:     declaredName,
+					Kind:     KindConst,
+					File:     relPath,
+					Package:  out.Package,
+					Line:     lineNum,
+					Exported: exported,
+				})
+			}
 		case reScriptVar.MatchString(trimmed):
 			m := reScriptVar.FindStringSubmatch(trimmed)
-			declaredName = m[2]
-			out.Symbols = append(out.Symbols, Symbol{
-				Name:     declaredName,
-				Kind:     KindVar,
-				File:     relPath,
-				Package:  out.Package,
-				Line:     lineNum,
-				Exported: strings.TrimSpace(m[1]) != "",
-			})
+			exported := strings.TrimSpace(m[1]) != ""
+			if indent == 0 || exported {
+				declaredName = m[2]
+				out.Symbols = append(out.Symbols, Symbol{
+					Name:     declaredName,
+					Kind:     KindVar,
+					File:     relPath,
+					Package:  out.Package,
+					Line:     lineNum,
+					Exported: exported,
+				})
+			}
 		default:
 			if currentClass != "" && reScriptMethod.MatchString(cleanLine) {
 				m := reScriptMethod.FindStringSubmatch(cleanLine)
@@ -175,12 +184,13 @@ func extractScript(relPath string, src []byte) extractedFile {
 					})
 				}
 			}
-			if currentClass != "" {
-				classBraceDepth += strings.Count(cleanLine, "{") - strings.Count(cleanLine, "}")
-				if classBraceDepth <= 0 {
-					currentClass = ""
-					classBraceDepth = 0
-				}
+		}
+
+		if currentClass != "" && !openedClass {
+			classBraceDepth += strings.Count(cleanLine, "{") - strings.Count(cleanLine, "}")
+			if classBraceDepth <= 0 {
+				currentClass = ""
+				classBraceDepth = 0
 			}
 		}
 

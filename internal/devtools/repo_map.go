@@ -22,6 +22,7 @@ import (
 var skipDirs = map[string]bool{
 	".git":         true,
 	".harness":     true,
+	".wt":          true,
 	"node_modules": true,
 	"vendor":       true,
 	"target":       true,
@@ -32,19 +33,52 @@ var skipDirs = map[string]bool{
 	"venv":         true,
 }
 
+var skipFileExts = map[string]bool{
+	".png":   true,
+	".jpg":   true,
+	".jpeg":  true,
+	".gif":   true,
+	".webp":  true,
+	".svg":   true,
+	".ico":   true,
+	".woff":  true,
+	".woff2": true,
+	".ttf":   true,
+	".eot":   true,
+	".pdf":   true,
+	".zip":   true,
+	".tar":   true,
+	".gz":    true,
+	".pyc":   true,
+	".wasm":  true,
+	".css":   true,
+	".map":   true,
+}
+
+var skipFileNames = map[string]bool{
+	"package-lock.json": true,
+	"Cargo.lock":        true,
+	"uv.lock":           true,
+	"go.sum":            true,
+}
+
+var jsSigRegex = regexp.MustCompile(`^(?:export\s+)?(?:async\s+)?(?:function|class)\s+[A-Za-z0-9_]+[^\n{]*`)
+
 var sigRegexByExt = map[string]*regexp.Regexp{
 	".py":   regexp.MustCompile(`^(?:async\s+)?(?:def|class)\s+[A-Za-z0-9_]+[^\n]*`),
 	".ts":   regexp.MustCompile(`^(?:export\s+)?(?:async\s+)?(?:function|class|interface|type)\s+[A-Za-z0-9_]+[^\n{]*`),
 	".tsx":  regexp.MustCompile(`^(?:export\s+)?(?:async\s+)?(?:function|class|interface|type)\s+[A-Za-z0-9_]+[^\n{]*`),
-	".js":   regexp.MustCompile(`^(?:export\s+)?(?:async\s+)?(?:function|class)\s+[A-Za-z0-9_]+[^\n{]*`),
-	".mjs":  regexp.MustCompile(`^(?:export\s+)?(?:async\s+)?(?:function|class)\s+[A-Za-z0-9_]+[^\n{]*`),
+	".js":   jsSigRegex,
+	".jsx":  jsSigRegex,
+	".mjs":  jsSigRegex,
+	".cjs":  jsSigRegex,
 	".rs":   regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl)\s+[A-Za-z0-9_<>: ]+`),
 	".c":    regexp.MustCompile(`^(?:static\s+|inline\s+|extern\s+)?(?:struct|enum|typedef|[A-Za-z_][A-Za-z0-9_* ]+\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\))`),
 	".h":    regexp.MustCompile(`^(?:static\s+|inline\s+|extern\s+)?(?:struct|enum|typedef|[A-Za-z_][A-Za-z0-9_* ]+\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\))`),
 	".cc":   regexp.MustCompile(`^(?:template\s*<[^>]+>\s*)?(?:class|struct|enum|namespace|virtual\s+[A-Za-z0-9_:<> *&]+)\s+[A-Za-z0-9_:]+[^\n{]*`),
 	".cpp":  regexp.MustCompile(`^(?:template\s*<[^>]+>\s*)?(?:class|struct|enum|namespace|virtual\s+[A-Za-z0-9_:<> *&]+)\s+[A-Za-z0-9_:]+[^\n{]*`),
 	".hpp":  regexp.MustCompile(`^(?:template\s*<[^>]+>\s*)?(?:class|struct|enum|namespace|virtual\s+[A-Za-z0-9_:<> *&]+)\s+[A-Za-z0-9_:]+[^\n{]*`),
-	".java": regexp.MustCompile(`^(?:public|private|protected)?\s*(?:static\s+|final\s+|abstract\s+)?(?:class|interface|enum|record|[A-Za-z0-9_<>[\]]+\s+[A-Za-z0-9_]+\s*\([^;]*\))`),
+	".java": regexp.MustCompile(`^(?:public|private|protected)?\s*(?:static\s+|final\s+|abstract\s+)?(?:class|interface|enum|record|[A-Za-z0-9_<>\[\]]+\s+[A-Za-z0-9_]+\s*\([^;]*\))`),
 	".kt":   regexp.MustCompile(`^(?:public|private|internal|open|data|sealed|suspend)?\s*(?:fun|class|interface|object)\s+[A-Za-z0-9_<>]+[^\n{]*`),
 	".rb":   regexp.MustCompile(`^(?:def|class|module)\s+[A-Za-z0-9_.:!?=]+[^\n]*`),
 	".php":  regexp.MustCompile(`^(?:public|private|protected)?\s*(?:static\s+)?(?:function|class|interface|trait)\s+[A-Za-z0-9_]+[^\n{]*`),
@@ -69,6 +103,12 @@ type RepoMapResult struct {
 	Files     int    `json:"files"`
 	Truncated bool   `json:"truncated"`
 	Map       string `json:"map"`
+}
+
+type repoMapEntry struct {
+	absPath       string
+	relPath       string
+	deprioritized bool
 }
 
 // BuildRepoMap walks a directory and emits file paths + top-level signatures.
@@ -108,7 +148,10 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 		wsCanon, _ = filepath.Abs(workspaceRoot)
 	}
 
-	var files []string
+	// Collect beyond maxFiles before sorting by priority so tests/docs cannot
+	// exhaust the budget before primary source directories (src/, internal/).
+	walkCap := max(maxFiles*10, 5000)
+	var entries []repoMapEntry
 	truncated := false
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -122,7 +165,7 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 			return nil
 		}
 		if d.IsDir() {
-			if rel != "." && (skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
+			if rel != "." && isSkippedRepoDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			depth := 0
@@ -134,27 +177,46 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 			}
 			return nil
 		}
+		if isSkippedRepoFile(d.Name()) {
+			return nil
+		}
 		if !opts.HostMode && !isPathWithinRoot(p, wsCanon) {
 			return nil
 		}
-		if len(files) >= maxFiles {
+		if len(entries) >= walkCap {
 			truncated = true
 			return fs.SkipAll
 		}
-		files = append(files, p)
+		slashRel := filepath.ToSlash(rel)
+		entries = append(entries, repoMapEntry{
+			absPath:       p,
+			relPath:       slashRel,
+			deprioritized: isDeprioritizedPath(slashRel),
+		})
 		return nil
 	})
 	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
 		return RepoMapResult{}, fmt.Errorf("repo_map: walk %s: %w", relPath, walkErr)
 	}
-	sort.Strings(files)
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].deprioritized != entries[j].deprioritized {
+			return !entries[i].deprioritized
+		}
+		return entries[i].relPath < entries[j].relPath
+	})
+
+	if len(entries) > maxFiles {
+		entries = entries[:maxFiles]
+		truncated = true
+	}
+
+	maxSigs := dynamicSigCap(len(entries))
 
 	var sb strings.Builder
-	for _, f := range files {
-		rel, _ := filepath.Rel(root, f)
-		rel = filepath.ToSlash(rel)
-		entry := rel + "\n"
-		sigs := extractSignatures(f, customRe)
+	for _, e := range entries {
+		entry := e.relPath + "\n"
+		sigs := extractSignatures(e.absPath, customRe, maxSigs)
 		for _, s := range sigs {
 			entry += "  " + s + "\n"
 		}
@@ -167,10 +229,50 @@ func BuildRepoMap(workspaceRoot string, opts RepoMapOptions) (RepoMapResult, err
 	return RepoMapResult{
 		OK:        true,
 		Root:      relPath,
-		Files:     len(files),
+		Files:     len(entries),
 		Truncated: truncated,
 		Map:       strings.TrimRight(sb.String(), "\n"),
 	}, nil
+}
+
+func isSkippedRepoDir(name string) bool {
+	return skipDirs[name] || strings.HasPrefix(name, ".venv") || strings.HasPrefix(name, ".")
+}
+
+func isSkippedRepoFile(name string) bool {
+	if skipFileNames[name] {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	return skipFileExts[ext]
+}
+
+func isDeprioritizedPath(slashRel string) bool {
+	parts := strings.Split(slashRel, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		switch strings.ToLower(parts[i]) {
+		case "tests", "test", "__tests__", "docs", "doc":
+			return true
+		}
+	}
+	base := strings.ToLower(parts[len(parts)-1])
+	if strings.Contains(base, "_test.") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") || strings.HasPrefix(base, "test_") {
+		return true
+	}
+	return false
+}
+
+// dynamicSigCap scales per-file signature caps down as repository breadth grows so
+// max_chars doesn't exhaust on the first few letters of the alphabet.
+func dynamicSigCap(fileCount int) int {
+	switch {
+	case fileCount > 100:
+		return 8
+	case fileCount > 50:
+		return 12
+	default:
+		return 0 // use per-extractor default (25 Go, 20 regex)
+	}
 }
 
 func isPathWithinRoot(path, canonRoot string) bool {
@@ -194,22 +296,26 @@ func isPathWithinRoot(path, canonRoot string) bool {
 	return true
 }
 
-func extractSignatures(path string, customRe *regexp.Regexp) []string {
+func extractSignatures(path string, customRe *regexp.Regexp, maxSigs int) []string {
 	if customRe != nil {
-		return extractRegexSignatures(path, customRe)
+		return extractRegexSignatures(path, customRe, maxSigs)
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".go" {
-		return extractGoSignatures(path)
+		return extractGoSignatures(path, maxSigs)
 	}
 	re, ok := sigRegexByExt[ext]
 	if !ok {
 		return nil
 	}
-	return extractRegexSignatures(path, re)
+	return extractRegexSignatures(path, re, maxSigs)
 }
 
-func extractRegexSignatures(path string, re *regexp.Regexp) []string {
+func extractRegexSignatures(path string, re *regexp.Regexp, maxSigs int) []string {
+	capLimit := 20
+	if maxSigs > 0 {
+		capLimit = maxSigs
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) > 256<<10 {
 		return nil
@@ -222,7 +328,7 @@ func extractRegexSignatures(path string, re *regexp.Regexp) []string {
 				m = safefs.TruncateUTF8(m, 100) + "..."
 			}
 			out = append(out, strings.TrimSpace(m))
-			if len(out) >= 20 {
+			if len(out) >= capLimit {
 				break
 			}
 		}
@@ -230,7 +336,11 @@ func extractRegexSignatures(path string, re *regexp.Regexp) []string {
 	return out
 }
 
-func extractGoSignatures(path string) []string {
+func extractGoSignatures(path string, maxSigs int) []string {
+	capLimit := 25
+	if maxSigs > 0 {
+		capLimit = maxSigs
+	}
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, nil, 0)
 	if err != nil {
@@ -255,7 +365,7 @@ func extractGoSignatures(path string) []string {
 				}
 			}
 		}
-		if len(out) >= 25 {
+		if len(out) >= capLimit {
 			break
 		}
 	}

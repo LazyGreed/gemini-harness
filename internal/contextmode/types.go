@@ -27,10 +27,16 @@ const (
 	defaultOverlapLines  = 4
 	defaultMaxHits       = 10
 	defaultMaxQueryBytes = 16384
+	defaultContextLines  = 3
 	defaultMaxEntries    = 200
 	defaultMaxTotalBytes = int64(64 << 20)
 	defaultEntryTTL      = 24 * time.Hour
 )
+
+// BoolPtr returns a pointer to v for optional boolean request fields.
+func BoolPtr(v bool) *bool {
+	return &v
+}
 
 type principalCtxKey struct{}
 
@@ -169,7 +175,17 @@ func (o IndexOptions) Normalize() (IndexOptions, error) {
 	return out, nil
 }
 
-// QueryRequest specifies a deterministic BM25 + exact-match query across indexed entries.
+// ReadRangeOptions configures formatting for Store.ReadRangeWithOptions.
+type ReadRangeOptions struct {
+	LineNumbers *bool `json:"line_numbers,omitempty"`
+}
+
+// ShowLineNumbers reports whether 1-based line number prefixes ("N: ") are enabled (default true).
+func (o ReadRangeOptions) ShowLineNumbers() bool {
+	return o.LineNumbers == nil || *o.LineNumbers
+}
+
+// QueryRequest specifies a deterministic BM25 + exact-match or regex query across indexed entries.
 type QueryRequest struct {
 	Query        string    `json:"query"`
 	EntryIDs     []EntryID `json:"entry_ids,omitempty"`
@@ -177,6 +193,13 @@ type QueryRequest struct {
 	MaxHits      int       `json:"max_hits,omitempty"`
 	MaxBytes     int       `json:"max_bytes,omitempty"`
 	ContextLines int       `json:"context_lines,omitempty"`
+	Regex        bool      `json:"regex,omitempty"`
+	LineNumbers  *bool     `json:"line_numbers,omitempty"`
+}
+
+// ShowLineNumbers reports whether 1-based line number prefixes ("N: ") are enabled (default true).
+func (r QueryRequest) ShowLineNumbers() bool {
+	return r.LineNumbers == nil || *r.LineNumbers
 }
 
 // QueryHit is a single scored excerpt returned by Query.
@@ -220,8 +243,10 @@ func cloneStringMap(in map[string]string) map[string]string {
 }
 
 func normalizeQueryRequest(req QueryRequest) (QueryRequest, error) {
-	req.Query = strings.TrimSpace(req.Query)
-	if req.Query == "" {
+	if !req.Regex {
+		req.Query = strings.TrimSpace(req.Query)
+	}
+	if strings.TrimSpace(req.Query) == "" {
 		return QueryRequest{}, fmt.Errorf("%w: query is required", ErrInvalidRequest)
 	}
 	for _, id := range req.EntryIDs {

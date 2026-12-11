@@ -14,12 +14,16 @@ const (
 	KindConst     SymbolKind = "const"
 	KindVar       SymbolKind = "var"
 	KindClass     SymbolKind = "class"
+	KindEnum      SymbolKind = "enum"
+	KindTrait     SymbolKind = "trait"
+	KindImpl      SymbolKind = "impl"
+	KindModule    SymbolKind = "mod"
 )
 
 // Valid reports whether k is a recognized SymbolKind.
 func (k SymbolKind) Valid() bool {
 	switch k {
-	case KindFunc, KindMethod, KindType, KindInterface, KindStruct, KindConst, KindVar, KindClass:
+	case KindFunc, KindMethod, KindType, KindInterface, KindStruct, KindConst, KindVar, KindClass, KindEnum, KindTrait, KindImpl, KindModule:
 		return true
 	default:
 		return false
@@ -34,6 +38,7 @@ const (
 	LangTypeScript Language = "typescript"
 	LangJavaScript Language = "javascript"
 	LangPython     Language = "python"
+	LangRust       Language = "rust"
 )
 
 // Symbol represents a top-level or member declaration extracted from a source file.

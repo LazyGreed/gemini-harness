@@ -345,10 +345,11 @@ func applyHunks(orig string, hunks []patchHunk) (string, error) {
 		targetIdx := max(0, h.OldStart-1+offset)
 		pos, matchErr := findHunkPosition(lines, expected, targetIdx)
 		if matchErr != nil {
+			snippet := formatPatchContextLines(lines, targetIdx, 3, 5)
 			if errors.Is(matchErr, errAmbiguousHunk) {
-				return "", fmt.Errorf("hunk %d context is ambiguous near line %d", hi+1, h.OldStart)
+				return "", fmt.Errorf("hunk %d context is ambiguous near line %d:\n%s", hi+1, h.OldStart, snippet)
 			}
-			return "", fmt.Errorf("hunk %d failed to match context near line %d", hi+1, h.OldStart)
+			return "", fmt.Errorf("hunk %d failed to match context near line %d:\n%s", hi+1, h.OldStart, snippet)
 		}
 		next := make([]string, 0, len(lines)-len(expected)+len(replacement))
 		next = append(next, lines[:pos]...)
@@ -445,4 +446,26 @@ func hunkMatchesAt(lines, expected []string, idx int, normalized bool) bool {
 
 func normalizeHunkLine(line string) string {
 	return strings.Join(strings.Fields(line), " ")
+}
+
+func formatPatchContextLines(lines []string, center, before, after int) string {
+	if len(lines) == 0 {
+		return "(file is empty)"
+	}
+	if center < 0 {
+		center = 0
+	}
+	if center >= len(lines) {
+		center = len(lines) - 1
+	}
+	start := max(0, center-before)
+	end := min(len(lines), center+after+1)
+	var b strings.Builder
+	for i := start; i < end; i++ {
+		if i > start {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%d: %s", i+1, clip(lines[i], 200))
+	}
+	return b.String()
 }

@@ -105,22 +105,27 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	}
 }
 
+// ErrDiagnosticsTimeout indicates the language server did not publish fresh
+// diagnostics before the bounded wait elapsed.
+var ErrDiagnosticsTimeout = errors.New("lsp diagnostics timed out")
+
 // FileDiagnostics is the result of a post-edit diagnostics fetch.
 type FileDiagnostics struct {
 	Path        string `json:"path"`
 	URI         string `json:"uri"`
 	Language    string `json:"language"`
 	Diagnostics []any  `json:"diagnostics"`
+	TimedOut    bool   `json:"timed_out,omitempty"`
 }
 
 // DiagnosticsForFile synchronizes one file with the appropriate language
 // server and returns fresh diagnostics. Repeated calls without a content change
 // return the cached result immediately; edits force a wait for the next publish.
 func (m *Manager) DiagnosticsForFile(ctx context.Context, path string) (FileDiagnostics, error) {
-	return m.diagnosticsForFile(ctx, path, 600*time.Millisecond)
+	return m.diagnosticsForFile(ctx, path, 3*time.Second, 800*time.Millisecond)
 }
 
-func (m *Manager) diagnosticsForFile(ctx context.Context, relPath string, wait time.Duration) (FileDiagnostics, error) {
+func (m *Manager) diagnosticsForFile(ctx context.Context, relPath string, coldWait, warmWait time.Duration) (FileDiagnostics, error) {
 	absFile, relOut, err := m.resolveFile(relPath)
 	if err != nil {
 		return FileDiagnostics{}, err
@@ -145,11 +150,17 @@ func (m *Manager) diagnosticsForFile(ctx context.Context, relPath string, wait t
 	if relOut == "" {
 		relOut = relPath
 	}
+	wait := warmWait
+	if sync.Since == 0 {
+		wait = coldWait
+	}
+	diags, timedOut := c.diagnosticsAfter(ctx, sync, wait)
 	return FileDiagnostics{
 		Path:        relOut,
 		URI:         sync.URI,
 		Language:    lang,
-		Diagnostics: c.diagnosticsAfter(ctx, sync, wait),
+		Diagnostics: diags,
+		TimedOut:    timedOut,
 	}, nil
 }
 
@@ -350,8 +361,12 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		if sync.Since == 0 {
 			wait = 5 * time.Second
 		}
-		diags := c.diagnosticsAfter(ctx, sync, wait)
-		return map[string]any{"ok": true, "language": c.spec.Language, "uri": uri, "diagnostics": diags}, nil
+		diags, timedOut := c.diagnosticsAfter(ctx, sync, wait)
+		res := map[string]any{"ok": true, "language": c.spec.Language, "uri": uri, "diagnostics": diags}
+		if timedOut {
+			res["timed_out"] = true
+		}
+		return res, nil
 	case "rename":
 		newName := strings.TrimSpace(argutil.Str(args, "new_name", ""))
 		if newName == "" {
@@ -677,11 +692,54 @@ func (m *Manager) clientForCmd(ctx context.Context, language, serverCmd, project
 	}
 	if c.isClosed() {
 		m.mu.Unlock()
+		if tail := c.stderrTail(); tail != "" {
+			return nil, fmt.Errorf("language server %s exited during startup (stderr: %s)", spec.Binary, tail)
+		}
 		return nil, fmt.Errorf("language server %s exited during startup", spec.Binary)
 	}
 	m.clients[key] = c
 	m.mu.Unlock()
 	return c, nil
+}
+
+const maxStderrRingBytes = 4 << 10
+
+type stderrRing struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func newStderrRing(max int) *stderrRing {
+	return &stderrRing{max: max}
+}
+
+func (r *stderrRing) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= r.max {
+		r.buf = append(r.buf[:0], p[len(p)-r.max:]...)
+		return len(p), nil
+	}
+	r.buf = append(r.buf, p...)
+	if len(r.buf) > r.max {
+		excess := len(r.buf) - r.max
+		copy(r.buf, r.buf[excess:])
+		r.buf = r.buf[:r.max]
+	}
+	return len(p), nil
+}
+
+func (r *stderrRing) Tail() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.TrimSpace(string(r.buf))
 }
 
 type client struct {
@@ -691,6 +749,7 @@ type client struct {
 	startedAt time.Time
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
+	stderr    *stderrRing
 	writeMu   sync.Mutex
 	onExit    func(*client)
 
@@ -704,6 +763,13 @@ type client struct {
 	diagCh   chan struct{}
 	closed   bool
 	waitOnce sync.Once
+}
+
+func (c *client) stderrTail() string {
+	if c == nil {
+		return ""
+	}
+	return c.stderr.Tail()
 }
 
 func (c *client) isClosed() bool {
@@ -746,9 +812,13 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 		stdin.Close()
 		return nil, err
 	}
-	cmd.Stderr = io.Discard
+	stderrBuf := newStderrRing(maxStderrRingBytes)
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		stdin.Close()
+		if tail := stderrBuf.Tail(); tail != "" {
+			return nil, fmt.Errorf("start %s: %w (stderr: %s)", spec.Binary, err, tail)
+		}
 		return nil, fmt.Errorf("start %s: %w", spec.Binary, err)
 	}
 	c := &client{
@@ -758,6 +828,7 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 		startedAt: time.Now().UTC(),
 		cmd:       cmd,
 		stdin:     stdin,
+		stderr:    stderrBuf,
 		onExit:    onExit,
 		pend:      make(map[int64]chan rpcResponse),
 		docs:      make(map[string]int),
@@ -781,6 +852,9 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 		},
 	}, &initRes); err != nil {
 		c.close()
+		if tail := c.stderrTail(); tail != "" {
+			return nil, fmt.Errorf("initialize %s: %w (stderr: %s)", spec.Binary, err, tail)
+		}
 		return nil, fmt.Errorf("initialize %s: %w", spec.Binary, err)
 	}
 	_ = c.notify("initialized", map[string]any{})
@@ -860,10 +934,14 @@ func (c *client) readLoop(r io.Reader) {
 }
 
 func (c *client) failAll() {
+	msg := "language server exited"
+	if tail := c.stderrTail(); tail != "" {
+		msg += ": " + tail
+	}
 	c.mu.Lock()
 	c.closed = true
 	for id, ch := range c.pend {
-		ch <- rpcResponse{Error: &rpcError{Code: -32000, Message: "language server exited"}}
+		ch <- rpcResponse{Error: &rpcError{Code: -32000, Message: msg}}
 		delete(c.pend, id)
 	}
 	c.mu.Unlock()
@@ -898,6 +976,9 @@ func (c *client) call(ctx context.Context, method string, params any, out any) e
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		if tail := c.stderrTail(); tail != "" {
+			return fmt.Errorf("language server is closed (stderr: %s)", tail)
+		}
 		return errors.New("language server is closed")
 	}
 	c.pend[id] = ch
@@ -982,23 +1063,23 @@ func (c *client) syncDocument(absPath string) (docSync, error) {
 	return docSync{URI: uri, Changed: true, Since: since}, nil
 }
 
-func (c *client) diagnosticsAfter(ctx context.Context, sync docSync, wait time.Duration) []any {
+func (c *client) diagnosticsAfter(ctx context.Context, sync docSync, wait time.Duration) ([]any, bool) {
 	if !sync.Changed {
 		c.mu.Lock()
 		d, ok := c.diags[sync.URI]
 		c.mu.Unlock()
 		if ok {
 			if d == nil {
-				return []any{}
+				return []any{}, false
 			}
-			return d
+			return d, false
 		}
 		return c.waitDiagnostics(ctx, sync.URI, 0, wait)
 	}
 	return c.waitDiagnostics(ctx, sync.URI, sync.Since, wait)
 }
 
-func (c *client) waitDiagnostics(ctx context.Context, uri string, since uint64, wait time.Duration) []any {
+func (c *client) waitDiagnostics(ctx context.Context, uri string, since uint64, wait time.Duration) ([]any, bool) {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
@@ -1009,16 +1090,16 @@ func (c *client) waitDiagnostics(ctx context.Context, uri string, since uint64, 
 		c.mu.Unlock()
 		if ok && seq > since {
 			if d == nil {
-				return []any{}
+				return []any{}, false
 			}
-			return d
+			return d, false
 		}
 		select {
 		case <-ch:
 		case <-timer.C:
-			return []any{}
+			return []any{}, true
 		case <-ctx.Done():
-			return []any{}
+			return []any{}, true
 		}
 	}
 }

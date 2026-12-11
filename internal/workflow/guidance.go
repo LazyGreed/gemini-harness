@@ -66,10 +66,17 @@ func (ws workspaceService) loadEffectiveContext(root string) (EffectiveContext, 
 			mergedParts = append(mergedParts, fmt.Sprintf("<!-- %s (%s) -->\n%s", name, doc.Source, trimmed))
 		}
 	}
+	mergedContent := strings.Join(mergedParts, "\n\n")
+	if mergedContent != "" {
+		for name, doc := range docs {
+			doc.Content = ""
+			docs[name] = doc
+		}
+	}
 	return EffectiveContext{
 		PrecedenceOrder: order,
 		Documents:       docs,
-		MergedContent:   strings.Join(mergedParts, "\n\n"),
+		MergedContent:   mergedContent,
 	}, nil
 }
 
@@ -230,8 +237,8 @@ func (ws workspaceService) guidanceForPath(root, targetPath string) ([]NestedGui
 		if !fi.IsDir() {
 			targetDir = filepath.Dir(rel)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("inspect guidance target %q: %w", targetPath, err)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect guidance target %q: %w", targetPath, statErr)
 	} else if filepath.Ext(rel) != "" {
 		targetDir = filepath.Dir(rel)
 	}

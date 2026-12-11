@@ -68,6 +68,8 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 			MaxHits:      argutil.Int(args, "max_hits", 0, 0, 100),
 			MaxBytes:     argutil.Int(args, "max_bytes", 0, 0, 1<<20),
 			ContextLines: argutil.Int(args, "context_lines", 0, 0, 50),
+			Regex:        argutil.Bool(args, "regex", false),
+			LineNumbers:  contextmode.BoolPtr(argutil.Bool(args, "line_numbers", true)),
 		}
 		res, err := app.contextmode.Query(ctx, req)
 		if err != nil {
@@ -78,7 +80,9 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 		id := contextmode.EntryID(strings.TrimSpace(argutil.Str(args, "entry_id", "")))
 		startLine := argutil.Int(args, "start_line", 1, 1, math.MaxInt)
 		endLine := argutil.Int(args, "end_line", startLine+99, startLine, math.MaxInt)
-		content, err := app.contextmode.ReadRange(ctx, id, startLine, endLine)
+		content, err := app.contextmode.ReadRangeWithOptions(ctx, id, startLine, endLine, contextmode.ReadRangeOptions{
+			LineNumbers: contextmode.BoolPtr(argutil.Bool(args, "line_numbers", true)),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("context_mode read_range: %w", err)
 		}
@@ -383,7 +387,18 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 		if sym == "" {
 			return nil, errors.New("semantic_nav references: symbol is required")
 		}
-		refs := idx.References(sym, limit)
+		var refs []semantic.Reference
+		if resolvedFilter != "" {
+			refFilter := filepath.ToSlash(filepath.Clean(resolvedFilter))
+			if filepath.IsAbs(refFilter) {
+				if rel, err := filepath.Rel(indexRoot, refFilter); err == nil {
+					refFilter = filepath.ToSlash(filepath.Clean(rel))
+				}
+			}
+			refs = idx.ReferencesInPath(sym, refFilter, limit)
+		} else {
+			refs = idx.References(sym, limit)
+		}
 		resp := map[string]any{"ok": true, "symbol": sym, "references": refs, "count": len(refs)}
 		if autoStats != nil {
 			resp["auto_indexed"] = true

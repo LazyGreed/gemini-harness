@@ -126,20 +126,21 @@ func (app *Application) translateSessionLookup(ctx context.Context, name string,
 func (app *Application) enrichWorkspaceBootstrap(ctx context.Context, result map[string]any, full bool) {
 	cfg := app.Config()
 	result["runtime"] = "native"
-	if app.piext != nil {
-		if pi := app.bootstrapPiSummary(full); len(pi) > 0 {
-			result["pi_extensions"] = pi
-		}
-	}
 	if full {
 		app.bootstrapFullRuntimeSnapshot(ctx, cfg, result)
 	} else {
 		app.bootstrapLeanRuntimeSnapshot(result)
 	}
+	if app.piext != nil {
+		_, hasTopLevelSkillNames := result["skill_names"]
+		if pi := app.bootstrapPiSummary(full, hasTopLevelSkillNames); len(pi) > 0 {
+			result["pi_extensions"] = pi
+		}
+	}
 	app.bootstrapStateMetadata(ctx, result)
 }
 
-func (app *Application) bootstrapPiSummary(full bool) map[string]any {
+func (app *Application) bootstrapPiSummary(full, omitSkillNames bool) map[string]any {
 	st := app.piext.Status()
 	pi := map[string]any{}
 	if !full {
@@ -160,12 +161,14 @@ func (app *Application) bootstrapPiSummary(full bool) map[string]any {
 			pi["command_names"] = names
 		}
 		if len(st.Skills) > 0 {
-			names := make([]string, 0, len(st.Skills))
-			for _, sk := range st.Skills {
-				names = append(names, sk.Name)
+			pi["skill_count"] = len(st.Skills)
+			if !omitSkillNames {
+				names := make([]string, 0, len(st.Skills))
+				for _, sk := range st.Skills {
+					names = append(names, sk.Name)
+				}
+				pi["skill_names"] = names
 			}
-			pi["skill_count"] = len(names)
-			pi["skill_names"] = names
 		}
 		return pi
 	}
@@ -329,13 +332,13 @@ func (app *Application) CallSessionHandoff(ctx context.Context, _ string, args m
 		"runtime":        "native",
 	}
 	full := argutil.Bool(args, "full", false)
-	projectRows := app.handoffWorkflowAndJobs(ctx, projectID, handoff)
-	app.handoffGitSummary(ctx, cfg.WorkspaceRoot, projectID, repoPath, projectRows, handoff)
+	projectRows := app.handoffWorkflowAndJobs(ctx, projectID, full, handoff)
+	app.handoffGitSummary(ctx, cfg.WorkspaceRoot, projectID, repoPath, full, projectRows, handoff)
 	app.handoffRuntimeSubsystems(ctx, full, handoff)
 	return handoff, nil
 }
 
-func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID string, handoff map[string]any) []map[string]any {
+func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID string, full bool, handoff map[string]any) []map[string]any {
 	var projectRows []map[string]any
 	if projects, err := app.workflow.Call(ctx, "project_manage", map[string]any{"action": "list"}); err == nil {
 		projectRows = routing.FirstRows(projects, "projects", 30)
@@ -353,7 +356,23 @@ func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID st
 		jobArgs["project_id"] = projectID
 	}
 	if jobsRes, err := app.callJobs(ctx, "job_inspect", jobArgs); err == nil {
-		handoff["jobs"] = CompactHandoffJobs(routing.FirstRows(jobsRes, "jobs", 200))
+		rows := routing.FirstRows(jobsRes, "jobs", 200)
+		if full {
+			handoff["jobs"] = rows
+		} else {
+			activeRows := make([]map[string]any, 0)
+			terminalCount := 0
+			for _, job := range rows {
+				status := strings.TrimSpace(argutil.Str(job, "status", ""))
+				if status == "running" || status == "starting" || status == "queued" {
+					activeRows = append(activeRows, job)
+				} else {
+					terminalCount++
+				}
+			}
+			handoff["jobs"] = CompactHandoffJobs(activeRows)
+			handoff["terminal_job_count"] = terminalCount
+		}
 	}
 	if app.locks != nil {
 		if active := app.locks.ActiveLeases(); len(active) > 0 {
@@ -363,19 +382,23 @@ func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID st
 	return projectRows
 }
 
-func (app *Application) handoffGitSummary(ctx context.Context, workspaceRoot, projectID, repoPath string, projectRows []map[string]any, handoff map[string]any) {
+func (app *Application) handoffGitSummary(ctx context.Context, workspaceRoot, projectID, repoPath string, full bool, projectRows []map[string]any, handoff map[string]any) {
 	isHost := app.ExecutionMode().IsHost()
 	if repoRoot, err := hostpath.Resolve(workspaceRoot, repoPath, isHost); err == nil {
 		if repo, err := gitops.New(repoRoot); err == nil {
 			gitSummary := map[string]any{"repo_path": repoPath}
+			hasStatus := false
 			if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
 				if st.Entries == nil {
 					st.Entries = []gitops.StatusEntry{}
 				}
 				gitSummary["status"] = st
+				hasStatus = true
 			}
-			if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil {
-				gitSummary["diff_files"] = diff.Files
+			if full || !hasStatus {
+				if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil {
+					gitSummary["diff_files"] = diff.Files
+				}
 			}
 			if logRes, err := repo.Log(ctx, gitops.LogOptions{MaxCount: 5}); err == nil {
 				gitSummary["recent_commits"] = logRes.Entries
@@ -384,13 +407,13 @@ func (app *Application) handoffGitSummary(ctx context.Context, workspaceRoot, pr
 		}
 	}
 	if _, hasGit := handoff["git"]; !hasGit && projectID == "" && repoPath == "." && len(projectRows) > 0 {
-		if projectGit := app.handoffProjectGitFallbacks(ctx, workspaceRoot, isHost, projectRows); len(projectGit) > 0 {
+		if projectGit := app.handoffProjectGitFallbacks(ctx, workspaceRoot, isHost, full, projectRows); len(projectGit) > 0 {
 			handoff["git"] = map[string]any{"projects": projectGit}
 		}
 	}
 }
 
-func (app *Application) handoffProjectGitFallbacks(ctx context.Context, workspaceRoot string, isHost bool, projectRows []map[string]any) []map[string]any {
+func (app *Application) handoffProjectGitFallbacks(ctx context.Context, workspaceRoot string, isHost, full bool, projectRows []map[string]any) []map[string]any {
 	projectGit := make([]map[string]any, 0, 5)
 	for _, proj := range projectRows {
 		if len(projectGit) >= 5 {
@@ -412,17 +435,31 @@ func (app *Application) handoffProjectGitFallbacks(ctx context.Context, workspac
 		if pid := strings.TrimSpace(argutil.Str(proj, "project_id", "")); pid != "" {
 			entry["project_id"] = pid
 		}
-		if pname := strings.TrimSpace(argutil.Str(proj, "name", "")); pname != "" {
-			entry["name"] = pname
+		if full {
+			if pname := strings.TrimSpace(argutil.Str(proj, "name", "")); pname != "" {
+				entry["name"] = pname
+			}
 		}
+		hasStatus := false
 		if st, err := repo.Status(ctx, gitops.StatusOptions{}); err == nil {
 			if st.Entries == nil {
 				st.Entries = []gitops.StatusEntry{}
 			}
-			entry["status"] = st
+			hasStatus = true
+			if full {
+				entry["status"] = st
+			} else {
+				entry["branch"] = st.Branch
+				entry["dirty"] = !st.Clean
+				if len(st.Entries) > 0 {
+					entry["entries"] = st.Entries
+				}
+			}
 		}
-		if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil && len(diff.Files) > 0 {
-			entry["diff_files"] = diff.Files
+		if full || !hasStatus {
+			if diff, err := repo.Diff(ctx, gitops.DiffOptions{Stat: true}); err == nil && len(diff.Files) > 0 {
+				entry["diff_files"] = diff.Files
+			}
 		}
 		projectGit = append(projectGit, entry)
 	}
@@ -457,14 +494,24 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 		} else {
 			if len(st.Extensions) > 0 {
 				compactExts := make([]map[string]any, 0, len(st.Extensions))
+				skippedCount := 0
 				for _, e := range st.Extensions {
-					row := map[string]any{"name": e.Name, "status": e.Status}
-					if len(e.Warnings) > 0 {
-						row["warnings"] = e.Warnings
+					if strings.EqualFold(strings.TrimSpace(e.Status), "skipped") {
+						skippedCount++
+						continue
 					}
-					compactExts = append(compactExts, row)
+					extEntry := map[string]any{"name": e.Name, "status": e.Status}
+					if len(e.Warnings) > 0 {
+						extEntry["warnings"] = e.Warnings
+					}
+					compactExts = append(compactExts, extEntry)
 				}
-				pi["extensions"] = compactExts
+				if len(compactExts) > 0 {
+					pi["extensions"] = compactExts
+				}
+				if skippedCount > 0 {
+					pi["skipped_count"] = skippedCount
+				}
 			}
 			if len(st.Tools) > 0 {
 				compactTools := make([]piext.ToolSpec, 0, len(st.Tools))
@@ -489,9 +536,6 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 				pi["command_count"] = len(cNames)
 				pi["command_names"] = cNames
 			}
-			if len(st.Warnings) > 0 {
-				pi["warning_count"] = len(st.Warnings)
-			}
 		}
 		if len(st.Skills) > 0 {
 			names := make([]string, 0, len(st.Skills))
@@ -508,13 +552,29 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 	}
 	if app.lsp != nil {
 		all := app.lsp.Snapshot()
-		active := make([]lsp.ServerStatus, 0, len(all))
-		for _, srv := range all {
-			if srv.Running || srv.Available {
-				active = append(active, srv)
+		if full {
+			active := make([]lsp.ServerStatus, 0, len(all))
+			for _, srv := range all {
+				if srv.Running || srv.Available {
+					active = append(active, srv)
+				}
+			}
+			handoff["lsp_servers"] = active
+		} else {
+			running := make([]lsp.ServerStatus, 0)
+			availableLangs := make([]string, 0)
+			for _, srv := range all {
+				if srv.Running {
+					running = append(running, srv)
+				} else if srv.Available {
+					availableLangs = append(availableLangs, srv.Language)
+				}
+			}
+			handoff["lsp_servers"] = running
+			if len(availableLangs) > 0 {
+				handoff["available_languages"] = availableLangs
 			}
 		}
-		handoff["lsp_servers"] = active
 	}
 	if app.cdp != nil {
 		cdpCtx, cancel := context.WithTimeout(ctx, 1*time.Second)

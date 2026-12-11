@@ -16,7 +16,10 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
-const maxCompactSkillDescriptionRunes = 220
+const (
+	maxCompactSkillDescriptionRunes      = 220
+	maxTightCompactSkillDescriptionRunes = 80
+)
 
 func compactSkillDescription(desc string, maxRunes int) string {
 	collapsed := strings.Join(strings.Fields(desc), " ")
@@ -521,11 +524,25 @@ func (ws workspaceService) isSkillDirEntry(sr skillRoot, entry os.DirEntry) bool
 }
 
 func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, error) {
-	root, err := (projectService{m: ws.m}).rootFor(argutil.Str(args, "project_id", ""))
+	pid := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	if pid == "" {
+		pid = strings.TrimSpace(argutil.Str(args, "project", ""))
+	}
+	root, err := (projectService{m: ws.m}).rootFor(pid)
 	if err != nil {
 		return SkillListReport{}, err
 	}
 	full := argutil.Bool(args, "full", false)
+	compact := argutil.Bool(args, "compact", false)
+	query := strings.ToLower(strings.TrimSpace(argutil.Str(args, "query", "")))
+	scopeFilter := strings.ToLower(strings.TrimSpace(argutil.Str(args, "scope", "")))
+	if scopeFilter != "" {
+		switch scopeFilter {
+		case "user", "project", "package", "workspace":
+		default:
+			return SkillListReport{}, fmt.Errorf("unsupported skill scope %q (expected user, project, package, or workspace)", scopeFilter)
+		}
+	}
 	roots := ws.skillRoots(root)
 	// Scan lowest-to-highest precedence so higher-precedence roots cleanly override lower ones:
 	// package < user < workspace < project.
@@ -608,8 +625,21 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 	rows := make([]SkillSummary, 0, len(items))
 	counts := map[string]int{}
 	for _, item := range items {
+		if scopeFilter != "" && !strings.EqualFold(item.Scope, scopeFilter) {
+			continue
+		}
+		if query != "" &&
+			!strings.Contains(strings.ToLower(item.Name), query) &&
+			!strings.Contains(strings.ToLower(item.DirName), query) &&
+			!strings.Contains(strings.ToLower(item.Description), query) {
+			continue
+		}
 		counts[item.Scope]++
-		if !full {
+		if compact {
+			item.Description = compactSkillDescription(item.Description, maxTightCompactSkillDescriptionRunes)
+			item.Path = ""
+			item.Frontmatter = nil
+		} else if !full {
 			item.Description = compactSkillDescription(item.Description, maxCompactSkillDescriptionRunes)
 			item.Frontmatter = nil
 		}
@@ -741,7 +771,11 @@ func (ws workspaceService) manageSkill(args map[string]any) (any, error) {
 	if !ValidID(name) {
 		return nil, errors.New("invalid skill name")
 	}
-	root, err := (projectService{m: ws.m}).rootFor(argutil.Str(args, "project_id", ""))
+	pid := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	if pid == "" {
+		pid = strings.TrimSpace(argutil.Str(args, "project", ""))
+	}
+	root, err := (projectService{m: ws.m}).rootFor(pid)
 	if err != nil {
 		return nil, err
 	}

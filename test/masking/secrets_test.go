@@ -1,6 +1,7 @@
 package masking_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -79,5 +80,135 @@ func TestSecretVaultUnquotedAPISecretAndRepeatedDummySkip(t *testing.T) {
 	}
 	if got := v.UnmaskString(masked); got != raw {
 		t.Fatalf("round-trip mismatch:\ngot:  %q\nwant: %q", got, raw)
+	}
+}
+
+func TestSecretVaultMaskValueStructsPointersAndTypedSlices(t *testing.T) {
+	v := masking.NewSecretVault()
+
+	type nestedHit struct {
+		Excerpt string `json:"excerpt"`
+		Source  string `json:"source"`
+	}
+	type diffResult struct {
+		Text     string            `json:"text"`
+		SHA256   string            `json:"sha256"`
+		Hits     []nestedHit       `json:"hits"`
+		Metadata map[string]string `json:"metadata"`
+		unexp    string
+	}
+
+	secretKey := "sk-live-AbCdEfGhIjKlMnOpQrStUvWx"
+	secretTok := "ghp_1234567890abcdefABCDEF1234567890"
+	orig := &diffResult{
+		Text:   "diff line: OPENAI_API_KEY=" + secretKey,
+		SHA256: secretKey, // skipMaskKeys protects sha256
+		Hits: []nestedHit{
+			{Excerpt: "token=" + secretTok, Source: "git:diff"},
+		},
+		Metadata: map[string]string{
+			"note": "key=" + secretKey,
+		},
+		unexp: "internal",
+	}
+
+	maskedAny, count := v.MaskValue(orig)
+	if count < 3 {
+		t.Fatalf("expected >=3 masked secrets across struct/slice/map, got %d", count)
+	}
+	maskedPtr, ok := maskedAny.(*diffResult)
+	if !ok {
+		t.Fatalf("expected *diffResult preserved, got %T", maskedAny)
+	}
+	// Original struct must not be mutated.
+	if !strings.Contains(orig.Text, secretKey) || !strings.Contains(orig.Hits[0].Excerpt, secretTok) {
+		t.Fatalf("original struct was mutated")
+	}
+	if strings.Contains(maskedPtr.Text, secretKey) {
+		t.Fatalf("struct Text leaked secret: %q", maskedPtr.Text)
+	}
+	if strings.Contains(maskedPtr.Hits[0].Excerpt, secretTok) {
+		t.Fatalf("typed slice element leaked secret: %q", maskedPtr.Hits[0].Excerpt)
+	}
+	if strings.Contains(maskedPtr.Metadata["note"], secretKey) {
+		t.Fatalf("typed map leaked secret: %q", maskedPtr.Metadata["note"])
+	}
+	if maskedPtr.SHA256 != secretKey {
+		t.Fatalf("skipMaskKeys field SHA256 should remain untouched, got %q", maskedPtr.SHA256)
+	}
+	rawJSON, err := json.Marshal(maskedPtr)
+	if err != nil {
+		t.Fatalf("json.Marshal(maskedPtr): %v", err)
+	}
+	// Verify JSON marshaling works cleanly and does not leak secrets outside skipped fields.
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if strings.Contains(decoded["text"].(string), secretKey) {
+		t.Fatalf("marshaled JSON text leaked secret: %s", string(rawJSON))
+	}
+
+	// Non-pointer struct value also masks cleanly.
+	valMasked, n := v.MaskValue(*orig)
+	if n < 3 {
+		t.Fatalf("expected >=3 masked secrets on value struct, got %d", n)
+	}
+	if _, ok := valMasked.(diffResult); !ok {
+		t.Fatalf("expected diffResult preserved, got %T", valMasked)
+	}
+}
+
+func TestSecretVaultFalsePositiveTightening(t *testing.T) {
+	v := masking.NewSecretVault()
+
+	noMaskCases := []struct {
+		name  string
+		input string
+	}{
+		{"unix ms timestamp", "ts=1733900000123"},
+		{"bare luhn visa without context", "snowflake_id=4532015112830366"},
+		{"bare 18-digit snowflake", "discord_id=123456789012345678"},
+		{"non-card IIN with dashes", "order=1234-5678-9012-3452"},
+		{"code expression method call", "api_key = config.GetAPIKey()"},
+		{"code expression index access", "api_secret = cfg.Secrets[0]"},
+		{"code expression scope resolution", "client_secret = auth::get_secret"},
+		{"code expression arrow function", "webhook_secret = () => loadSecret"},
+	}
+	for _, tc := range noMaskCases {
+		t.Run("no_mask/"+tc.name, func(t *testing.T) {
+			masked, n := v.MaskString(tc.input)
+			if n != 0 || masked != tc.input {
+				t.Fatalf("expected no masking for %q, got count=%d masked=%q", tc.input, n, masked)
+			}
+		})
+	}
+
+	maskCases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{"visa with dashes", "4532-0151-1283-0366", "4532-0151-1283-0366"},
+		{"visa bare with card keyword", "payment_card=4532015112830366", "4532015112830366"},
+		{"mastercard 2-series with context", "billing mastercard 2221000000000009", "2221000000000009"},
+		{"amex with dashes", "3782-822463-10005", "3782-822463-10005"},
+		{"discover with pan keyword", `{"pan":"6011111111111117"}`, "6011111111111117"},
+		{"sendgrid key with dots", "SG.abcdefghijklmnopqrstuv.1234567890abcdefghijkl", "SG.abcdefghijklmnopqrstuv.1234567890abcdefghijkl"},
+		{"real generic secret assignment", "api_key = real_prod_key_987654321", "real_prod_key_987654321"},
+	}
+	for _, tc := range maskCases {
+		t.Run("mask/"+tc.name, func(t *testing.T) {
+			masked, n := v.MaskString(tc.input)
+			if n != 1 {
+				t.Fatalf("expected 1 masked secret for %q, got count=%d masked=%q", tc.input, n, masked)
+			}
+			if strings.Contains(masked, tc.secret) {
+				t.Fatalf("secret %q leaked in %q", tc.secret, masked)
+			}
+			if got := v.UnmaskString(masked); got != tc.input {
+				t.Fatalf("round-trip failed: got %q want %q", got, tc.input)
+			}
+		})
 	}
 }

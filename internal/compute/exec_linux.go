@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -47,6 +48,9 @@ func (e *Engine) Command(ctx context.Context, request Request) (*exec.Cmd, error
 func shellProgram(script string, login bool) []string {
 	if login {
 		return []string{"/bin/bash", "-l", "-c", script}
+	}
+	if _, err := os.Stat("/bin/bash"); err == nil {
+		return []string{"/bin/bash", "-c", script}
 	}
 	return []string{"/bin/sh", "-c", script}
 }
@@ -122,7 +126,7 @@ func (e *Engine) command(ctx context.Context, request Request, program []string)
 		if timeout == "" {
 			timeout = "/usr/bin/timeout"
 		}
-		argv = append([]string{timeout, "--foreground", "--signal=KILL", strconv.Itoa(seconds)}, program...)
+		argv = append([]string{timeout, "--foreground", "--kill-after=2s", "--signal=TERM", strconv.Itoa(seconds)}, program...)
 	}
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -302,6 +306,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	}
 	seconds := a.integer("timeout_sec", e.cfg.DefaultTimeoutSec, 1, e.cfg.MaxTimeoutSec)
 	limit := a.integer("max_output_chars", e.cfg.MaxOutputChars, 1, e.cfg.MaxOutputChars)
+	mergeStderr := a.boolean("merge_stderr", false)
 	stdin := a.str("stdin", "")
 	var program []string
 	var err error
@@ -346,7 +351,11 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	spillCap := max(limit, defaultSpillCapBytes)
 	stdout, stderr := boundedOutput{max: spillCap}, boundedOutput{max: spillCap}
 	cmd.Stdin = strings.NewReader(stdin)
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if mergeStderr {
+		cmd.Stdout, cmd.Stderr = &stdout, &stdout
+	} else {
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start command execution: %w", err)
 	}
@@ -369,7 +378,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		}
 	}
 	out, errOut := cleanOutput(stdout.String()), cleanOutput(stderr.String())
-	stdoutTruncated, stderrTruncated := stdout.truncated, stderr.truncated
+	stdoutTruncated, stderrTruncated := stdout.isTruncated(), stderr.isTruncated()
 	truncated := stdoutTruncated || stderrTruncated
 	var spillPath any
 	if len(out) > limit || len(errOut) > limit {
@@ -432,12 +441,15 @@ func writeSpillFile(stdout, stderr string, stdoutTruncated, stderrTruncated bool
 }
 
 type boundedOutput struct {
+	mu        sync.Mutex
 	buffer    bytes.Buffer
 	max       int
 	truncated bool
 }
 
 func (out *boundedOutput) Write(p []byte) (int, error) {
+	out.mu.Lock()
+	defer out.mu.Unlock()
 	n := min(len(p), out.max-out.buffer.Len())
 	out.truncated = out.truncated || n < len(p)
 	out.buffer.Write(p[:n])
@@ -445,7 +457,15 @@ func (out *boundedOutput) Write(p []byte) (int, error) {
 }
 
 func (out *boundedOutput) String() string {
+	out.mu.Lock()
+	defer out.mu.Unlock()
 	return out.buffer.String()
+}
+
+func (out *boundedOutput) isTruncated() bool {
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	return out.truncated
 }
 
 func cleanOutput(value string) string {

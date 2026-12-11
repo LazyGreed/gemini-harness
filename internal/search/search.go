@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -37,14 +38,46 @@ const (
 	// ModeText searches file contents only.
 	ModeText = "text"
 
+	// OutputModeMatches returns individual match entries with snippets and optional context.
+	OutputModeMatches = "matches"
+	// OutputModeFiles returns unique matching file paths only.
+	OutputModeFiles = "files"
+	// OutputModeCount returns per-file match counts.
+	OutputModeCount = "count"
+
 	defaultMaxResults  = 100
 	maxResultsLimit    = 1000
+	maxContextLines    = 10
 	defaultMaxFileSize = 4 << 20
 	defaultMaxFiles    = 20000
-	maxOutput          = 8 << 20
 )
 
-var errStopWalk = errors.New("search limit reached")
+var (
+	errStopWalk = errors.New("search limit reached")
+
+	// ignoredDirNames is the unified set of directory names excluded by both
+	// native/AST walkers and ripgrep.
+	ignoredDirNames = []string{
+		".git",
+		".harness",
+		".wt",
+		"node_modules",
+		"dist",
+		"target",
+		"vendor",
+		"build",
+		"__pycache__",
+	}
+	ignoredDirSet = func() map[string]bool {
+		m := make(map[string]bool, len(ignoredDirNames))
+		for _, name := range ignoredDirNames {
+			m[name] = true
+		}
+		return m
+	}()
+)
+
+const ignoredDirPrefix = ".venv"
 
 // Options tunes a Searcher. Zero values select safe defaults.
 type Options struct {
@@ -66,25 +99,40 @@ type Query struct {
 	Glob          string
 	Path          string
 	MaxResults    int
+	ContextLines  int
+	OutputMode    string
 }
 
 // Match is one structured result.
 type Match struct {
-	Path      string `json:"path"`
-	Kind      string `json:"kind"`
-	Symbol    string `json:"symbol,omitempty"`
-	Line      int    `json:"line"`
-	Column    int    `json:"column"`
-	Snippet   string `json:"snippet,omitempty"`
-	Signature string `json:"signature,omitempty"`
+	Path          string   `json:"path"`
+	Kind          string   `json:"kind"`
+	Symbol        string   `json:"symbol,omitempty"`
+	Line          int      `json:"line"`
+	Column        int      `json:"column"`
+	Snippet       string   `json:"snippet,omitempty"`
+	Signature     string   `json:"signature,omitempty"`
+	ContextBefore []string `json:"context_before,omitempty"`
+	ContextAfter  []string `json:"context_after,omitempty"`
 }
 
-// Result contains bounded matches and the engine that produced them.
+// FileCount records the number of matches in one file for OutputModeCount.
+type FileCount struct {
+	Path  string `json:"path"`
+	Count int    `json:"count"`
+}
+
+// Result contains bounded matches, file paths, or per-file counts and the engine that produced them.
+// Count equals len(Matches) in matches mode, len(Files) in files mode, and the sum of
+// FileCounts[i].Count in count mode.
 type Result struct {
-	Matches   []Match `json:"matches"`
-	Count     int     `json:"count"`
-	Truncated bool    `json:"truncated"`
-	Engine    string  `json:"engine"`
+	Matches    []Match     `json:"matches,omitempty"`
+	Files      []string    `json:"files,omitempty"`
+	FileCounts []FileCount `json:"file_counts,omitempty"`
+	OutputMode string      `json:"output_mode,omitempty"`
+	Count      int         `json:"count"`
+	Truncated  bool        `json:"truncated"`
+	Engine     string      `json:"engine"`
 }
 
 // Searcher searches one workspace root.
@@ -178,6 +226,7 @@ func (s *Searcher) Call(ctx context.Context, name string, args map[string]any) (
 	if _, hasCS := args["case_sensitive"]; hasCS {
 		caseSensitive = argutil.Bool(args, "case_sensitive", defaultCase)
 	}
+	outputMode := argutil.Str(args, "output_mode", OutputModeMatches)
 	query := Query{
 		Text:          text,
 		Regex:         argutil.Bool(args, "regex", false),
@@ -188,18 +237,29 @@ func (s *Searcher) Call(ctx context.Context, name string, args map[string]any) (
 		Glob:          argutil.Str(args, "glob", ""),
 		Path:          argutil.Str(args, "path", ""),
 		MaxResults:    argutil.Int(args, "max_results", 0, 0, maxResultsLimit),
+		ContextLines:  argutil.Int(args, "context_lines", 0, 0, maxContextLines),
+		OutputMode:    outputMode,
 	}
 	res, err := s.SymbolSearch(ctx, query)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
-		"ok":        true,
-		"matches":   res.Matches,
-		"count":     res.Count,
-		"truncated": res.Truncated,
-		"engine":    res.Engine,
-	}, nil
+	out := map[string]any{
+		"ok":          true,
+		"output_mode": res.OutputMode,
+		"count":       res.Count,
+		"truncated":   res.Truncated,
+		"engine":      res.Engine,
+	}
+	switch res.OutputMode {
+	case OutputModeFiles:
+		out["files"] = res.Files
+	case OutputModeCount:
+		out["file_counts"] = res.FileCounts
+	default:
+		out["matches"] = res.Matches
+	}
+	return out, nil
 }
 
 func stringList(raw any) []string {
@@ -229,6 +289,29 @@ func stringList(raw any) []string {
 	return out
 }
 
+func normalizeOutputMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return OutputModeMatches, nil
+	}
+	switch mode {
+	case OutputModeMatches, OutputModeFiles, OutputModeCount:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("unsupported output_mode %q (want matches, files, or count)", raw)
+	}
+}
+
+func clampContextLines(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n > maxContextLines {
+		return maxContextLines
+	}
+	return n
+}
+
 // SymbolSearch runs a bounded symbol or text search.
 func (s *Searcher) SymbolSearch(ctx context.Context, q Query) (Result, error) {
 	if strings.TrimSpace(q.Text) == "" {
@@ -241,6 +324,13 @@ func (s *Searcher) SymbolSearch(ctx context.Context, q Query) (Result, error) {
 	if mode != ModeAuto && mode != ModeGo && mode != ModeText {
 		return Result{}, fmt.Errorf("unsupported search mode %q", mode)
 	}
+	outputMode, err := normalizeOutputMode(q.OutputMode)
+	if err != nil {
+		return Result{}, err
+	}
+	q.OutputMode = outputMode
+	q.ContextLines = clampContextLines(q.ContextLines)
+
 	limit := q.MaxResults
 	if limit <= 0 {
 		limit = s.maxResults
@@ -265,10 +355,9 @@ func (s *Searcher) SymbolSearch(ctx context.Context, q Query) (Result, error) {
 			if err != nil {
 				return Result{}, err
 			}
-			if len(res.Matches) > 0 || mode == ModeGo {
+			finalizeResult(&res, outputMode)
+			if res.Count > 0 || mode == ModeGo {
 				res.Engine = "go-ast"
-				res.Count = len(res.Matches)
-				sortMatches(res.Matches)
 				return res, nil
 			}
 		}
@@ -278,9 +367,44 @@ func (s *Searcher) SymbolSearch(ctx context.Context, q Query) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	res.Count = len(res.Matches)
-	sortMatches(res.Matches)
+	finalizeResult(&res, outputMode)
 	return res, nil
+}
+
+func finalizeResult(res *Result, outputMode string) {
+	res.OutputMode = outputMode
+	switch outputMode {
+	case OutputModeFiles:
+		if res.Files == nil {
+			res.Files = []string{}
+		}
+		sort.Strings(res.Files)
+		res.Matches = nil
+		res.FileCounts = nil
+		res.Count = len(res.Files)
+	case OutputModeCount:
+		if res.FileCounts == nil {
+			res.FileCounts = []FileCount{}
+		}
+		sort.SliceStable(res.FileCounts, func(i, j int) bool {
+			return res.FileCounts[i].Path < res.FileCounts[j].Path
+		})
+		total := 0
+		for _, fc := range res.FileCounts {
+			total += fc.Count
+		}
+		res.Matches = nil
+		res.Files = nil
+		res.Count = total
+	default:
+		if res.Matches == nil {
+			res.Matches = []Match{}
+		}
+		sortMatches(res.Matches)
+		res.Files = nil
+		res.FileCounts = nil
+		res.Count = len(res.Matches)
+	}
 }
 
 func (s *Searcher) resolveSearchPath(raw string) (string, string, error) {
@@ -376,17 +500,27 @@ func matchesExtension(path string, exts []string) bool {
 }
 
 func skipDir(name string) bool {
-	switch name {
-	case ".git", ".harness", ".wt", "node_modules":
+	if ignoredDirSet[name] {
 		return true
-	default:
-		return false
 	}
+	return strings.HasPrefix(name, ignoredDirPrefix)
+}
+
+func ripgrepExcludeGlobs() []string {
+	globs := make([]string, 0, (len(ignoredDirNames)+1)*2)
+	for _, dir := range ignoredDirNames {
+		globs = append(globs, "--glob", "!"+dir+"/**")
+	}
+	globs = append(globs, "--glob", "!"+ignoredDirPrefix+"*/**")
+	return globs
 }
 
 func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bool, searchRoot, relPath string, limit int) (Result, error) {
 	fset := token.NewFileSet()
-	result := Result{Matches: make([]Match, 0, min(limit, 32))}
+	result := Result{
+		Matches:    make([]Match, 0, min(limit, 32)),
+		OutputMode: q.OutputMode,
+	}
 	files := 0
 	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -432,26 +566,49 @@ func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bo
 			return nil
 		}
 		lines := strings.Split(string(data), "\n")
+		fileMatchCount := 0
+		stopFile := false
 		add := func(name, kind string, pos token.Position, signature string) bool {
 			if !match(name) || !matchesKind(kind, q.Kinds) {
 				return true
 			}
-			result.Matches = append(result.Matches, Match{
-				Path:      resultPath,
-				Kind:      kind,
-				Symbol:    name,
-				Line:      pos.Line,
-				Column:    pos.Column,
-				Snippet:   snippetAt(lines, pos.Line),
-				Signature: signature,
-			})
-			if len(result.Matches) >= limit {
-				result.Truncated = true
-				return false
+			switch q.OutputMode {
+			case OutputModeFiles:
+				if len(result.Files) >= limit {
+					result.Truncated = true
+					return false
+				}
+				result.Files = append(result.Files, resultPath)
+				stopFile = true
+				return true
+			case OutputModeCount:
+				fileMatchCount++
+				return true
+			default:
+				m := Match{
+					Path:      resultPath,
+					Kind:      kind,
+					Symbol:    name,
+					Line:      pos.Line,
+					Column:    pos.Column,
+					Snippet:   snippetAt(lines, pos.Line),
+					Signature: signature,
+				}
+				if q.ContextLines > 0 {
+					m.ContextBefore, m.ContextAfter = extractContext(lines, pos.Line, q.ContextLines)
+				}
+				result.Matches = append(result.Matches, m)
+				if len(result.Matches) >= limit {
+					result.Truncated = true
+					return false
+				}
+				return true
 			}
-			return true
 		}
 		for _, decl := range file.Decls {
+			if stopFile {
+				break
+			}
 			switch decl := decl.(type) {
 			case *ast.FuncDecl:
 				kind := "func"
@@ -467,6 +624,9 @@ func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bo
 				}
 			case *ast.GenDecl:
 				for _, spec := range decl.Specs {
+					if stopFile {
+						break
+					}
 					switch spec := spec.(type) {
 					case *ast.TypeSpec:
 						kind := "type"
@@ -485,6 +645,9 @@ func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bo
 							kind = "const"
 						}
 						for _, ident := range spec.Names {
+							if stopFile {
+								break
+							}
 							if !add(ident.Name, kind, fset.Position(ident.Pos()), firstLine(lines, fset.Position(spec.Pos()).Line)) {
 								return errStopWalk
 							}
@@ -492,6 +655,16 @@ func (s *Searcher) goSymbols(ctx context.Context, q Query, match func(string) bo
 					}
 				}
 			}
+		}
+		if q.OutputMode == OutputModeCount && fileMatchCount > 0 {
+			if len(result.FileCounts) >= limit {
+				result.Truncated = true
+				return errStopWalk
+			}
+			result.FileCounts = append(result.FileCounts, FileCount{
+				Path:  resultPath,
+				Count: fileMatchCount,
+			})
 		}
 		return nil
 	})
@@ -532,11 +705,36 @@ func firstLine(lines []string, line int) string {
 	if line < 1 || line > len(lines) {
 		return ""
 	}
-	return clip(strings.TrimSpace(lines[line-1]), 300)
+	return clip(strings.TrimSpace(strings.TrimSuffix(lines[line-1], "\r")), 300)
 }
 
 func snippetAt(lines []string, line int) string {
 	return firstLine(lines, line)
+}
+
+func extractContext(lines []string, lineNum, n int) ([]string, []string) {
+	if n <= 0 || lineNum < 1 || lineNum > len(lines) {
+		return nil, nil
+	}
+	start := max(0, lineNum-1-n)
+	end := lineNum - 1
+	var before []string
+	if start < end {
+		before = make([]string, 0, end-start)
+		for i := start; i < end; i++ {
+			before = append(before, clip(strings.TrimSuffix(lines[i], "\r"), 300))
+		}
+	}
+	afterStart := lineNum
+	afterEnd := min(len(lines), lineNum+n)
+	var after []string
+	if afterStart < afterEnd {
+		after = make([]string, 0, afterEnd-afterStart)
+		for i := afterStart; i < afterEnd; i++ {
+			after = append(after, clip(strings.TrimSuffix(lines[i], "\r"), 300))
+		}
+	}
+	return before, after
 }
 
 func clip(s string, max int) string {
@@ -559,9 +757,21 @@ func (s *Searcher) textSearch(ctx context.Context, q Query, re *regexp.Regexp, s
 	return s.nativeSearch(ctx, q, re, searchRoot, limit)
 }
 
-func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, re *regexp.Regexp, relPath string, limit int) (Result, error) {
-	args := []string{"--json", "--color", "never", "--no-messages", "--max-filesize", fmt.Sprintf("%d", s.maxFileBytes),
-		"--glob", "!.git/**", "--glob", "!.harness/**", "--glob", "!.wt/**", "--glob", "!node_modules/**"}
+func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, _ *regexp.Regexp, relPath string, limit int) (Result, error) {
+	args := []string{
+		"--color", "never",
+		"--no-messages",
+		"--max-filesize", fmt.Sprintf("%d", s.maxFileBytes),
+	}
+	switch q.OutputMode {
+	case OutputModeFiles:
+		args = append(args, "--files-with-matches", "--with-filename")
+	case OutputModeCount:
+		args = append(args, "--count-matches", "--with-filename")
+	default:
+		args = append(args, "--json", "--max-count", fmt.Sprintf("%d", limit+1))
+	}
+	args = append(args, ripgrepExcludeGlobs()...)
 	if !q.Regex {
 		args = append(args, "-F")
 	}
@@ -582,92 +792,205 @@ func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, re *regexp.Regexp
 	} else {
 		args = append(args, relPath)
 	}
-	cmd := exec.CommandContext(ctx, s.rgPath, args...)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	cmd := exec.CommandContext(runCtx, s.rgPath, args...)
 	cmd.Dir = s.root
 	cmd.Env = os.Environ()
-	stdout := safefs.NewLimitedBuffer(maxOutput)
-	stderr := safefs.NewLimitedBuffer(64 << 10)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	runErr := cmd.Run()
-	if runErr != nil {
-		if ctx.Err() != nil {
-			return Result{}, ctx.Err()
-		}
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1 {
-			return Result{Matches: []Match{}, Engine: "ripgrep"}, nil
-		}
-		return Result{}, fmt.Errorf("ripgrep: %w: %s", runErr, strings.TrimSpace(stderr.String()))
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return Result{}, fmt.Errorf("ripgrep stdout pipe: %w", err)
 	}
-	res := Result{Matches: make([]Match, 0, min(limit, 32)), Engine: "ripgrep", Truncated: stdout.Truncated()}
-	scanner := bufio.NewScanner(strings.NewReader(stdout.String()))
+	stderr := safefs.NewLimitedBuffer(64 << 10)
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return Result{}, fmt.Errorf("ripgrep start: %w", err)
+	}
+
+	res := Result{
+		Engine:     "ripgrep",
+		OutputMode: q.OutputMode,
+	}
+	scanner := bufio.NewScanner(stdoutPipe)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
-	for scanner.Scan() {
-		if len(res.Matches) >= limit {
-			res.Truncated = true
-			break
+
+	earlyStop := false
+	switch q.OutputMode {
+	case OutputModeFiles:
+		res.Files = make([]string, 0, min(limit, 32))
+		seen := make(map[string]bool)
+		for scanner.Scan() {
+			rawPath := strings.TrimSpace(scanner.Text())
+			if rawPath == "" {
+				continue
+			}
+			formatted, ok := s.formatResultPath(rawPath)
+			if !ok || seen[formatted] {
+				continue
+			}
+			if len(res.Files) >= limit {
+				res.Truncated = true
+				earlyStop = true
+				cancelRun()
+				break
+			}
+			seen[formatted] = true
+			res.Files = append(res.Files, formatted)
 		}
-		line := scanner.Bytes()
-		var event struct {
-			Type string `json:"type"`
-			Data struct {
-				Path struct {
-					Text string `json:"text"`
-				} `json:"path"`
-				Lines struct {
-					Text string `json:"text"`
-				} `json:"lines"`
-				LineNumber int `json:"line_number"`
-				Submatches []struct {
+	case OutputModeCount:
+		res.FileCounts = make([]FileCount, 0, min(limit, 32))
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			idx := strings.LastIndexByte(line, ':')
+			if idx <= 0 || idx+1 >= len(line) {
+				continue
+			}
+			n, convErr := strconv.Atoi(line[idx+1:])
+			if convErr != nil || n <= 0 {
+				continue
+			}
+			formatted, ok := s.formatResultPath(line[:idx])
+			if !ok {
+				continue
+			}
+			if len(res.FileCounts) >= limit {
+				res.Truncated = true
+				earlyStop = true
+				cancelRun()
+				break
+			}
+			res.FileCounts = append(res.FileCounts, FileCount{
+				Path:  formatted,
+				Count: n,
+			})
+		}
+	default:
+		res.Matches = make([]Match, 0, min(limit, 32))
+		var lineCache map[string][]string
+		if q.ContextLines > 0 {
+			lineCache = make(map[string][]string)
+		}
+		for scanner.Scan() {
+			raw := scanner.Bytes()
+			var event struct {
+				Type string `json:"type"`
+				Data struct {
+					Path struct {
+						Text string `json:"text"`
+					} `json:"path"`
+					Lines struct {
+						Text string `json:"text"`
+					} `json:"lines"`
+					LineNumber int `json:"line_number"`
+					Submatches []struct {
+						Start int `json:"start"`
+						Match struct {
+							Text string `json:"text"`
+						} `json:"match"`
+					} `json:"submatches"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(raw, &event) != nil || event.Type != "match" {
+				continue
+			}
+			formatted, ok := s.formatResultPath(event.Data.Path.Text)
+			if !ok {
+				continue
+			}
+			text := strings.TrimSuffix(event.Data.Lines.Text, "\n")
+			text = strings.TrimSuffix(text, "\r")
+			submatches := event.Data.Submatches
+			if len(submatches) == 0 {
+				submatches = append(submatches, struct {
 					Start int `json:"start"`
 					Match struct {
 						Text string `json:"text"`
 					} `json:"match"`
-				} `json:"submatches"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(line, &event) != nil || event.Type != "match" {
-			continue
-		}
-		path, ok := s.formatResultPath(event.Data.Path.Text)
-		if !ok {
-			continue
-		}
-		text := strings.TrimSuffix(event.Data.Lines.Text, "\n")
-		text = strings.TrimSuffix(text, "\r")
-		submatches := event.Data.Submatches
-		if len(submatches) == 0 {
-			submatches = append(submatches, struct {
-				Start int `json:"start"`
-				Match struct {
-					Text string `json:"text"`
-				} `json:"match"`
-			}{})
-		}
-		for _, sub := range submatches {
-			column := 1
-			if sub.Start > 0 && sub.Start <= len(text) {
-				column = utf8.RuneCountInString(text[:sub.Start]) + 1
+				}{})
 			}
-			res.Matches = append(res.Matches, Match{
-				Path:    path,
-				Kind:    "text",
-				Symbol:  sub.Match.Text,
-				Line:    event.Data.LineNumber,
-				Column:  column,
-				Snippet: clip(strings.TrimSpace(text), 300),
-			})
-			if len(res.Matches) >= limit {
-				res.Truncated = true
+			var fileLines []string
+			if q.ContextLines > 0 {
+				fileLines = s.loadCachedLines(lineCache, event.Data.Path.Text)
+			}
+			for _, sub := range submatches {
+				if len(res.Matches) >= limit {
+					res.Truncated = true
+					earlyStop = true
+					cancelRun()
+					break
+				}
+				column := 1
+				if sub.Start > 0 && sub.Start <= len(text) {
+					column = utf8.RuneCountInString(text[:sub.Start]) + 1
+				}
+				m := Match{
+					Path:    formatted,
+					Kind:    "text",
+					Symbol:  sub.Match.Text,
+					Line:    event.Data.LineNumber,
+					Column:  column,
+					Snippet: clip(strings.TrimSpace(text), 300),
+				}
+				if q.ContextLines > 0 && len(fileLines) > 0 {
+					m.ContextBefore, m.ContextAfter = extractContext(fileLines, event.Data.LineNumber, q.ContextLines)
+				}
+				res.Matches = append(res.Matches, m)
+			}
+			if earlyStop {
 				break
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil && len(res.Matches) == 0 {
-		return Result{}, err
+
+	scanErr := scanner.Err()
+	if earlyStop {
+		_ = stdoutPipe.Close()
+	}
+	waitErr := cmd.Wait()
+
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+	if earlyStop {
+		return res, nil
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+			return res, nil
+		}
+		return Result{}, fmt.Errorf("ripgrep: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	if scanErr != nil && len(res.Matches) == 0 && len(res.Files) == 0 && len(res.FileCounts) == 0 {
+		return Result{}, scanErr
 	}
 	return res, nil
+}
+
+func (s *Searcher) loadCachedLines(cache map[string][]string, rawPath string) []string {
+	if lines, ok := cache[rawPath]; ok {
+		return lines
+	}
+	full := rawPath
+	if !filepath.IsAbs(full) {
+		full = filepath.Join(s.root, rawPath)
+	}
+	info, err := os.Stat(full)
+	if err != nil || info.Size() > s.maxFileBytes {
+		cache[rawPath] = nil
+		return nil
+	}
+	data, err := os.ReadFile(full)
+	if err != nil {
+		cache[rawPath] = nil
+		return nil
+	}
+	lines := strings.Split(string(data), "\n")
+	cache[rawPath] = lines
+	return lines
 }
 
 func (s *Searcher) formatResultPath(raw string) (string, bool) {
@@ -697,7 +1020,11 @@ func (s *Searcher) formatResultPath(raw string) (string, bool) {
 }
 
 func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp, searchRoot string, limit int) (Result, error) {
-	res := Result{Matches: make([]Match, 0, min(limit, 32)), Engine: "native"}
+	res := Result{
+		Matches:    make([]Match, 0, min(limit, 32)),
+		Engine:     "native",
+		OutputMode: q.OutputMode,
+	}
 	files := 0
 	lowerNeedle := strings.ToLower(q.Text)
 	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
@@ -743,13 +1070,14 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 			return nil
 		}
 		lines := strings.Split(string(data), "\n")
+		fileMatchCount := 0
 		for i, line := range lines {
 			line = strings.TrimSuffix(line, "\r")
 			var starts []int
 			if q.Regex {
 				for _, loc := range re.FindAllStringIndex(line, -1) {
 					starts = append(starts, loc[0])
-					if len(starts) >= limit {
+					if q.OutputMode == OutputModeMatches && len(starts) >= limit {
 						break
 					}
 				}
@@ -769,28 +1097,57 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 					idx += offset
 					starts = append(starts, idx)
 					offset = idx + max(1, len(needle))
-					if len(starts) >= limit {
+					if q.OutputMode == OutputModeMatches && len(starts) >= limit {
 						break
 					}
 				}
 			}
-			for _, start := range starts {
-				if start < 0 || start > len(line) {
-					continue
-				}
-				res.Matches = append(res.Matches, Match{
-					Path:    resultPath,
-					Kind:    "text",
-					Symbol:  q.Text,
-					Line:    i + 1,
-					Column:  utf8.RuneCountInString(line[:start]) + 1,
-					Snippet: clip(strings.TrimSpace(line), 300),
-				})
-				if len(res.Matches) >= limit {
+			if len(starts) == 0 {
+				continue
+			}
+			switch q.OutputMode {
+			case OutputModeFiles:
+				if len(res.Files) >= limit {
 					res.Truncated = true
 					return errStopWalk
 				}
+				res.Files = append(res.Files, resultPath)
+				return nil
+			case OutputModeCount:
+				fileMatchCount += len(starts)
+			default:
+				for _, start := range starts {
+					if start < 0 || start > len(line) {
+						continue
+					}
+					if len(res.Matches) >= limit {
+						res.Truncated = true
+						return errStopWalk
+					}
+					m := Match{
+						Path:    resultPath,
+						Kind:    "text",
+						Symbol:  q.Text,
+						Line:    i + 1,
+						Column:  utf8.RuneCountInString(line[:start]) + 1,
+						Snippet: clip(strings.TrimSpace(line), 300),
+					}
+					if q.ContextLines > 0 {
+						m.ContextBefore, m.ContextAfter = extractContext(lines, i+1, q.ContextLines)
+					}
+					res.Matches = append(res.Matches, m)
+				}
 			}
+		}
+		if q.OutputMode == OutputModeCount && fileMatchCount > 0 {
+			if len(res.FileCounts) >= limit {
+				res.Truncated = true
+				return errStopWalk
+			}
+			res.FileCounts = append(res.FileCounts, FileCount{
+				Path:  resultPath,
+				Count: fileMatchCount,
+			})
 		}
 		return nil
 	})

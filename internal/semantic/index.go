@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ var defaultExcludedDirs = map[string]bool{
 	".wt":          true,
 	"node_modules": true,
 	"vendor":       true,
+	"target":       true,
 	"__pycache__":  true,
 	".venv":        true,
 	"venv":         true,
@@ -40,6 +42,7 @@ var defaultExcludedDirs = map[string]bool{
 type persistedState struct {
 	Version    int                  `json:"version"`
 	ModulePath string               `json:"module_path,omitempty"`
+	Modules    map[string]string    `json:"modules,omitempty"`
 	Files      map[string]*FileNode `json:"files"`
 }
 
@@ -52,6 +55,7 @@ type Index struct {
 
 	mu         sync.RWMutex
 	modulePath string
+	modules    map[string]string // repo-relative modRoot -> modulePath
 	files      map[string]*FileNode
 	graph      *graphIndex
 }
@@ -89,15 +93,22 @@ func NewIndex(opts IndexOptions) (*Index, error) {
 		maxBytes = defaultMaxFileBytes
 	}
 
+	rootMod := detectGoModulePath(absRoot)
+	modules := make(map[string]string)
+	if rootMod != "" {
+		modules["."] = rootMod
+	}
+
 	idx := &Index{
 		root:         absRoot,
 		statePath:    strings.TrimSpace(opts.StatePath),
 		excludedDirs: excluded,
 		maxFileBytes: maxBytes,
-		modulePath:   detectGoModulePath(absRoot),
+		modulePath:   rootMod,
+		modules:      modules,
 		files:        make(map[string]*FileNode),
 	}
-	idx.graph = buildGraphIndex(idx.files, idx.modulePath)
+	idx.graph = buildGraphIndex(idx.files, idx.modules)
 
 	if idx.statePath != "" {
 		if err := idx.loadState(); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -105,6 +116,10 @@ func NewIndex(opts IndexOptions) (*Index, error) {
 		}
 	}
 	return idx, nil
+}
+
+func (idx *Index) isExcludedDir(name string) bool {
+	return idx.excludedDirs[name] || strings.HasPrefix(name, ".venv")
 }
 
 // Refresh incrementally scans the repository, re-indexing only changed or new files
@@ -138,7 +153,7 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if idx.excludedDirs[name] {
+			if idx.isExcludedDir(name) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -212,7 +227,11 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 		}
 	}
 
-	graph := buildGraphIndex(nextFiles, modPath)
+	modules := discoverGoModules(idx.root, nextFiles)
+	if modPath != "" && modules["."] == "" {
+		modules["."] = modPath
+	}
+	graph := buildGraphIndex(nextFiles, modules)
 
 	for _, node := range nextFiles {
 		stats.TotalFiles++
@@ -222,6 +241,7 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 
 	idx.mu.Lock()
 	idx.modulePath = modPath
+	idx.modules = modules
 	idx.files = nextFiles
 	idx.graph = graph
 	idx.mu.Unlock()
@@ -234,6 +254,151 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 
 	stats.Duration = time.Since(start)
 	return stats, nil
+}
+
+// RefreshPaths incrementally re-indexes only the specified file paths (repo-relative
+// or absolute paths within the index root), pruning deleted files and rebuilding the
+// dependency graph without scanning the full repository.
+func (idx *Index) RefreshPaths(ctx context.Context, paths []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+
+	idx.mu.RLock()
+	nextFiles := make(map[string]*FileNode, len(idx.files))
+	for k, v := range idx.files {
+		nextFiles[k] = v
+	}
+	idx.mu.RUnlock()
+
+	changed := false
+	for _, raw := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		fullPath := trimmed
+		if !filepath.IsAbs(fullPath) {
+			fullPath = filepath.Join(idx.root, filepath.FromSlash(trimmed))
+		}
+		fullPath = filepath.Clean(fullPath)
+
+		relOS, err := filepath.Rel(idx.root, fullPath)
+		if err != nil || relOS == ".." || strings.HasPrefix(relOS, ".."+string(filepath.Separator)) || relOS == "." {
+			continue
+		}
+		if _, protected := safefs.HasProtectedSegment(relOS); protected {
+			continue
+		}
+		rel := filepath.ToSlash(relOS)
+		if idx.hasExcludedSegment(rel) {
+			continue
+		}
+
+		// If go.mod changed, force module rediscovery and graph rebuild.
+		if filepath.Base(fullPath) == "go.mod" {
+			changed = true
+			continue
+		}
+
+		info, statErr := os.Lstat(fullPath)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				if _, existed := nextFiles[rel]; existed {
+					delete(nextFiles, rel)
+					changed = true
+				}
+				continue
+			}
+			return fmt.Errorf("semantic index refresh path %s: %w", rel, statErr)
+		}
+		if info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > idx.maxFileBytes {
+			if _, existed := nextFiles[rel]; existed {
+				delete(nextFiles, rel)
+				changed = true
+			}
+			continue
+		}
+
+		lang, ok := detectLanguage(info.Name())
+		if !ok {
+			if _, existed := nextFiles[rel]; existed {
+				delete(nextFiles, rel)
+				changed = true
+			}
+			continue
+		}
+
+		modNano := info.ModTime().UnixNano()
+		size := info.Size()
+		if prev, ok := nextFiles[rel]; ok && prev.ModTimeUnixNano == modNano && prev.Size == size {
+			continue
+		}
+
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			return fmt.Errorf("semantic index read %s: %w", rel, err)
+		}
+		sum := sha256.Sum256(data)
+		hashHex := hex.EncodeToString(sum[:])
+
+		if prev, ok := nextFiles[rel]; ok && prev.SHA256 == hashHex {
+			cloned := cloneFileNode(prev)
+			cloned.ModTimeUnixNano = modNano
+			cloned.Size = size
+			nextFiles[rel] = cloned
+			changed = true
+			continue
+		}
+
+		node, err := parseFileNode(rel, lang, modNano, size, hashHex, data)
+		if err != nil {
+			return fmt.Errorf("semantic index parse %s: %w", rel, err)
+		}
+		nextFiles[rel] = node
+		changed = true
+	}
+
+	if !changed {
+		return nil
+	}
+
+	modPath := detectGoModulePath(idx.root)
+	modules := discoverGoModules(idx.root, nextFiles)
+	if modPath != "" && modules["."] == "" {
+		modules["."] = modPath
+	}
+	graph := buildGraphIndex(nextFiles, modules)
+
+	idx.mu.Lock()
+	idx.modulePath = modPath
+	idx.modules = modules
+	idx.files = nextFiles
+	idx.graph = graph
+	idx.mu.Unlock()
+
+	if idx.statePath != "" {
+		if err := idx.saveState(); err != nil {
+			return fmt.Errorf("semantic index save state: %w", err)
+		}
+	}
+	return nil
+}
+
+func (idx *Index) hasExcludedSegment(rel string) bool {
+	parts := strings.Split(rel, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		if idx.isExcludedDir(parts[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // Symbols returns symbols matching query (case-insensitive substring/prefix/exact)
@@ -299,9 +464,19 @@ func (idx *Index) Symbols(query string, kind SymbolKind, limit int) []Symbol {
 
 // References returns deterministic usage sites of symbolName across the indexed repository.
 func (idx *Index) References(symbolName string, limit int) []Reference {
+	return idx.ReferencesInPath(symbolName, "", limit)
+}
+
+// ReferencesInPath returns deterministic usage sites of symbolName scoped to files
+// matching pathPrefix (exact file match or directory prefix). Empty or "." matches all files.
+func (idx *Index) ReferencesInPath(symbolName, pathPrefix string, limit int) []Reference {
 	target := strings.TrimSpace(symbolName)
 	if target == "" {
 		return []Reference{}
+	}
+	prefix := normalizeRelPath(pathPrefix)
+	if prefix == "." {
+		prefix = ""
 	}
 
 	idx.mu.RLock()
@@ -309,6 +484,9 @@ func (idx *Index) References(symbolName string, limit int) []Reference {
 
 	refs := make([]Reference, 0)
 	for _, node := range idx.files {
+		if prefix != "" && node.Path != prefix && !strings.HasPrefix(node.Path, prefix+"/") {
+			continue
+		}
 		for _, ref := range node.References {
 			if ref.Symbol == target {
 				refs = append(refs, ref)
@@ -384,6 +562,7 @@ func (idx *Index) saveState() error {
 	state := persistedState{
 		Version:    stateSchemaVersion,
 		ModulePath: idx.modulePath,
+		Modules:    idx.modules,
 		Files:      idx.files,
 	}
 	data, err := json.Marshal(state)
@@ -419,10 +598,18 @@ func (idx *Index) loadState() error {
 	if modPath == "" {
 		modPath = detectGoModulePath(idx.root)
 	}
+	modules := state.Modules
+	if len(modules) == 0 {
+		modules = discoverGoModules(idx.root, state.Files)
+		if modPath != "" && modules["."] == "" {
+			modules["."] = modPath
+		}
+	}
 	idx.mu.Lock()
 	idx.modulePath = modPath
+	idx.modules = modules
 	idx.files = state.Files
-	idx.graph = buildGraphIndex(idx.files, idx.modulePath)
+	idx.graph = buildGraphIndex(idx.files, idx.modules)
 	idx.mu.Unlock()
 	return nil
 }
@@ -440,6 +627,8 @@ func parseFileNode(rel string, lang Language, modNano, size int64, sha string, s
 		ext = extractScript(rel, src)
 	case LangPython:
 		ext = extractPython(rel, src)
+	case LangRust:
+		ext = extractRust(rel, src)
 	default:
 		return nil, fmt.Errorf("unsupported language %q for %s", lang, rel)
 	}
@@ -467,13 +656,66 @@ func detectLanguage(fileName string) (Language, bool) {
 		return LangJavaScript, true
 	case ".py":
 		return LangPython, true
+	case ".rs":
+		return LangRust, true
 	default:
 		return "", false
 	}
 }
 
-func detectGoModulePath(root string) string {
-	f, err := os.Open(filepath.Join(root, "go.mod"))
+// discoverGoModules walks up from each indexed Go file's directory (cached per directory)
+// to find its nearest enclosing go.mod within root, returning a map of repo-relative
+// module root ("." or "sub/mod") to module path.
+func discoverGoModules(root string, files map[string]*FileNode) map[string]string {
+	modules := make(map[string]string)
+	// dirCache caches whether a repo-relative directory directly has a go.mod ("" if none).
+	dirChecked := make(map[string]bool)
+	dirResolved := make(map[string]goModuleInfo)
+
+	var findForDir func(dir string) goModuleInfo
+	findForDir = func(dir string) goModuleInfo {
+		if mod, ok := dirResolved[dir]; ok {
+			return mod
+		}
+		if !dirChecked[dir] {
+			dirChecked[dir] = true
+			absDir := root
+			if dir != "." {
+				absDir = filepath.Join(root, filepath.FromSlash(dir))
+			}
+			if mp := detectGoModulePath(absDir); mp != "" {
+				mod := goModuleInfo{Root: dir, Path: mp}
+				dirResolved[dir] = mod
+				modules[dir] = mp
+				return mod
+			}
+		}
+		if dir == "." || dir == "/" || dir == "" {
+			dirResolved[dir] = goModuleInfo{}
+			return goModuleInfo{}
+		}
+		parent := normalizeDir(path.Dir(dir))
+		if parent == dir {
+			dirResolved[dir] = goModuleInfo{}
+			return goModuleInfo{}
+		}
+		mod := findForDir(parent)
+		dirResolved[dir] = mod
+		return mod
+	}
+
+	for relPath, node := range files {
+		if node.Language != LangGo {
+			continue
+		}
+		dir := normalizeDir(path.Dir(relPath))
+		findForDir(dir)
+	}
+	return modules
+}
+
+func detectGoModulePath(dir string) string {
+	f, err := os.Open(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return ""
 	}

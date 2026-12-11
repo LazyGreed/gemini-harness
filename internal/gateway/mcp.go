@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -33,7 +34,8 @@ const (
 		"- git_ops(action, repo_path|path?)\n" +
 		"- shell_exec(command, cwd|path?, timeout_sec?)\n" +
 		"- test_run(repo_path|path?, command?)\n" +
-		"- workspace_bootstrap(path?)"
+		"- workspace_bootstrap(path?)\n" +
+		"Execution: code_run=standalone scripts/background, shell_exec=shell commands, codemode=multi-tool JS/Py/JSON orchestration."
 )
 
 // Tool describes the arguments and side effects of a callable MCP tool.
@@ -63,6 +65,40 @@ type Resource struct {
 	URI      string `json:"uri"`
 	Name     string `json:"name"`
 	MIMEType string `json:"mimeType"`
+}
+
+// ResourceTemplate describes a parameterized MCP resource URI template.
+type ResourceTemplate struct {
+	URITemplate string `json:"uriTemplate"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MIMEType    string `json:"mimeType,omitempty"`
+}
+
+// PromptArgument describes one named argument accepted by an MCP prompt.
+type PromptArgument struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+// Prompt describes a discoverable MCP prompt entry returned by prompts/list.
+type Prompt struct {
+	Name        string           `json:"name"`
+	Description string           `json:"description,omitempty"`
+	Arguments   []PromptArgument `json:"arguments,omitempty"`
+}
+
+// PromptMessage represents a single role/content message returned by prompts/get.
+type PromptMessage struct {
+	Role    string      `json:"role"`
+	Content TextContent `json:"content"`
+}
+
+// PromptResult is the MCP response payload returned by prompts/get.
+type PromptResult struct {
+	Description string          `json:"description,omitempty"`
+	Messages    []PromptMessage `json:"messages"`
 }
 
 type schemaType struct {
@@ -157,6 +193,19 @@ func (s *Server) configureCatalog(tools []Tool, resources []Resource) error {
 	}
 	slices.SortFunc(s.toolList, func(a, b toolInfo) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(s.resList, func(a, b Resource) int { return strings.Compare(a.URI, b.URI) })
+	s.resTemplates = make([]ResourceTemplate, 0, len(s.cfg.ResourceTemplates))
+	seenTemplates := make(map[string]bool, len(s.cfg.ResourceTemplates))
+	for _, tmpl := range s.cfg.ResourceTemplates {
+		if tmpl.URITemplate == "" || tmpl.Name == "" || seenTemplates[tmpl.URITemplate] {
+			return fmt.Errorf("invalid or duplicate gateway resource template %q", tmpl.URITemplate)
+		}
+		if tmpl.MIMEType == "" {
+			tmpl.MIMEType = "text/plain"
+		}
+		seenTemplates[tmpl.URITemplate] = true
+		s.resTemplates = append(s.resTemplates, tmpl)
+	}
+	slices.SortFunc(s.resTemplates, func(a, b ResourceTemplate) int { return strings.Compare(a.URITemplate, b.URITemplate) })
 	return nil
 }
 
@@ -619,6 +668,9 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call RPCMessag
 			version = currentProtocol
 		}
 		capabilities := map[string]any{"tools": struct{}{}, "resources": struct{}{}}
+		if s.cfg.ListPrompts != nil {
+			capabilities["prompts"] = struct{}{}
+		}
 		rpcResult(w, call.ID, map[string]any{
 			"protocolVersion": version, "capabilities": capabilities,
 			"serverInfo":   map[string]string{"name": "gemini-harness", "version": "1.0"},
@@ -637,9 +689,15 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call RPCMessag
 			Resources []Resource `json:"resources"`
 		}{s.resList})
 	case "resources/templates/list":
-		rpcResult(w, call.ID, map[string][]any{"resourceTemplates": {}})
+		rpcResult(w, call.ID, struct {
+			ResourceTemplates []ResourceTemplate `json:"resourceTemplates"`
+		}{s.resTemplates})
 	case "resources/read":
 		s.readResource(w, r, call, principal)
+	case "prompts/list":
+		s.listPrompts(w, r, call, principal)
+	case "prompts/get":
+		s.getPrompt(w, r, call, principal)
 	default:
 		rpcError(w, http.StatusOK, call.ID, -32601, "Method not found")
 	}
@@ -793,8 +851,11 @@ func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call RPCMe
 	}
 	resource, ok := s.resources[params.URI]
 	if !ok {
-		rpcError(w, http.StatusOK, call.ID, -32002, "Resource not found")
-		return
+		if len(s.resTemplates) == 0 {
+			rpcError(w, http.StatusOK, call.ID, -32002, "Resource not found")
+			return
+		}
+		resource = Resource{URI: params.URI, MIMEType: s.templateMIMEType(params.URI)}
 	}
 	if s.cfg.ReadResource == nil {
 		rpcError(w, http.StatusOK, call.ID, -32603, "Resource handler is unavailable")
@@ -803,10 +864,113 @@ func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call RPCMe
 	ctx := context.WithValue(r.Context(), principalKey{}, principal)
 	text, err := s.cfg.ReadResource(ctx, params.URI)
 	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(lower, "not found") || strings.Contains(lower, "unknown resource") {
+			rpcError(w, http.StatusOK, call.ID, -32002, "Resource not found")
+			return
+		}
 		rpcError(w, http.StatusOK, call.ID, -32603, "Resource could not be read: "+err.Error())
 		return
 	}
 	rpcResult(w, call.ID, map[string]any{"contents": []map[string]string{
 		{"uri": resource.URI, "mimeType": resource.MIMEType, "text": text},
 	}})
+}
+
+func (s *Server) templateMIMEType(uri string) string {
+	for _, tmpl := range s.resTemplates {
+		if matchURITemplate(tmpl.URITemplate, uri) {
+			if tmpl.MIMEType != "" {
+				return tmpl.MIMEType
+			}
+			return "text/plain"
+		}
+	}
+	return "text/plain"
+}
+
+func matchURITemplate(template, uri string) bool {
+	rest := uri
+	for {
+		open := strings.IndexByte(template, '{')
+		if open < 0 {
+			return rest == template
+		}
+		prefix := template[:open]
+		if !strings.HasPrefix(rest, prefix) {
+			return false
+		}
+		rest = rest[len(prefix):]
+		closeIdx := strings.IndexByte(template[open:], '}')
+		if closeIdx < 0 {
+			return false
+		}
+		template = template[open+closeIdx+1:]
+		nextLiteral := template
+		if nextOpen := strings.IndexByte(template, '{'); nextOpen >= 0 {
+			nextLiteral = template[:nextOpen]
+		}
+		if nextLiteral == "" {
+			return rest != "" && !strings.ContainsRune(rest, '/')
+		}
+		pos := strings.Index(rest, nextLiteral)
+		if pos <= 0 || strings.ContainsRune(rest[:pos], '/') {
+			return false
+		}
+		rest = rest[pos:]
+	}
+}
+
+func (s *Server) listPrompts(w http.ResponseWriter, r *http.Request, call RPCMessage, principal string) {
+	if s.cfg.ListPrompts == nil {
+		rpcResult(w, call.ID, struct {
+			Prompts []Prompt `json:"prompts"`
+		}{[]Prompt{}})
+		return
+	}
+	ctx := context.WithValue(r.Context(), principalKey{}, principal)
+	prompts, err := s.cfg.ListPrompts(ctx)
+	if err != nil {
+		rpcError(w, http.StatusOK, call.ID, -32603, "Prompts could not be listed: "+err.Error())
+		return
+	}
+	if prompts == nil {
+		prompts = []Prompt{}
+	}
+	rpcResult(w, call.ID, struct {
+		Prompts []Prompt `json:"prompts"`
+	}{prompts})
+}
+
+func (s *Server) getPrompt(w http.ResponseWriter, r *http.Request, call RPCMessage, principal string) {
+	var params struct {
+		Name      string            `json:"name"`
+		Arguments map[string]string `json:"arguments"`
+	}
+	if json.Unmarshal(call.Params, &params) != nil || strings.TrimSpace(params.Name) == "" {
+		rpcError(w, http.StatusOK, call.ID, -32602, "A prompt name is required")
+		return
+	}
+	if s.cfg.GetPrompt == nil {
+		rpcError(w, http.StatusOK, call.ID, -32603, "Prompt handler is unavailable")
+		return
+	}
+	ctx := context.WithValue(r.Context(), principalKey{}, principal)
+	res, err := s.cfg.GetPrompt(ctx, params.Name, params.Arguments)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+			rpcError(w, http.StatusOK, call.ID, -32602, "Prompt not found: "+params.Name)
+			return
+		}
+		rpcError(w, http.StatusOK, call.ID, -32603, "Prompt could not be read: "+err.Error())
+		return
+	}
+	if res == nil {
+		rpcError(w, http.StatusOK, call.ID, -32602, "Prompt not found: "+params.Name)
+		return
+	}
+	if res.Messages == nil {
+		res.Messages = []PromptMessage{}
+	}
+	rpcResult(w, call.ID, res)
 }

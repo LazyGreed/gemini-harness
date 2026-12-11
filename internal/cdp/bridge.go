@@ -321,7 +321,9 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 		if len(rawBytes) == 0 {
 			return nil, errors.New("bridge screenshot decoded to 0 bytes")
 		}
-		outPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		inlineImage := argutil.Bool(args, "inline_image", false)
+		outPath := rawPath
 		if outPath == "" {
 			outPath = filepath.Join(c.root, ".harness", "screenshots", fmt.Sprintf("bridge-%d.png", time.Now().UnixNano()))
 		} else if !filepath.IsAbs(outPath) {
@@ -332,6 +334,17 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 		}
 		if err := os.WriteFile(outPath, rawBytes, 0o644); err != nil {
 			return nil, err
+		}
+		if inlineImage || rawPath == "" {
+			return ScreenshotResult{
+				OK:       true,
+				Protocol: "bridge",
+				TargetID: shot.TabID,
+				Path:     outPath,
+				Bytes:    len(rawBytes),
+				MIMEType: "image/png",
+				Data:     base64.StdEncoding.EncodeToString(rawBytes),
+			}, nil
 		}
 		return map[string]any{"ok": true, "protocol": "bridge", "target_id": shot.TabID, "path": outPath, "bytes": len(rawBytes)}, nil
 	}

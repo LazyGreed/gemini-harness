@@ -10,6 +10,7 @@
   <a href="docs/architecture.md"><img alt="MCP 2025-11-25" src="https://img.shields.io/badge/MCP-2025--11--25-5b46e5?style=flat-square"></a>
   <a href="docs/gemini-setup.md"><img alt="Linux amd64 | arm64" src="https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-333?style=flat-square&logo=linux"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/LazyGreed/gemini-harness?style=flat-square"></a>
+  <a href="https://m8ven.ai/mcp/lazygreed-gemini-harness-c9pwt8?s=readme"><img alt="M8ven Score" src="https://m8ven.ai/badge/mcp/lazygreed-gemini-harness-c9pwt8?v=ade3aada9d39d67bdae379414d035b26"></a>
 </p>
 
 [Quick Start](#quick-start) · [Capabilities](#capabilities) · [Native Linux Runtime](#native-linux-runtime--output-discipline) · [Multi-User Hub](#multi-user-hub--tailscale) · [Docs](#documentation)

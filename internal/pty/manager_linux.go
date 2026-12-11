@@ -125,6 +125,8 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 		return m.attachSession(argutil.Str(args, "session_id", ""))
 	case "write":
 		return m.write(args)
+	case "exec":
+		return m.exec(ctx, args)
 	case "read":
 		return m.read(ctx, args)
 	case "resize":
@@ -284,7 +286,7 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 		cmd = exec.Command(command)
 	}
 	cmd.Dir = cwdFull
-	env := os.Environ()
+	env := defaultPTYEnv(os.Environ())
 	env = append(env, "TERM=xterm-256color", fmt.Sprintf("COLUMNS=%d", cols), fmt.Sprintf("LINES=%d", rows))
 	cmd.Env = env
 	cmd.Stdin = slave
@@ -365,6 +367,136 @@ func (m *Manager) write(args map[string]any) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"ok": true, "session_id": s.id, "bytes_written": n, "running": s.isRunning()}, nil
+}
+
+func (m *Manager) exec(ctx context.Context, args map[string]any) (any, error) {
+	s, err := m.get(argutil.Str(args, "session_id", ""))
+	if err != nil {
+		return nil, err
+	}
+	data := argutil.Str(args, "data", "")
+	if data == "" {
+		data = argutil.Str(args, "command", "")
+	}
+	if data == "" {
+		data = argutil.Str(args, "input", "")
+	}
+	if data == "" {
+		return nil, errors.New("data or command is required")
+	}
+	if !strings.HasSuffix(data, "\n") {
+		data += "\n"
+	}
+	maxBytes := argutil.Int(args, "max_bytes", defaultReadBytes, 256, maxReadBytes)
+	stripANSI := argutil.Bool(args, "strip_ansi", true)
+	waitMS := argutil.Int(args, "wait_ms", 500, 0, 10000)
+	settleMS := argutil.Int(args, "settle_ms", 150, 0, 2000)
+	expectRaw := strings.TrimSpace(argutil.Str(args, "expect_regex", ""))
+	var expectRe *regexp.Regexp
+	if expectRaw != "" {
+		var rErr error
+		expectRe, rErr = regexp.Compile(expectRaw)
+		if rErr != nil {
+			return nil, fmt.Errorf("invalid expect_regex: %w", rErr)
+		}
+	}
+
+	s.mu.Lock()
+	cursor := s.total
+	s.mu.Unlock()
+
+	n, err := s.writeInput([]byte(data))
+	if err != nil {
+		return nil, err
+	}
+
+	if expectRe != nil {
+		s.waitForPattern(ctx, cursor, expectRe, stripANSI, time.Duration(waitMS)*time.Millisecond)
+	} else if settleMS > 0 {
+		s.waitForSettle(ctx, cursor, time.Duration(waitMS)*time.Millisecond, time.Duration(settleMS)*time.Millisecond)
+	} else if waitMS > 0 {
+		s.waitForData(ctx, cursor, time.Duration(waitMS)*time.Millisecond)
+	}
+
+	chunk, nextCursor, dropped, info := s.readFrom(cursor, maxBytes)
+	text := string(chunk)
+	if stripANSI {
+		text = ansiPattern.ReplaceAllString(text, "")
+	}
+	matched := expectRe == nil || expectRe.MatchString(text)
+	return map[string]any{
+		"ok":            true,
+		"session_id":    s.id,
+		"bytes_written": n,
+		"output":        text,
+		"cursor":        cursor,
+		"next_cursor":   nextCursor,
+		"dropped":       dropped,
+		"matched":       matched,
+		"running":       info.Running,
+		"exit_code":     info.ExitCode,
+	}, nil
+}
+
+func defaultPTYEnv(base []string) []string {
+	home, _ := os.UserHomeDir()
+	pathCandidates := []string{"/opt/cuda/bin", "/usr/local/cuda/bin"}
+	if home != "" {
+		pathCandidates = append(pathCandidates,
+			filepath.Join(home, "miniforge3", "bin"),
+			filepath.Join(home, "mambaforge", "bin"),
+			filepath.Join(home, "miniconda3", "bin"),
+			filepath.Join(home, "anaconda3", "bin"),
+		)
+	}
+	pathCandidates = append(pathCandidates, "/opt/conda/bin", "/opt/miniconda3/bin")
+	ldCandidates := []string{"/opt/cuda/lib64", "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"}
+
+	out := append([]string(nil), base...)
+	out = appendPTYEnvDirs(out, "PATH", pathCandidates)
+	out = appendPTYEnvDirs(out, "LD_LIBRARY_PATH", ldCandidates)
+	return out
+}
+
+func appendPTYEnvDirs(env []string, key string, candidates []string) []string {
+	prefix := key + "="
+	idx := -1
+	current := ""
+	for i, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			idx = i
+			current = strings.TrimPrefix(entry, prefix)
+			break
+		}
+	}
+	seen := make(map[string]bool)
+	var parts []string
+	for _, p := range strings.Split(current, string(os.PathListSeparator)) {
+		if p != "" {
+			seen[p] = true
+			parts = append(parts, p)
+		}
+	}
+	added := false
+	for _, dir := range candidates {
+		if dir == "" || seen[dir] {
+			continue
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			seen[dir] = true
+			parts = append(parts, dir)
+			added = true
+		}
+	}
+	if !added {
+		return env
+	}
+	val := prefix + strings.Join(parts, string(os.PathListSeparator))
+	if idx >= 0 {
+		env[idx] = val
+		return env
+	}
+	return append(env, val)
 }
 
 func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {

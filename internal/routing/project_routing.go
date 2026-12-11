@@ -13,8 +13,29 @@ import (
 // ProjectResolver resolves an explicit project_id to its registered root path.
 type ProjectResolver func(ctx context.Context, projectID string) (string, error)
 
-// ResolveProjectRoot looks up an explicitly registered project_id and returns its root_path.
-// Unknown project_ids fail explicitly without global active-project fallback.
+func normalizeProjectPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	clean := filepath.ToSlash(filepath.Clean(raw))
+	if clean != "/" {
+		clean = strings.TrimRight(clean, "/")
+	}
+	return clean
+}
+
+func extractProjectRoot(row map[string]any, ref string) (string, error) {
+	root := strings.TrimSpace(argutil.Str(row, "root_path", ""))
+	if root == "" {
+		return "", fmt.Errorf("project %q has no root_path", ref)
+	}
+	return root, nil
+}
+
+// ResolveProjectRoot looks up an explicitly registered project by project_id,
+// unique project name (exact or case-insensitive), or normalized root_path.
+// Unknown references fail explicitly without global active-project fallback.
 func ResolveProjectRoot(ctx context.Context, listProjects func(context.Context) (any, error), projectID string) (string, error) {
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
@@ -24,13 +45,52 @@ func ResolveProjectRoot(ctx context.Context, listProjects func(context.Context) 
 	if err != nil {
 		return "", fmt.Errorf("project lookup failed for %q: %w", projectID, err)
 	}
-	for _, row := range FirstRows(res, "projects", 500) {
+	rows := FirstRows(res, "projects", 500)
+	for _, row := range rows {
 		if strings.TrimSpace(argutil.Str(row, "project_id", "")) == projectID {
-			root := strings.TrimSpace(argutil.Str(row, "root_path", ""))
-			if root == "" {
-				return "", fmt.Errorf("project %q has no root_path", projectID)
+			return extractProjectRoot(row, projectID)
+		}
+	}
+
+	var exactName []map[string]any
+	for _, row := range rows {
+		if strings.TrimSpace(argutil.Str(row, "name", "")) == projectID {
+			exactName = append(exactName, row)
+		}
+	}
+	if len(exactName) == 1 {
+		return extractProjectRoot(exactName[0], projectID)
+	}
+	if len(exactName) > 1 {
+		return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, len(exactName))
+	}
+
+	var foldName []map[string]any
+	for _, row := range rows {
+		if strings.EqualFold(strings.TrimSpace(argutil.Str(row, "name", "")), projectID) {
+			foldName = append(foldName, row)
+		}
+	}
+	if len(foldName) == 1 {
+		return extractProjectRoot(foldName[0], projectID)
+	}
+	if len(foldName) > 1 {
+		return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, len(foldName))
+	}
+
+	normRef := normalizeProjectPath(projectID)
+	if normRef != "" {
+		var rootMatches []map[string]any
+		for _, row := range rows {
+			if normalizeProjectPath(argutil.Str(row, "root_path", "")) == normRef {
+				rootMatches = append(rootMatches, row)
 			}
-			return root, nil
+		}
+		if len(rootMatches) == 1 {
+			return extractProjectRoot(rootMatches[0], projectID)
+		}
+		if len(rootMatches) > 1 {
+			return "", fmt.Errorf("ambiguous project root_path %q matches %d projects (pass project_id)", projectID, len(rootMatches))
 		}
 	}
 	return "", fmt.Errorf("unknown project_id %q (register via project_manage first)", projectID)
@@ -55,6 +115,13 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 		return args, nil
 	}
 	pid := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	usedAlias := false
+	if pid == "" {
+		if alias := strings.TrimSpace(argutil.Str(args, "project", "")); alias != "" {
+			pid = alias
+			usedAlias = true
+		}
+	}
 	if pid == "" {
 		return args, nil
 	}
@@ -62,6 +129,15 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 	switch opName {
 	case "project_manage", "task_manage", "worker_manage", "workspace_bootstrap", "session_handoff",
 		"skill_list", "skill_manage", "job_inspect", "job_progress", "resource_lock", "browser_cdp", "codemode":
+		if usedAlias {
+			out := make(map[string]any, len(args))
+			for k, v := range args {
+				out[k] = v
+			}
+			out["project_id"] = pid
+			delete(out, "project")
+			return out, nil
+		}
 		return args, nil
 	}
 
@@ -73,6 +149,10 @@ func ApplyProjectRouting(ctx context.Context, opName string, args map[string]any
 	out := make(map[string]any, len(args))
 	for k, v := range args {
 		out[k] = v
+	}
+	if usedAlias {
+		out["project_id"] = pid
+		delete(out, "project")
 	}
 
 	switch opName {

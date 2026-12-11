@@ -256,9 +256,6 @@ func parseInspectRequest(args map[string]any) (inspectRequest, error) {
 	if err != nil {
 		return req, err
 	}
-	if req.cursor == nil && seconds > 0 {
-		return req, errors.New("job_inspect wait_sec requires a cursor")
-	}
 	req.wait = time.Duration(seconds * float64(time.Second))
 	req.includeCommand = req.cursor == nil
 	if args["include_command"] != nil {
@@ -295,6 +292,9 @@ func (m *Manager) inspectJob(ctx context.Context, owner string, req inspectReque
 			Message:  fmt.Sprintf("job_inspect %s: waiting for output", req.jobID),
 		})
 	}
+	firstPoll := true
+	var waitCursor int64
+	var initialStatus JobStatus
 	for {
 		m.mu.Lock()
 		j, err := m.findProject(owner, req.jobID, req.projectID)
@@ -313,7 +313,19 @@ func (m *Manager) inspectJob(ctx context.Context, owner string, req inspectReque
 			m.mu.Unlock()
 			return nil, err
 		}
-		if req.cursor == nil || log.nextCursor > *req.cursor || !r.active() || !time.Now().Before(deadline) {
+		ready := !r.active() || !time.Now().Before(deadline)
+		if req.cursor != nil {
+			ready = ready || log.nextCursor > *req.cursor
+		} else if req.wait <= 0 {
+			ready = true
+		} else if firstPoll {
+			waitCursor = log.nextCursor
+			initialStatus = r.Status
+			firstPoll = false
+		} else if log.nextCursor > waitCursor || r.Status != initialStatus {
+			ready = true
+		}
+		if ready {
 			view := m.buildInspectView(j, r, log, stats, req, owner)
 			m.mu.Unlock()
 			if progressEnabled {
@@ -445,45 +457,121 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 	if err != nil {
 		return nil, err
 	}
-	includeGPU := true
-	if args["include_gpu"] != nil {
-		includeGPU, err = boolArg(args, "include_gpu")
+	var cursor *int64
+	if args["cursor"] != nil {
+		value, err := numberArg(args, "cursor", 0, 1<<53-1, true)
 		if err != nil {
 			return nil, err
 		}
+		offset := int64(value)
+		cursor = &offset
+	}
+	seconds, err := numberArg(args, "wait_sec", 0, maxWait.Seconds(), false)
+	if err != nil {
+		return nil, err
+	}
+	wait := time.Duration(seconds * float64(time.Second))
+	var includeGPUExplicit *bool
+	if args["include_gpu"] != nil {
+		v, err := boolArg(args, "include_gpu")
+		if err != nil {
+			return nil, err
+		}
+		includeGPUExplicit = &v
 	}
 
-	m.mu.Lock()
-	j, err := m.findProject(owner, id, project)
-	var stats *proc
-	now := time.Now().UTC()
-	if err == nil {
-		stats, err = m.refresh(j, now)
+	deadline := time.Now().Add(wait)
+	progressEnabled := wait > 0 && gateway.HasProgressReporter(ctx)
+	progressInterval := gateway.ProgressInterval(ctx)
+	waitStart := time.Now()
+	lastProgress := waitStart
+	totalSec := wait.Seconds()
+	if progressEnabled {
+		gateway.ReportProgress(ctx, gateway.ProgressUpdate{
+			Progress: 0,
+			Total:    &totalSec,
+			Message:  fmt.Sprintf("job_inspect %s: waiting for progress", id),
+		})
 	}
-	if err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
-	r := j.Record
-	log, err := m.store.inspectLog(r, nil, int(tail))
-	if err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
-	var blocker string
-	if r.Status == StatusQueued {
-		blocker = m.blockingJobID(owner, &r)
-	}
-	latestMetrics := cloneMetrics(j.Record.LatestMetrics)
-	if len(log.metrics) > 0 {
-		if latestMetrics == nil {
-			latestMetrics = map[string]any{}
+
+	var (
+		r             Record
+		log           logView
+		stats         *proc
+		now           time.Time
+		blocker       string
+		latestMetrics map[string]any
+		waitCursor    int64
+		initialStatus JobStatus
+		firstPoll     = true
+	)
+	for {
+		m.mu.Lock()
+		j, err := m.findProject(owner, id, project)
+		now = time.Now().UTC()
+		if err == nil {
+			stats, err = m.refresh(j, now)
 		}
-		for k, v := range log.metrics {
-			latestMetrics[k] = v
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		r = j.Record
+		log, err = m.store.inspectLog(r, cursor, int(tail))
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		ready := !r.active() || !time.Now().Before(deadline)
+		if cursor != nil {
+			ready = ready || log.nextCursor > *cursor
+		} else if wait <= 0 {
+			ready = true
+		} else if firstPoll {
+			waitCursor = log.nextCursor
+			initialStatus = r.Status
+			firstPoll = false
+		} else if log.nextCursor > waitCursor || r.Status != initialStatus {
+			ready = true
+		}
+		if ready {
+			if r.Status == StatusQueued {
+				blocker = m.blockingJobID(owner, &r)
+			}
+			latestMetrics = cloneMetrics(j.Record.LatestMetrics)
+			if len(log.metrics) > 0 {
+				if latestMetrics == nil {
+					latestMetrics = map[string]any{}
+				}
+				for k, v := range log.metrics {
+					latestMetrics[k] = v
+				}
+			}
+			m.mu.Unlock()
+			if progressEnabled {
+				elapsed := min(time.Since(waitStart).Seconds(), totalSec)
+				gateway.ReportProgress(ctx, gateway.ProgressUpdate{
+					Progress: elapsed,
+					Total:    &totalSec,
+					Message:  fmt.Sprintf("job_inspect %s: %s", id, r.Status),
+				})
+			}
+			break
+		}
+		m.mu.Unlock()
+		if progressEnabled && time.Since(lastProgress) >= progressInterval {
+			lastProgress = time.Now()
+			elapsed := min(time.Since(waitStart).Seconds(), totalSec)
+			gateway.ReportProgress(ctx, gateway.ProgressUpdate{
+				Progress: elapsed,
+				Total:    &totalSec,
+				Message:  fmt.Sprintf("job_inspect %s: %s (%.1fs)", id, r.Status, elapsed),
+			})
+		}
+		if err := m.waitPoll(ctx, deadline); err != nil {
+			return nil, err
 		}
 	}
-	m.mu.Unlock()
 
 	out := map[string]any{
 		"id":          r.ID,
@@ -492,6 +580,7 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 		"elapsed_sec": elapsedSec(r, now),
 		"tail_lines":  log.lines,
 		"log_size":    log.size,
+		"cursor":      log.cursor,
 		"next_cursor": log.nextCursor,
 	}
 	if log.truncated {
@@ -516,6 +605,10 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 	}
 	if len(latestMetrics) > 0 {
 		out["latest_metrics"] = latestMetrics
+	}
+	includeGPU := r.AllowGPU
+	if includeGPUExplicit != nil {
+		includeGPU = *includeGPUExplicit
 	}
 	if includeGPU {
 		if gpus, gpuErr := m.telemetry.QueryGPU(ctx); gpuErr == nil && len(gpus) > 0 {

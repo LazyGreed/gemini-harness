@@ -246,7 +246,7 @@ func applyCollapseDuplicates(input string) (string, int, bool) {
 	}
 	hasTrailingNL := strings.HasSuffix(input, "\n")
 	lines := splitLinesPreserveEmpty(input)
-	if len(lines) < 2 {
+	if len(lines) < 3 {
 		return input, 0, false
 	}
 
@@ -262,7 +262,7 @@ func applyCollapseDuplicates(input string) (string, int, bool) {
 			j++
 		}
 		count := j - i
-		if count >= 2 && strings.TrimSpace(line) != "" {
+		if count >= 3 && strings.TrimSpace(line) != "" {
 			out = append(out, line, fmt.Sprintf("[repeated %d times]", count))
 			removed += count - 1
 			changed = true

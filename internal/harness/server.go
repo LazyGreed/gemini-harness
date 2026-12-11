@@ -9,10 +9,13 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,7 +34,81 @@ var WorkspaceResources = []gateway.Resource{
 	{URI: "harness://tasks", Name: "Workspace projects, tasks and jobs", MIMEType: "application/json"},
 }
 
-// ReadResource reads one of the built-in MCP workspace resources.
+// WorkspaceResourceTemplates lists the parameterized MCP resource URI templates exposed by the harness.
+var WorkspaceResourceTemplates = []gateway.ResourceTemplate{
+	{
+		URITemplate: "harness://project/{project}/agents",
+		Name:        "Project instructions",
+		Description: "Read a registered project's AGENTS.md instructions",
+		MIMEType:    "text/markdown",
+	},
+	{
+		URITemplate: "harness://skill/{name}",
+		Name:        "Workspace or project skill",
+		Description: "Read a discovered skill's SKILL.md content",
+		MIMEType:    "text/markdown",
+	},
+}
+
+// ListPrompts exposes discovered workspace and project skills as native MCP prompts.
+func (app *Application) ListPrompts(ctx context.Context) ([]gateway.Prompt, error) {
+	res, err := app.workflow.Call(ctx, "skill_manage", map[string]any{"action": "list"})
+	if err != nil {
+		return nil, err
+	}
+	payload, _ := res.(map[string]any)
+	rawSkills, _ := payload["skills"].([]any)
+	prompts := make([]gateway.Prompt, 0, len(rawSkills))
+	for _, item := range rawSkills {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		if name == "" {
+			name, _ = m["dir_name"].(string)
+		}
+		if name == "" {
+			continue
+		}
+		desc, _ := m["description"].(string)
+		prompts = append(prompts, gateway.Prompt{
+			Name:        name,
+			Description: desc,
+			Arguments: []gateway.PromptArgument{
+				{Name: "project_id", Description: "Optional registered project ID to scope skill resolution", Required: false},
+			},
+		})
+	}
+	slices.SortFunc(prompts, func(a, b gateway.Prompt) int { return strings.Compare(a.Name, b.Name) })
+	return prompts, nil
+}
+
+// GetPrompt loads a discovered skill via skill_manage(read) as an MCP prompt result.
+func (app *Application) GetPrompt(ctx context.Context, name string, args map[string]string) (*gateway.PromptResult, error) {
+	callArgs := map[string]any{"action": "read", "name": name}
+	if pid := strings.TrimSpace(args["project_id"]); pid != "" {
+		callArgs["project_id"] = pid
+	}
+	res, err := app.workflow.Call(ctx, "skill_manage", callArgs)
+	if err != nil {
+		return nil, err
+	}
+	payload, _ := res.(map[string]any)
+	desc, _ := payload["description"].(string)
+	content, _ := payload["content"].(string)
+	return &gateway.PromptResult{
+		Description: desc,
+		Messages: []gateway.PromptMessage{
+			{
+				Role:    "user",
+				Content: gateway.TextContent{Type: "text", Text: content},
+			},
+		},
+	}, nil
+}
+
+// ReadResource reads one of the built-in or parameterized MCP workspace resources.
 func (app *Application) ReadResource(ctx context.Context, uri string) (string, error) {
 	if uri == "harness://workflow/v2" {
 		return workflow.QuintetV2Workflow, nil
@@ -50,20 +127,53 @@ func (app *Application) ReadResource(ctx context.Context, uri string) (string, e
 		})
 		return string(body), err
 	}
+	if strings.HasPrefix(uri, "harness://project/") && strings.HasSuffix(uri, "/agents") {
+		rawProject := strings.TrimSuffix(strings.TrimPrefix(uri, "harness://project/"), "/agents")
+		project, err := url.PathUnescape(rawProject)
+		if err != nil || project == "" || strings.Contains(project, "/") || strings.Contains(project, "..") {
+			return "", fmt.Errorf("invalid project resource %q: %w", uri, os.ErrNotExist)
+		}
+		projectRoot, err := app.ResolveProjectRoot(ctx, project)
+		if err != nil {
+			return "", fmt.Errorf("project %q not found: %w", project, os.ErrNotExist)
+		}
+		return readBoundedRootFile(projectRoot, "AGENTS.md", false)
+	}
+	if strings.HasPrefix(uri, "harness://skill/") {
+		rawName := strings.TrimPrefix(uri, "harness://skill/")
+		name, err := url.PathUnescape(rawName)
+		if err != nil || name == "" || strings.Contains(name, "/") {
+			return "", fmt.Errorf("invalid skill resource %q: %w", uri, os.ErrNotExist)
+		}
+		res, err := app.workflow.Call(ctx, "skill_manage", map[string]any{"action": "read", "name": name})
+		if err != nil {
+			return "", err
+		}
+		payload, _ := res.(map[string]any)
+		content, _ := payload["content"].(string)
+		return content, nil
+	}
 	filename := map[string]string{
 		"harness://workspace/agents": "AGENTS.md",
 	}[uri]
 	if filename == "" {
-		return "", errors.New("unknown resource")
+		return "", fmt.Errorf("unknown resource %q: %w", uri, os.ErrNotExist)
 	}
-	root, err := os.OpenRoot(app.Config().WorkspaceRoot)
+	return readBoundedRootFile(app.Config().WorkspaceRoot, filename, true)
+}
+
+func readBoundedRootFile(rootDir, filename string, emptyOnMissing bool) (string, error) {
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return "", err
 	}
 	defer root.Close()
 	file, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		if emptyOnMissing {
+			return "", nil
+		}
+		return "", fmt.Errorf("%s: %w", filename, os.ErrNotExist)
 	}
 	if err != nil {
 		return "", err

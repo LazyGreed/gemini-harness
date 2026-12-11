@@ -2,9 +2,13 @@ package codemode_test
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -229,7 +233,7 @@ const pipe = await pipeline([
   { role: "felix", prompt: "first" },
   { role: "vera", prompt: "second" },
 ]);
-text({ a: a.output, p: p.length, pipe_len: pipe.length, pipe2: pipe[1].output, all: ALL_TOOLS.length });
+text({ a: a.output, p: p.length, pipe_len: pipe.length, pipe2: pipe[1].output, all: (await listTools()).length });
 `,
 	})
 	if err != nil {
@@ -272,5 +276,106 @@ func TestCodemodeUTF8SafeTruncation(t *testing.T) {
 	}
 	if !strings.HasSuffix(out, "\n...[truncated]") {
 		t.Fatalf("expected truncation marker, got %q", out)
+	}
+	spillPath, _ := m["spill_path"].(string)
+	if spillPath == "" {
+		t.Fatalf("expected spill_path when output exceeds max_output_chars, got %+v", m)
+	}
+	defer os.Remove(spillPath)
+	if !strings.HasPrefix(filepath.Base(spillPath), "gemini-harness-spill-") {
+		t.Fatalf("unexpected spill file prefix: %q", spillPath)
+	}
+	rawSpill, err := os.ReadFile(spillPath)
+	if err != nil {
+		t.Fatalf("read spill file: %v", err)
+	}
+	var payload struct {
+		Stdout          string `json:"stdout"`
+		Stderr          string `json:"stderr"`
+		StdoutTruncated bool   `json:"stdout_truncated"`
+		StderrTruncated bool   `json:"stderr_truncated"`
+	}
+	if err := json.Unmarshal(rawSpill, &payload); err != nil {
+		t.Fatalf("unmarshal spill payload: %v", err)
+	}
+	wantFull := "a" + strings.Repeat("😀", 200)
+	if payload.Stdout != wantFull || payload.StdoutTruncated {
+		t.Fatalf("expected full untruncated stdout in spill file (len=%d), got len=%d truncated=%v", len(wantFull), len(payload.Stdout), payload.StdoutTruncated)
+	}
+}
+
+func TestCodemodeLazyListToolsAndGatedSwarm(t *testing.T) {
+	root := t.TempDir()
+	var listCalls atomic.Int32
+	runner := codemode.New(
+		root,
+		func(_ context.Context, name string, _ map[string]any) (any, error) {
+			return map[string]any{"tool": name}, nil
+		},
+		func() []codemode.ToolSpec {
+			listCalls.Add(1)
+			return []codemode.ToolSpec{{Name: "echo", Description: "Echo", ReadOnly: true}}
+		},
+		func(name string) (any, error) { return map[string]any{"name": name}, nil },
+	)
+
+	if _, err := exec.LookPath("python3"); err == nil {
+		listCalls.Store(0)
+		res, err := runner.Call(context.Background(), "codemode", map[string]any{
+			"language": "python",
+			"code": `
+has_agent = "agent" in globals()
+has_pipeline = "pipeline" in globals()
+text({"has_agent": has_agent, "has_pipeline": has_pipeline})
+`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := res.(map[string]any)
+		if m["ok"] != true || !strings.Contains(m["output"].(string), `"has_agent": false`) || !strings.Contains(m["output"].(string), `"has_pipeline": false`) {
+			t.Fatalf("expected swarm helpers omitted when swarm_manage absent, got %+v", m)
+		}
+		// Only the in-process hasTool check runs; zero RPC list calls at boot.
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("expected no startup list RPC (only 1 in-process hasTool check), got %d list calls", got)
+		}
+
+		// Calling list_tools() lazily fetches once and caches subsequent calls.
+		listCalls.Store(0)
+		res, err = runner.Call(context.Background(), "codemode", map[string]any{
+			"language": "python",
+			"code":     `a = list_tools(); b = list_tools(); text(f"{len(a)}:{len(b)}")`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m = res.(map[string]any)
+		if m["ok"] != true || strings.TrimSpace(m["output"].(string)) != "1:1" {
+			t.Fatalf("unexpected lazy list_tools result: %+v", m)
+		}
+		if got := listCalls.Load(); got != 2 {
+			t.Fatalf("expected 1 in-process hasTool + 1 lazy RPC list call, got %d", got)
+		}
+	}
+
+	if _, err := codemode.ResolveJSRuntime(exec.LookPath); err == nil {
+		listCalls.Store(0)
+		res, err := runner.Call(context.Background(), "codemode", map[string]any{
+			"language": "js",
+			"code": `
+return { hasAgent: typeof agent !== "undefined", hasPipeline: typeof pipeline !== "undefined" };
+`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := res.(map[string]any)
+		if m["ok"] != true || !strings.Contains(m["output"].(string), `"hasAgent": false`) || !strings.Contains(m["output"].(string), `"hasPipeline": false`) {
+			t.Fatalf("expected JS swarm helpers omitted when swarm_manage absent, got %+v", m)
+		}
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("expected no JS startup list RPC, got %d list calls", got)
+		}
 	}
 }

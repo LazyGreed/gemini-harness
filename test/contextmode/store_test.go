@@ -84,14 +84,26 @@ func TestStoreIndexGetListDeleteAndReadRange(t *testing.T) {
 		t.Fatalf("Get returned unexpected entry: %+v", got)
 	}
 
-	// ReadRange 1-based inclusive.
+	// ReadRange 1-based inclusive with default N: line numbers.
 	rng, err := store.ReadRange(ctx, entry.ID, 4, 6)
 	if err != nil {
 		t.Fatalf("ReadRange: %v", err)
 	}
-	wantRange := "# Test Results\nFAIL TestWidgetTimeout: deadline exceeded\nexpected 200 got 504\n"
+	wantRange := "4: # Test Results\n5: FAIL TestWidgetTimeout: deadline exceeded\n6: expected 200 got 504\n"
 	if rng != wantRange {
 		t.Fatalf("ReadRange = %q, want %q", rng, wantRange)
+	}
+
+	// ReadRangeWithOptions with LineNumbers=false omits prefixes.
+	rawRng, err := store.ReadRangeWithOptions(ctx, entry.ID, 4, 6, contextmode.ReadRangeOptions{
+		LineNumbers: contextmode.BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("ReadRangeWithOptions: %v", err)
+	}
+	wantRawRange := "# Test Results\nFAIL TestWidgetTimeout: deadline exceeded\nexpected 200 got 504\n"
+	if rawRng != wantRawRange {
+		t.Fatalf("ReadRangeWithOptions(LineNumbers=false) = %q, want %q", rawRng, wantRawRange)
 	}
 
 	// Clamping endLine past LineCount succeeds.
@@ -460,4 +472,117 @@ func TestStoreBoundedEviction(t *testing.T) {
 			t.Fatalf("expected fresh entry retained, got %v", err)
 		}
 	})
+}
+
+func TestStoreQueryRegexLineNumbersAndNarrowWindows(t *testing.T) {
+	t.Parallel()
+	store, err := contextmode.NewStore(t.TempDir(), contextmode.IndexOptions{
+		MaxChunkLines: 80,
+		MaxChunkBytes: 8192,
+		OverlapLines:  0,
+	})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	lines := make([]string, 80)
+	for i := 0; i < 80; i++ {
+		lines[i] = fmt.Sprintf("info log line number %d normal activity", i+1)
+	}
+	lines[14] = "ERR-404: upstream widget timeout occurred"     // line 15
+	lines[17] = "ERR-503: upstream widget timeout retry fail"   // line 18 (within +/-3 of line 15 -> merged)
+	lines[59] = "ERR-504: upstream widget timeout final abort"  // line 60 (disjoint window)
+	content := strings.Join(lines, "\n") + "\n"
+
+	entry, err := store.Index(ctx, "logs/service", content, nil)
+	if err != nil {
+		t.Fatalf("Index: %v", err)
+	}
+
+	// 1. Literal/BM25 query returns narrow +/-3 merged line windows with N: prefixes (not all 80 lines).
+	litRes, err := store.Query(ctx, contextmode.QueryRequest{
+		Query:    "widget timeout",
+		EntryIDs: []contextmode.EntryID{entry.ID},
+	})
+	if err != nil {
+		t.Fatalf("literal Query: %v", err)
+	}
+	if len(litRes.Hits) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(litRes.Hits))
+	}
+	hit := litRes.Hits[0]
+	if hit.StartLine != 12 || hit.EndLine != 63 {
+		t.Fatalf("hit line bounds = %d..%d, want 12..63", hit.StartLine, hit.EndLine)
+	}
+	for _, wantSub := range []string{
+		"12: info log line number 12",
+		"15: ERR-404: upstream widget timeout occurred",
+		"18: ERR-503: upstream widget timeout retry fail",
+		"21: info log line number 21",
+		"...\n",
+		"57: info log line number 57",
+		"60: ERR-504: upstream widget timeout final abort",
+		"63: info log line number 63",
+	} {
+		if !strings.Contains(hit.Excerpt, wantSub) {
+			t.Fatalf("literal excerpt missing %q:\n%s", wantSub, hit.Excerpt)
+		}
+	}
+	// Middle non-matching lines must be excluded (narrow window, not full 80-line chunk).
+	if strings.Contains(hit.Excerpt, "35: info log line number 35") || strings.Contains(hit.Excerpt, "1: info log line number 1") {
+		t.Fatalf("expected narrow line windows excluding distant lines, got:\n%s", hit.Excerpt)
+	}
+
+	// 2. LineNumbers=false disables N: prefixes.
+	noNumRes, err := store.Query(ctx, contextmode.QueryRequest{
+		Query:       "ERR-504",
+		EntryIDs:    []contextmode.EntryID{entry.ID},
+		LineNumbers: contextmode.BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("Query LineNumbers=false: %v", err)
+	}
+	if len(noNumRes.Hits) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(noNumRes.Hits))
+	}
+	if strings.Contains(noNumRes.Hits[0].Excerpt, "60: ") {
+		t.Fatalf("expected no line number prefix when LineNumbers=false, got:\n%s", noNumRes.Hits[0].Excerpt)
+	}
+	if !strings.Contains(noNumRes.Hits[0].Excerpt, "ERR-504: upstream widget timeout final abort") {
+		t.Fatalf("missing match in unnumbered excerpt:\n%s", noNumRes.Hits[0].Excerpt)
+	}
+
+	// 3. Regex=true matches pattern with narrow numbered windows.
+	reRes, err := store.Query(ctx, contextmode.QueryRequest{
+		Query:    `ERR-50[34]: .*timeout`,
+		EntryIDs: []contextmode.EntryID{entry.ID},
+		Regex:    true,
+	})
+	if err != nil {
+		t.Fatalf("regex Query: %v", err)
+	}
+	if len(reRes.Hits) != 1 {
+		t.Fatalf("expected 1 regex hit, got %d", len(reRes.Hits))
+	}
+	reHit := reRes.Hits[0]
+	if reHit.StartLine != 15 || reHit.EndLine != 63 {
+		t.Fatalf("regex hit bounds = %d..%d, want 15..63", reHit.StartLine, reHit.EndLine)
+	}
+	if !strings.Contains(reHit.Excerpt, "18: ERR-503:") || !strings.Contains(reHit.Excerpt, "60: ERR-504:") || !strings.Contains(reHit.Excerpt, "...\n") {
+		t.Fatalf("unexpected regex excerpt:\n%s", reHit.Excerpt)
+	}
+	if strings.Contains(reHit.Excerpt, "35: ") {
+		t.Fatalf("regex excerpt should be narrow windows, got:\n%s", reHit.Excerpt)
+	}
+
+	// 4. Invalid regex returns clear ErrInvalidRequest error.
+	_, err = store.Query(ctx, contextmode.QueryRequest{
+		Query: "[unclosed",
+		Regex: true,
+	})
+	if !errors.Is(err, contextmode.ErrInvalidRequest) {
+		t.Fatalf("invalid regex err = %v, want ErrInvalidRequest", err)
+	}
 }

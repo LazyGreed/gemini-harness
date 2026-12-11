@@ -28,8 +28,11 @@ type Config struct {
 	Hosts              []string
 	Tools              []Tool
 	Resources          []Resource
+	ResourceTemplates  []ResourceTemplate
 	Call               func(context.Context, string, map[string]any) (any, error)
 	ReadResource       func(context.Context, string) (string, error)
+	ListPrompts        func(context.Context) ([]Prompt, error)
+	GetPrompt          func(context.Context, string, map[string]string) (*PromptResult, error)
 	Health             func(context.Context) (any, error)
 	StaticRedirectURIs []string
 	TrustCloudflare    bool
@@ -48,9 +51,10 @@ type Server struct {
 	hosts      map[string]bool
 	tools      map[string]Tool
 	toolList   []toolInfo
-	resources  map[string]Resource
-	resList    []Resource
-	bearerHash string
+	resources    map[string]Resource
+	resList      []Resource
+	resTemplates []ResourceTemplate
+	bearerHash   string
 
 	inflightMu sync.Mutex
 	inflight   map[string]map[*inflightRequest]struct{}

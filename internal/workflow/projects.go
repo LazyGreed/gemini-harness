@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -16,7 +17,10 @@ type projectService struct {
 }
 
 func (ps projectService) handle(ctx context.Context, args map[string]any) (any, error) {
-	id := argutil.Str(args, "project_id", "")
+	id := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	if id == "" {
+		id = strings.TrimSpace(argutil.Str(args, "project", ""))
+	}
 	switch act := actionArg(args, "list"); act {
 	case "list":
 		items := []*Project{}
@@ -26,10 +30,14 @@ func (ps projectService) handle(ctx context.Context, args map[string]any) (any, 
 		slices.SortFunc(items, func(a, b *Project) int { return strings.Compare(a.ID, b.ID) })
 		return ProjectListReport{OK: true, Projects: items, Count: len(items)}, nil
 	case "get":
-		if p := ps.m.store.state.Projects[id]; p != nil {
-			return ProjectResult{OK: true, Project: p}, nil
+		if id == "" {
+			return nil, errors.New("unknown project")
 		}
-		return nil, errors.New("unknown project")
+		p, err := ps.resolveProject(id)
+		if err != nil {
+			return nil, err
+		}
+		return ProjectResult{OK: true, Project: p}, nil
 	case "delete":
 		return ps.deleteProject(id)
 	case "refresh":
@@ -123,12 +131,132 @@ func (ps projectService) save(p *Project) (ProjectResult, error) {
 	return ProjectResult{OK: true, Project: p}, nil
 }
 
+func normalizeProjectPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	clean := filepath.ToSlash(filepath.Clean(raw))
+	if clean != "/" {
+		clean = strings.TrimRight(clean, "/")
+	}
+	return clean
+}
+
+func (ps projectService) resolveProject(ref string) (*Project, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, nil
+	}
+	if p := ps.m.store.state.Projects[ref]; p != nil {
+		return p, nil
+	}
+
+	var exactName []*Project
+	for _, p := range ps.m.store.state.Projects {
+		if p != nil && strings.TrimSpace(p.Name) == ref {
+			exactName = append(exactName, p)
+		}
+	}
+	if len(exactName) == 1 {
+		return exactName[0], nil
+	}
+	if len(exactName) > 1 {
+		return nil, fmt.Errorf("ambiguous project name %q matches %d projects", ref, len(exactName))
+	}
+
+	var foldName []*Project
+	for _, p := range ps.m.store.state.Projects {
+		if p != nil && strings.EqualFold(strings.TrimSpace(p.Name), ref) {
+			foldName = append(foldName, p)
+		}
+	}
+	if len(foldName) == 1 {
+		return foldName[0], nil
+	}
+	if len(foldName) > 1 {
+		return nil, fmt.Errorf("ambiguous project name %q matches %d projects", ref, len(foldName))
+	}
+
+	normRef := normalizeProjectPath(ref)
+	var relNorm string
+	if rel, err := ps.m.store.relative(ref); err == nil {
+		relNorm = normalizeProjectPath(rel)
+	}
+	if normRef != "" || relNorm != "" {
+		var rootMatches []*Project
+		for _, p := range ps.m.store.state.Projects {
+			if p == nil {
+				continue
+			}
+			normRoot := normalizeProjectPath(p.Root)
+			if normRoot == "" {
+				continue
+			}
+			if normRoot == normRef || (relNorm != "" && normRoot == relNorm) {
+				rootMatches = append(rootMatches, p)
+			}
+		}
+		if len(rootMatches) == 1 {
+			return rootMatches[0], nil
+		}
+		if len(rootMatches) > 1 {
+			return nil, fmt.Errorf("ambiguous project root_path %q matches %d projects", ref, len(rootMatches))
+		}
+	}
+	return nil, errors.New("unknown project")
+}
+
+func (ps projectService) matchProjectForPath(targetPath string) *Project {
+	raw := strings.TrimSpace(targetPath)
+	if raw == "" {
+		return nil
+	}
+	candidate := raw
+	if rel, err := ps.m.store.relative(raw); err == nil {
+		candidate = rel
+	}
+	normTarget := normalizeProjectPath(candidate)
+	if normTarget == "" {
+		return nil
+	}
+	var best *Project
+	bestLen := -1
+	for _, p := range ps.m.store.state.Projects {
+		if p == nil {
+			continue
+		}
+		normRoot := normalizeProjectPath(p.Root)
+		if normRoot == "" || normRoot == "." {
+			continue
+		}
+		matched := normTarget == normRoot
+		if !matched {
+			prefix := normRoot + "/"
+			if normRoot == "/" {
+				prefix = "/"
+			}
+			matched = strings.HasPrefix(normTarget, prefix)
+		}
+		if !matched {
+			continue
+		}
+		if len(normRoot) > bestLen || (len(normRoot) == bestLen && best != nil && p.ID < best.ID) {
+			best = p
+			bestLen = len(normRoot)
+		}
+	}
+	return best
+}
+
 func (ps projectService) rootFor(id string) (string, error) {
+	id = strings.TrimSpace(id)
 	if id == "" {
 		return ".", nil
 	}
-	if p := ps.m.store.state.Projects[id]; p != nil {
-		return ps.m.store.userDir(p.Root, false)
+	p, err := ps.resolveProject(id)
+	if err != nil {
+		return "", err
 	}
-	return "", errors.New("unknown project")
+	return ps.m.store.userDir(p.Root, false)
 }

@@ -467,6 +467,11 @@ func (m *Manager) controlAction(ctx context.Context, owner string, args map[stri
 		status := j.Status
 		if !j.active() || !time.Now().Before(deadline) {
 			view := j.view()
+			if action == "wait" {
+				if log, logErr := m.store.inspectLog(j.Record, nil, 20); logErr == nil {
+					view["log_tail"] = strings.Join(log.lines, "\n")
+				}
+			}
 			m.mu.Unlock()
 			if progressEnabled {
 				elapsed := min(time.Since(waitStart).Seconds(), totalSec)

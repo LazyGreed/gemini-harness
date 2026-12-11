@@ -56,11 +56,10 @@ var actionSchemasByOp = map[string]map[string]actionFieldSpec{
 		"resume_admission": {"", ""},
 	},
 	"skill_manage": {
-		"list":          {"", "project_id"},
+		"list":          {"", "project_id query scope compact"},
 		"read":          {"name", "project_id"},
 		"read_file":     {"name path", "project_id"},
 		"install_local": {"name source", "project_id"},
-		"install_git":   {"name source", "project_id"},
 		"remove":        {"name", "project_id"},
 	},
 	"pi_extensions": {
@@ -98,8 +97,8 @@ var actionSchemasByOp = map[string]map[string]actionFieldSpec{
 		"list":       {"", "source_prefix"},
 		"get":        {"entry_id", ""},
 		"index":      {"source content", "metadata"},
-		"query":      {"query", "entry_ids source_prefix max_hits max_bytes context_lines"},
-		"read_range": {"entry_id", "start_line end_line max_bytes"},
+		"query":      {"query", "entry_ids source_prefix max_hits max_bytes context_lines regex line_numbers"},
+		"read_range": {"entry_id", "start_line end_line max_bytes line_numbers"},
 		"delete":     {"entry_id", ""},
 	},
 	"git_ops": {
@@ -122,11 +121,59 @@ var actionSchemasByOp = map[string]map[string]actionFieldSpec{
 		"delete": {"artifact_id", ""},
 	},
 	"semantic_nav": {
-		"symbols":        {"", "query kind path limit"},
-		"references":     {"symbol", "path limit"},
-		"dependencies":   {"", "path limit"},
-		"affected_files": {"changed_paths", "limit"},
-		"refresh":        {"", ""},
+		"symbols":        {"", "project_id query kind path limit"},
+		"references":     {"symbol", "project_id path limit"},
+		"dependencies":   {"", "project_id path limit"},
+		"affected_files": {"changed_paths", "project_id limit"},
+		"refresh":        {"", "project_id path"},
+	},
+	"browser_cdp": {
+		"targets":                {"", "project_id backend"},
+		"bridge_status":          {"", ""},
+		"launch":                 {"", "project_id backend browser headless"},
+		"close":                  {"", "project_id backend"},
+		"close_project":          {"", "project_id backend"},
+		"close_tab":              {"target_id", "project_id backend"},
+		"navigate":               {"url", "project_id target_id backend new_tab"},
+		"eval":                   {"expression", "project_id target_id backend"},
+		"click":                  {"selector", "project_id target_id backend"},
+		"type":                   {"selector text", "project_id target_id backend"},
+		"screenshot":             {"", "project_id target_id backend path inline_image"},
+		"resize":                 {"", "project_id target_id backend width height device_scale_factor mobile"},
+		"dom_snapshot":           {"", "project_id target_id backend selector max_chars"},
+		"capture_dom_snapshot":   {"", "project_id target_id backend max_depth max_nodes"},
+		"dom_diff":               {"before after", "project_id target_id backend"},
+		"accessibility_snapshot": {"", "project_id target_id backend max_depth max_nodes interactive_only"},
+		"console":                {"", "project_id target_id backend limit clear"},
+		"console_errors":         {"", "project_id target_id backend limit clear include_warnings"},
+		"network":                {"", "project_id target_id backend limit clear errors_only"},
+		"responsive_verify":      {"", "project_id target_id backend viewports"},
+	},
+	"pty_session": {
+		"list":   {"", ""},
+		"open":   {"", "name command cwd project_id cols rows"},
+		"read":   {"session_id", "cursor max_bytes strip_ansi wait_ms settle_ms expect_regex"},
+		"write":  {"session_id", "input append_newline signal"},
+		"exec":   {"session_id", "data command input max_bytes strip_ansi wait_ms settle_ms expect_regex"},
+		"resize": {"session_id", "cols rows"},
+		"close":  {"session_id", ""},
+	},
+	"lsp_query": {
+		"servers":     {"", ""},
+		"definition":  {"path", "project_id language server_cmd line character"},
+		"references":  {"path", "project_id language server_cmd line character"},
+		"hover":       {"path", "project_id language server_cmd line character"},
+		"symbols":     {"", "path project_id language server_cmd root query"},
+		"diagnostics": {"path", "project_id language server_cmd"},
+		"rename":      {"path new_name", "project_id language server_cmd line character"},
+		"format":      {"path", "project_id language server_cmd"},
+		"stop":        {"", "language"},
+	},
+	"machine_route": {
+		"list":       {"", "tag"},
+		"register":   {"machine_id", "label transport host user port workspace_root tags enabled"},
+		"unregister": {"machine_id", ""},
+		"exec":       {"machine_id command", "args work_dir env stdin timeout_sec"},
 	},
 }
 
@@ -360,10 +407,16 @@ func (op Operation) OutputSchema() json.RawMessage {
 			}
 		}
 		listed := func(item SchemaFields) SchemaFields {
-			return outputObject(SchemaFields{
-				"ok":         SchemaFields{"const": true},
-				"operations": SchemaFields{"type": "array", "items": item},
-			})
+			return SchemaFields{
+				"type": "object",
+				"properties": SchemaFields{
+					"ok":            SchemaFields{"const": true},
+					"operations":    SchemaFields{"type": "array", "items": item},
+					"pi_extensions": SchemaFields{"type": "object"},
+				},
+				"required":             []string{"ok", "operations"},
+				"additionalProperties": false,
+			}
 		}
 		full := operationSchema("input_schema", "arguments")
 		compact := SchemaFields{

@@ -570,11 +570,18 @@ func TestContextSkillsAndRecovery(t *testing.T) {
 	rejected(t, m, "memory_manage", map[string]any{"action": "read"}, "unknown workflow tool")
 	boot := call(t, m, "workspace_bootstrap", map[string]any{"project_id": "p"})
 	ctxMap := getRow(boot, "effective_context")
-	if got := strField(getRow(ctxMap, "AGENTS.md"), "content"); !strings.Contains(got, "project instructions") {
-		t.Fatalf("bad AGENTS.md context: %v", boot)
+	merged := strField(ctxMap, "merged_content")
+	if !strings.Contains(merged, "project instructions") {
+		t.Fatalf("bad AGENTS.md context in merged_content: %v", boot)
 	}
-	if got := strField(getRow(ctxMap, "GEMINI.md"), "content"); !strings.Contains(got, "project gemini rules") {
-		t.Fatalf("bad GEMINI.md context: %v", boot)
+	if !strings.Contains(merged, "project gemini rules") {
+		t.Fatalf("bad GEMINI.md context in merged_content: %v", boot)
+	}
+	if strField(getRow(ctxMap, "AGENTS.md"), "source") != "project" || strField(getRow(ctxMap, "AGENTS.md"), "content") != "" {
+		t.Fatalf("expected deduplicated AGENTS.md entry with source=project and empty content: %v", ctxMap)
+	}
+	if strField(getRow(ctxMap, "GEMINI.md"), "source") != "project" || strField(getRow(ctxMap, "GEMINI.md"), "content") != "" {
+		t.Fatalf("expected deduplicated GEMINI.md entry with source=project and empty content: %v", ctxMap)
 	}
 	for _, removed := range []string{"IDENTITY.md", "PERSONALITY.md", "MEMORY.md"} {
 		if _, exists := ctxMap[removed]; exists {

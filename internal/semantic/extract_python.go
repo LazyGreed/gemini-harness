@@ -44,6 +44,7 @@ func extractPython(relPath string, src []byte) extractedFile {
 	lines := strings.Split(string(src), "\n")
 	currentClass := ""
 	classIndent := -1
+	inTripleQuote := ""
 
 	type refKey struct {
 		symbol string
@@ -54,7 +55,8 @@ func extractPython(relPath string, src []byte) extractedFile {
 
 	for i, rawLine := range lines {
 		lineNum := i + 1
-		cleanLine := stripPythonComment(rawLine)
+		cleanLine, nextTriple := stripPythonDocstringsAndComments(rawLine, inTripleQuote)
+		inTripleQuote = nextTriple
 		trimmed := strings.TrimSpace(cleanLine)
 		if trimmed == "" {
 			continue
@@ -161,34 +163,78 @@ func extractPython(relPath string, src []byte) extractedFile {
 	return out
 }
 
-func stripPythonComment(line string) string {
+// stripPythonDocstringsAndComments removes triple-quoted string spans (across lines)
+// and trailing `#` comments outside strings, preserving leading indentation and column offsets.
+func stripPythonDocstringsAndComments(line, tripleQuote string) (string, string) {
+	var b strings.Builder
+	b.Grow(len(line))
 	var quote byte
 	escaped := false
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if quote != 0 {
+
+	for i := 0; i < len(line); {
+		if tripleQuote != "" {
 			if escaped {
 				escaped = false
+				b.WriteByte(' ')
+				i++
+				continue
+			}
+			if line[i] == '\\' {
+				escaped = true
+				b.WriteByte(' ')
+				i++
+				continue
+			}
+			if strings.HasPrefix(line[i:], tripleQuote) {
+				tripleQuote = ""
+				b.WriteString("   ")
+				i += 3
+				continue
+			}
+			b.WriteByte(' ')
+			i++
+			continue
+		}
+
+		ch := line[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if escaped {
+				escaped = false
+				i++
 				continue
 			}
 			if ch == '\\' {
 				escaped = true
+				i++
 				continue
 			}
 			if ch == quote {
 				quote = 0
 			}
+			i++
+			continue
+		}
+
+		if strings.HasPrefix(line[i:], `"""`) || strings.HasPrefix(line[i:], `'''`) {
+			tripleQuote = line[i : i+3]
+			b.WriteString("   ")
+			i += 3
 			continue
 		}
 		if ch == '"' || ch == '\'' {
 			quote = ch
+			b.WriteByte(ch)
+			i++
 			continue
 		}
 		if ch == '#' {
-			return line[:i]
+			break
 		}
+		b.WriteByte(ch)
+		i++
 	}
-	return line
+	return b.String(), tripleQuote
 }
 
 func leadingIndent(line string) int {

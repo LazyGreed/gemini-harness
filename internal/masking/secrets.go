@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -59,8 +60,8 @@ var (
 		},
 		{
 			kind:     "API_KEY",
-			validate: isLikelyRealSecret,
-			re:       regexp.MustCompile(`\b(?:` +
+			validate: isLikelyRealAPIKey,
+			re: regexp.MustCompile(`\b(?:` +
 				`sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|` +
 				`rk_(?:live|test)_[A-Za-z0-9]{20,}|` +
 				`AIza[0-9A-Za-z_-]{35}|` +
@@ -122,11 +123,13 @@ var (
 		},
 		{
 			kind:           "CARD",
-			re:             regexp.MustCompile(`\b(?:\d{4}(?: \d{4}){3}|\d{4}(?:-\d{4}){3}|\d{13,19})\b`),
+			re:             regexp.MustCompile(`\b(?:\d{4}(?: \d{4}){3}|\d{4}(?:-\d{4}){3}|3[47]\d{2} \d{6} \d{5}|3[47]\d{2}-\d{6}-\d{5}|\d{13,19})\b`),
 			validate:       isValidLuhnCard,
-			validateBounds: hasNonDecimalCardBounds,
+			validateBounds: hasValidCardBoundsAndContext,
 		},
 	}
+
+	cardContextRE = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:cards?|cc|pan|visa|mastercard|amex|discover|payment|billing)(?:[^a-z]|$)`)
 
 	// skipMaskKeys are structural/protocol keys that must never be altered by secret masking.
 	skipMaskKeys = map[string]bool{
@@ -181,7 +184,7 @@ func hasRepeatedDummyRun(s string) bool {
 	return false
 }
 
-func isLikelyRealSecret(val string) bool {
+func isLikelyRealAPIKey(val string) bool {
 	if hasRepeatedDummyRun(val) {
 		return false
 	}
@@ -197,6 +200,42 @@ func isLikelyRealSecret(val string) bool {
 	return true
 }
 
+func isLikelyRealSecret(val string) bool {
+	if !isLikelyRealAPIKey(val) {
+		return false
+	}
+	if strings.ContainsAny(val, "().[") || strings.Contains(val, "=>") || strings.Contains(val, "::") {
+		return false
+	}
+	return true
+}
+
+func isValidCardIIN(digits []int) bool {
+	if len(digits) < 13 || len(digits) > 19 {
+		return false
+	}
+	d0 := digits[0]
+	p2 := d0*10 + digits[1]
+	p3 := p2*10 + digits[2]
+	p4 := p3*10 + digits[3]
+	switch {
+	case d0 == 4:
+		// Visa
+		return true
+	case (p2 >= 51 && p2 <= 55) || (p4 >= 2221 && p4 <= 2720):
+		// Mastercard
+		return true
+	case (p2 == 34 || p2 == 37) && len(digits) == 15:
+		// American Express
+		return true
+	case p4 == 6011 || p2 == 65 || (p3 >= 644 && p3 <= 649):
+		// Discover
+		return true
+	default:
+		return false
+	}
+}
+
 func isValidLuhnCard(raw string) bool {
 	digits := make([]int, 0, 19)
 	for i := 0; i < len(raw); i++ {
@@ -207,7 +246,7 @@ func isValidLuhnCard(raw string) bool {
 			return false
 		}
 	}
-	if len(digits) < 13 || len(digits) > 19 {
+	if !isValidCardIIN(digits) {
 		return false
 	}
 	// Reject trivial all-same digits (e.g. 0000000000000000).
@@ -258,6 +297,25 @@ func hasNonDecimalCardBounds(s string, start, end int) bool {
 		return false
 	}
 	return true
+}
+
+func hasValidCardBoundsAndContext(s string, start, end int) bool {
+	if !hasNonDecimalCardBounds(s, start, end) {
+		return false
+	}
+	if strings.ContainsAny(s[start:end], " -") {
+		return true
+	}
+	const contextRadius = 64
+	winStart := start - contextRadius
+	if winStart < 0 {
+		winStart = 0
+	}
+	winEnd := end + contextRadius
+	if winEnd > len(s) {
+		winEnd = len(s)
+	}
+	return cardContextRE.MatchString(s[winStart:winEnd])
 }
 
 func (v *SecretVault) tokenFor(kind, secret string) string {
@@ -461,7 +519,166 @@ func (v *SecretVault) MaskValue(val any) (any, int) {
 		}
 		return x, 0
 	default:
+		masked, n := v.maskReflectValue(reflect.ValueOf(val), make(map[uintptr]bool))
+		if n > 0 && masked.IsValid() {
+			return masked.Interface(), n
+		}
 		return val, 0
+	}
+}
+
+func shouldSkipStructField(sf reflect.StructField) bool {
+	if tag := sf.Tag.Get("json"); tag != "" {
+		name, _, _ := strings.Cut(tag, ",")
+		if name != "" && name != "-" {
+			return skipMaskKeys[name]
+		}
+	}
+	return skipMaskKeys[strings.ToLower(sf.Name)]
+}
+
+func (v *SecretVault) maskReflectValue(rv reflect.Value, visited map[uintptr]bool) (reflect.Value, int) {
+	if !rv.IsValid() {
+		return rv, 0
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		masked, n := v.MaskString(rv.String())
+		if n == 0 {
+			return rv, 0
+		}
+		return reflect.ValueOf(masked).Convert(rv.Type()), n
+	case reflect.Interface:
+		if rv.IsNil() {
+			return rv, 0
+		}
+		elem, n := v.maskReflectValue(rv.Elem(), visited)
+		if n == 0 {
+			return rv, 0
+		}
+		return elem, n
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return rv, 0
+		}
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return rv, 0
+		}
+		visited[ptr] = true
+		defer delete(visited, ptr)
+		elem, n := v.maskReflectValue(rv.Elem(), visited)
+		if n == 0 {
+			return rv, 0
+		}
+		out := reflect.New(rv.Type().Elem())
+		out.Elem().Set(elem)
+		return out, n
+	case reflect.Struct:
+		var out reflect.Value
+		total := 0
+		rt := rv.Type()
+		for i := 0; i < rv.NumField(); i++ {
+			sf := rt.Field(i)
+			if !sf.IsExported() || shouldSkipStructField(sf) {
+				continue
+			}
+			masked, n := v.maskReflectValue(rv.Field(i), visited)
+			if n > 0 {
+				if !out.IsValid() {
+					out = reflect.New(rt).Elem()
+					out.Set(rv)
+				}
+				out.Field(i).Set(masked)
+				total += n
+			}
+		}
+		if total > 0 {
+			return out, total
+		}
+		return rv, 0
+	case reflect.Slice:
+		if rv.IsNil() || rv.Len() == 0 || rv.Type().Elem().Kind() == reflect.Uint8 {
+			return rv, 0
+		}
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return rv, 0
+		}
+		visited[ptr] = true
+		defer delete(visited, ptr)
+		var out reflect.Value
+		total := 0
+		for i := 0; i < rv.Len(); i++ {
+			masked, n := v.maskReflectValue(rv.Index(i), visited)
+			if n > 0 {
+				if !out.IsValid() {
+					out = reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+					reflect.Copy(out, rv)
+				}
+				out.Index(i).Set(masked)
+				total += n
+			}
+		}
+		if total > 0 {
+			return out, total
+		}
+		return rv, 0
+	case reflect.Array:
+		var out reflect.Value
+		total := 0
+		for i := 0; i < rv.Len(); i++ {
+			masked, n := v.maskReflectValue(rv.Index(i), visited)
+			if n > 0 {
+				if !out.IsValid() {
+					out = reflect.New(rv.Type()).Elem()
+					out.Set(rv)
+				}
+				out.Index(i).Set(masked)
+				total += n
+			}
+		}
+		if total > 0 {
+			return out, total
+		}
+		return rv, 0
+	case reflect.Map:
+		if rv.IsNil() || rv.Len() == 0 {
+			return rv, 0
+		}
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return rv, 0
+		}
+		visited[ptr] = true
+		defer delete(visited, ptr)
+		var out reflect.Value
+		total := 0
+		iter := rv.MapRange()
+		for iter.Next() {
+			k := iter.Key()
+			if k.Kind() == reflect.String && skipMaskKeys[k.String()] {
+				continue
+			}
+			masked, n := v.maskReflectValue(iter.Value(), visited)
+			if n > 0 {
+				if !out.IsValid() {
+					out = reflect.MakeMapWithSize(rv.Type(), rv.Len())
+					copyIter := rv.MapRange()
+					for copyIter.Next() {
+						out.SetMapIndex(copyIter.Key(), copyIter.Value())
+					}
+				}
+				out.SetMapIndex(k, masked)
+				total += n
+			}
+		}
+		if total > 0 {
+			return out, total
+		}
+		return rv, 0
+	default:
+		return rv, 0
 	}
 }
 

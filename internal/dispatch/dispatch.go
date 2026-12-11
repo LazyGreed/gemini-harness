@@ -320,7 +320,7 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 		if compact {
 			items = append(items, Operation{
 				Name:        item.Name,
-				Description: desc,
+				Description: truncatePiDescriptionLimit(desc, 80),
 				ReadOnly:    item.ReadOnly,
 			})
 			continue
@@ -352,6 +352,20 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 				if k == "pi_tools" || k == "pi_commands" {
 					resp[k] = truncatePiExtraEntries(v, compact)
 					continue
+				}
+				if k == "pi_extensions" {
+					if m, ok := v.(map[string]any); ok {
+						cp := make(map[string]any, len(m))
+						for mk, mv := range m {
+							if mk == "tools" || mk == "commands" {
+								cp[mk] = truncatePiExtraEntries(mv, compact)
+							} else {
+								cp[mk] = mv
+							}
+						}
+						resp[k] = cp
+						continue
+					}
 				}
 				resp[k] = v
 			}

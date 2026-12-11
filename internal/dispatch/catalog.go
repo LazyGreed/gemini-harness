@@ -225,6 +225,8 @@ func defaulted(name string, value any) arg {
 		kind = "string"
 	case int:
 		kind = "integer"
+	case float64:
+		kind = "number"
 	case bool:
 		kind = "boolean"
 	default:
@@ -304,36 +306,36 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 	r := func(name string) arg { return required(name, "string") }
 	d := defaulted
 	return []Operation{
-		signature("workflow", "workspace_bootstrap", "Read lean workspace/project bootstrap state (effective context including AGENTS.md/GEMINI.md/CLAUDE.md, nested and optional path-scoped guidance, active tasks, Pi skills/tools/commands, runtime counts). Pass path for ancestor guidance along a relative path, or full=true for verbose runtime telemetry (GPU, desktop, LSP, PTY, CDP) and full Pi descriptions.", true, s("project_id"), s("path"), d("full", false)),
-		signature("handoff", "session_handoff", "Build a compact one-shot session handoff snapshot (projects, tasks, git status/diff stat, running jobs, active PTYs, checkpoints, Pi extensions, LSP, CDP) for fresh-chat continuity.", true, s("repo_path"), s("project_id")),
+		signature("workflow", "workspace_bootstrap", "Read lean workspace/project bootstrap state (effective context including AGENTS.md/GEMINI.md/CLAUDE.md, nested and optional path-scoped guidance, active tasks, Pi skills/tools/commands, runtime counts). Pass path for ancestor guidance along a relative path, or full=true for verbose runtime telemetry (GPU, desktop, LSP, PTY, CDP) and full Pi descriptions.", true, s("project_id").withAlias("project", false), s("path"), d("full", false)),
+		signature("handoff", "session_handoff", "Build a compact one-shot session handoff snapshot (projects, tasks, git status/diff stat, running jobs, active PTYs, checkpoints, Pi extensions, LSP, CDP) for fresh-chat continuity.", true, s("repo_path").withAlias("path", false), s("project_id").withAlias("project", false), d("full", false)),
 		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
-		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id"), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),
+		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),
 		deprecatedAlias(signature("devtools", "multi_edit", "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)), "file_edit(edits=...)"),
-		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", ".").withAlias("path", false), s("project_id"), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "custom"), s("command"), s("target"), s("filter"), d("timeout_sec", 120)),
+		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", ".").withAlias("path", false), s("project_id").withAlias("project", false), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "custom"), s("command"), s("target"), s("filter"), d("timeout_sec", 120)),
 		signature("devtools", "web_fetch", "Fetch an HTTP(S) URL (including local loopback dev servers) and return readable stripped text or pretty JSON.", true, r("url"), d("max_chars", 12000), d("timeout_sec", 15)),
 		signature("devtools", "monitor", "Wait until a condition is met (http, tcp, file, log regex, or pid exit) with bounded polling and early return on match.", true, r("kind").choices("", "http", "tcp", "file", "log", "pid"), r("target"), s("project_id"), s("pattern"), d("status_code", 0), d("invert", false), d("from_start", false), d("on_change", false), d("timeout_sec", 20), d("interval_ms", 250)),
-		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id"), d("start_line", 1), i("end_line"), d("max_lines", 400)),
-		signature("compute", "file_search", "Search workspace files and symbols (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds).", true, s("pattern"), s("query"), d("path", "."), s("project_id"), d("mode", "text").choices("", "text", "auto", "go"), d("regex", false), optional("case_sensitive", "boolean"), s("glob"), csvArray("kinds", 0), csvArray("extensions", 0), d("max_results", 50)),
-		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id"), d("max_depth", 3), d("max_entries", 200), d("include_ignored", false)),
+		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id").withAlias("project", false), d("start_line", 1), i("end_line"), d("max_lines", 400)),
+		signature("compute", "file_search", "Search workspace files and symbols (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds).", true, s("pattern"), s("query"), d("path", "."), s("project_id").withAlias("project", false), d("mode", "text").choices("", "text", "auto", "go"), d("regex", false), optional("case_sensitive", "boolean"), s("glob"), csvArray("kinds", 0), csvArray("extensions", 0), d("context_lines", 0), d("output_mode", "matches").choices("", "matches", "files", "count"), d("max_results", 50)),
+		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 3), d("max_entries", 200), d("include_ignored", false)),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
-		signature("jobs", "job_inspect", "List recent jobs or inspect one job (status, cursor logs, metrics; use mode=progress for compact RSS/GPU/tail polling).", true, s("job_id"), d("mode", "full").choices("", "full", "progress"), i("tail_lines"), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), d("include_gpu", true), s("project_id")),
+		signature("jobs", "job_inspect", "List recent jobs or inspect one job (status, cursor logs, metrics; use mode=progress for compact RSS/GPU/tail polling).", true, s("job_id"), d("mode", "full").choices("", "full", "progress"), i("tail_lines"), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), d("include_gpu", true), s("project_id").withAlias("project", false)),
 		deprecatedAlias(signature("jobs", "job_progress", "Read a compact, low-token progress snapshot for one job (status, elapsed_sec, process-group RSS, cached GPU VRAM/util, latest metrics, and last N log lines).", true, r("job_id"), d("tail_lines", 15), d("include_gpu", true), s("project_id")), "job_inspect(mode=progress)"),
 		actions(signature("locks", "resource_lock", "Acquire, renew, release, or inspect lightweight advisory resource leases (e.g. gpu, git, build, port:8091) to coordinate concurrent subagents and jobs.", false,
 			d("action", "status"), s("resource"), s("holder"), s("owner_job_id"), d("ttl_sec", 600), s("note"), d("force", false), s("project_id")),
 			"status list", "acquire renew release"),
 		deprecatedAlias(signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")), "skill_manage(action=list)"),
 		actions(signature("workflow", "skill_manage", "List workspace skills and project overrides, read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
-			d("action", "read"), s("name"), s("source"), s("project_id"), s("path")), "list read read_file", "install_local install_git remove"),
+			d("action", "read"), s("name"), s("source"), s("project_id"), s("path"), s("query"), s("scope"), d("compact", false)), "list read read_file", "install_local remove"),
 		signature("compute", "file_write", "Write a file atomically with an optional expected SHA-256, execution receipt, and optional inline LSP diagnostics.", false,
 			r("path"), r("content"), s("project_id"), s("expected_sha256"), d("create_parents", true), d("diagnostics", false)),
 		signature("compute", "file_edit", "Apply single or multi-file exact-text edits atomically with optional expected SHA-256, dry_run preview, rollback reporting, execution receipt, and inline LSP diagnostics.", false,
-			s("path"), s("old_text"), s("new_text"), array("edits", "object", 0, 64), s("project_id"), d("replace_all", false), s("expected_sha256"), d("dry_run", false), d("diagnostics", false)),
+			s("path"), s("old_text"), s("new_text"), array("edits", "object", 0, 64), s("project_id").withAlias("project", false), d("replace_all", false), s("expected_sha256"), d("dry_run", false), d("diagnostics", false)),
 		signature("compute", "shell_exec", "Run a foreground shell command directly on the native Linux host.", false,
-			r("command"), d("cwd", ".").withAlias("path", false), s("project_id"), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), s("credential_profile").described(profileDescription)),
+			r("command"), d("cwd", ".").withAlias("path", false), s("project_id").withAlias("project", false), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), d("login_shell", false), s("stdin"), i("max_output_chars"), d("merge_stderr", false), s("credential_profile").described(profileDescription)),
 		signature("jobs", "job_start", "Start a native Linux background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate.", false,
-			r("command"), d("cwd", "."), s("name"), s("dedupe_key"), d("allow_gpu", false), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id")),
+			r("command"), d("cwd", ".").withAlias("path", false), s("name"), s("dedupe_key"), d("allow_gpu", false), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id").withAlias("project", false)),
 		actions(signature("jobs", "job_control", "Stop, kill, wait for a background job, or resume job admission.", false,
-			s("job_id"), d("action", "stop"), d("wait_sec", 5)), "wait", "stop kill resume_admission"),
+			s("job_id"), d("action", "stop"), d("wait_sec", 5.0)), "wait", "stop kill resume_admission"),
 		deprecatedAlias(signature("jobs", "job_stop", "Cancel a running or queued background job by job_id.", false, r("job_id")), "job_control(action=stop)"),
 		actions(signature("workflow", "project_manage", "List, get, add, refresh, or delete workspace project registrations. To register a public GitHub HTTPS URL without shell access or an existing folder, call upsert with repo_url and omit root_path. The checkout goes under the workspace using the repository slug, which also supplies the default name. For an existing local directory, call upsert with root_path and name. Refresh requires project_id on a GitHub-imported project and fast-forwards a clean checkout from origin. Delete requires project_id and preserves checkout files and task history.", false,
 			d("action", "list"), s("project_id"), s("name"), s("root_path").withAlias("path", false), s("repo_url"), s("description")), "list get", "upsert delete refresh"),
@@ -359,26 +361,26 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		actions(signature("desktop", "desktop_manage", "Inspect desktop status or evidence, or manage the isolated desktop.", false,
 			d("action", "status"), s("url"), s("task_id"), d("limit", 20)), "status list_evidence", "start stop restart launch_browser"),
 		actions(signature("pty", "pty_session", "Manage persistent interactive PTY terminal sessions (shells, REPLs, dev servers) confined to the workspace.", false,
-			d("action", "list"), s("session_id"), s("name"), s("command"), d("cwd", "."), s("project_id"), s("input"), d("append_newline", false), s("signal"),
+			d("action", "list"), s("session_id"), s("name"), s("command"), s("data"), d("cwd", ".").withAlias("path", false), s("project_id").withAlias("project", false), s("input"), d("append_newline", false), s("signal"),
 			i("cursor"), d("max_bytes", 16384), d("strip_ansi", true), d("wait_ms", 200), d("settle_ms", 0), s("expect_regex"), d("cols", 120), d("rows", 36)),
-			"list read", "open write resize close"),
+			"list read", "open write exec resize close"),
 		actions(signature("lsp", "lsp_query", "Query or refactor via any local language server (auto-detects gopls, ruff, rust-analyzer, tsserver, clangd, or pass server_cmd for any installed LSP).", false,
 			d("action", "servers"), s("path"), s("project_id"), s("language"), s("server_cmd"), s("root"), s("query"), s("new_name"), d("line", 1), d("character", 1)),
 			"servers definition references hover symbols diagnostics", "rename format stop"),
 		deprecatedAlias(signature("search", "symbol_search", "Search workspace symbols and text with Go AST indexing, ripgrep, or a bounded native walker.", true,
 			r("query"), d("regex", false), d("case_sensitive", false), d("mode", "auto").choices("", "auto", "go", "text"), csvArray("kinds", 0), csvArray("extensions", 0), d("path", "."), s("project_id"), d("max_results", 100)), "file_search(mode=auto|go)"),
 		actions(signature("gitops", "git_ops", "Inspect or update a workspace Git checkout with bounded, workspace-confined commands.", false,
-			d("action", "status"), d("repo_path", ".").withAlias("path", false), s("project_id"), csvArray("paths", 0), d("staged", false), s("ref"), d("context", 3), d("stat", false), i("max_count"),
+			d("action", "status"), d("repo_path", ".").withAlias("path", false), s("project_id").withAlias("project", false), csvArray("paths", 0), d("staged", false), s("ref"), d("context", 3), d("stat", false), i("max_count"),
 			d("branch_action", "list").choices("", "list", "create", "delete"), s("name"), s("start"), s("message"), d("amend", false), d("allow_empty", false), d("no_verify", false),
 			s("remote"), csvArray("refspecs", 0), d("set_upstream", false), d("prune", false), d("tags", false), d("rebase", false),
 			d("tag_action", "list").choices("", "list", "create", "delete"),
 			d("stash_action", "list").choices("", "list", "push", "pop", "apply", "drop"), d("include_untracked", false).described("Include untracked files for commit or stash."), s("stash_ref")),
 			"status diff log", "branch commit fetch pull push tag stash"),
 		actions(signature("cdp", "browser_cdp", "Inspect and control local Chromium (CDP), LibreWolf/Firefox (WebDriver BiDi), or live open tabs via the browser-bridge WebExtension, with per-project isolation, accessibility snapshots, DOM diffing, console/network capture, screenshots, and responsive verification.", false,
-			d("action", "targets"), s("project_id"), s("target_id"), d("backend", "auto"), s("browser"), d("headless", true), d("new_tab", false), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false), i("max_depth"), i("max_nodes"), d("interactive_only", false), d("include_warnings", true), optional("before", "object"), optional("after", "object"), array("viewports", "", 0, 16)),
+			d("action", "targets"), s("project_id"), s("target_id"), d("backend", "auto"), s("browser"), d("headless", true), d("new_tab", false), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("inline_image", false), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false), i("max_depth"), i("max_nodes"), d("interactive_only", false), d("include_warnings", true), optional("before", "object"), optional("after", "object"), array("viewports", "", 0, 16)),
 			"targets dom_snapshot capture_dom_snapshot dom_diff accessibility_snapshot console console_errors network bridge_status", "launch close close_project close_tab resize navigate eval click type screenshot responsive_verify"),
 		signature("compute", "apply_patch", "Apply a multi-file, multi-hunk unified diff patch atomically inside the workspace with execution receipt and optional inline LSP diagnostics.", false,
-			r("patch"), s("project_id"), d("dry_run", false), d("diagnostics", false)),
+			r("patch"), s("project_id").withAlias("project", false), d("dry_run", false), d("diagnostics", false)),
 		actions(signature("checkpoint", "checkpoint_manage", "Create, list, restore, or delete lightweight workspace file checkpoints for safe rollback.", false,
 			d("action", "list"), s("project_id"), s("checkpoint_id"), s("label"), csvArray("paths", 0)),
 			"list", "create restore delete"),
@@ -390,13 +392,13 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		deprecatedAlias(signature("pi_compat", "pi_compat", "Verify Pi extension package compatibility against the native Linux runtime without launching sidecars.", true,
 			r("path")), "pi_extensions(action=compat)"),
 		actions(signature("contextmode", "context_mode", "Index, query (deterministic BM25 + exact-match), read line ranges, list, get, or delete large local tool outputs without model calls.", false,
-			d("action", "list"), s("entry_id"), s("source"), s("content"), optional("metadata", "object"), s("query"), csvArray("entry_ids", 0), s("source_prefix"), i("max_hits"), i("max_bytes"), i("context_lines"), i("start_line"), i("end_line")),
+			d("action", "list"), s("entry_id"), s("source"), s("content"), optional("metadata", "object"), s("query"), csvArray("entry_ids", 0), s("source_prefix"), i("max_hits"), i("max_bytes"), i("context_lines"), d("regex", false), d("line_numbers", true), i("start_line"), i("end_line")),
 			"query read_range list get", "index delete"),
 		actions(signature("artifacts", "artifact_manage", "Store, inspect, read, list, or delete typed binary/text artifacts (reports, screenshots, logs, diffs) under confined workspace state.", false,
 			d("action", "list"), s("artifact_id"), s("name"), s("kind").choices("", "report", "screenshot", "binary", "log", "diff", "other"), s("mime_type"), s("content"), s("content_base64"), optional("labels", "object"), s("session_id"), s("name_prefix"), i("max_bytes"), i("limit")),
 			"get read list", "put delete"),
 		actions(signature("semantic", "semantic_nav", "Navigate repository symbols, references, dependency graphs, and affected files using a deterministic local semantic index.", false,
-			d("action", "symbols"), s("project_id"), s("query"), s("kind").choices("", "func", "method", "type", "struct", "interface", "class", "const", "var", "import", "package"), s("symbol"), s("path"), csvArray("changed_paths", 0), d("limit", 50)),
+			d("action", "symbols"), s("project_id").withAlias("project", false), s("query"), s("kind").choices("", "func", "method", "type", "struct", "interface", "class", "const", "var", "import", "package"), s("symbol"), s("path"), csvArray("changed_paths", 0), d("limit", 50)),
 			"symbols references dependencies affected_files", "refresh"),
 		actions(signature("machine_route", "machine_route", "Register, unregister, list, or execute commands on local or remote SSH machines.", false,
 			d("action", "list"), s("machine_id"), s("label"), s("transport").choices("", "local", "ssh"), s("host"), s("user"), i("port"), s("workspace_root"), csvArray("tags", 0), d("enabled", true), s("tag"), s("command"), array("args", "string", 0, 64), s("work_dir"), array("env", "string", 0, 64), s("stdin"), i("timeout_sec")),
@@ -475,7 +477,7 @@ func ReadFileSignature() Operation {
 // CodeSignature returns the code_run published tool signature.
 func CodeSignature() Operation {
 	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed. Set background=true for long-running commands (>45s) to launch a managed background job and return job_id immediately.", false,
-		required("code", "string"), defaulted("language", "python"), defaulted("cwd", ".").withAlias("path", false), optional("timeout_sec", "integer"), defaulted("background", false))
+		required("code", "string"), defaulted("language", "python"), defaulted("cwd", ".").withAlias("path", false), optional("project_id", "string").withAlias("project", false), optional("stdin", "string"), optional("max_output_chars", "integer"), optional("timeout_sec", "integer"), defaulted("background", false))
 }
 
 // SortedOperations returns all operations in catalog sorted by Name.

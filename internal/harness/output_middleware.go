@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -83,6 +85,9 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 		return applySecretMask(res)
 	}
 	m, ok := res.(map[string]any)
+	if !ok {
+		m, ok = normalizeStructToMap(res)
+	}
 	if !ok || len(m) == 0 {
 		return applySecretMask(res)
 	}
@@ -159,6 +164,9 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 		}
 		if !indexableFields[field] || app.contextmode == nil || (len(text) <= threshold && !fromSpill) {
 			continue
+		}
+		if maskedText, ok := applySecretMask(text).(string); ok {
+			text = maskedText
 		}
 		entry, err := app.contextmode.Index(ctx, opName+":"+field, text, map[string]string{
 			"tool":  opName,
@@ -318,4 +326,31 @@ func (app *Application) outputIndexThreshold() int {
 		return max(512, cfg.MaxOutputChars)
 	}
 	return defaultOutputIndexThreshold
+}
+
+func normalizeStructToMap(res any) (map[string]any, bool) {
+	if res == nil {
+		return nil, false
+	}
+	rv := reflect.ValueOf(res)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return nil, false
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || len(m) == 0 {
+		return nil, false
+	}
+	return m, true
 }

@@ -715,7 +715,9 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		if err != nil {
 			return nil, fmt.Errorf("decode screenshot: %w", err)
 		}
-		outPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+		inlineImage := argutil.Bool(args, "inline_image", false)
+		outPath := rawPath
 		if outPath == "" {
 			outPath = filepath.Join(c.root, ".harness", "screenshots", fmt.Sprintf("bidi-%d.png", time.Now().UnixNano()))
 		} else if !filepath.IsAbs(outPath) {
@@ -726,6 +728,17 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		}
 		if err := os.WriteFile(outPath, rawBytes, 0o644); err != nil {
 			return nil, err
+		}
+		if inlineImage || rawPath == "" {
+			return ScreenshotResult{
+				OK:       true,
+				Protocol: "bidi",
+				TargetID: ctxID,
+				Path:     outPath,
+				Bytes:    len(rawBytes),
+				MIMEType: "image/png",
+				Data:     base64.StdEncoding.EncodeToString(rawBytes),
+			}, nil
 		}
 		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "path": outPath, "bytes": len(rawBytes)}, nil
 	case "resize":

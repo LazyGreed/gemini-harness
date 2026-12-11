@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -274,8 +275,14 @@ func (s *Store) Delete(ctx context.Context, id EntryID) error {
 	return nil
 }
 
-// ReadRange retrieves exact lines [startLine, endLine] (1-based inclusive) from the stored raw output.
+// ReadRange retrieves exact lines [startLine, endLine] (1-based inclusive) from the stored raw output
+// with default 1-based "N: " line number prefixes.
 func (s *Store) ReadRange(ctx context.Context, id EntryID, startLine, endLine int) (string, error) {
+	return s.ReadRangeWithOptions(ctx, id, startLine, endLine, ReadRangeOptions{})
+}
+
+// ReadRangeWithOptions retrieves exact lines [startLine, endLine] (1-based inclusive) from the stored raw output.
+func (s *Store) ReadRangeWithOptions(ctx context.Context, id EntryID, startLine, endLine int, opts ReadRangeOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("contextmode: read range canceled: %w", err)
 	}
@@ -313,6 +320,9 @@ func (s *Store) ReadRange(ctx context.Context, id EntryID, startLine, endLine in
 	if err != nil {
 		return "", err
 	}
+	if opts.ShowLineNumbers() {
+		return formatNumberedLines(raw, idx.LineOffsets, startLine, endLine), nil
+	}
 	return sliceLines(raw, idx.LineOffsets, startLine, endLine), nil
 }
 
@@ -325,6 +335,14 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 	normReq, err := normalizeQueryRequest(req)
 	if err != nil {
 		return QueryResult{}, err
+	}
+
+	var queryRE *regexp.Regexp
+	if normReq.Regex {
+		queryRE, err = regexp.Compile(normReq.Query)
+		if err != nil {
+			return QueryResult{}, fmt.Errorf("%w: invalid regex %q: %w", ErrInvalidRequest, normReq.Query, err)
+		}
 	}
 
 	queryTerms := uniqueTokens(tokenize(normReq.Query))
@@ -400,14 +418,33 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 	avgDocLen := float64(totalTokens) / float64(totalChunks)
 
 	type scoredCandidate struct {
-		entry loadedEntry
-		chunk Chunk
-		score float64
-		terms []string
+		entry      loadedEntry
+		chunk      Chunk
+		score      float64
+		terms      []string
+		matchLines []int
 	}
 	var candidates []scoredCandidate
 
 	for _, item := range corpus {
+		if normReq.Regex {
+			for _, ch := range item.idx.Chunks {
+				matchLines, matchedTerms, totalMatches := findRegexMatchingLines(item.raw, item.idx.LineOffsets, ch.StartLine, ch.EndLine, queryRE)
+				if len(matchLines) == 0 {
+					continue
+				}
+				score := float64(len(matchLines)) + 0.1*float64(totalMatches)
+				candidates = append(candidates, scoredCandidate{
+					entry:      item,
+					chunk:      ch,
+					score:      score,
+					terms:      matchedTerms,
+					matchLines: matchLines,
+				})
+			}
+			continue
+		}
+
 		candidateChunks := make(map[int]struct{})
 		for _, term := range queryTerms {
 			for _, ci := range item.idx.InvertedIndex[term] {
@@ -426,11 +463,13 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 			if score <= 0 {
 				continue
 			}
+			matchLines := findLiteralMatchingLines(item.raw, item.idx.LineOffsets, ch.StartLine, ch.EndLine, lowerQuery, matched)
 			candidates = append(candidates, scoredCandidate{
-				entry: item,
-				chunk: ch,
-				score: score,
-				terms: matched,
+				entry:      item,
+				chunk:      ch,
+				score:      score,
+				terms:      matched,
+				matchLines: matchLines,
 			})
 		}
 	}
@@ -451,6 +490,12 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 		TotalMatches: len(candidates),
 	}
 
+	windowRadius := defaultContextLines
+	if normReq.ContextLines > 0 {
+		windowRadius = normReq.ContextLines
+	}
+	showLineNumbers := normReq.ShowLineNumbers()
+
 	remainingBytes := normReq.MaxBytes
 	for _, cand := range candidates {
 		if len(result.Hits) >= normReq.MaxHits {
@@ -461,9 +506,16 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 			break
 		}
 
-		startLine := max(1, cand.chunk.StartLine-normReq.ContextLines)
-		endLine := min(cand.entry.idx.Entry.LineCount, cand.chunk.EndLine+normReq.ContextLines)
-		excerpt := sliceLines(cand.entry.raw, cand.entry.idx.LineOffsets, startLine, endLine)
+		minBound := cand.chunk.StartLine
+		maxBound := cand.chunk.EndLine
+		if normReq.ContextLines > 0 {
+			minBound = max(1, cand.chunk.StartLine-normReq.ContextLines)
+			maxBound = min(cand.entry.idx.Entry.LineCount, cand.chunk.EndLine+normReq.ContextLines)
+		}
+		windows := buildMergedLineWindows(cand.matchLines, windowRadius, minBound, maxBound)
+		startLine := windows[0].start
+		endLine := windows[len(windows)-1].end
+		excerpt := formatWindowedExcerpt(cand.entry.raw, cand.entry.idx.LineOffsets, windows, showLineNumbers)
 		truncated := false
 		if len(excerpt) > remainingBytes {
 			excerpt = safefs.TruncateUTF8(excerpt, remainingBytes)
@@ -568,6 +620,127 @@ func sliceLines(raw string, lineOffsets []int, startLine, endLine int) string {
 		endByte = lineOffsets[endLine]
 	}
 	return raw[startByte:endByte]
+}
+
+func formatNumberedLines(raw string, lineOffsets []int, startLine, endLine int) string {
+	if len(lineOffsets) == 0 || startLine < 1 || endLine < startLine || startLine > len(lineOffsets) {
+		return ""
+	}
+	if endLine > len(lineOffsets) {
+		endLine = len(lineOffsets)
+	}
+	var b strings.Builder
+	for ln := startLine; ln <= endLine; ln++ {
+		fmt.Fprintf(&b, "%d: %s", ln, sliceLines(raw, lineOffsets, ln, ln))
+	}
+	return b.String()
+}
+
+type lineWindow struct {
+	start int
+	end   int
+}
+
+func buildMergedLineWindows(matchLines []int, radius, minLine, maxLine int) []lineWindow {
+	if len(matchLines) == 0 {
+		return []lineWindow{{start: minLine, end: maxLine}}
+	}
+	windows := make([]lineWindow, 0, len(matchLines))
+	for _, ln := range matchLines {
+		s := max(minLine, ln-radius)
+		e := min(maxLine, ln+radius)
+		if len(windows) > 0 && s <= windows[len(windows)-1].end+1 {
+			if e > windows[len(windows)-1].end {
+				windows[len(windows)-1].end = e
+			}
+		} else {
+			windows = append(windows, lineWindow{start: s, end: e})
+		}
+	}
+	return windows
+}
+
+func formatWindowedExcerpt(raw string, lineOffsets []int, windows []lineWindow, lineNumbers bool) string {
+	var b strings.Builder
+	for i, w := range windows {
+		if i > 0 {
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+				b.WriteByte('\n')
+			}
+			b.WriteString("...\n")
+		}
+		if lineNumbers {
+			b.WriteString(formatNumberedLines(raw, lineOffsets, w.start, w.end))
+		} else {
+			b.WriteString(sliceLines(raw, lineOffsets, w.start, w.end))
+		}
+	}
+	return b.String()
+}
+
+func findLiteralMatchingLines(raw string, lineOffsets []int, startLine, endLine int, lowerQuery string, matchedTerms []string) []int {
+	if len(lineOffsets) == 0 || startLine < 1 || endLine < startLine {
+		return nil
+	}
+	if endLine > len(lineOffsets) {
+		endLine = len(lineOffsets)
+	}
+	termSet := make(map[string]struct{}, len(matchedTerms))
+	for _, t := range matchedTerms {
+		termSet[t] = struct{}{}
+	}
+	var lines []int
+	for ln := startLine; ln <= endLine; ln++ {
+		line := sliceLines(raw, lineOffsets, ln, ln)
+		if lowerQuery != "" && strings.Contains(strings.ToLower(line), lowerQuery) {
+			lines = append(lines, ln)
+			continue
+		}
+		if len(termSet) == 0 {
+			continue
+		}
+		for _, tok := range tokenize(line) {
+			if _, ok := termSet[tok]; ok {
+				lines = append(lines, ln)
+				break
+			}
+		}
+	}
+	return lines
+}
+
+func findRegexMatchingLines(raw string, lineOffsets []int, startLine, endLine int, re *regexp.Regexp) ([]int, []string, int) {
+	if len(lineOffsets) == 0 || startLine < 1 || endLine < startLine || re == nil {
+		return nil, nil, 0
+	}
+	if endLine > len(lineOffsets) {
+		endLine = len(lineOffsets)
+	}
+	var lines []int
+	seen := make(map[string]struct{})
+	var terms []string
+	totalMatches := 0
+	for ln := startLine; ln <= endLine; ln++ {
+		line := strings.TrimRight(sliceLines(raw, lineOffsets, ln, ln), "\r\n")
+		matches := re.FindAllString(line, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		lines = append(lines, ln)
+		totalMatches += len(matches)
+		for _, m := range matches {
+			if m == "" || len(terms) >= 16 {
+				continue
+			}
+			if _, ok := seen[m]; ok {
+				continue
+			}
+			seen[m] = struct{}{}
+			terms = append(terms, m)
+		}
+	}
+	sort.Strings(terms)
+	return lines, terms, totalMatches
 }
 
 func generateEntryID(shaHex string) (EntryID, error) {

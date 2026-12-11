@@ -6,24 +6,48 @@ import (
 	"strings"
 )
 
+type goModuleInfo struct {
+	Root string // repo-relative normalized directory ("." or "subdir/...")
+	Path string // module path from go.mod (no trailing slash)
+}
+
 type graphIndex struct {
 	fileForward map[string][]string
 	fileReverse map[string][]string
 	pkgForward  map[string][]string
 	pkgReverse  map[string][]string
 	pkgFiles    map[string][]string
-	modulePath  string
+	modules     []goModuleInfo
+	moduleByDir map[string]goModuleInfo
 }
 
-func buildGraphIndex(files map[string]*FileNode, modulePath string) *graphIndex {
+func buildGraphIndex(files map[string]*FileNode, modules map[string]string) *graphIndex {
 	g := &graphIndex{
 		fileForward: make(map[string][]string, len(files)),
 		fileReverse: make(map[string][]string, len(files)),
 		pkgForward:  make(map[string][]string),
 		pkgReverse:  make(map[string][]string),
 		pkgFiles:    make(map[string][]string),
-		modulePath:  strings.TrimSuffix(strings.TrimSpace(modulePath), "/"),
+		moduleByDir: make(map[string]goModuleInfo, len(modules)),
 	}
+
+	for rawRoot, rawMod := range modules {
+		modPath := strings.TrimSuffix(strings.TrimSpace(rawMod), "/")
+		if modPath == "" {
+			continue
+		}
+		modRoot := normalizeDir(rawRoot)
+		info := goModuleInfo{Root: modRoot, Path: modPath}
+		g.moduleByDir[modRoot] = info
+		g.modules = append(g.modules, info)
+	}
+	// Longest module path first so nested modules match before parent modules.
+	slices.SortFunc(g.modules, func(a, b goModuleInfo) int {
+		if len(a.Path) != len(b.Path) {
+			return len(b.Path) - len(a.Path)
+		}
+		return strings.Compare(a.Root, b.Root)
+	})
 
 	// Group Go files by repo-relative package directory.
 	goPkgSet := make(map[string]bool)
@@ -57,8 +81,9 @@ func buildGraphIndex(files map[string]*FileNode, modulePath string) *graphIndex 
 		switch node.Language {
 		case LangGo:
 			srcPkg := normalizeDir(path.Dir(relPath))
+			srcMod := g.moduleForDir(srcPkg)
 			for _, imp := range node.Imports {
-				target := resolveGoImport(imp, g.modulePath, goPkgSet)
+				target := resolveGoImport(imp, srcMod, g.modules, goPkgSet)
 				addEdge(fileFwdSets, relPath, target)
 				addEdge(pkgFwdSets, srcPkg, target)
 				if goPkgSet[target] {
@@ -88,6 +113,14 @@ func buildGraphIndex(files map[string]*FileNode, modulePath string) *graphIndex 
 					addEdge(fileRevSets, target, relPath)
 				}
 			}
+		case LangRust:
+			for _, imp := range node.Imports {
+				target, isLocal := resolveRustImport(relPath, imp, files)
+				addEdge(fileFwdSets, relPath, target)
+				if isLocal {
+					addEdge(fileRevSets, target, relPath)
+				}
+			}
 		}
 	}
 
@@ -98,17 +131,38 @@ func buildGraphIndex(files map[string]*FileNode, modulePath string) *graphIndex 
 	return g
 }
 
+func (g *graphIndex) moduleForDir(dir string) goModuleInfo {
+	cur := normalizeDir(dir)
+	for {
+		if mod, ok := g.moduleByDir[cur]; ok {
+			return mod
+		}
+		if cur == "." || cur == "/" || cur == "" {
+			return goModuleInfo{}
+		}
+		parent := normalizeDir(path.Dir(cur))
+		if parent == cur {
+			return goModuleInfo{}
+		}
+		cur = parent
+	}
+}
+
 func (g *graphIndex) dependencies(fileOrPkg string, files map[string]*FileNode) ([]string, []string) {
 	key := normalizeRelPath(fileOrPkg)
 	if key == "" {
 		return nil, nil
 	}
-	// Strip module path prefix if caller passed full Go import path.
-	if g.modulePath != "" {
-		if key == g.modulePath {
-			key = "."
-		} else if strings.HasPrefix(key, g.modulePath+"/") {
-			key = strings.TrimPrefix(key, g.modulePath+"/")
+	// Resolve full Go import path against any discovered module in the workspace.
+	for _, mod := range g.modules {
+		if key == mod.Path {
+			key = mod.Root
+			break
+		}
+		if strings.HasPrefix(key, mod.Path+"/") {
+			suffix := strings.TrimPrefix(key, mod.Path+"/")
+			key = joinModRel(mod.Root, suffix)
+			break
 		}
 	}
 
@@ -225,17 +279,49 @@ func (g *graphIndex) snapshot() DependencyGraph {
 	}
 }
 
-func resolveGoImport(imp, modulePath string, goPkgSet map[string]bool) string {
-	if modulePath == "" {
-		return imp
+func joinModRel(modRoot, suffix string) string {
+	suffix = strings.TrimPrefix(suffix, "/")
+	if modRoot == "" || modRoot == "." {
+		if suffix == "" {
+			return "."
+		}
+		return normalizeDir(suffix)
 	}
-	if imp == modulePath && goPkgSet["."] {
-		return "."
+	if suffix == "" {
+		return modRoot
 	}
-	if strings.HasPrefix(imp, modulePath+"/") {
-		rel := strings.TrimPrefix(imp, modulePath+"/")
-		if goPkgSet[rel] {
-			return rel
+	return normalizeDir(path.Join(modRoot, suffix))
+}
+
+func matchModuleImport(imp string, mod goModuleInfo, goPkgSet map[string]bool) (string, bool) {
+	if mod.Path == "" {
+		return "", false
+	}
+	if imp == mod.Path {
+		if goPkgSet[mod.Root] {
+			return mod.Root, true
+		}
+		return "", false
+	}
+	if strings.HasPrefix(imp, mod.Path+"/") {
+		cand := joinModRel(mod.Root, strings.TrimPrefix(imp, mod.Path+"/"))
+		if goPkgSet[cand] {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+func resolveGoImport(imp string, srcMod goModuleInfo, allMods []goModuleInfo, goPkgSet map[string]bool) string {
+	if cand, ok := matchModuleImport(imp, srcMod, goPkgSet); ok {
+		return cand
+	}
+	for _, mod := range allMods {
+		if mod.Root == srcMod.Root && mod.Path == srcMod.Path {
+			continue
+		}
+		if cand, ok := matchModuleImport(imp, mod, goPkgSet); ok {
+			return cand
 		}
 	}
 	return imp
@@ -320,6 +406,89 @@ func matchPythonFile(base string, files map[string]*FileNode) string {
 		return cand
 	}
 	if cand := path.Join(base, "__init__.py"); files[cand] != nil {
+		return cand
+	}
+	return ""
+}
+
+func resolveRustImport(srcFile, imp string, files map[string]*FileNode) (string, bool) {
+	srcDir := path.Dir(srcFile)
+	if strings.HasPrefix(imp, "mod::") {
+		modName := strings.TrimPrefix(imp, "mod::")
+		if cand := matchRustModule(srcDir, []string{modName}, files); cand != "" {
+			return cand, true
+		}
+		stem := strings.TrimSuffix(path.Base(srcFile), ".rs")
+		if stem != "lib" && stem != "main" && stem != "mod" {
+			if cand := matchRustModule(path.Join(srcDir, stem), []string{modName}, files); cand != "" {
+				return cand, true
+			}
+		}
+		return imp, false
+	}
+
+	parts := strings.Split(imp, "::")
+	if len(parts) < 2 {
+		return imp, false
+	}
+	var baseDir string
+	var segs []string
+	switch parts[0] {
+	case "crate":
+		baseDir = rustCrateSrcRoot(srcFile)
+		segs = parts[1:]
+	case "self":
+		baseDir = srcDir
+		segs = parts[1:]
+	case "super":
+		baseDir = srcDir
+		idx := 0
+		for idx < len(parts) && parts[idx] == "super" {
+			baseDir = path.Dir(baseDir)
+			idx++
+		}
+		segs = parts[idx:]
+	default:
+		return imp, false
+	}
+	if len(segs) == 0 {
+		return imp, false
+	}
+	// Try full path first, then progressively strip trailing symbol names (e.g. crate::foo::MyStruct -> foo.rs).
+	for n := len(segs); n >= 1; n-- {
+		if cand := matchRustModule(baseDir, segs[:n], files); cand != "" {
+			return cand, true
+		}
+	}
+	return imp, false
+}
+
+func rustCrateSrcRoot(srcFile string) string {
+	dir := normalizeDir(path.Dir(srcFile))
+	for {
+		if path.Base(dir) == "src" {
+			return dir
+		}
+		if dir == "." || dir == "/" || dir == "" {
+			return "."
+		}
+		parent := normalizeDir(path.Dir(dir))
+		if parent == dir {
+			return "."
+		}
+		dir = parent
+	}
+}
+
+func matchRustModule(baseDir string, segs []string, files map[string]*FileNode) string {
+	joined := normalizeRelPath(path.Join(append([]string{baseDir}, segs...)...))
+	if joined == "" || joined == "." {
+		return ""
+	}
+	if cand := joined + ".rs"; files[cand] != nil {
+		return cand
+	}
+	if cand := path.Join(joined, "mod.rs"); files[cand] != nil {
 		return cand
 	}
 	return ""

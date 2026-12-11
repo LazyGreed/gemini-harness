@@ -148,3 +148,35 @@ func TestMaskWithOptionsUTF8Truncation(t *testing.T) {
 		t.Fatalf("truncated output is not valid UTF-8: %q", res.Masked)
 	}
 }
+
+func TestCollapseDuplicatesThresholdPreservesPairs(t *testing.T) {
+	t.Parallel()
+	rs := masking.DefaultRuleSet()
+
+	pairInput := strings.Join([]string{
+		"func f() {",
+		"    if true {",
+		"    }",
+		"    }",
+		"  - name: default",
+		"  - name: default",
+		"}",
+	}, "\n") + "\n"
+	pairRes := rs.Mask(pairInput)
+	if pairRes.Masked != pairInput {
+		t.Fatalf("consecutive pairs should be preserved:\ngot:\n%q\nwant:\n%q", pairRes.Masked, pairInput)
+	}
+	if pairRes.RemovedLines != 0 {
+		t.Fatalf("RemovedLines = %d, want 0", pairRes.RemovedLines)
+	}
+
+	tripleInput := "warn: retry\nwarn: retry\nwarn: retry\ndone\n"
+	tripleRes := rs.Mask(tripleInput)
+	wantTriple := "warn: retry\n[repeated 3 times]\ndone\n"
+	if tripleRes.Masked != wantTriple {
+		t.Fatalf("3+ duplicates should collapse:\ngot:\n%q\nwant:\n%q", tripleRes.Masked, wantTriple)
+	}
+	if tripleRes.RemovedLines != 2 {
+		t.Fatalf("RemovedLines = %d, want 2", tripleRes.RemovedLines)
+	}
+}

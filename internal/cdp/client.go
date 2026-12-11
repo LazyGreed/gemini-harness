@@ -16,9 +16,66 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
+
+// ScreenshotResult carries a captured PNG screenshot and implements gateway's
+// MCPToolResponse interface so MCP clients receive both JSON metadata and a
+// native MCP image content block.
+type ScreenshotResult struct {
+	OK        bool   `json:"ok"`
+	Protocol  string `json:"protocol,omitempty"`
+	TargetID  any    `json:"target_id,omitempty"`
+	ProjectID string `json:"project_id,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Bytes     int    `json:"bytes"`
+	MIMEType  string `json:"mime_type"`
+	Data      string `json:"-"`
+}
+
+// MCPToolResponse converts ScreenshotResult into an MCP gateway.ToolResponse
+// containing a JSON metadata text block and a native image content block.
+func (r ScreenshotResult) MCPToolResponse() gateway.ToolResponse {
+	mimeType := r.MIMEType
+	if mimeType == "" {
+		mimeType = "image/png"
+	}
+	meta := map[string]any{
+		"ok":        r.OK,
+		"bytes":     r.Bytes,
+		"mime_type": mimeType,
+	}
+	if r.Path != "" {
+		meta["path"] = r.Path
+	}
+	if r.Protocol != "" {
+		meta["protocol"] = r.Protocol
+	}
+	if r.TargetID != nil && r.TargetID != "" {
+		meta["target_id"] = r.TargetID
+	}
+	if r.ProjectID != "" {
+		meta["project_id"] = r.ProjectID
+	}
+	encoded, _ := json.Marshal(meta)
+	content := []map[string]any{
+		{"type": "text", "text": string(encoded)},
+	}
+	if r.Data != "" {
+		content = append(content, map[string]any{
+			"type":     "image",
+			"data":     r.Data,
+			"mimeType": mimeType,
+		})
+	}
+	return gateway.ToolResponse{
+		Content:           content,
+		StructuredContent: meta,
+		IsError:           !r.OK,
+	}
+}
 
 const (
 	maxCapturedEvents  = 200
@@ -518,6 +575,7 @@ func (c *Client) callType(ctx context.Context, targetID, projectID string, args 
 
 func (c *Client) callScreenshot(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {
 	outPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+	inlineImage := argutil.Bool(args, "inline_image", false)
 	var fullPath, displayPath string
 	if outPath != "" && c.root != "" {
 		c.mu.RLock()
@@ -557,6 +615,19 @@ func (c *Client) callScreenshot(ctx context.Context, targetID, projectID string,
 		if err := os.WriteFile(fullPath, raw, 0o644); err != nil {
 			return nil, err
 		}
+	}
+	if inlineImage || outPath == "" {
+		return ScreenshotResult{
+			OK:        true,
+			TargetID:  target.ID,
+			ProjectID: projectID,
+			Path:      displayPath,
+			Bytes:     len(raw),
+			MIMEType:  "image/png",
+			Data:      base64.StdEncoding.EncodeToString(raw),
+		}, nil
+	}
+	if fullPath != "" {
 		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "path": displayPath, "bytes": len(raw)}, projectID), nil
 	}
 	return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "bytes": len(raw)}, projectID), nil

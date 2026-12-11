@@ -200,8 +200,11 @@ func formatTextFileRead(displayPath string, data []byte, start, limit int) map[s
 }
 
 func isDefaultIgnoredDir(name string) bool {
+	if strings.HasPrefix(name, ".venv") {
+		return true
+	}
 	switch name {
-	case "node_modules", ".git", "dist", "target", ".venv", "__pycache__":
+	case "node_modules", ".git", "dist", "target", "__pycache__":
 		return true
 	default:
 		return false
@@ -547,15 +550,123 @@ func parseFileChangeArgs(name string, a *arguments) (fileChangeArgs, error) {
 func applyFileEdit(original, oldText, newText string, replaceAll bool) (string, int, error) {
 	count := strings.Count(original, oldText)
 	if count == 0 {
-		return "", 0, errors.New("old_text not found")
+		return "", 0, errors.New(formatOldTextNotFound(original, oldText))
 	}
 	if count > 1 && !replaceAll {
-		return "", 0, fmt.Errorf("old_text matched %d occurrences; set replace_all or provide more context", count)
+		lines := matchLineNumbers(original, oldText, 10)
+		return "", 0, fmt.Errorf("old_text matched %d occurrences (lines %s); set replace_all or provide more context", count, formatLineList(lines, count))
 	}
 	if int64(len(original))+int64(count)*int64(len(newText)-len(oldText)) > maxFileSize {
 		return "", 0, errors.New("edited file exceeds the size limit")
 	}
 	return strings.ReplaceAll(original, oldText, newText), count, nil
+}
+
+func matchLineNumbers(text, needle string, maxMatches int) []int {
+	if needle == "" || maxMatches <= 0 {
+		return nil
+	}
+	lines := make([]int, 0, min(maxMatches, 10))
+	offset := 0
+	lineNo := 1
+	for len(lines) < maxMatches {
+		idx := strings.Index(text[offset:], needle)
+		if idx < 0 {
+			break
+		}
+		lineNo += strings.Count(text[offset:offset+idx], "\n")
+		lines = append(lines, lineNo)
+		lineNo += strings.Count(needle, "\n")
+		offset += idx + len(needle)
+	}
+	return lines
+}
+
+func formatLineList(lines []int, total int) string {
+	parts := make([]string, len(lines))
+	for i, n := range lines {
+		parts[i] = strconv.Itoa(n)
+	}
+	out := strings.Join(parts, ", ")
+	if total > len(lines) {
+		out += fmt.Sprintf(" (showing first %d of %d)", len(lines), total)
+	}
+	return out
+}
+
+func formatOldTextNotFound(original, oldText string) string {
+	if original == "" {
+		return "old_text not found (file is empty)"
+	}
+	fileLines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(original, "\r\n", "\n"), "\n"), "\n")
+	wantLines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(oldText, "\r\n", "\n"), "\n"), "\n")
+	if len(fileLines) == 0 || len(wantLines) == 0 {
+		return "old_text not found"
+	}
+	winSize := min(len(fileLines), max(1, len(wantLines)))
+	wantTrim := make([]string, len(wantLines))
+	wantTokens := make(map[string]struct{})
+	for i, l := range wantLines {
+		t := strings.TrimSpace(l)
+		wantTrim[i] = t
+		for _, tok := range strings.Fields(t) {
+			wantTokens[tok] = struct{}{}
+		}
+	}
+	bestStart := -1
+	bestScore := 0.0
+	for start := 0; start+winSize <= len(fileLines); start++ {
+		lineScore := 0.0
+		winTokens := make(map[string]struct{})
+		for j := 0; j < winSize; j++ {
+			ft := strings.TrimSpace(fileLines[start+j])
+			for _, tok := range strings.Fields(ft) {
+				winTokens[tok] = struct{}{}
+			}
+			if j < len(wantTrim) {
+				wt := wantTrim[j]
+				if ft == wt && wt != "" {
+					lineScore += 1.0
+				} else if wt != "" && ft != "" && (strings.Contains(ft, wt) || strings.Contains(wt, ft)) {
+					lineScore += 0.6
+				}
+			}
+		}
+		lineScore /= float64(max(1, len(wantTrim)))
+		tokenScore := 0.0
+		if len(wantTokens) > 0 && len(winTokens) > 0 {
+			shared := 0
+			for tok := range wantTokens {
+				if _, ok := winTokens[tok]; ok {
+					shared++
+				}
+			}
+			union := len(wantTokens) + len(winTokens) - shared
+			if union > 0 {
+				tokenScore = float64(shared) / float64(union)
+			}
+		}
+		score := 0.5*lineScore + 0.5*tokenScore
+		if score > bestScore {
+			bestScore = score
+			bestStart = start
+		}
+	}
+	if bestStart < 0 || bestScore <= 0 {
+		return "old_text not found"
+	}
+	const maxSnippetLines = 12
+	end := min(len(fileLines), bestStart+min(winSize, maxSnippetLines))
+	var b strings.Builder
+	if end-bestStart == 1 {
+		fmt.Fprintf(&b, "old_text not found; nearest match near line %d:", bestStart+1)
+	} else {
+		fmt.Fprintf(&b, "old_text not found; nearest match near lines %d-%d:", bestStart+1, end)
+	}
+	for i := bestStart; i < end; i++ {
+		fmt.Fprintf(&b, "\n%d: %s", i+1, clip(fileLines[i], 200))
+	}
+	return b.String()
 }
 
 func buildFileChangeResult(displayPath, original, updated string, editing, created bool, count int) map[string]any {
@@ -908,7 +1019,7 @@ func (e *Engine) externalFileSearch(ctx context.Context, abs string, a *argument
 			}
 			for _, ch := range all {
 				name := ch.Name()
-				if name == ".git" || name == ".venv" || name == "__pycache__" || name == "node_modules" {
+				if isDefaultIgnoredDir(name) {
 					continue
 				}
 				if err := walk(filepath.Join(p, name), depth+1); err != nil {

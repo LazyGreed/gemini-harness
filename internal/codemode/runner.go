@@ -24,12 +24,14 @@ import (
 )
 
 const (
-	defaultTimeoutSec = 60
-	maxTimeoutSec     = 300
-	defaultMaxCalls   = 64
-	maxAllowedCalls   = 256
-	defaultMaxOutput  = 16000
-	maxAllowedOutput  = 64000
+	defaultTimeoutSec    = 60
+	maxTimeoutSec        = 300
+	defaultMaxCalls      = 64
+	maxAllowedCalls      = 256
+	defaultMaxOutput     = 16000
+	maxAllowedOutput     = 64000
+	defaultSpillCapBytes = 4 << 20
+	spillFilePrefix      = "gemini-harness-spill-"
 
 	rpcTokenHeader     = "X-Codemode-Token"
 	rpcURLEnv          = "CODEMODE_RPC_URL"
@@ -110,7 +112,7 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	if err := r.requireHostMode(); err != nil {
 		return nil, err
 	}
-	opts, err := parseCallOptions(args)
+	opts, err := parseCallOptions(args, r.hasTool(swarmToolName))
 	if err != nil {
 		return nil, err
 	}
@@ -132,20 +134,23 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 
 	started := time.Now()
 	cmd := r.buildCommand(runCtx, opts, rpcURL, token)
-	stdout := safefs.NewLimitedBuffer(opts.maxOut)
-	stderr := safefs.NewLimitedBuffer(opts.maxOut)
+	spillCap := max(opts.maxOut, defaultSpillCapBytes)
+	stdout := safefs.NewLimitedBuffer(spillCap)
+	stderr := safefs.NewLimitedBuffer(spillCap)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	runErr := cmd.Run()
 	exitCode := exitCodeFromErr(runErr)
-	outStr, outTrunc := formatOutput(stdout, opts.maxOut)
-	errStr, errTrunc := formatOutput(stderr, opts.maxOut)
+	outRaw := stdout.StringUTF8()
+	errRaw := stderr.StringUTF8()
+	outStr, outTrunc := formatOutput(outRaw, stdout.Truncated(), opts.maxOut)
+	errStr, errTrunc := formatOutput(errRaw, stderr.Truncated(), opts.maxOut)
 	if len(opts.selectCols) > 0 && exitCode == 0 && runErr == nil && !outTrunc {
 		outStr = projectJSONText(outStr, opts.selectCols)
 	}
 
-	return map[string]any{
+	res := map[string]any{
 		"ok":           exitCode == 0 && runErr == nil,
 		"language":     opts.lang,
 		"exit_code":    exitCode,
@@ -154,7 +159,13 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		"output":       outStr,
 		"stderr":       errStr,
 		"truncated":    outTrunc || errTrunc,
-	}, nil
+	}
+	if outTrunc || errTrunc {
+		if spillPath, spillErr := writeSpillFile(outRaw, errRaw, stdout.Truncated(), stderr.Truncated()); spillErr == nil {
+			res["spill_path"] = spillPath
+		}
+	}
+	return res, nil
 }
 
 func (r *Runner) callPlan(ctx context.Context, rawPlan any, args map[string]any) (any, error) {
@@ -198,7 +209,19 @@ func (r *Runner) requireHostMode() error {
 	return nil
 }
 
-func parseCallOptions(args map[string]any) (callOptions, error) {
+func (r *Runner) hasTool(name string) bool {
+	if r.list == nil {
+		return false
+	}
+	for _, spec := range r.list() {
+		if spec.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func parseCallOptions(args map[string]any, hasSwarm bool) (callOptions, error) {
 	code := argutil.Str(args, "code", "")
 	if strings.TrimSpace(code) == "" {
 		return callOptions{}, errors.New("code is required for codemode")
@@ -234,7 +257,7 @@ func parseCallOptions(args map[string]any) (callOptions, error) {
 		opts.lang = "js"
 		opts.runtime = rt
 		opts.evalFlag = "-e"
-		opts.harness = renderHarness(jsHarnessTemplate)
+		opts.harness = renderHarness(jsHarnessTemplate, hasSwarm)
 	case "py", "python", "python3":
 		if _, err := exec.LookPath("python3"); err != nil {
 			return callOptions{}, errors.New("python3 is required for Python codemode")
@@ -242,7 +265,7 @@ func parseCallOptions(args map[string]any) (callOptions, error) {
 		opts.lang = "python"
 		opts.runtime = "python3"
 		opts.evalFlag = "-c"
-		opts.harness = renderHarness(pyHarnessTemplate)
+		opts.harness = renderHarness(pyHarnessTemplate, hasSwarm)
 	default:
 		return callOptions{}, fmt.Errorf("unsupported codemode language %q (use js or python)", rawLang)
 	}
@@ -406,11 +429,45 @@ func exitCodeFromErr(err error) int {
 	return 1
 }
 
-func formatOutput(buf *safefs.LimitedBuffer, maxOut int) (string, bool) {
-	if !buf.Truncated() {
-		return buf.String(), false
+func formatOutput(raw string, capTruncated bool, maxOut int) (string, bool) {
+	if !capTruncated && len(raw) <= maxOut {
+		return raw, false
 	}
-	return safefs.TruncateUTF8(buf.StringUTF8(), maxOut) + "\n...[truncated]", true
+	return safefs.TruncateUTF8(raw, maxOut) + "\n...[truncated]", true
+}
+
+type spillPayload struct {
+	Stdout          string `json:"stdout,omitempty"`
+	Stderr          string `json:"stderr,omitempty"`
+	StdoutTruncated bool   `json:"stdout_truncated,omitempty"`
+	StderrTruncated bool   `json:"stderr_truncated,omitempty"`
+}
+
+func writeSpillFile(stdout, stderr string, stdoutTruncated, stderrTruncated bool) (string, error) {
+	raw, err := json.Marshal(spillPayload{
+		Stdout:          stdout,
+		Stderr:          stderr,
+		StdoutTruncated: stdoutTruncated,
+		StderrTruncated: stderrTruncated,
+	})
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", spillFilePrefix+"*.json")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 // ResolveJSRuntime prefers bun over node when installed on PATH, falling back
@@ -453,6 +510,50 @@ func writeRPC(w http.ResponseWriter, ok bool, result any, errMsg string) {
 	})
 }
 
+const jsSwarmHelpers = `
+async function swarmCall(action, payload) {
+  return tools.__SWARM_TOOL__({ action, wait: true, ...(payload || {}) });
+}
+async function agent(spec) { return swarmCall("__SWARM_SPAWN__", spec); }
+async function pipeline(steps) {
+  const results = [];
+  let prev = "";
+  for (const step of (steps || [])) {
+    const prompt = typeof step.prompt === "function" ? step.prompt(prev, results) : (prev ? step.prompt + "__PIPELINE_PREV_HEADER__" + prev : step.prompt);
+    const res = await agent({ ...step, prompt });
+    results.push(res);
+    prev = res && res.output ? res.output : "";
+  }
+  return results;
+}
+`
+
+const pySwarmHelpers = `
+def _swarm_call(action, payload=None):
+    merged = {"action": action, "wait": True}
+    if isinstance(payload, dict):
+        merged.update(payload)
+    return tools.__SWARM_TOOL__(merged)
+
+def agent(spec=None, **kwargs):
+    merged = dict(spec) if isinstance(spec, dict) else {}
+    merged.update(kwargs)
+    return _swarm_call("__SWARM_SPAWN__", merged)
+
+def pipeline(steps):
+    results = []
+    prev = ""
+    for step in (steps or []):
+        step_copy = dict(step)
+        p = step_copy.get("prompt", "")
+        prompt = p(prev, results) if callable(p) else (f"{p}__PIPELINE_PREV_HEADER__{prev}" if prev else p)
+        step_copy["prompt"] = prompt
+        res = agent(step_copy)
+        results.append(res)
+        prev = res.get("output", "") if isinstance(res, dict) and res.get("output") else ""
+    return results
+`
+
 var harnessReplacer = strings.NewReplacer(
 	"__RPC_URL_ENV__", rpcURLEnv,
 	"__RPC_TOKEN_ENV__", rpcTokenEnv,
@@ -462,8 +563,24 @@ var harnessReplacer = strings.NewReplacer(
 	"__PIPELINE_PREV_HEADER__", pipelinePrevHeader,
 )
 
-func renderHarness(tmpl string) string {
-	return harnessReplacer.Replace(tmpl)
+func renderHarness(tmpl string, hasSwarm bool) string {
+	jsSwarm, jsParamNames, jsParamArgs := "", "", ""
+	pySwarm, pyNS := "", ""
+	if hasSwarm {
+		jsSwarm = jsSwarmHelpers
+		jsParamNames = `, "agent", "pipeline"`
+		jsParamArgs = `, agent, pipeline`
+		pySwarm = pySwarmHelpers
+		pyNS = "    \"agent\": agent,\n    \"pipeline\": pipeline,\n"
+	}
+	expanded := strings.NewReplacer(
+		"__JS_SWARM_HELPERS__", jsSwarm,
+		"__JS_SWARM_PARAM_NAMES__", jsParamNames,
+		"__JS_SWARM_PARAM_ARGS__", jsParamArgs,
+		"__PY_SWARM_HELPERS__", pySwarm,
+		"__PY_SWARM_NS__", pyNS,
+	).Replace(tmpl)
+	return harnessReplacer.Replace(expanded)
 }
 
 const jsHarnessTemplate = `
@@ -495,12 +612,14 @@ const tools = new Proxy({}, {
   }
 });
 
+let _cachedTools = null;
+async function listTools() {
+  if (_cachedTools === null) _cachedTools = await rpc({ action: "list" });
+  return _cachedTools;
+}
 async function searchTools(query = "") { return rpc({ action: "search", query }); }
 async function describeTool(name) { return rpc({ action: "describe", name }); }
-async function swarmCall(action, payload) {
-  return tools.__SWARM_TOOL__({ action, wait: true, ...(payload || {}) });
-}
-async function agent(spec) { return swarmCall("__SWARM_SPAWN__", spec); }
+__JS_SWARM_HELPERS__
 async function parallel(tasks) {
   const list = Array.isArray(tasks) ? tasks : [];
   return Promise.all(list.map((item) => {
@@ -511,17 +630,6 @@ async function parallel(tasks) {
     }
     return Promise.resolve(item);
   }));
-}
-async function pipeline(steps) {
-  const results = [];
-  let prev = "";
-  for (const step of (steps || [])) {
-    const prompt = typeof step.prompt === "function" ? step.prompt(prev, results) : (prev ? step.prompt + "__PIPELINE_PREV_HEADER__" + prev : step.prompt);
-    const res = await agent({ ...step, prompt });
-    results.push(res);
-    prev = res && res.output ? res.output : "";
-  }
-  return results;
 }
 
 async function parallelRead(paths, opts = {}) {
@@ -544,16 +652,15 @@ async function selectFields(value, fields) {
 }
 
 (async () => {
-  const ALL_TOOLS = await rpc({ action: "list" });
   const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
   const fn = new AsyncFunction(
-    "tools", "text", "searchTools", "describeTool", "ALL_TOOLS", "agent", "parallel", "pipeline",
-    "parallelRead", "vars", "when", "selectFields",
+    "tools", "text", "listTools", "searchTools", "describeTool", "parallel",
+    "parallelRead", "vars", "when", "selectFields"__JS_SWARM_PARAM_NAMES__,
     USER_CODE
   );
   const ret = await fn(
-    tools, text, searchTools, describeTool, ALL_TOOLS, agent, parallel, pipeline,
-    parallelRead, vars, when, selectFields
+    tools, text, listTools, searchTools, describeTool, parallel,
+    parallelRead, vars, when, selectFields__JS_SWARM_PARAM_ARGS__
   );
   if (ret !== undefined) text(ret);
   if (outputs.length > 0) process.stdout.write(outputs.join("\n"));
@@ -596,19 +703,16 @@ class _Tools:
         return _call
 
 tools = _Tools()
+_cached_tools = None
+def list_tools():
+    global _cached_tools
+    if _cached_tools is None:
+        _cached_tools = _rpc({"action": "list"})
+    return _cached_tools
+
 def search_tools(query=""): return _rpc({"action": "search", "query": query})
 def describe_tool(name): return _rpc({"action": "describe", "name": name})
-def _swarm_call(action, payload=None):
-    merged = {"action": action, "wait": True}
-    if isinstance(payload, dict):
-        merged.update(payload)
-    return tools.__SWARM_TOOL__(merged)
-
-def agent(spec=None, **kwargs):
-    merged = dict(spec) if isinstance(spec, dict) else {}
-    merged.update(kwargs)
-    return _swarm_call("__SWARM_SPAWN__", merged)
-
+__PY_SWARM_HELPERS__
 def parallel(tasks, max_workers=None):
     items = list(tasks or [])
     if not items:
@@ -624,19 +728,6 @@ def parallel(tasks, max_workers=None):
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(_run, item) for item in items]
         return [f.result() for f in futs]
-
-def pipeline(steps):
-    results = []
-    prev = ""
-    for step in (steps or []):
-        step_copy = dict(step)
-        p = step_copy.get("prompt", "")
-        prompt = p(prev, results) if callable(p) else (f"{p}__PIPELINE_PREV_HEADER__{prev}" if prev else p)
-        step_copy["prompt"] = prompt
-        res = agent(step_copy)
-        results.append(res)
-        prev = res.get("output", "") if isinstance(res, dict) and res.get("output") else ""
-    return results
 
 def parallel_read(paths, max_concurrency=0, tool="file_read"):
     return _rpc({"action": "parallel_read", "name": tool, "paths": list(paths or []), "max_concurrency": max_concurrency})
@@ -660,21 +751,18 @@ def when(cond, fn, fallback=None):
 def select_fields(value, fields):
     return _rpc({"action": "select", "value": value, "fields": list(fields or [])})
 
-ALL_TOOLS = _rpc({"action": "list"})
-
 ns = {
     "tools": tools,
     "text": text,
+    "list_tools": list_tools,
     "search_tools": search_tools,
     "describe_tool": describe_tool,
-    "ALL_TOOLS": ALL_TOOLS,
-    "agent": agent,
     "parallel": parallel,
-    "pipeline": pipeline,
     "parallel_read": parallel_read,
     "vars": vars_store,
     "when": when,
     "select_fields": select_fields,
+__PY_SWARM_NS__
 }
 exec(compile(USER_CODE, "<codemode>", "exec"), ns)
 if _outputs:

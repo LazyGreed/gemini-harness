@@ -313,7 +313,8 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	var err error
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: GatewayHosts(cfg), Tools: dispatch.GatewayTools(published, cfg.StructuredOutput),
-		Call: app.dispatch.Call, Resources: WorkspaceResources, ReadResource: app.ReadResource, Health: app.Health,
+		Call: app.dispatch.Call, Resources: WorkspaceResources, ResourceTemplates: WorkspaceResourceTemplates,
+		ReadResource: app.ReadResource, ListPrompts: app.ListPrompts, GetPrompt: app.GetPrompt, Health: app.Health,
 		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy,
 	})
 	return err

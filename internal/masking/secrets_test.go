@@ -56,7 +56,7 @@ func TestMaskStringValidCardsMaskedAndReversible(t *testing.T) {
 		},
 		{
 			name:  "contiguous 16-digit Mastercard",
-			input: "mc=5105105105105100",
+			input: "mastercard=5105105105105100",
 			card:  "5105105105105100",
 		},
 		{
@@ -89,7 +89,7 @@ func TestMaskStringValidCardsMaskedAndReversible(t *testing.T) {
 
 func TestMaskStringAdjacentCardsBothMasked(t *testing.T) {
 	v := NewSecretVault()
-	in := "4532015112830366,5105105105105100"
+	in := "cards: 4532015112830366,5105105105105100"
 	masked, count := v.MaskString(in)
 	if count != 2 {
 		t.Fatalf("expected 2 masked cards, got %d (masked=%q)", count, masked)

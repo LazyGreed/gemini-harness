@@ -39,10 +39,32 @@ func (ws workspaceService) contextFile(path string) (string, bool, error) {
 }
 
 func (ws workspaceService) bootstrap(args map[string]any) (BootstrapReport, error) {
-	pid := argutil.Str(args, "project_id", "")
-	root, err := (projectService{m: ws.m}).rootFor(pid)
-	if err != nil {
-		return BootstrapReport{}, err
+	pid := strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	if pid == "" {
+		pid = strings.TrimSpace(argutil.Str(args, "project", ""))
+	}
+	targetPath := strings.TrimSpace(argutil.Str(args, "path", ""))
+	ps := projectService{m: ws.m}
+	root := "."
+	if pid != "" {
+		p, err := ps.resolveProject(pid)
+		if err != nil {
+			return BootstrapReport{}, err
+		}
+		pid = p.ID
+		root, err = ws.m.store.userDir(p.Root, false)
+		if err != nil {
+			return BootstrapReport{}, err
+		}
+	} else if targetPath != "" {
+		if matched := ps.matchProjectForPath(targetPath); matched != nil {
+			resolvedRoot, err := ws.m.store.userDir(matched.Root, false)
+			if err != nil {
+				return BootstrapReport{}, err
+			}
+			pid = matched.ID
+			root = resolvedRoot
+		}
 	}
 	effective, err := ws.loadEffectiveContext(root)
 	if err != nil {
@@ -55,7 +77,7 @@ func (ws workspaceService) bootstrap(args map[string]any) (BootstrapReport, erro
 	full := argutil.Bool(args, "full", false)
 	nested := ws.discoverNestedGuidance(root, skipDirs, full)
 	var pathGuidance []NestedGuidanceDocument
-	if targetPath := strings.TrimSpace(argutil.Str(args, "path", "")); targetPath != "" {
+	if targetPath != "" {
 		pathGuidance, err = ws.guidanceForPath(root, targetPath)
 		if err != nil {
 			return BootstrapReport{}, err

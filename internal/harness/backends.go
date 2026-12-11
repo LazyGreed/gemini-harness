@@ -102,23 +102,12 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 	}
 	isEditOp := name == "file_write" || name == "file_edit" || name == "apply_patch"
 	if name == "file_search" {
-		mode := strings.ToLower(strings.TrimSpace(argutil.Str(forwardArgs, "mode", "")))
-		_, hasQuery := forwardArgs["query"]
-		_, hasKinds := forwardArgs["kinds"]
-		_, hasExts := forwardArgs["extensions"]
-		_, hasCS := forwardArgs["case_sensitive"]
-		if hasQuery || hasKinds || hasExts || hasCS || mode == "go" || mode == "auto" {
-			return app.search.Call(ctx, "file_search", forwardArgs)
-		}
-		// Strip mode="text" before forwarding to compute's file_search.
-		if _, hasMode := forwardArgs["mode"]; hasMode {
-			clean := make(map[string]any, len(forwardArgs))
-			for k, v := range forwardArgs {
-				if k != "mode" {
-					clean[k] = v
-				}
+		if app.search != nil {
+			res, err := app.search.Call(ctx, "file_search", forwardArgs)
+			if err == nil {
+				attachFileSearchRegexHint(res, forwardArgs)
 			}
-			forwardArgs = clean
+			return res, err
 		}
 		return app.compute.Call(ctx, name, forwardArgs)
 	}
@@ -200,13 +189,36 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 		return rawRes, err
 	}
 	if out != nil {
-		app.attachEditReceipt(name, EditedPaths(name, forwardArgs, out, 0), time.Since(started), out)
+		edited := EditedPaths(name, forwardArgs, out, 0)
+		app.attachEditReceipt(name, edited, time.Since(started), out)
+		if !dryRun {
+			app.refreshSemanticPaths(ctx, edited)
+		}
 		return out, nil
 	}
 	if m, ok := rawRes.(map[string]any); ok {
-		app.attachEditReceipt(name, EditedPaths(name, forwardArgs, m, 0), time.Since(started), m)
+		edited := EditedPaths(name, forwardArgs, m, 0)
+		app.attachEditReceipt(name, edited, time.Since(started), m)
+		if !dryRun {
+			app.refreshSemanticPaths(ctx, edited)
+		}
 	}
 	return rawRes, nil
+}
+
+func (app *Application) refreshSemanticPaths(ctx context.Context, paths []string) {
+	if app.semantic == nil || len(paths) == 0 {
+		return
+	}
+	app.semanticMu.Lock()
+	ready := app.semanticReady
+	app.semanticMu.Unlock()
+	if !ready {
+		return
+	}
+	if err := app.semantic.RefreshPaths(ctx, paths); err != nil {
+		log.Printf("semantic index refresh paths failed: %v", err)
+	}
 }
 
 func preEditPathsForOp(name string, args map[string]any) []string {
@@ -705,6 +717,9 @@ func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string,
 	})
 	if err == nil && out != nil {
 		app.attachEditReceipt("multi_edit", prePaths, time.Since(started), out)
+		if !dryRun {
+			app.refreshSemanticPaths(ctx, prePaths)
+		}
 	}
 	return out, err
 }
@@ -792,4 +807,56 @@ func (app *Application) callDesktop(ctx context.Context, name string, args map[s
 		return DesktopResult{result}, err
 	}
 	return value, err
+}
+
+func attachFileSearchRegexHint(res any, args map[string]any) {
+	if argutil.Bool(args, "regex", false) {
+		return
+	}
+	resMap, ok := res.(map[string]any)
+	if !ok {
+		return
+	}
+	if _, hasHint := resMap["hint"]; hasHint {
+		return
+	}
+	count := 0
+	switch v := resMap["count"].(type) {
+	case int:
+		count = v
+	case float64:
+		count = int(v)
+	default:
+		return
+	}
+	if count != 0 {
+		return
+	}
+	pattern := argutil.Str(args, "pattern", "")
+	if pattern == "" {
+		pattern = argutil.Str(args, "query", "")
+	}
+	if looksLikeRegex(pattern) {
+		resMap["hint"] = "0 literal matches; pattern contains regex metacharacters — retry with regex: true"
+	}
+}
+
+func looksLikeRegex(pattern string) bool {
+	if strings.ContainsAny(pattern, "|") {
+		return true
+	}
+	for _, token := range []string{".*", ".+", ".?", `\d`, `\w`, `\s`, `\b`, `\D`, `\W`, `\S`, "(?:", "(?=", "(?!"} {
+		if strings.Contains(pattern, token) {
+			return true
+		}
+	}
+	if len(pattern) > 1 && (pattern[0] == '^' || pattern[len(pattern)-1] == '$') {
+		return true
+	}
+	if open := strings.IndexByte(pattern, '['); open >= 0 {
+		if close := strings.IndexByte(pattern[open+1:], ']'); close > 0 {
+			return true
+		}
+	}
+	return false
 }

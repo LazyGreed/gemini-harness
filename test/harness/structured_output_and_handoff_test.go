@@ -257,9 +257,15 @@ func TestWorkspaceBootstrapLeanPiExtensions(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected pi_extensions in lean bootstrap, got: %+v", leanMap)
 	}
-	skillNames, ok := leanPi["skill_names"].([]string)
-	if !ok || leanPi["skill_count"] != len(skillNames) || !slices.Contains(skillNames, "demo-skill") {
-		t.Fatalf("expected demo-skill and matching skill_count in lean bootstrap, got: %+v", leanPi)
+	topSkillNames, ok := leanMap["skill_names"].([]string)
+	if !ok || !slices.Contains(topSkillNames, "demo-skill") {
+		t.Fatalf("expected demo-skill in top-level skill_names, got: %+v", leanMap["skill_names"])
+	}
+	if _, dupSkillNames := leanPi["skill_names"]; dupSkillNames {
+		t.Fatalf("expected pi_extensions.skill_names omitted when top-level skill_names is present, got: %+v", leanPi)
+	}
+	if leanPi["skill_count"] != 1 {
+		t.Fatalf("expected pi_extensions.skill_count=1 in lean bootstrap, got: %+v", leanPi)
 	}
 	if _, hasFullSkills := leanPi["skills"]; hasFullSkills {
 		t.Fatalf("expected no full 'skills' objects in lean bootstrap, got: %+v", leanPi)

@@ -106,3 +106,95 @@ func TestProjectRoutingMultiFileEditsSemanticNavAndCodemode(t *testing.T) {
 		t.Fatalf("expected codemode to retain project_id=alpha, got %#v", cmOut)
 	}
 }
+
+func TestResolveProjectRootByIDNameAndPath(t *testing.T) {
+	ctx := context.Background()
+	list := func(context.Context) (any, error) {
+		return map[string]any{
+			"projects": []map[string]any{
+				{"project_id": "proj-1", "name": "Alpha Service", "root_path": "apps/alpha"},
+				{"project_id": "proj-2", "name": "Beta Service", "root_path": "/srv/beta/"},
+				{"project_id": "proj-3", "name": "Shared", "root_path": "apps/shared-a"},
+				{"project_id": "proj-4", "name": "Shared", "root_path": "apps/shared-b"},
+			},
+		}, nil
+	}
+
+	cases := []struct {
+		ref      string
+		wantRoot string
+	}{
+		{"proj-1", "apps/alpha"},
+		{"Alpha Service", "apps/alpha"},
+		{"alpha service", "apps/alpha"},
+		{"./apps/alpha/", "apps/alpha"},
+		{"/srv/beta", "/srv/beta/"},
+	}
+	for _, tc := range cases {
+		got, err := routing.ResolveProjectRoot(ctx, list, tc.ref)
+		if err != nil || got != tc.wantRoot {
+			t.Fatalf("ResolveProjectRoot(%q) = (%q, %v), want (%q, nil)", tc.ref, got, err, tc.wantRoot)
+		}
+	}
+
+	if _, err := routing.ResolveProjectRoot(ctx, list, "Shared"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous error for duplicate project name, got %v", err)
+	}
+	if _, err := routing.ResolveProjectRoot(ctx, list, "does-not-exist"); err == nil || !strings.Contains(err.Error(), "unknown project_id") {
+		t.Fatalf("expected unknown project_id error, got %v", err)
+	}
+}
+
+func TestApplyProjectRoutingProjectAlias(t *testing.T) {
+	ctx := context.Background()
+	resolve := func(_ context.Context, pid string) (string, error) {
+		return filepath.Join("projects", pid), nil
+	}
+
+	// Native op normalizes project -> project_id.
+	bootOut, err := routing.ApplyProjectRouting(ctx, "workspace_bootstrap", map[string]any{
+		"project": "alpha",
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootOut["project_id"] != "alpha" {
+		t.Fatalf("expected project_id=alpha, got %#v", bootOut)
+	}
+	if _, hasAlias := bootOut["project"]; hasAlias {
+		t.Fatalf("expected project alias removed, got %#v", bootOut)
+	}
+
+	// Path-routed op uses project alias and strips both project and project_id.
+	readOut, err := routing.ApplyProjectRouting(ctx, "file_read", map[string]any{
+		"project": "alpha",
+		"path":    "README.md",
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readOut["path"] != filepath.Join("projects", "alpha", "README.md") {
+		t.Fatalf("unexpected routed path: %#v", readOut)
+	}
+	if _, hasAlias := readOut["project"]; hasAlias {
+		t.Fatalf("expected project alias stripped: %#v", readOut)
+	}
+	if _, hasPID := readOut["project_id"]; hasPID {
+		t.Fatalf("expected project_id stripped: %#v", readOut)
+	}
+
+	// job_start keeps normalized project_id and routes cwd.
+	jobOut, err := routing.ApplyProjectRouting(ctx, "job_start", map[string]any{
+		"project": "alpha",
+		"cwd":     "sub",
+	}, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobOut["project_id"] != "alpha" || jobOut["cwd"] != filepath.Join("projects", "alpha", "sub") {
+		t.Fatalf("unexpected job_start routed args: %#v", jobOut)
+	}
+	if _, hasAlias := jobOut["project"]; hasAlias {
+		t.Fatalf("expected project alias stripped from job_start: %#v", jobOut)
+	}
+}

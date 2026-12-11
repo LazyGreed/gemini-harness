@@ -356,13 +356,17 @@ func RunWithEditMiddleware(
 		if len(diagPaths) > 5 {
 			diagPaths = diagPaths[:5]
 		}
-		diagCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		diagCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		diags := make([]any, 0, len(diagPaths))
 		for _, p := range diagPaths {
 			fd, diagErr := opts.Diagnostics(diagCtx, p)
 			if diagErr != nil {
-				diags = append(diags, map[string]any{"path": p, "error": diagErr.Error()})
+				entry := map[string]any{"path": p, "error": diagErr.Error()}
+				if errors.Is(diagErr, context.DeadlineExceeded) {
+					entry["timed_out"] = true
+				}
+				diags = append(diags, entry)
 				continue
 			}
 			diags = append(diags, fd)
