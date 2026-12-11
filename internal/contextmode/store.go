@@ -51,12 +51,14 @@ func NewStore(stateDir string, opts IndexOptions) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("contextmode: open root: %w", err)
 	}
-	return &Store{
+	s := &Store{
 		stateDir: cleanDir,
 		root:     root,
 		opts:     normOpts,
 		now:      func() time.Time { return time.Now().UTC() },
-	}, nil
+	}
+	s.sweepExpiredLocked()
+	return s, nil
 }
 
 // SetClock overrides the clock used for entry timestamps and TTL eviction (primarily for tests).
@@ -375,6 +377,7 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 	totalTokens := 0
 
 	principal := principalFromContext(ctx)
+	needsFullScan := normReq.Regex || len(queryTerms) == 0 || len(normReq.EntryIDs) > 0
 	for _, id := range targetIDs {
 		if err := ctx.Err(); err != nil {
 			return QueryResult{}, fmt.Errorf("contextmode: query canceled: %w", err)
@@ -395,18 +398,23 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 		if normReq.SourcePrefix != "" && !strings.HasPrefix(idx.Entry.Source, normReq.SourcePrefix) {
 			continue
 		}
-		raw, err := s.readRawLocked(id)
-		if err != nil {
-			return QueryResult{}, err
-		}
 		for _, ch := range idx.Chunks {
 			totalChunks++
 			totalTokens += ch.TokenCount
 		}
+		hasCandidateHit := false
 		for _, term := range queryTerms {
-			if postings, ok := idx.InvertedIndex[term]; ok {
+			if postings, ok := idx.InvertedIndex[term]; ok && len(postings) > 0 {
 				docFreq[term] += len(postings)
+				hasCandidateHit = true
 			}
+		}
+		if !needsFullScan && !hasCandidateHit {
+			continue
+		}
+		raw, err := s.readRawLocked(id)
+		if err != nil {
+			return QueryResult{}, err
 		}
 		corpus = append(corpus, loadedEntry{idx: idx, raw: raw})
 	}
@@ -755,15 +763,41 @@ func generateEntryID(shaHex string) (EntryID, error) {
 	return EntryID("ctx-" + prefix + "-" + hex.EncodeToString(rnd[:])), nil
 }
 
+func (s *Store) sweepExpiredLocked() {
+	if s.opts.TTL <= 0 {
+		return
+	}
+	ids, err := s.listIDsLocked()
+	if err != nil || len(ids) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now().UTC()
+	}
+	cutoff := now.Add(-s.opts.TTL)
+	for _, id := range ids {
+		idx, err := s.loadIndexLocked(id)
+		if err != nil {
+			continue
+		}
+		if !idx.Entry.CreatedAt.After(cutoff) {
+			_ = s.root.Remove(string(id) + idxSuffix)
+			_ = s.root.Remove(string(id) + rawSuffix)
+		}
+	}
+}
+
 func (s *Store) evictLocked(keepID EntryID) {
 	ids, err := s.listIDsLocked()
 	if err != nil || len(ids) == 0 {
 		return
 	}
 	type entryMeta struct {
-		id           EntryID
-		createdAt    time.Time
-		contentBytes int64
+		id             EntryID
+		ownerPrincipal string
+		createdAt      time.Time
+		contentBytes   int64
 	}
 	items := make([]entryMeta, 0, len(ids))
 	for _, id := range ids {
@@ -772,9 +806,10 @@ func (s *Store) evictLocked(keepID EntryID) {
 			continue
 		}
 		items = append(items, entryMeta{
-			id:           id,
-			createdAt:    idx.Entry.CreatedAt,
-			contentBytes: int64(idx.Entry.ContentBytes),
+			id:             id,
+			ownerPrincipal: idx.Entry.OwnerPrincipal,
+			createdAt:      idx.Entry.CreatedAt,
+			contentBytes:   int64(idx.Entry.ContentBytes),
 		})
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -793,31 +828,34 @@ func (s *Store) evictLocked(keepID EntryID) {
 	if s.now != nil {
 		now = s.now().UTC()
 	}
-	remaining := items[:0]
-	var totalBytes int64
+	byPrincipal := make(map[string][]entryMeta)
+	bytesByPrincipal := make(map[string]int64)
 	for _, it := range items {
 		if s.opts.TTL > 0 && it.id != keepID && !it.createdAt.After(now.Add(-s.opts.TTL)) {
 			removeEntry(it.id)
 			continue
 		}
-		remaining = append(remaining, it)
-		totalBytes += it.contentBytes
+		byPrincipal[it.ownerPrincipal] = append(byPrincipal[it.ownerPrincipal], it)
+		bytesByPrincipal[it.ownerPrincipal] += it.contentBytes
 	}
 
-	for (s.opts.MaxEntries > 0 && len(remaining) > s.opts.MaxEntries) ||
-		(s.opts.MaxTotalBytes > 0 && totalBytes > s.opts.MaxTotalBytes) {
-		evictedIdx := -1
-		for i, it := range remaining {
-			if it.id != keepID {
-				evictedIdx = i
+	for principal, remaining := range byPrincipal {
+		totalBytes := bytesByPrincipal[principal]
+		for (s.opts.MaxEntries > 0 && len(remaining) > s.opts.MaxEntries) ||
+			(s.opts.MaxTotalBytes > 0 && totalBytes > s.opts.MaxTotalBytes) {
+			evictedIdx := -1
+			for i, it := range remaining {
+				if it.id != keepID {
+					evictedIdx = i
+					break
+				}
+			}
+			if evictedIdx < 0 {
 				break
 			}
+			removeEntry(remaining[evictedIdx].id)
+			totalBytes -= remaining[evictedIdx].contentBytes
+			remaining = append(remaining[:evictedIdx], remaining[evictedIdx+1:]...)
 		}
-		if evictedIdx < 0 {
-			break
-		}
-		removeEntry(remaining[evictedIdx].id)
-		totalBytes -= remaining[evictedIdx].contentBytes
-		remaining = append(remaining[:evictedIdx], remaining[evictedIdx+1:]...)
 	}
 }

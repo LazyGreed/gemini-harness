@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,16 +21,60 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
-	maxListEntries = 10000
-	maxWalkEntries = 100000
-	maxSearchBytes = 64 << 20
-	maxFileOutput  = 1 << 20
+	maxListEntries   = 10000
+	maxWalkEntries   = 100000
+	maxSearchBytes   = 64 << 20
+	maxFileOutput    = 1 << 20
+	maxImageFileSize = 5 << 20
 )
+
+// ImageFileResult carries a read image file and implements gateway's
+// MCPToolResponse interface so MCP clients receive both JSON metadata and a
+// native MCP image content block, while direct JSON serialization omits base64 data.
+type ImageFileResult struct {
+	Path      string `json:"path"`
+	Type      string `json:"type"`
+	IsBinary  bool   `json:"is_binary"`
+	MIMEType  string `json:"mime_type"`
+	SizeBytes int    `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+	Data      string `json:"-"`
+}
+
+// MCPToolResponse converts ImageFileResult into an MCP gateway.ToolResponse
+// containing a JSON metadata text block and a native image content block.
+func (r ImageFileResult) MCPToolResponse() gateway.ToolResponse {
+	meta := map[string]any{
+		"path":       r.Path,
+		"type":       r.Type,
+		"is_binary":  r.IsBinary,
+		"mime_type":  r.MIMEType,
+		"size_bytes": r.SizeBytes,
+		"sha256":     r.SHA256,
+	}
+	encoded, _ := json.Marshal(meta)
+	content := []map[string]any{
+		{"type": "text", "text": string(encoded)},
+	}
+	if r.Data != "" {
+		content = append(content, map[string]any{
+			"type":     "image",
+			"data":     r.Data,
+			"mimeType": r.MIMEType,
+		})
+	}
+	return gateway.ToolResponse{
+		Content:           content,
+		StructuredContent: meta,
+		IsError:           false,
+	}
+}
 
 func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, error) {
 	path := a.str("path", ".")
@@ -44,19 +91,17 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 		}
 		switch name {
 		case "file_read":
-			start, limit, err := fileReadRange(a)
+			start, limit, maxEntries, err := fileReadRange(a)
 			if err != nil {
 				return nil, err
 			}
-			return e.externalFileRead(abs, start, limit)
+			return e.externalFileRead(abs, start, limit, maxEntries)
 		case "file_tree":
-			depth := a.integer("max_depth", 3, 0, 64)
-			limit := a.integer("max_entries", 200, 1, maxListEntries)
-			includeIgnored := a.boolean("include_ignored", false)
-			if a.err != nil {
-				return nil, a.err
+			depth, limit, includeIgnored, format, err := fileTreeArgs(a)
+			if err != nil {
+				return nil, err
 			}
-			return e.externalFileTree(ctx, abs, depth, limit, includeIgnored)
+			return e.externalFileTree(ctx, abs, depth, limit, includeIgnored, format)
 		case "file_search":
 			return e.externalFileSearch(ctx, abs, a)
 		default:
@@ -69,19 +114,17 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 	}
 	switch name {
 	case "file_read":
-		start, limit, err := fileReadRange(a)
+		start, limit, maxEntries, err := fileReadRange(a)
 		if err != nil {
 			return nil, err
 		}
-		return e.fileRead(rel, start, limit)
+		return e.fileRead(rel, start, limit, maxEntries)
 	case "file_tree":
-		depth := a.integer("max_depth", 3, 0, 64)
-		limit := a.integer("max_entries", 200, 1, maxListEntries)
-		includeIgnored := a.boolean("include_ignored", false)
-		if a.err != nil {
-			return nil, a.err
+		depth, limit, includeIgnored, format, err := fileTreeArgs(a)
+		if err != nil {
+			return nil, err
 		}
-		return e.fileTree(ctx, rel, depth, limit, includeIgnored)
+		return e.fileTree(ctx, rel, depth, limit, includeIgnored, format)
 	case "file_search":
 		return e.fileSearch(ctx, rel, a)
 	default:
@@ -89,9 +132,28 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 	}
 }
 
-func fileReadRange(a *arguments) (int, int, error) {
+func fileTreeArgs(a *arguments) (depth, limit int, includeIgnored bool, format string, err error) {
+	depth = a.integer("max_depth", 3, 0, 64)
+	limit = a.integer("max_entries", 200, 1, maxListEntries)
+	includeIgnored = a.boolean("include_ignored", false)
+	format = strings.ToLower(strings.TrimSpace(a.str("format", "both")))
+	if a.err != nil {
+		return 0, 0, false, "", a.err
+	}
+	switch format {
+	case "", "both":
+		format = "both"
+	case "tree", "json":
+	default:
+		return 0, 0, false, "", errors.New("format must be one of both, tree, json")
+	}
+	return depth, limit, includeIgnored, format, nil
+}
+
+func fileReadRange(a *arguments) (int, int, int, error) {
 	start := a.integer("start_line", 1, 1, 1<<30)
 	limit := a.integer("max_lines", 400, 1, maxListEntries)
+	maxEntries := a.integer("max_entries", maxListEntries, 1, maxListEntries)
 	hasMaxLines := a.values["max_lines"] != nil
 	hasEndLine := a.values["end_line"] != nil
 	var endLine int
@@ -99,11 +161,11 @@ func fileReadRange(a *arguments) (int, int, error) {
 		endLine = a.integer("end_line", start, 1, 1<<30)
 	}
 	if a.err != nil {
-		return 0, 0, a.err
+		return 0, 0, 0, a.err
 	}
 	if hasEndLine {
 		if endLine < start {
-			return 0, 0, errors.New("end_line must be >= start_line")
+			return 0, 0, 0, errors.New("end_line must be >= start_line")
 		}
 		endLimit := min(endLine-start+1, maxListEntries)
 		if hasMaxLines {
@@ -112,7 +174,7 @@ func fileReadRange(a *arguments) (int, int, error) {
 			limit = endLimit
 		}
 	}
-	return start, limit, nil
+	return start, limit, maxEntries, nil
 }
 
 func digest(data []byte) string {
@@ -138,16 +200,52 @@ func takeLine(text string) (line, ending, rest string) {
 	return text[:idx], text[idx:end], text[end:]
 }
 
-func (e *Engine) fileRead(rel string, start, limit int) (any, error) {
+func detectImageMIME(displayPath string, data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	switch http.DetectContentType(data) {
+	case "image/png":
+		return "image/png"
+	case "image/jpeg":
+		return "image/jpeg"
+	case "image/webp":
+		return "image/webp"
+	case "image/gif":
+		return "image/gif"
+	}
+	if !binary(data) {
+		return ""
+	}
+	switch strings.ToLower(filepath.Ext(displayPath)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	default:
+		return ""
+	}
+}
+
+func (e *Engine) fileRead(rel string, start, limit, maxEntries int) (any, error) {
 	file, info, err := e.openPath(rel)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
 	if info.IsDir() {
-		children, truncated, err := directoryEntries(file, rel, false)
+		skipIgnored := !pathHasIgnoredDir(rel)
+		children, truncated, err := directoryEntries(file, rel, skipIgnored)
 		if err != nil {
 			return nil, err
+		}
+		if len(children) > maxEntries {
+			children = children[:maxEntries]
+			truncated = true
 		}
 		entries := make([]map[string]any, 0, len(children))
 		for _, child := range children {
@@ -162,16 +260,32 @@ func (e *Engine) fileRead(rel string, start, limit int) (any, error) {
 	return formatTextFileRead(rel, data, start, limit), nil
 }
 
-func formatTextFileRead(displayPath string, data []byte, start, limit int) map[string]any {
+func formatTextFileRead(displayPath string, data []byte, start, limit int) any {
 	sum := digest(data)
+	if mimeType := detectImageMIME(displayPath, data); mimeType != "" {
+		if len(data) <= maxImageFileSize {
+			return ImageFileResult{
+				Path:      displayPath,
+				Type:      "image",
+				IsBinary:  true,
+				MIMEType:  mimeType,
+				SizeBytes: len(data),
+				SHA256:    sum,
+				Data:      base64.StdEncoding.EncodeToString(data),
+			}
+		}
+		return map[string]any{"path": displayPath, "type": "binary", "is_binary": true, "mime_type": mimeType, "size_bytes": len(data), "sha256": sum,
+			"error": fmt.Sprintf("Image file exceeds %d byte inline limit", maxImageFileSize)}
+	}
 	if binary(data) {
 		return map[string]any{"path": displayPath, "type": "binary", "is_binary": true, "size_bytes": len(data), "sha256": sum,
 			"error": "Binary file cannot be read as UTF-8 text"}
 	}
+	text := string(data)
 	lines := make([]string, 0)
 	total, outputSize := 0, 0
 	truncated := false
-	for rest := string(data); rest != ""; {
+	for rest := text; rest != ""; {
 		line, _, more := takeLine(rest)
 		rest = more
 		total++
@@ -190,13 +304,20 @@ func formatTextFileRead(displayPath string, data []byte, start, limit int) map[s
 		truncated = len(clipped) < len(line)
 	}
 	end := start + len(lines) - 1
+	if len(lines) == 0 {
+		end = 0
+	}
 	var next any
-	if end < total {
+	if len(lines) > 0 && end < total {
 		next = end + 1
 	}
-	return map[string]any{"path": displayPath, "type": "file", "is_binary": false, "sha256": sum, "size_bytes": len(data),
+	res := map[string]any{"path": displayPath, "type": "file", "is_binary": false, "sha256": sum, "size_bytes": len(data),
 		"start_line": start, "end_line": end, "total_lines": total, "next_start_line": next,
 		"content": strings.Join(lines, "\n"), "truncated": truncated}
+	if crlf := strings.Count(text, "\r\n"); crlf > 0 && crlf >= strings.Count(text, "\n")-crlf {
+		res["eol"] = "crlf"
+	}
+	return res
 }
 
 func isDefaultIgnoredDir(name string) bool {
@@ -260,7 +381,7 @@ func entry(rel string, child os.DirEntry) map[string]any {
 	return map[string]any{"path": filepath.Join(rel, child.Name()), "name": child.Name(), "type": kind}
 }
 
-func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int, includeIgnored bool) (any, error) {
+func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int, includeIgnored bool, format string) (any, error) {
 	root, err := e.openDir(rel, false)
 	if err != nil {
 		return nil, err
@@ -318,8 +439,14 @@ func (e *Engine) fileTree(ctx context.Context, rel string, maxDepth, limit int, 
 	if truncated {
 		lines = append(lines, "... [truncated]")
 	}
-	return map[string]any{"root": rel, "max_depth": maxDepth, "count": len(entries), "truncated": truncated,
-		"entries": entries, "tree": strings.Join(lines, "\n")}, nil
+	res := map[string]any{"root": rel, "max_depth": maxDepth, "count": len(entries), "truncated": truncated}
+	if format == "both" || format == "json" {
+		res["entries"] = entries
+	}
+	if format == "both" || format == "tree" {
+		res["tree"] = strings.Join(lines, "\n")
+	}
+	return res, nil
 }
 
 type fileSearchArgs struct {
@@ -549,8 +676,22 @@ func parseFileChangeArgs(name string, a *arguments) (fileChangeArgs, error) {
 
 func applyFileEdit(original, oldText, newText string, replaceAll bool) (string, int, error) {
 	count := strings.Count(original, oldText)
+	if count == 0 && strings.Contains(original, "\r\n") && strings.Contains(oldText, "\n") && !strings.Contains(oldText, "\r\n") {
+		crlfOld := strings.ReplaceAll(oldText, "\n", "\r\n")
+		if crlfCount := strings.Count(original, crlfOld); crlfCount > 0 {
+			oldText = crlfOld
+			if !strings.Contains(newText, "\r\n") {
+				newText = strings.ReplaceAll(newText, "\n", "\r\n")
+			}
+			count = crlfCount
+		}
+	}
 	if count == 0 {
-		return "", 0, errors.New(formatOldTextNotFound(original, oldText))
+		msg := formatOldTextNotFound(original, oldText)
+		if strings.Contains(original, "\r\n") && strings.Contains(oldText, "\n") && !strings.Contains(oldText, "\r\n") {
+			msg += "\n(hint: target file uses CRLF line endings)"
+		}
+		return "", 0, errors.New(msg)
 	}
 	if count > 1 && !replaceAll {
 		lines := matchLineNumbers(original, oldText, 10)
@@ -872,7 +1013,7 @@ func (e *Engine) resolveHostPath(raw string) (string, error) {
 	return hostpath.Resolve(e.cfg.Root, raw, true)
 }
 
-func (e *Engine) externalFileRead(abs string, start, limit int) (any, error) {
+func (e *Engine) externalFileRead(abs string, start, limit, maxEntries int) (any, error) {
 	info, err := os.Stat(abs)
 	if err != nil {
 		return nil, err
@@ -882,18 +1023,32 @@ func (e *Engine) externalFileRead(abs string, start, limit int) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		truncated := len(all) > maxListEntries
-		if truncated {
-			all = all[:maxListEntries]
-		}
-		sort.Slice(all, func(i, j int) bool {
-			if all[i].IsDir() != all[j].IsDir() {
-				return all[i].IsDir()
-			}
-			return strings.ToLower(all[i].Name()) < strings.ToLower(all[j].Name())
-		})
-		entries := make([]map[string]any, 0, len(all))
+		skipIgnored := !pathHasIgnoredDir(abs)
+		harnessDir := filepath.Join(e.cfg.Root, ".harness")
+		filtered := all[:0]
 		for _, child := range all {
+			name := child.Name()
+			if filepath.Join(abs, name) == harnessDir {
+				continue
+			}
+			if skipIgnored && (child.IsDir() || name == ".git") && isDefaultIgnoredDir(name) {
+				continue
+			}
+			filtered = append(filtered, child)
+		}
+		sort.Slice(filtered, func(i, j int) bool {
+			if filtered[i].IsDir() != filtered[j].IsDir() {
+				return filtered[i].IsDir()
+			}
+			return strings.ToLower(filtered[i].Name()) < strings.ToLower(filtered[j].Name())
+		})
+		capLimit := min(maxEntries, maxListEntries)
+		truncated := len(filtered) > capLimit
+		if truncated {
+			filtered = filtered[:capLimit]
+		}
+		entries := make([]map[string]any, 0, len(filtered))
+		for _, child := range filtered {
 			entries = append(entries, entry(abs, child))
 		}
 		return map[string]any{"path": abs, "type": "directory", "entries": entries, "total_entries": len(entries), "truncated": truncated}, nil
@@ -913,7 +1068,7 @@ func (e *Engine) externalFileRead(abs string, start, limit int) (any, error) {
 	return formatTextFileRead(abs, data, start, limit), nil
 }
 
-func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, limit int, includeIgnored bool) (any, error) {
+func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, limit int, includeIgnored bool, format string) (any, error) {
 	info, err := os.Stat(abs)
 	if err != nil || !info.IsDir() {
 		return nil, errors.New("path must be an existing directory")
@@ -981,8 +1136,14 @@ func (e *Engine) externalFileTree(ctx context.Context, abs string, maxDepth, lim
 	if truncated {
 		lines = append(lines, "... [truncated]")
 	}
-	return map[string]any{"root": abs, "max_depth": maxDepth, "count": len(entries), "truncated": truncated,
-		"entries": entries, "tree": strings.Join(lines, "\n")}, nil
+	res := map[string]any{"root": abs, "max_depth": maxDepth, "count": len(entries), "truncated": truncated}
+	if format == "both" || format == "json" {
+		res["entries"] = entries
+	}
+	if format == "both" || format == "tree" {
+		res["tree"] = strings.Join(lines, "\n")
+	}
+	return res, nil
 }
 
 func (e *Engine) externalFileSearch(ctx context.Context, abs string, a *arguments) (any, error) {

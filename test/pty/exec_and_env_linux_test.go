@@ -50,3 +50,112 @@ func TestPTYExecActionRoundTrip(t *testing.T) {
 		t.Fatalf("expected positive bytes_written, got: %+v", rm)
 	}
 }
+
+func TestPTYOpenCustomEnvAndExtraSignals(t *testing.T) {
+	root := t.TempDir()
+	m, err := pty.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// 1. Reject invalid env key.
+	if _, err := m.Call(context.Background(), "pty_session", map[string]any{
+		"action":  "open",
+		"command": "/bin/sh",
+		"env":     map[string]any{"BAD=KEY": "val"},
+	}); err == nil {
+		t.Fatal("expected invalid env key to fail")
+	}
+
+	// 2. Custom env vars are passed into spawned PTY process.
+	openRes, err := m.Call(context.Background(), "pty_session", map[string]any{
+		"action":  "open",
+		"command": "/bin/sh",
+		"env": map[string]any{
+			"PTY_TEST_FOO": "hello_env",
+			"PTY_TEST_NUM": "42",
+		},
+	})
+	if err != nil {
+		t.Fatalf("pty open with env failed: %v", err)
+	}
+	sessionID := openRes.(map[string]any)["session"].(pty.SessionInfo).ID
+
+	execRes, err := m.Call(context.Background(), "pty_session", map[string]any{
+		"action":     "exec",
+		"session_id": sessionID,
+		"command":    `echo "ENV=${PTY_TEST_FOO}:${PTY_TEST_NUM}"`,
+		"wait_ms":    2000,
+		"settle_ms":  150,
+	})
+	if err != nil {
+		t.Fatalf("pty exec env check failed: %v", err)
+	}
+	out := execRes.(map[string]any)["output"].(string)
+	if !strings.Contains(out, "ENV=hello_env:42") {
+		t.Fatalf("expected custom env vars in PTY output, got %q", out)
+	}
+
+	// 3. Extra signals (SIGUSR1, SIGUSR2 via trapped shell; SIGTSTP, SIGQUIT, SIGHUP via child process).
+	trapCmd := `trap 'echo GOT_USR1' USR1; trap 'echo GOT_USR2' USR2; echo TRAPS_ARMED`
+	if _, err := m.Call(context.Background(), "pty_session", map[string]any{
+		"action":     "exec",
+		"session_id": sessionID,
+		"command":    trapCmd,
+		"wait_ms":    2000,
+		"settle_ms":  200,
+	}); err != nil {
+		t.Fatalf("arm traps failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		sig  string
+		want string
+	}{
+		{sig: "SIGUSR1", want: "GOT_USR1"},
+		{sig: "SIGUSR2", want: "GOT_USR2"},
+	} {
+		if _, err := m.Call(context.Background(), "pty_session", map[string]any{
+			"action":     "write",
+			"session_id": sessionID,
+			"signal":     tc.sig,
+		}); err != nil {
+			t.Fatalf("send %s failed: %v", tc.sig, err)
+		}
+		sigOutRes, err := m.Call(context.Background(), "pty_session", map[string]any{
+			"action":     "exec",
+			"session_id": sessionID,
+			"command":    "echo AFTER_" + tc.sig,
+			"wait_ms":    2000,
+			"settle_ms":  200,
+		})
+		if err != nil {
+			t.Fatalf("read after %s failed: %v", tc.sig, err)
+		}
+		sigOut := sigOutRes.(map[string]any)["output"].(string)
+		if !strings.Contains(sigOut, tc.want) {
+			t.Fatalf("expected %s in PTY output, got %q", tc.want, sigOut)
+		}
+	}
+
+	// Verify SIGTSTP, SIGHUP, and SIGQUIT are accepted and delivered without error on a child process.
+	sleepOpen, err := m.Call(context.Background(), "pty_session", map[string]any{
+		"action":  "open",
+		"command": "/bin/sleep",
+		"args":    []string{"30"},
+	})
+	if err != nil {
+		t.Fatalf("open sleep session failed: %v", err)
+	}
+	sleepID := sleepOpen.(map[string]any)["session"].(pty.SessionInfo).ID
+	for _, sig := range []string{"SIGTSTP", "SIGHUP", "SIGQUIT"} {
+		if _, err := m.Call(context.Background(), "pty_session", map[string]any{
+			"action":     "write",
+			"session_id": sleepID,
+			"signal":     sig,
+		}); err != nil {
+			t.Fatalf("send %s failed: %v", sig, err)
+		}
+	}
+}

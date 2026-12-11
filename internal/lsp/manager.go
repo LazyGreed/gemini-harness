@@ -109,6 +109,8 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 // diagnostics before the bounded wait elapsed.
 var ErrDiagnosticsTimeout = errors.New("lsp diagnostics timed out")
 
+const defaultLSPResultLimit = 100
+
 // FileDiagnostics is the result of a post-edit diagnostics fetch.
 type FileDiagnostics struct {
 	Path        string `json:"path"`
@@ -116,6 +118,31 @@ type FileDiagnostics struct {
 	Language    string `json:"language"`
 	Diagnostics []any  `json:"diagnostics"`
 	TimedOut    bool   `json:"timed_out,omitempty"`
+	Indexing    bool   `json:"indexing,omitempty"`
+}
+
+// NormalizedLocation is a 1-indexed workspace-relative LSP location with optional source snippet.
+type NormalizedLocation struct {
+	Path    string `json:"path"`
+	Line    int    `json:"line"`
+	Col     int    `json:"col"`
+	EndLine int    `json:"end_line,omitempty"`
+	EndCol  int    `json:"end_col,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
+// NormalizedSymbol is a 1-indexed workspace-relative LSP symbol with human-readable kind.
+type NormalizedSymbol struct {
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Path      string `json:"path,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Col       int    `json:"col,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
+	EndCol    int    `json:"end_col,omitempty"`
+	Container string `json:"container,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	Snippet   string `json:"snippet,omitempty"`
 }
 
 // DiagnosticsForFile synchronizes one file with the appropriate language
@@ -161,6 +188,7 @@ func (m *Manager) diagnosticsForFile(ctx context.Context, relPath string, coldWa
 		Language:    lang,
 		Diagnostics: diags,
 		TimedOut:    timedOut,
+		Indexing:    c.isIndexing(),
 	}, nil
 }
 
@@ -267,6 +295,7 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 	relPath := strings.TrimSpace(argutil.Str(args, "path", ""))
 	lang := strings.ToLower(strings.TrimSpace(argutil.Str(args, "language", "")))
 	serverCmd := strings.TrimSpace(argutil.Str(args, "server_cmd", ""))
+	limit := argutil.Int(args, "limit", defaultLSPResultLimit, 1, 10000)
 	if action == "symbols" && relPath == "" {
 		query := argutil.Str(args, "query", "")
 		if lang == "" && serverCmd == "" {
@@ -283,16 +312,26 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		if err != nil {
 			return nil, err
 		}
-		var res any
-		if err := c.call(ctx, "workspace/symbol", map[string]any{"query": query}, &res); err != nil {
+		var raw json.RawMessage
+		if err := c.call(ctx, "workspace/symbol", map[string]any{"query": query}, &raw); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "language": c.spec.Language, "symbols": res}, nil
+		syms, total, truncated := m.normalizeSymbols(raw, "", "", limit)
+		out := map[string]any{"ok": true, "language": c.spec.Language, "symbols": syms, "total": total}
+		if truncated {
+			out["truncated"] = true
+		}
+		return out, nil
 	}
 
-	absFile, _, err := m.resolveFile(relPath)
+	absFile, relOut, err := m.resolveFile(relPath)
 	if err != nil {
 		return nil, err
+	}
+	if relOut == "" {
+		relOut = filepath.ToSlash(relPath)
+	} else {
+		relOut = filepath.ToSlash(relOut)
 	}
 	if lang == "" {
 		lang = detectLanguage(absFile)
@@ -332,18 +371,28 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 
 	switch action {
 	case "definition":
-		var res any
-		if err := c.call(ctx, "textDocument/definition", pos, &res); err != nil {
+		var raw json.RawMessage
+		if err := c.call(ctx, "textDocument/definition", pos, &raw); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "language": c.spec.Language, "result": res}, nil
+		locs, total, truncated := m.normalizeLocations(raw, limit)
+		out := map[string]any{"ok": true, "language": c.spec.Language, "result": locs, "total": total}
+		if truncated {
+			out["truncated"] = true
+		}
+		return out, nil
 	case "references":
 		pos["context"] = map[string]any{"includeDeclaration": true}
-		var res any
-		if err := c.call(ctx, "textDocument/references", pos, &res); err != nil {
+		var raw json.RawMessage
+		if err := c.call(ctx, "textDocument/references", pos, &raw); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "language": c.spec.Language, "result": res}, nil
+		locs, total, truncated := m.normalizeLocations(raw, limit)
+		out := map[string]any{"ok": true, "language": c.spec.Language, "result": locs, "total": total}
+		if truncated {
+			out["truncated"] = true
+		}
+		return out, nil
 	case "hover":
 		var res any
 		if err := c.call(ctx, "textDocument/hover", pos, &res); err != nil {
@@ -351,11 +400,16 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		}
 		return map[string]any{"ok": true, "language": c.spec.Language, "result": res}, nil
 	case "symbols":
-		var res any
-		if err := c.call(ctx, "textDocument/documentSymbol", map[string]any{"textDocument": map[string]any{"uri": uri}}, &res); err != nil {
+		var raw json.RawMessage
+		if err := c.call(ctx, "textDocument/documentSymbol", map[string]any{"textDocument": map[string]any{"uri": uri}}, &raw); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "language": c.spec.Language, "symbols": res}, nil
+		syms, total, truncated := m.normalizeSymbols(raw, relOut, absFile, limit)
+		out := map[string]any{"ok": true, "language": c.spec.Language, "symbols": syms, "total": total}
+		if truncated {
+			out["truncated"] = true
+		}
+		return out, nil
 	case "diagnostics":
 		wait := 1500 * time.Millisecond
 		if sync.Since == 0 {
@@ -365,6 +419,9 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		res := map[string]any{"ok": true, "language": c.spec.Language, "uri": uri, "diagnostics": diags}
 		if timedOut {
 			res["timed_out"] = true
+		}
+		if c.isIndexing() {
+			res["indexing"] = true
 		}
 		return res, nil
 	case "rename":
@@ -761,8 +818,15 @@ type client struct {
 	diags    map[string][]any
 	diagSeq  map[string]uint64
 	diagCh   chan struct{}
+	progress map[string]bool
 	closed   bool
 	waitOnce sync.Once
+}
+
+func (c *client) isIndexing() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.progress) > 0
 }
 
 func (c *client) stderrTail() string {
@@ -836,6 +900,7 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 		diags:     make(map[string][]any),
 		diagSeq:   make(map[string]uint64),
 		diagCh:    make(chan struct{}),
+		progress:  make(map[string]bool),
 	}
 	go c.readLoop(stdout)
 
@@ -846,6 +911,9 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 		"processId": os.Getpid(),
 		"rootUri":   fileURI(root),
 		"capabilities": map[string]any{
+			"window": map[string]any{
+				"workDoneProgress": true,
+			},
 			"textDocument": map[string]any{
 				"publishDiagnostics": map[string]any{},
 			},
@@ -896,7 +964,7 @@ func (c *client) readLoop(r io.Reader) {
 			return
 		}
 		var env struct {
-			ID     *int64          `json:"id,omitempty"`
+			ID     json.RawMessage `json:"id,omitempty"`
 			Method string          `json:"method,omitempty"`
 			Params json.RawMessage `json:"params,omitempty"`
 			Result json.RawMessage `json:"result,omitempty"`
@@ -905,17 +973,26 @@ func (c *client) readLoop(r io.Reader) {
 		if err := json.Unmarshal(body, &env); err != nil {
 			continue
 		}
-		if env.ID != nil && env.Method == "" {
-			c.mu.Lock()
-			ch, ok := c.pend[*env.ID]
-			delete(c.pend, *env.ID)
-			c.mu.Unlock()
-			if ok {
-				ch <- rpcResponse{Result: env.Result, Error: env.Error}
+		hasID := len(env.ID) > 0 && string(env.ID) != "null"
+		if hasID && env.Method == "" {
+			var id int64
+			if json.Unmarshal(env.ID, &id) == nil {
+				c.mu.Lock()
+				ch, ok := c.pend[id]
+				delete(c.pend, id)
+				c.mu.Unlock()
+				if ok {
+					ch <- rpcResponse{Result: env.Result, Error: env.Error}
+				}
 			}
 			continue
 		}
-		if env.Method == "textDocument/publishDiagnostics" {
+		if hasID && env.Method != "" {
+			c.handleServerRequest(env.ID, env.Method, env.Params)
+			continue
+		}
+		switch env.Method {
+		case "textDocument/publishDiagnostics":
 			var p struct {
 				URI         string `json:"uri"`
 				Diagnostics []any  `json:"diagnostics"`
@@ -929,8 +1006,53 @@ func (c *client) readLoop(r io.Reader) {
 				c.mu.Unlock()
 				close(ch)
 			}
+		case "$/progress":
+			var p struct {
+				Token json.RawMessage `json:"token"`
+				Value struct {
+					Kind string `json:"kind"`
+				} `json:"value"`
+			}
+			if json.Unmarshal(env.Params, &p) == nil && len(p.Token) > 0 {
+				tok := strings.TrimSpace(string(p.Token))
+				c.mu.Lock()
+				switch p.Value.Kind {
+				case "begin":
+					c.progress[tok] = true
+				case "end":
+					delete(c.progress, tok)
+				}
+				c.mu.Unlock()
+			}
 		}
 	}
+}
+
+func (c *client) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
+	idCopy := append(json.RawMessage(nil), rawID...)
+	var result any
+	switch method {
+	case "window/workDoneProgress/create":
+		result = nil
+	case "workspace/configuration":
+		var p struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			result = make([]any, len(p.Items))
+		} else {
+			result = []any{}
+		}
+	default:
+		result = nil
+	}
+	go func() {
+		_ = c.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      idCopy,
+			"result":  result,
+		})
+	}()
 }
 
 func (c *client) failAll() {
@@ -1121,6 +1243,277 @@ func (c *client) close() {
 func fileURI(abs string) string {
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
 	return u.String()
+}
+
+func (m *Manager) uriToRelPath(rawURI string) (string, string) {
+	rawURI = strings.TrimSpace(rawURI)
+	if rawURI == "" {
+		return "", ""
+	}
+	parsed, err := url.Parse(rawURI)
+	if err != nil || parsed.Scheme != "file" {
+		return rawURI, ""
+	}
+	abs := filepath.Clean(parsed.Path)
+	rel, err := filepath.Rel(m.root, abs)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.ToSlash(rel), abs
+	}
+	return filepath.ToSlash(abs), abs
+}
+
+type snippetReader struct {
+	lines map[string][]string
+}
+
+func newSnippetReader() *snippetReader {
+	return &snippetReader{lines: make(map[string][]string)}
+}
+
+func (sr *snippetReader) lineAt(absPath string, line1 int) string {
+	if absPath == "" || line1 <= 0 {
+		return ""
+	}
+	ls, cached := sr.lines[absPath]
+	if !cached {
+		raw, err := os.ReadFile(absPath)
+		if err != nil {
+			sr.lines[absPath] = nil
+			return ""
+		}
+		ls = strings.Split(string(raw), "\n")
+		sr.lines[absPath] = ls
+	}
+	if line1 > len(ls) {
+		return ""
+	}
+	s := strings.TrimSpace(ls[line1-1])
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+func lspSymbolKindName(kind int) string {
+	switch kind {
+	case 1:
+		return "file"
+	case 2:
+		return "module"
+	case 3:
+		return "namespace"
+	case 4:
+		return "package"
+	case 5:
+		return "class"
+	case 6:
+		return "method"
+	case 7:
+		return "property"
+	case 8:
+		return "field"
+	case 9:
+		return "constructor"
+	case 10:
+		return "enum"
+	case 11:
+		return "interface"
+	case 12:
+		return "function"
+	case 13:
+		return "variable"
+	case 14:
+		return "constant"
+	case 15:
+		return "string"
+	case 16:
+		return "number"
+	case 17:
+		return "boolean"
+	case 18:
+		return "array"
+	case 19:
+		return "object"
+	case 20:
+		return "key"
+	case 21:
+		return "null"
+	case 22:
+		return "enum_member"
+	case 23:
+		return "struct"
+	case 24:
+		return "event"
+	case 25:
+		return "operator"
+	case 26:
+		return "type_parameter"
+	default:
+		return "unknown"
+	}
+}
+
+type rawLSPLocation struct {
+	URI                  string    `json:"uri"`
+	Range                *lspRange `json:"range"`
+	TargetURI            string    `json:"targetUri"`
+	TargetRange          *lspRange `json:"targetRange"`
+	TargetSelectionRange *lspRange `json:"targetSelectionRange"`
+}
+
+func (m *Manager) normalizeLocations(raw json.RawMessage, limit int) ([]NormalizedLocation, int, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return []NormalizedLocation{}, 0, false
+	}
+	var items []rawLSPLocation
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return []NormalizedLocation{}, 0, false
+		}
+	} else {
+		var single rawLSPLocation
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return []NormalizedLocation{}, 0, false
+		}
+		items = []rawLSPLocation{single}
+	}
+
+	type pendingLoc struct {
+		loc     NormalizedLocation
+		absPath string
+	}
+	all := make([]pendingLoc, 0, len(items))
+	for _, it := range items {
+		uri := it.URI
+		rng := it.Range
+		if uri == "" && it.TargetURI != "" {
+			uri = it.TargetURI
+			if it.TargetSelectionRange != nil {
+				rng = it.TargetSelectionRange
+			} else {
+				rng = it.TargetRange
+			}
+		}
+		if uri == "" && rng == nil {
+			continue
+		}
+		rel, abs := m.uriToRelPath(uri)
+		loc := NormalizedLocation{Path: rel}
+		if rng != nil {
+			loc.Line = rng.Start.Line + 1
+			loc.Col = rng.Start.Character + 1
+			loc.EndLine = rng.End.Line + 1
+			loc.EndCol = rng.End.Character + 1
+		}
+		all = append(all, pendingLoc{loc: loc, absPath: abs})
+	}
+
+	total := len(all)
+	truncated := false
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+		truncated = true
+	}
+	sr := newSnippetReader()
+	out := make([]NormalizedLocation, len(all))
+	for i, item := range all {
+		item.loc.Snippet = sr.lineAt(item.absPath, item.loc.Line)
+		out[i] = item.loc
+	}
+	return out, total, truncated
+}
+
+type rawLSPSymbol struct {
+	Name           string          `json:"name"`
+	Detail         string          `json:"detail"`
+	Kind           int             `json:"kind"`
+	ContainerName  string          `json:"containerName"`
+	Range          *lspRange       `json:"range"`
+	SelectionRange *lspRange       `json:"selectionRange"`
+	Location       *rawLSPLocation `json:"location"`
+	Children       []rawLSPSymbol  `json:"children"`
+}
+
+func (m *Manager) normalizeSymbols(raw json.RawMessage, defaultRelPath, defaultAbsPath string, limit int) ([]NormalizedSymbol, int, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return []NormalizedSymbol{}, 0, false
+	}
+	var items []rawLSPSymbol
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return []NormalizedSymbol{}, 0, false
+	}
+
+	type pendingSym struct {
+		sym     NormalizedSymbol
+		absPath string
+	}
+	all := make([]pendingSym, 0, len(items))
+	var walk func(list []rawLSPSymbol, parentContainer string)
+	walk = func(list []rawLSPSymbol, parentContainer string) {
+		for _, it := range list {
+			relPath := defaultRelPath
+			absPath := defaultAbsPath
+			var startRng, endRng *lspRange
+			if it.Location != nil {
+				if it.Location.URI != "" {
+					relPath, absPath = m.uriToRelPath(it.Location.URI)
+				}
+				startRng = it.Location.Range
+				endRng = it.Location.Range
+			} else {
+				if it.SelectionRange != nil {
+					startRng = it.SelectionRange
+				} else {
+					startRng = it.Range
+				}
+				if it.Range != nil {
+					endRng = it.Range
+				} else {
+					endRng = it.SelectionRange
+				}
+			}
+			container := it.ContainerName
+			if container == "" {
+				container = parentContainer
+			}
+			sym := NormalizedSymbol{
+				Name:      it.Name,
+				Kind:      lspSymbolKindName(it.Kind),
+				Path:      relPath,
+				Container: container,
+				Detail:    it.Detail,
+			}
+			if startRng != nil {
+				sym.Line = startRng.Start.Line + 1
+				sym.Col = startRng.Start.Character + 1
+			}
+			if endRng != nil {
+				sym.EndLine = endRng.End.Line + 1
+				sym.EndCol = endRng.End.Character + 1
+			}
+			all = append(all, pendingSym{sym: sym, absPath: absPath})
+			if len(it.Children) > 0 {
+				walk(it.Children, it.Name)
+			}
+		}
+	}
+	walk(items, "")
+
+	total := len(all)
+	truncated := false
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+		truncated = true
+	}
+	sr := newSnippetReader()
+	out := make([]NormalizedSymbol, len(all))
+	for i, item := range all {
+		item.sym.Snippet = sr.lineAt(item.absPath, item.sym.Line)
+		out[i] = item.sym
+	}
+	return out, total, truncated
 }
 
 var lspProbeCache sync.Map

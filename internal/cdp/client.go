@@ -11,9 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
@@ -78,8 +81,10 @@ func (r ScreenshotResult) MCPToolResponse() gateway.ToolResponse {
 }
 
 const (
-	maxCapturedEvents  = 200
-	defaultIdleTimeout = 10 * time.Minute
+	defaultCDPURL       = "http://127.0.0.1:9222"
+	maxCapturedEvents   = 200
+	maxNetworkBodyBytes = 64 << 10 // 64 KiB
+	defaultIdleTimeout  = 10 * time.Minute
 )
 
 // Target represents an inspectable Chrome DevTools Protocol target (tab/page).
@@ -100,12 +105,13 @@ type ConsoleEvent struct {
 
 // NetworkEvent captures Network.responseReceived / Network.loadingFailed.
 type NetworkEvent struct {
-	At     time.Time `json:"at"`
-	Status int       `json:"status"`
-	Method string    `json:"method,omitempty"`
-	URL    string    `json:"url"`
-	Type   string    `json:"type,omitempty"`
-	Error  string    `json:"error,omitempty"`
+	At        time.Time `json:"at"`
+	RequestID string    `json:"request_id,omitempty"`
+	Status    int       `json:"status"`
+	Method    string    `json:"method,omitempty"`
+	URL       string    `json:"url"`
+	Type      string    `json:"type,omitempty"`
+	Error     string    `json:"error,omitempty"`
 }
 
 // Snapshot summarizes live Chrome CDP availability for the dashboard.
@@ -171,7 +177,7 @@ func (c *Client) BridgeStatus() BridgeStatus {
 // New creates a CDP client targeting cdpURL (defaults to http://127.0.0.1:9222).
 func New(workspaceRoot, cdpURL string) (*Client, error) {
 	if strings.TrimSpace(cdpURL) == "" {
-		cdpURL = "http://127.0.0.1:9222"
+		cdpURL = defaultCDPURL
 	}
 	if err := ValidateLoopbackURL(cdpURL); err != nil {
 		return nil, err
@@ -197,7 +203,7 @@ func (c *Client) Close() error {
 // SetURL updates the target CDP endpoint live (must remain loopback).
 func (c *Client) SetURL(cdpURL string) error {
 	if strings.TrimSpace(cdpURL) == "" {
-		cdpURL = "http://127.0.0.1:9222"
+		cdpURL = defaultCDPURL
 	}
 	if err := ValidateLoopbackURL(cdpURL); err != nil {
 		return err
@@ -272,6 +278,8 @@ func (c *Client) Snapshot(ctx context.Context) Snapshot {
 		snap.Error = err.Error()
 		return snap
 	}
+	base = c.URL()
+	snap.URL = base
 	snap.Connected = true
 	snap.Protocol = "cdp"
 	snap.Browser = ver["Browser"]
@@ -358,6 +366,8 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		return c.callConsoleErrors(ctx, targetID, projectID, args)
 	case "network":
 		return c.callNetwork(ctx, targetID, projectID, args)
+	case "network_body":
+		return c.callNetworkBody(ctx, targetID, projectID, args)
 	case "navigate":
 		return c.callNavigate(ctx, targetID, projectID, args)
 	case "eval":
@@ -470,6 +480,57 @@ func (c *Client) callNetwork(ctx context.Context, targetID, projectID string, ar
 	errorsOnly := argutil.Bool(args, "errors_only", false)
 	events := sess.readNetwork(limit, clear, errorsOnly)
 	return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "events": events, "count": len(events)}, projectID), nil
+}
+
+func (c *Client) callNetworkBody(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {
+	requestID := strings.TrimSpace(argutil.Str(args, "request_id", ""))
+	if requestID == "" {
+		return nil, errors.New("request_id is required for network_body")
+	}
+	maxBytes := argutil.Int(args, "max_bytes", maxNetworkBodyBytes, 1, maxNetworkBodyBytes)
+	tid, err := c.resolveTargetID(ctx, targetID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	res, target, err := c.callSession(ctx, tid, "Network.getResponseBody", map[string]any{
+		"requestId": requestID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	body, _ := res["body"].(string)
+	base64Encoded, _ := res["base64Encoded"].(bool)
+	totalBytes := len(body)
+	truncated := false
+	if len(body) > maxBytes {
+		truncated = true
+		if !base64Encoded {
+			body = truncateUTF8(body, maxBytes)
+		} else {
+			body = body[:maxBytes]
+		}
+	}
+	return withProjectID(map[string]any{
+		"ok":            true,
+		"target_id":     target.ID,
+		"request_id":    requestID,
+		"body":          body,
+		"base64Encoded": base64Encoded,
+		"bytes":         len(body),
+		"total_bytes":   totalBytes,
+		"truncated":     truncated,
+	}, projectID), nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (c *Client) callNavigate(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {
@@ -684,7 +745,103 @@ func extractValue(res map[string]any) any {
 	return res
 }
 
+// DefaultDevToolsActivePortPaths returns standard Linux Chromium/Chrome/Brave
+// DevToolsActivePort file locations under the user's home directory.
+func DefaultDevToolsActivePortPaths() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(home, ".config", "chromium", "Default", "DevToolsActivePort"),
+		filepath.Join(home, ".config", "chromium", "DevToolsActivePort"),
+		filepath.Join(home, ".config", "google-chrome", "Default", "DevToolsActivePort"),
+		filepath.Join(home, ".config", "google-chrome", "DevToolsActivePort"),
+		filepath.Join(home, ".config", "google-chrome-beta", "Default", "DevToolsActivePort"),
+		filepath.Join(home, ".config", "google-chrome-beta", "DevToolsActivePort"),
+		filepath.Join(home, ".config", "BraveSoftware", "Brave-Browser", "Default", "DevToolsActivePort"),
+		filepath.Join(home, ".config", "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+	}
+}
+
+// ParseDevToolsActivePort reads a Chromium DevToolsActivePort file and returns
+// the corresponding loopback HTTP base URL and optional WebSocket debugger URL.
+func ParseDevToolsActivePort(path string) (httpURL, wsURL string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 4<<10))
+	if err != nil {
+		return "", "", err
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		return "", "", fmt.Errorf("empty DevToolsActivePort file %q", path)
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil || port < 1 || port > 65535 {
+		return "", "", fmt.Errorf("invalid port in DevToolsActivePort %q: %q", path, strings.TrimSpace(lines[0]))
+	}
+	httpURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+	if err := ValidateLoopbackURL(httpURL); err != nil {
+		return "", "", err
+	}
+	if len(lines) >= 2 {
+		wsPath := strings.TrimSpace(lines[1])
+		if strings.HasPrefix(wsPath, "/") {
+			candWS := fmt.Sprintf("ws://127.0.0.1:%d%s", port, wsPath)
+			if ValidateLoopbackWSURL(candWS) == nil {
+				wsURL = candWS
+			}
+		}
+	}
+	return httpURL, wsURL, nil
+}
+
+func isConnRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "connection refused")
+}
+
+func (c *Client) discoverActivePort(ctx context.Context) (string, bool) {
+	for _, path := range DefaultDevToolsActivePortPaths() {
+		httpURL, _, err := ParseDevToolsActivePort(path)
+		if err != nil || httpURL == defaultCDPURL {
+			continue
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, probeErr := c.fetchVersionDirect(probeCtx, httpURL)
+		cancel()
+		if probeErr == nil {
+			c.mu.Lock()
+			if c.cdpURL == defaultCDPURL {
+				c.cdpURL = httpURL
+			}
+			c.mu.Unlock()
+			return httpURL, true
+		}
+	}
+	return "", false
+}
+
 func (c *Client) fetchVersion(ctx context.Context, base string) (map[string]string, error) {
+	ver, err := c.fetchVersionDirect(ctx, base)
+	if err != nil && base == defaultCDPURL && isConnRefused(err) {
+		if discovered, ok := c.discoverActivePort(ctx); ok {
+			return c.fetchVersionDirect(ctx, discovered)
+		}
+	}
+	return ver, err
+}
+
+func (c *Client) fetchVersionDirect(ctx context.Context, base string) (map[string]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/json/version", nil)
 	if err != nil {
 		return nil, err
@@ -705,6 +862,16 @@ func (c *Client) fetchVersion(ctx context.Context, base string) (map[string]stri
 }
 
 func (c *Client) listTargets(ctx context.Context, base string) ([]Target, error) {
+	targets, err := c.listTargetsDirect(ctx, base)
+	if err != nil && base == defaultCDPURL && isConnRefused(err) {
+		if discovered, ok := c.discoverActivePort(ctx); ok {
+			return c.listTargetsDirect(ctx, discovered)
+		}
+	}
+	return targets, err
+}
+
+func (c *Client) listTargetsDirect(ctx context.Context, base string) ([]Target, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/json/list", nil)
 	if err != nil {
 		return nil, err

@@ -23,6 +23,7 @@ import (
 const (
 	defaultMaxFileBytes = 2 << 20 // 2 MiB
 	stateSchemaVersion  = 1
+	defaultSaveDebounce = 2 * time.Second
 )
 
 var defaultExcludedDirs = map[string]bool{
@@ -52,12 +53,20 @@ type Index struct {
 	statePath    string
 	excludedDirs map[string]bool
 	maxFileBytes int64
+	saveDebounce time.Duration
 
 	mu         sync.RWMutex
 	modulePath string
 	modules    map[string]string // repo-relative modRoot -> modulePath
 	files      map[string]*FileNode
 	graph      *graphIndex
+
+	writeMu   sync.Mutex // serializes statePath writes
+	saveMu    sync.Mutex // guards dirty, saveTimer, closed
+	dirty     bool
+	saveTimer *time.Timer
+	saveWG    sync.WaitGroup
+	closed    bool
 }
 
 // NewIndex creates a semantic Index rooted at opts.Root.
@@ -99,11 +108,17 @@ func NewIndex(opts IndexOptions) (*Index, error) {
 		modules["."] = rootMod
 	}
 
+	saveDebounce := opts.SaveDebounce
+	if saveDebounce <= 0 {
+		saveDebounce = defaultSaveDebounce
+	}
+
 	idx := &Index{
 		root:         absRoot,
 		statePath:    strings.TrimSpace(opts.StatePath),
 		excludedDirs: excluded,
 		maxFileBytes: maxBytes,
+		saveDebounce: saveDebounce,
 		modulePath:   rootMod,
 		modules:      modules,
 		files:        make(map[string]*FileNode),
@@ -247,6 +262,7 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 	idx.mu.Unlock()
 
 	if idx.statePath != "" {
+		idx.cancelPendingSave()
 		if err := idx.saveState(); err != nil {
 			return stats, fmt.Errorf("semantic index save state: %w", err)
 		}
@@ -383,10 +399,92 @@ func (idx *Index) RefreshPaths(ctx context.Context, paths []string) error {
 	idx.graph = graph
 	idx.mu.Unlock()
 
-	if idx.statePath != "" {
-		if err := idx.saveState(); err != nil {
-			return fmt.Errorf("semantic index save state: %w", err)
-		}
+	idx.scheduleSave()
+	return nil
+}
+
+func (idx *Index) cancelPendingSave() {
+	idx.saveMu.Lock()
+	if idx.saveTimer != nil {
+		idx.saveTimer.Stop()
+		idx.saveTimer = nil
+	}
+	idx.dirty = false
+	idx.saveMu.Unlock()
+}
+
+func (idx *Index) scheduleSave() {
+	if idx.statePath == "" {
+		return
+	}
+	idx.saveMu.Lock()
+	defer idx.saveMu.Unlock()
+	if idx.closed {
+		return
+	}
+	idx.dirty = true
+	if idx.saveTimer != nil {
+		idx.saveTimer.Reset(idx.saveDebounce)
+		return
+	}
+	idx.saveTimer = time.AfterFunc(idx.saveDebounce, idx.runScheduledSave)
+}
+
+func (idx *Index) runScheduledSave() {
+	idx.saveMu.Lock()
+	if idx.closed || !idx.dirty {
+		idx.saveMu.Unlock()
+		return
+	}
+	idx.dirty = false
+	idx.saveTimer = nil
+	idx.saveWG.Add(1)
+	idx.saveMu.Unlock()
+
+	defer idx.saveWG.Done()
+	_ = idx.saveState()
+}
+
+// Flush waits for any in-flight async save and immediately persists pending dirty state.
+func (idx *Index) Flush() error {
+	if idx.statePath == "" {
+		return nil
+	}
+	idx.saveMu.Lock()
+	if idx.saveTimer != nil {
+		idx.saveTimer.Stop()
+		idx.saveTimer = nil
+	}
+	needSave := idx.dirty
+	idx.dirty = false
+	idx.saveMu.Unlock()
+
+	idx.saveWG.Wait()
+	if needSave {
+		return idx.saveState()
+	}
+	return nil
+}
+
+// Close stops future debounced persistence, waits for any in-flight save, and flushes dirty state.
+func (idx *Index) Close() error {
+	idx.saveMu.Lock()
+	if idx.closed {
+		idx.saveMu.Unlock()
+		return nil
+	}
+	idx.closed = true
+	if idx.saveTimer != nil {
+		idx.saveTimer.Stop()
+		idx.saveTimer = nil
+	}
+	needSave := idx.dirty
+	idx.dirty = false
+	idx.saveMu.Unlock()
+
+	idx.saveWG.Wait()
+	if needSave && idx.statePath != "" {
+		return idx.saveState()
 	}
 	return nil
 }
@@ -404,6 +502,17 @@ func (idx *Index) hasExcludedSegment(rel string) bool {
 // Symbols returns symbols matching query (case-insensitive substring/prefix/exact)
 // and optional kind filter, ranked deterministically and capped at limit (if limit > 0).
 func (idx *Index) Symbols(query string, kind SymbolKind, limit int) []Symbol {
+	return idx.SymbolsInPath(query, "", kind, limit)
+}
+
+// SymbolsInPath returns symbols matching query and optional kind filter scoped to files
+// matching pathPrefix (exact file match or directory prefix). Empty or "." matches all files.
+func (idx *Index) SymbolsInPath(query, pathPrefix string, kind SymbolKind, limit int) []Symbol {
+	prefix := normalizeRelPath(pathPrefix)
+	if prefix == "." {
+		prefix = ""
+	}
+
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
@@ -415,6 +524,9 @@ func (idx *Index) Symbols(query string, kind SymbolKind, limit int) []Symbol {
 
 	matches := make([]scoredSymbol, 0)
 	for _, node := range idx.files {
+		if prefix != "" && node.Path != prefix && !strings.HasPrefix(node.Path, prefix+"/") {
+			continue
+		}
 		for _, sym := range node.Symbols {
 			if kind != "" && sym.Kind != kind {
 				continue
@@ -558,15 +670,27 @@ func (idx *Index) File(relPath string) (FileNode, bool) {
 }
 
 func (idx *Index) saveState() error {
+	idx.writeMu.Lock()
+	defer idx.writeMu.Unlock()
+
 	idx.mu.RLock()
+	modulesCopy := make(map[string]string, len(idx.modules))
+	for k, v := range idx.modules {
+		modulesCopy[k] = v
+	}
+	filesCopy := make(map[string]*FileNode, len(idx.files))
+	for k, v := range idx.files {
+		filesCopy[k] = v
+	}
 	state := persistedState{
 		Version:    stateSchemaVersion,
 		ModulePath: idx.modulePath,
-		Modules:    idx.modules,
-		Files:      idx.files,
+		Modules:    modulesCopy,
+		Files:      filesCopy,
 	}
-	data, err := json.Marshal(state)
 	idx.mu.RUnlock()
+
+	data, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("marshal semantic index: %w", err)
 	}

@@ -273,6 +273,10 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 	cols := argutil.Int(args, "cols", 120, 20, 400)
 	rows := argutil.Int(args, "rows", 36, 5, 200)
 	name := strings.TrimSpace(argutil.Str(args, "name", ""))
+	customEnv, err := parsePTYEnvArg(args["env"])
+	if err != nil {
+		return nil, err
+	}
 
 	master, slave, err := openPTY(cols, rows)
 	if err != nil {
@@ -288,6 +292,9 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 	cmd.Dir = cwdFull
 	env := defaultPTYEnv(os.Environ())
 	env = append(env, "TERM=xterm-256color", fmt.Sprintf("COLUMNS=%d", cols), fmt.Sprintf("LINES=%d", rows))
+	if len(customEnv) > 0 {
+		env = mergePTYEnv(env, customEnv)
+	}
 	cmd.Env = env
 	cmd.Stdin = slave
 	cmd.Stdout = slave
@@ -497,6 +504,70 @@ func appendPTYEnvDirs(env []string, key string, candidates []string) []string {
 		return env
 	}
 	return append(env, val)
+}
+
+func parsePTYEnvArg(raw any) (map[string]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	switch typed := raw.(type) {
+	case map[string]string:
+		for k, v := range typed {
+			if err := validatePTYEnvKV(k, v); err != nil {
+				return nil, err
+			}
+			out[k] = v
+		}
+	case map[string]any:
+		for k, v := range typed {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("env[%q] must be a string", k)
+			}
+			if err := validatePTYEnvKV(k, s); err != nil {
+				return nil, err
+			}
+			out[k] = s
+		}
+	default:
+		return nil, errors.New("env must be an object mapping string keys to string values")
+	}
+	return out, nil
+}
+
+func validatePTYEnvKV(k, v string) error {
+	if k == "" || strings.ContainsAny(k, "=\x00") {
+		return fmt.Errorf("invalid env key %q", k)
+	}
+	if strings.ContainsRune(v, 0) {
+		return fmt.Errorf("invalid env value for %q", k)
+	}
+	return nil
+}
+
+func mergePTYEnv(base []string, overrides map[string]string) []string {
+	out := append([]string(nil), base...)
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		entry := k + "=" + overrides[k]
+		prefix := k + "="
+		replaced := false
+		for i, existing := range out {
+			if strings.HasPrefix(existing, prefix) {
+				out[i] = entry
+				replaced = true
+			}
+		}
+		if !replaced {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
@@ -875,19 +946,38 @@ func (s *session) sendSignal(sig string) error {
 	case "EOF", "CTRL-D":
 		_, err := s.writeMaster([]byte{0x04})
 		return err
-	case "SIGTERM", "TERM", "SIGKILL", "KILL":
+	case "SIGTERM", "TERM",
+		"SIGKILL", "KILL",
+		"SIGTSTP", "TSTP", "CTRL-Z",
+		"SIGQUIT", "QUIT",
+		"SIGHUP", "HUP",
+		"SIGUSR1", "USR1",
+		"SIGUSR2", "USR2":
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.closed || !s.running || s.cmd == nil || s.cmd.Process == nil || s.cmd.Process.Pid <= 0 {
 			return errors.New("pty session is not running")
 		}
-		target := syscall.SIGTERM
-		if sig == "SIGKILL" || sig == "KILL" {
+		var target syscall.Signal
+		switch sig {
+		case "SIGTERM", "TERM":
+			target = syscall.SIGTERM
+		case "SIGKILL", "KILL":
 			target = syscall.SIGKILL
+		case "SIGTSTP", "TSTP", "CTRL-Z":
+			target = syscall.SIGTSTP
+		case "SIGQUIT", "QUIT":
+			target = syscall.SIGQUIT
+		case "SIGHUP", "HUP":
+			target = syscall.SIGHUP
+		case "SIGUSR1", "USR1":
+			target = syscall.SIGUSR1
+		case "SIGUSR2", "USR2":
+			target = syscall.SIGUSR2
 		}
 		return syscall.Kill(-s.cmd.Process.Pid, target)
 	default:
-		return fmt.Errorf("unsupported signal %q (use SIGINT, SIGTERM, SIGKILL, EOF)", sig)
+		return fmt.Errorf("unsupported signal %q (use SIGINT, SIGTERM, SIGKILL, SIGTSTP, SIGQUIT, SIGHUP, SIGUSR1, SIGUSR2, EOF)", sig)
 	}
 }
 

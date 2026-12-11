@@ -22,6 +22,13 @@ type cdpResp struct {
 	Err    error
 }
 
+const maxTrackedRequests = 512
+
+type trackedRequest struct {
+	Method string
+	URL    string
+}
+
 type targetSession struct {
 	ws      *wsConn
 	writeMu sync.Mutex
@@ -33,15 +40,18 @@ type targetSession struct {
 	consoleErrors []ConsoleErrorEntry
 	consoleErrSeq uint64
 	network       []NetworkEvent
+	requests      map[string]trackedRequest
+	requestOrder  []string
 	closed        bool
 	onClose       func(*targetSession)
 }
 
 func newTargetSession(ws *wsConn, onClose func(*targetSession)) *targetSession {
 	s := &targetSession{
-		ws:      ws,
-		pend:    make(map[int64]chan cdpResp),
-		onClose: onClose,
+		ws:       ws,
+		pend:     make(map[int64]chan cdpResp),
+		requests: make(map[string]trackedRequest),
+		onClose:  onClose,
 	}
 	go s.readLoop()
 	return s
@@ -231,24 +241,60 @@ func (s *targetSession) handleEvent(method string, params json.RawMessage) {
 				})
 			}
 		}
+	case "Network.requestWillBeSent":
+		var p struct {
+			RequestID string `json:"requestId"`
+			Request   struct {
+				URL    string `json:"url"`
+				Method string `json:"method"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(params, &p) == nil && p.RequestID != "" {
+			s.trackRequest(p.RequestID, p.Request.Method, p.Request.URL)
+		}
 	case "Network.responseReceived":
 		var p struct {
-			Type     string `json:"type"`
-			Response struct {
+			RequestID string `json:"requestId"`
+			Type      string `json:"type"`
+			Response  struct {
 				URL    string `json:"url"`
 				Status int    `json:"status"`
 			} `json:"response"`
 		}
-		if json.Unmarshal(params, &p) == nil && p.Response.URL != "" {
-			s.appendNetwork(NetworkEvent{At: time.Now().UTC(), Status: p.Response.Status, URL: p.Response.URL, Type: p.Type})
+		if json.Unmarshal(params, &p) == nil {
+			req, _ := s.lookupRequest(p.RequestID)
+			u := p.Response.URL
+			if u == "" {
+				u = req.URL
+			}
+			if u != "" {
+				s.appendNetwork(NetworkEvent{
+					At:        time.Now().UTC(),
+					RequestID: p.RequestID,
+					Status:    p.Response.Status,
+					Method:    req.Method,
+					URL:       u,
+					Type:      p.Type,
+				})
+			}
 		}
 	case "Network.loadingFailed":
 		var p struct {
+			RequestID string `json:"requestId"`
 			Type      string `json:"type"`
 			ErrorText string `json:"errorText"`
 		}
 		if json.Unmarshal(params, &p) == nil {
-			s.appendNetwork(NetworkEvent{At: time.Now().UTC(), Status: 0, Type: p.Type, Error: p.ErrorText})
+			req, _ := s.lookupRequest(p.RequestID)
+			s.appendNetwork(NetworkEvent{
+				At:        time.Now().UTC(),
+				RequestID: p.RequestID,
+				Status:    0,
+				Method:    req.Method,
+				URL:       req.URL,
+				Type:      p.Type,
+				Error:     p.ErrorText,
+			})
 		}
 	}
 }
@@ -312,6 +358,45 @@ func (s *targetSession) readConsoleErrors(limit int, includeWarnings, clear bool
 		s.consoleErrors = nil
 	}
 	return out
+}
+
+func (s *targetSession) trackRequest(requestID, method, url string) {
+	if requestID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.requests == nil {
+		s.requests = make(map[string]trackedRequest)
+	}
+	if _, exists := s.requests[requestID]; !exists {
+		s.requestOrder = append(s.requestOrder, requestID)
+	}
+	s.requests[requestID] = trackedRequest{Method: method, URL: url}
+	for len(s.requests) > maxTrackedRequests && len(s.requestOrder) > 0 {
+		oldest := s.requestOrder[0]
+		s.requestOrder = s.requestOrder[1:]
+		delete(s.requests, oldest)
+	}
+	if len(s.requestOrder) > maxTrackedRequests*2 {
+		compacted := make([]string, 0, len(s.requests))
+		for _, id := range s.requestOrder {
+			if _, ok := s.requests[id]; ok {
+				compacted = append(compacted, id)
+			}
+		}
+		s.requestOrder = compacted
+	}
+}
+
+func (s *targetSession) lookupRequest(requestID string) (trackedRequest, bool) {
+	if requestID == "" {
+		return trackedRequest{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	req, ok := s.requests[requestID]
+	return req, ok
 }
 
 func (s *targetSession) appendNetwork(ev NetworkEvent) {

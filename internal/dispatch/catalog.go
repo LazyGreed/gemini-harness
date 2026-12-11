@@ -55,6 +55,8 @@ type Operation struct {
 	ReadOnly         bool                `json:"read_only"`
 	Arguments        map[string]Argument `json:"arguments,omitempty"`
 	Actions          map[string]bool     `json:"actions_read_only,omitempty"`
+	ReadActions      []string            `json:"read_actions,omitempty"`
+	WriteActions     []string            `json:"write_actions,omitempty"`
 	InputSchema      json.RawMessage     `json:"input_schema,omitempty"`
 	runStepsSchema   cua.SchemaFields
 	piSchema         cua.SchemaFields
@@ -311,14 +313,14 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
 		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),
 		deprecatedAlias(signature("devtools", "multi_edit", "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)), "file_edit(edits=...)"),
-		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", ".").withAlias("path", false), s("project_id").withAlias("project", false), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "custom"), s("command"), s("target"), s("filter"), d("timeout_sec", 120)),
+		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm/vitest/jest/bun or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", ".").withAlias("path", false), s("project_id").withAlias("project", false), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "vitest", "jest", "bun", "custom"), s("command"), s("target"), s("package"), s("filter"), d("verbose", false), d("timeout_sec", 120)),
 		signature("devtools", "web_fetch", "Fetch an HTTP(S) URL (including local loopback dev servers) and return readable stripped text or pretty JSON.", true, r("url"), d("max_chars", 12000), d("timeout_sec", 15)),
-		signature("devtools", "monitor", "Wait until a condition is met (http, tcp, file, log regex, or pid exit) with bounded polling and early return on match.", true, r("kind").choices("", "http", "tcp", "file", "log", "pid"), r("target"), s("project_id"), s("pattern"), d("status_code", 0), d("invert", false), d("from_start", false), d("on_change", false), d("timeout_sec", 20), d("interval_ms", 250)),
-		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id").withAlias("project", false), d("start_line", 1), i("end_line"), d("max_lines", 400)),
+		signature("devtools", "monitor", "Wait until a condition is met (http, tcp, file, log regex, or pid exit) with bounded polling and early return on match.", true, r("kind").choices("", "http", "tcp", "file", "log", "pid"), s("target"), s("job_id"), s("session_id"), s("project_id"), s("pattern"), d("status_code", 0), d("invert", false), d("from_start", false), d("on_change", false), d("timeout_sec", 20), d("interval_ms", 250)),
+		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id").withAlias("project", false), d("start_line", 1), i("end_line"), d("max_lines", 400), i("max_entries")),
 		signature("compute", "file_search", "Search workspace files and symbols (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds).", true, s("pattern"), s("query"), d("path", "."), s("project_id").withAlias("project", false), d("mode", "text").choices("", "text", "auto", "go"), d("regex", false), optional("case_sensitive", "boolean"), s("glob"), csvArray("kinds", 0), csvArray("extensions", 0), d("context_lines", 0), d("output_mode", "matches").choices("", "matches", "files", "count"), d("max_results", 50)),
-		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 3), d("max_entries", 200), d("include_ignored", false)),
+		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 3), d("max_entries", 200), d("include_ignored", false), d("format", "both").choices("", "both", "tree", "json")),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
-		signature("jobs", "job_inspect", "List recent jobs or inspect one job (status, cursor logs, metrics; use mode=progress for compact RSS/GPU/tail polling).", true, s("job_id"), d("mode", "full").choices("", "full", "progress"), i("tail_lines"), i("cursor"), optional("wait_sec", "number"), optional("include_command", "boolean"), d("include_gpu", true), s("project_id").withAlias("project", false)),
+		signature("jobs", "job_inspect", "List recent jobs or inspect one job (status, cursor logs, metrics; use mode=progress for compact RSS/GPU/tail polling).", true, s("job_id"), d("mode", "full").choices("", "full", "progress"), i("tail_lines"), i("cursor"), i("limit"), d("strip_ansi", true), s("pattern"), optional("wait_sec", "number"), optional("include_command", "boolean"), d("include_gpu", true), s("project_id").withAlias("project", false)),
 		deprecatedAlias(signature("jobs", "job_progress", "Read a compact, low-token progress snapshot for one job (status, elapsed_sec, process-group RSS, cached GPU VRAM/util, latest metrics, and last N log lines).", true, r("job_id"), d("tail_lines", 15), d("include_gpu", true), s("project_id")), "job_inspect(mode=progress)"),
 		actions(signature("locks", "resource_lock", "Acquire, renew, release, or inspect lightweight advisory resource leases (e.g. gpu, git, build, port:8091) to coordinate concurrent subagents and jobs.", false,
 			d("action", "status"), s("resource"), s("holder"), s("owner_job_id"), d("ttl_sec", 600), s("note"), d("force", false), s("project_id")),
@@ -361,24 +363,25 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		actions(signature("desktop", "desktop_manage", "Inspect desktop status or evidence, or manage the isolated desktop.", false,
 			d("action", "status"), s("url"), s("task_id"), d("limit", 20)), "status list_evidence", "start stop restart launch_browser"),
 		actions(signature("pty", "pty_session", "Manage persistent interactive PTY terminal sessions (shells, REPLs, dev servers) confined to the workspace.", false,
-			d("action", "list"), s("session_id"), s("name"), s("command"), s("data"), d("cwd", ".").withAlias("path", false), s("project_id").withAlias("project", false), s("input"), d("append_newline", false), s("signal"),
+			d("action", "list"), s("session_id"), s("name"), s("command"), s("data"), d("cwd", ".").withAlias("path", false), s("project_id").withAlias("project", false), optional("env", "object"), s("input"), d("append_newline", false), s("signal"),
 			i("cursor"), d("max_bytes", 16384), d("strip_ansi", true), d("wait_ms", 200), d("settle_ms", 0), s("expect_regex"), d("cols", 120), d("rows", 36)),
-			"list read", "open write exec resize close"),
+			"list read attach", "open write exec resize close"),
 		actions(signature("lsp", "lsp_query", "Query or refactor via any local language server (auto-detects gopls, ruff, rust-analyzer, tsserver, clangd, or pass server_cmd for any installed LSP).", false,
-			d("action", "servers"), s("path"), s("project_id"), s("language"), s("server_cmd"), s("root"), s("query"), s("new_name"), d("line", 1), d("character", 1)),
+			d("action", "servers"), s("path"), s("project_id"), s("language"), s("server_cmd"), s("root"), s("query"), s("new_name"), d("line", 1), d("character", 1), i("limit")),
 			"servers definition references hover symbols diagnostics", "rename format stop"),
 		deprecatedAlias(signature("search", "symbol_search", "Search workspace symbols and text with Go AST indexing, ripgrep, or a bounded native walker.", true,
 			r("query"), d("regex", false), d("case_sensitive", false), d("mode", "auto").choices("", "auto", "go", "text"), csvArray("kinds", 0), csvArray("extensions", 0), d("path", "."), s("project_id"), d("max_results", 100)), "file_search(mode=auto|go)"),
 		actions(signature("gitops", "git_ops", "Inspect or update a workspace Git checkout with bounded, workspace-confined commands.", false,
 			d("action", "status"), d("repo_path", ".").withAlias("path", false), s("project_id").withAlias("project", false), csvArray("paths", 0), d("staged", false), s("ref"), d("context", 3), d("stat", false), i("max_count"),
+			s("grep"), s("author"), s("since"), s("until"), d("include_remote", false), i("start_line"), i("end_line"),
 			d("branch_action", "list").choices("", "list", "create", "delete"), s("name"), s("start"), s("message"), d("amend", false), d("allow_empty", false), d("no_verify", false),
 			s("remote"), csvArray("refspecs", 0), d("set_upstream", false), d("prune", false), d("tags", false), d("rebase", false),
 			d("tag_action", "list").choices("", "list", "create", "delete"),
 			d("stash_action", "list").choices("", "list", "push", "pop", "apply", "drop"), d("include_untracked", false).described("Include untracked files for commit or stash."), s("stash_ref")),
-			"status diff log", "branch commit fetch pull push tag stash"),
+			"status diff log show blame", "branch commit fetch pull push tag stash"),
 		actions(signature("cdp", "browser_cdp", "Inspect and control local Chromium (CDP), LibreWolf/Firefox (WebDriver BiDi), or live open tabs via the browser-bridge WebExtension, with per-project isolation, accessibility snapshots, DOM diffing, console/network capture, screenshots, and responsive verification.", false,
-			d("action", "targets"), s("project_id"), s("target_id"), d("backend", "auto"), s("browser"), d("headless", true), d("new_tab", false), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("inline_image", false), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false), i("max_depth"), i("max_nodes"), d("interactive_only", false), d("include_warnings", true), optional("before", "object"), optional("after", "object"), array("viewports", "", 0, 16)),
-			"targets dom_snapshot capture_dom_snapshot dom_diff accessibility_snapshot console console_errors network bridge_status", "launch close close_project close_tab resize navigate eval click type screenshot responsive_verify"),
+			d("action", "targets"), s("project_id"), s("target_id"), d("backend", "auto"), s("browser"), d("headless", true), d("new_tab", false), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("inline_image", false), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false), s("request_id"), i("max_bytes"), i("max_depth"), i("max_nodes"), d("interactive_only", false), d("include_warnings", true), optional("before", "object"), optional("after", "object"), array("viewports", "", 0, 16)),
+			"targets dom_snapshot capture_dom_snapshot dom_diff accessibility_snapshot console console_errors network network_body bridge_status", "launch close close_project close_tab resize navigate eval click type screenshot responsive_verify"),
 		signature("compute", "apply_patch", "Apply a multi-file, multi-hunk unified diff patch atomically inside the workspace with execution receipt and optional inline LSP diagnostics.", false,
 			r("patch"), s("project_id").withAlias("project", false), d("dry_run", false), d("diagnostics", false)),
 		actions(signature("checkpoint", "checkpoint_manage", "Create, list, restore, or delete lightweight workspace file checkpoints for safe rollback.", false,
@@ -532,11 +535,63 @@ func (op Operation) validArguments() []string {
 	return valid
 }
 
+func (op Operation) actionAllowedArgs(action string) (map[string]bool, []string, bool) {
+	table, ok := actionSchemasByOp[op.Name]
+	if !ok {
+		return nil, nil, false
+	}
+	spec, ok := table[action]
+	if !ok {
+		return nil, nil, false
+	}
+	allowed := map[string]bool{"action": true}
+	for _, k := range strings.Fields(spec.required) {
+		if a, exists := op.Arguments[k]; exists && !a.hidden {
+			allowed[k] = true
+		}
+	}
+	for _, k := range strings.Fields(spec.optional) {
+		if a, exists := op.Arguments[k]; exists && !a.hidden {
+			allowed[k] = true
+		}
+	}
+	if a, exists := op.Arguments["project_id"]; exists && !a.hidden {
+		allowed["project_id"] = true
+	}
+	return allowed, slices.Sorted(maps.Keys(allowed)), true
+}
+
 // Bind validates and normalizes raw arguments against op's schema, returning bound args and read-only classification.
 func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 	args := make(map[string]any, len(raw))
+	var action string
+	var allowedAction map[string]bool
+	var validActionArgs []string
+	if len(op.Actions) > 0 {
+		if rawAction, present := raw["action"]; present {
+			if err := op.bindSingleArgument(args, raw, "action", rawAction, "", nil, nil); err != nil {
+				return nil, false, err
+			}
+		} else if spec, ok := op.Arguments["action"]; ok {
+			if spec.Required {
+				return nil, false, fmt.Errorf("%s: missing argument %q", op.Name, "action")
+			}
+			if spec.Default != nil {
+				args["action"] = spec.Default
+			}
+		}
+		var err error
+		action, _, err = op.resolveAction(args)
+		if err != nil {
+			return nil, false, err
+		}
+		allowedAction, validActionArgs, _ = op.actionAllowedArgs(action)
+	}
 	for name, value := range raw {
-		if err := op.bindSingleArgument(args, raw, name, value); err != nil {
+		if len(op.Actions) > 0 && name == "action" {
+			continue
+		}
+		if err := op.bindSingleArgument(args, raw, name, value, action, allowedAction, validActionArgs); err != nil {
 			return nil, false, err
 		}
 	}
@@ -569,14 +624,20 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 	return args, readOnly, nil
 }
 
-func (op Operation) bindSingleArgument(args, raw map[string]any, name string, value any) error {
+func (op Operation) bindSingleArgument(args, raw map[string]any, name string, value any, action string, allowedAction map[string]bool, validActionArgs []string) error {
 	key, spec, legacy := op.argument(name)
 	if key == "" {
+		if allowedAction != nil {
+			return fmt.Errorf("%s: unknown argument %q for action %q (valid: %s)", op.Name, name, action, strings.Join(validActionArgs, ", "))
+		}
 		valid := op.validArguments()
 		if len(valid) == 0 {
 			return fmt.Errorf("%s: unknown argument %q (takes no arguments)", op.Name, name)
 		}
 		return fmt.Errorf("%s: unknown argument %q (valid: %s)", op.Name, name, strings.Join(valid, ", "))
+	}
+	if allowedAction != nil && !allowedAction[key] {
+		return fmt.Errorf("%s: unknown argument %q for action %q (valid: %s)", op.Name, name, action, strings.Join(validActionArgs, ", "))
 	}
 	if _, present := raw[key]; legacy && present {
 		return fmt.Errorf("%s: supply only one of %s and %s", op.Name, key, name)
@@ -691,6 +752,26 @@ func (op Operation) validateDesktopAndSteps(args map[string]any) error {
 	return nil
 }
 
+func closestActionSuggestion(action string, valid []string) string {
+	if action == "" || len(valid) == 0 {
+		return ""
+	}
+	maxDist := min(3, max(1, len([]rune(action))/2))
+	best := ""
+	bestDist := maxDist + 1
+	for _, candidate := range valid {
+		d := editDistance(action, candidate)
+		if d < bestDist {
+			bestDist = d
+			best = candidate
+		}
+	}
+	if bestDist <= maxDist {
+		return best
+	}
+	return ""
+}
+
 func (op Operation) resolveAction(args map[string]any) (string, bool, error) {
 	if op.Actions == nil {
 		return "", op.ReadOnly, nil
@@ -702,7 +783,30 @@ func (op Operation) resolveAction(args map[string]any) (string, bool, error) {
 	action := strings.ToLower(strings.TrimSpace(rawAction))
 	readOnly, known := op.Actions[action]
 	if !known {
-		return "", false, fmt.Errorf("%s: unknown action %q", op.Name, action)
+		valid := slices.Sorted(maps.Keys(op.Actions))
+		if suggestion := closestActionSuggestion(action, valid); suggestion != "" {
+			return "", false, fmt.Errorf("%s: unknown action %q; did you mean %q? (valid: %s)", op.Name, action, suggestion, strings.Join(valid, ", "))
+		}
+		return "", false, fmt.Errorf("%s: unknown action %q (valid: %s)", op.Name, action, strings.Join(valid, ", "))
+	}
+	if op.Name == "git_ops" {
+		switch action {
+		case "branch":
+			sub := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["branch_action"])))
+			if args["branch_action"] == nil || sub == "" || sub == "list" {
+				readOnly = true
+			}
+		case "tag":
+			sub := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["tag_action"])))
+			if args["tag_action"] == nil || sub == "" || sub == "list" {
+				readOnly = true
+			}
+		case "stash":
+			sub := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["stash_action"])))
+			if args["stash_action"] == nil || sub == "" || sub == "list" {
+				readOnly = true
+			}
+		}
 	}
 	args["action"] = action
 	return action, readOnly, nil

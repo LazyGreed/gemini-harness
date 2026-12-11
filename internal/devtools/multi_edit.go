@@ -1,6 +1,7 @@
 package devtools
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -48,7 +49,14 @@ type editFilePlan struct {
 	replacements int
 }
 
-const maxMultiEditDiffBytes = 1 << 20
+const (
+	maxMultiEditDiffBytes = 1 << 20
+	maxMultiEditFileSize  = 8 << 20
+)
+
+func isBinaryContent(data []byte) bool {
+	return bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 || !utf8.Valid(data)
+}
 
 // ApplyMultiEdit validates all edits in memory and applies them with unpredictable temp files and best-effort rollback reporting.
 func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode bool) (MultiEditResult, error) {
@@ -69,6 +77,9 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 		if ed.OldText == "" {
 			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s) old_text must be non-empty", i+1, ed.Path)
 		}
+		if len(ed.OldText) > maxMultiEditFileSize || len(ed.NewText) > maxMultiEditFileSize || !utf8.ValidString(ed.NewText) {
+			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): file content must be bounded UTF-8 text", i+1, ed.Path)
+		}
 		abs, err := hostpath.Resolve(workspaceRoot, ed.Path, hostMode)
 		if err != nil {
 			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %w", i+1, ed.Path, err)
@@ -79,9 +90,15 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 			if err != nil {
 				return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %w", i+1, ed.Path, err)
 			}
-			raw, err := safefs.ReadFileNoFollow(abs, 0)
+			if info.Size() > maxMultiEditFileSize {
+				return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): file exceeds %d bytes", i+1, ed.Path, maxMultiEditFileSize)
+			}
+			raw, err := safefs.ReadFileNoFollow(abs, maxMultiEditFileSize)
 			if err != nil {
 				return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %w", i+1, ed.Path, err)
+			}
+			if isBinaryContent(raw) {
+				return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): cannot edit a binary file", i+1, ed.Path)
 			}
 			if exp := strings.TrimSpace(ed.ExpectedSHA256); exp != "" {
 				sum := sha256.Sum256(raw)
@@ -95,19 +112,41 @@ func ApplyMultiEdit(workspaceRoot string, edits []EditSpec, dryRun, hostMode boo
 			plans[abs] = plan
 			order = append(order, abs)
 		}
-		matches := strings.Count(plan.updated, ed.OldText)
+		oldText, newText := ed.OldText, ed.NewText
+		matches := strings.Count(plan.updated, oldText)
+		if matches == 0 && strings.Contains(plan.updated, "\r\n") && strings.Contains(oldText, "\n") && !strings.Contains(oldText, "\r\n") {
+			crlfOld := strings.ReplaceAll(oldText, "\n", "\r\n")
+			if crlfMatches := strings.Count(plan.updated, crlfOld); crlfMatches > 0 {
+				oldText = crlfOld
+				if !strings.Contains(newText, "\r\n") {
+					newText = strings.ReplaceAll(newText, "\n", "\r\n")
+				}
+				matches = crlfMatches
+			}
+		}
 		if matches == 0 {
-			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %s", i+1, ed.Path, formatEditNotFound(plan.updated, ed.OldText))
+			msg := formatEditNotFound(plan.updated, oldText)
+			if strings.Contains(plan.updated, "\r\n") && strings.Contains(oldText, "\n") && !strings.Contains(oldText, "\r\n") {
+				msg += "\n(hint: target file uses CRLF line endings)"
+			}
+			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): %s", i+1, ed.Path, msg)
 		}
 		if !ed.ReplaceAll && matches > 1 {
-			lines := editMatchLineNumbers(plan.updated, ed.OldText, 10)
+			lines := editMatchLineNumbers(plan.updated, oldText, 10)
 			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): old_text matched %d times (lines %s) (set replace_all=true or provide more context)", i+1, ed.Path, matches, formatEditLineList(lines, matches))
 		}
+		applyCount := 1
 		if ed.ReplaceAll {
-			plan.updated = strings.ReplaceAll(plan.updated, ed.OldText, ed.NewText)
+			applyCount = matches
+		}
+		if int64(len(plan.updated))+int64(applyCount)*int64(len(newText)-len(oldText)) > maxMultiEditFileSize {
+			return MultiEditResult{}, fmt.Errorf("multi_edit: edit %d (%s): edited file exceeds %d bytes", i+1, ed.Path, maxMultiEditFileSize)
+		}
+		if ed.ReplaceAll {
+			plan.updated = strings.ReplaceAll(plan.updated, oldText, newText)
 			plan.replacements += matches
 		} else {
-			plan.updated = strings.Replace(plan.updated, ed.OldText, ed.NewText, 1)
+			plan.updated = strings.Replace(plan.updated, oldText, newText, 1)
 			plan.replacements++
 		}
 	}

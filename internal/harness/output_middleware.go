@@ -38,6 +38,7 @@ var (
 		"stderr":          true,
 		"output":          true,
 		"log_tail":        true,
+		"tail":            true,
 		"combined_output": true,
 		"failure_tail":    true,
 	}
@@ -49,6 +50,7 @@ var (
 		"stderr":          true,
 		"output":          true,
 		"log_tail":        true,
+		"tail":            true,
 		"combined_output": true,
 		"failure_tail":    true,
 		"diff":            true,
@@ -73,7 +75,7 @@ var (
 // noisy command/log outputs are masked via masking.DefaultRuleSet and oversized outputs
 // are indexed locally in contextmode.Store, returning a bounded masked excerpt and
 // a context_id handle with zero LLM/model calls.
-func (app *Application) postProcessOutput(ctx context.Context, opName string, _ map[string]any, res any) any {
+func (app *Application) postProcessOutput(ctx context.Context, opName string, args map[string]any, res any) any {
 	applySecretMask := func(v any) any {
 		if opName == "describe" || app.secretVault == nil || !app.SecretMaskingEnabled() {
 			return v
@@ -125,6 +127,15 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 		spilledFieldsIndexed int
 	)
 
+	if app.masking != nil {
+		if rawLines, exists := m["tail_lines"]; exists {
+			if maskedLines, changed := app.maskTailLines(rawLines); changed {
+				dst := ensureCopy()
+				dst["tail_lines"] = maskedLines
+			}
+		}
+	}
+
 	for _, field := range orderedPostProcessFields(m) {
 		rawText, isStr := m[field].(string)
 		if !isStr {
@@ -134,7 +145,7 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 		fromSpill := false
 		if spill != nil {
 			switch field {
-			case "stdout":
+			case "stdout", "output":
 				if len(spill.Stdout) > len(text) {
 					text = spill.Stdout
 					fromSpill = true
@@ -168,10 +179,8 @@ func (app *Application) postProcessOutput(ctx context.Context, opName string, _ 
 		if maskedText, ok := applySecretMask(text).(string); ok {
 			text = maskedText
 		}
-		entry, err := app.contextmode.Index(ctx, opName+":"+field, text, map[string]string{
-			"tool":  opName,
-			"field": field,
-		})
+		meta := buildContextIndexMetadata(opName, field, args, text, applySecretMask)
+		entry, err := app.contextmode.Index(ctx, opName+":"+field, text, meta)
 		if err != nil {
 			log.Printf("contextmode auto-index failed for %s.%s: %v", opName, field, err)
 			continue
@@ -239,9 +248,115 @@ func orderedPostProcessFields(m map[string]any) []string {
 	return keys
 }
 
+func (app *Application) maskTailLines(raw any) (any, bool) {
+	switch lines := raw.(type) {
+	case []string:
+		if len(lines) == 0 {
+			return raw, false
+		}
+		changed := false
+		out := make([]string, len(lines))
+		for i, line := range lines {
+			m := app.masking.Mask(line).Masked
+			out[i] = m
+			if m != line {
+				changed = true
+			}
+		}
+		if !changed {
+			return raw, false
+		}
+		return out, true
+	case []any:
+		if len(lines) == 0 {
+			return raw, false
+		}
+		changed := false
+		out := make([]any, len(lines))
+		for i, item := range lines {
+			s, ok := item.(string)
+			if !ok {
+				out[i] = item
+				continue
+			}
+			m := app.masking.Mask(s).Masked
+			out[i] = m
+			if m != s {
+				changed = true
+			}
+		}
+		if !changed {
+			return raw, false
+		}
+		return out, true
+	default:
+		return raw, false
+	}
+}
+
+func buildContextIndexMetadata(opName, field string, args map[string]any, text string, applySecretMask func(any) any) map[string]string {
+	meta := map[string]string{
+		"tool":  opName,
+		"field": field,
+	}
+	if args != nil {
+		for _, key := range []string{"command", "url", "path", "repo_path", "project_id"} {
+			raw, ok := args[key].(string)
+			if !ok {
+				continue
+			}
+			val := sanitizeMetadataValue(raw, 160, applySecretMask)
+			if val != "" {
+				meta[key] = val
+			}
+		}
+	}
+	if preview := firstNonEmptyLinePreview(text, 120); preview != "" {
+		meta["preview"] = preview
+	}
+	return meta
+}
+
+func sanitizeMetadataValue(raw string, maxBytes int, applySecretMask func(any) any) string {
+	val := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if val == "" {
+		return ""
+	}
+	if applySecretMask != nil {
+		if masked, ok := applySecretMask(val).(string); ok {
+			val = masked
+		}
+	}
+	if len(val) > maxBytes {
+		if maxBytes > 3 {
+			val = safefs.TruncateUTF8(val, maxBytes-3) + "..."
+		} else {
+			val = safefs.TruncateUTF8(val, maxBytes)
+		}
+	}
+	return val
+}
+
+func firstNonEmptyLinePreview(text string, maxBytes int) string {
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) > maxBytes {
+			if maxBytes > 3 {
+				return safefs.TruncateUTF8(trimmed, maxBytes-3) + "..."
+			}
+			return safefs.TruncateUTF8(trimmed, maxBytes)
+		}
+		return trimmed
+	}
+	return ""
+}
+
 func fieldOrderPriority(field string) int {
 	switch field {
-	case "stdout":
+	case "stdout", "output":
 		return 0
 	case "stderr":
 		return 1
@@ -353,4 +468,38 @@ func normalizeStructToMap(res any) (map[string]any, bool) {
 		return nil, false
 	}
 	return m, true
+}
+
+func (app *Application) spillBatchItem(ctx context.Context, opName string, payload any) (any, bool) {
+	if app.contextmode == nil || payload == nil {
+		return nil, false
+	}
+	if opName != "describe" && app.secretVault != nil && app.SecretMaskingEnabled() {
+		payload, _ = app.secretVault.MaskValue(payload)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	text := string(raw)
+	meta := map[string]string{
+		"tool":  opName,
+		"field": "batch_item",
+	}
+	if p := safefs.TruncateUTF8(strings.TrimSpace(text), 120); p != "" {
+		meta["preview"] = p
+	}
+	entry, err := app.contextmode.Index(ctx, opName+":batch_item", text, meta)
+	if err != nil {
+		return nil, false
+	}
+	return map[string]any{
+		"ok":              true,
+		"context_indexed": true,
+		"context_id":      entry.ID.String(),
+		"context_bytes":   entry.ContentBytes,
+		"context_lines":   entry.LineCount,
+		"excerpt":         headTailExcerpt(text, min(1024, defaultOutputExcerptBytes)),
+		"context_hint":    formatContextHint(false, false, app.Config().ToolMode != "legacy"),
+	}, true
 }

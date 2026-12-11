@@ -96,7 +96,8 @@ func ResolveProjectRoot(ctx context.Context, listProjects func(context.Context) 
 	return "", fmt.Errorf("unknown project_id %q (register via project_manage first)", projectID)
 }
 
-// JoinProjectPath joins a project-relative path onto projectRoot unless raw is already absolute or home-relative.
+// JoinProjectPath joins a project-relative path onto projectRoot unless raw is already absolute,
+// home-relative, or already prefixed with projectRoot.
 func JoinProjectPath(projectRoot, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "." {
@@ -104,6 +105,18 @@ func JoinProjectPath(projectRoot, raw string) string {
 	}
 	if filepath.IsAbs(raw) || strings.HasPrefix(raw, "~/") || raw == "~" {
 		return raw
+	}
+	cleanRoot := filepath.Clean(projectRoot)
+	cleaned := filepath.Clean(raw)
+	if cleanRoot != "." && cleanRoot != "" {
+		slashRoot := filepath.ToSlash(cleanRoot)
+		slashPath := filepath.ToSlash(cleaned)
+		if slashPath == slashRoot {
+			return cleanRoot
+		}
+		if strings.HasPrefix(slashPath, slashRoot+"/") {
+			return cleaned
+		}
 	}
 	return filepath.Join(projectRoot, raw)
 }

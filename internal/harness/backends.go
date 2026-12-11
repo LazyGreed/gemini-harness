@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -50,6 +52,17 @@ func (app *Application) runComputeCommand(ctx context.Context, cwd, command stri
 	code := argutil.Int(m, "exit_code", 0, math.MinInt, math.MaxInt)
 	stdout := argutil.Str(m, "stdout", "")
 	stderr := argutil.Str(m, "stderr", "")
+	if spillPath := argutil.Str(m, "spill_path", ""); spillPath != "" && isManagedSpillFile(spillPath) {
+		if spill, spillErr := readExecSpillFile(spillPath); spillErr == nil {
+			if len(spill.Stdout) > len(stdout) {
+				stdout = spill.Stdout
+			}
+			if len(spill.Stderr) > len(stderr) {
+				stderr = spill.Stderr
+			}
+		}
+		_ = os.Remove(spillPath)
+	}
 	combined := stdout
 	if stderr != "" {
 		if combined != "" && !strings.HasSuffix(combined, "\n") {
@@ -113,7 +126,7 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 	}
 	if name == "file_edit" {
 		if _, hasEdits := args["edits"]; hasEdits {
-			return app.callMultiEdit(ctx, app.Config().WorkspaceRoot, app.ExecutionMode().IsHost(), args)
+			return app.callMultiEdit(ctx, "file_edit", app.Config().WorkspaceRoot, app.ExecutionMode().IsHost(), args)
 		}
 		if argutil.Bool(args, "dry_run", false) {
 			singleEdit := map[string]any{
@@ -128,7 +141,7 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 				"dry_run":     true,
 				"diagnostics": wantDiag,
 			}
-			return app.callMultiEdit(ctx, app.Config().WorkspaceRoot, app.ExecutionMode().IsHost(), synth)
+			return app.callMultiEdit(ctx, "file_edit", app.Config().WorkspaceRoot, app.ExecutionMode().IsHost(), synth)
 		}
 		// Strip dry_run=false before forwarding to compute's file_edit.
 		if _, hasDry := forwardArgs["dry_run"]; hasDry {
@@ -164,13 +177,18 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 	dryRun := name == "apply_patch" && argutil.Bool(forwardArgs, "dry_run", false)
 	cfg := app.Config()
 	started := time.Now()
+	prePaths := preEditPathsForOp(name, forwardArgs)
+	var checkpointID string
+	if !dryRun {
+		checkpointID = app.createAutoCheckpoint(name, prePaths)
+	}
 	var rawRes any
 	out, err := hooks.RunWithEditMiddleware(ctx, hooks.EditMiddlewareOptions{
 		WorkspaceRoot:   cfg.WorkspaceRoot,
 		HostMode:        app.ExecutionMode().IsHost(),
 		DryRun:          dryRun,
 		WantDiagnostics: wantDiag,
-		PreEditPaths:    preEditPathsForOp(name, forwardArgs),
+		PreEditPaths:    prePaths,
 		RunCommand:      app.runComputeCommand,
 		Diagnostics:     app.lspDiagnosticsFunc(),
 	}, func() (map[string]any, []string, error) {
@@ -190,20 +208,64 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 	}
 	if out != nil {
 		edited := EditedPaths(name, forwardArgs, out, 0)
-		app.attachEditReceipt(name, edited, time.Since(started), out)
 		if !dryRun {
+			if checkpointID != "" {
+				out["checkpoint_id"] = checkpointID
+			}
+			app.attachEditReceipt(name, edited, time.Since(started), out)
 			app.refreshSemanticPaths(ctx, edited)
 		}
 		return out, nil
 	}
 	if m, ok := rawRes.(map[string]any); ok {
 		edited := EditedPaths(name, forwardArgs, m, 0)
-		app.attachEditReceipt(name, edited, time.Since(started), m)
 		if !dryRun {
+			if checkpointID != "" {
+				m["checkpoint_id"] = checkpointID
+			}
+			app.attachEditReceipt(name, edited, time.Since(started), m)
 			app.refreshSemanticPaths(ctx, edited)
 		}
 	}
 	return rawRes, nil
+}
+
+func (app *Application) createAutoCheckpoint(opName string, targetPaths []string) string {
+	if app.checkpoint == nil || len(targetPaths) == 0 {
+		return ""
+	}
+	wsRoot := filepath.Clean(app.Config().WorkspaceRoot)
+	if resolved, err := filepath.EvalSymlinks(wsRoot); err == nil {
+		wsRoot = resolved
+	}
+	seen := make(map[string]struct{}, len(targetPaths))
+	unique := make([]string, 0, len(targetPaths))
+	for _, raw := range targetPaths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if filepath.IsAbs(p) {
+			clean := filepath.Clean(p)
+			if rel, err := filepath.Rel(wsRoot, clean); err == nil && filepath.IsLocal(rel) {
+				p = filepath.ToSlash(rel)
+			}
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	if len(unique) == 0 {
+		return ""
+	}
+	cp, err := app.checkpoint.AutoCheckpoint("auto:"+opName, unique, 20)
+	if err != nil {
+		log.Printf("auto checkpoint skipped for %s: %v", opName, err)
+		return ""
+	}
+	return cp.ID
 }
 
 func (app *Application) refreshSemanticPaths(ctx context.Context, paths []string) {
@@ -402,12 +464,41 @@ func (app *Application) callGitOps(ctx context.Context, name string, args map[st
 		})
 	case "log":
 		return repo.Log(ctx, gitops.LogOptions{
-			Ref: argutil.Str(args, "ref", ""), Paths: paths,
+			Ref:      argutil.Str(args, "ref", ""),
+			Paths:    paths,
 			MaxCount: argutil.Int(args, "max_count", 0, 0, math.MaxInt),
+			Grep:     argutil.Str(args, "grep", ""),
+			Author:   argutil.Str(args, "author", ""),
+			Since:    argutil.Str(args, "since", ""),
+			Until:    argutil.Str(args, "until", ""),
+			Stat:     argutil.Bool(args, "stat", false),
+		})
+	case "show":
+		return repo.Show(ctx, gitops.ShowOptions{
+			Ref:   argutil.Str(args, "ref", ""),
+			Stat:  argutil.Bool(args, "stat", false),
+			Paths: paths,
+		})
+	case "blame":
+		blamePath := strings.TrimSpace(argutil.Str(args, "file_path", ""))
+		if blamePath == "" {
+			blamePath = strings.TrimSpace(argutil.Str(args, "file", ""))
+		}
+		if blamePath == "" && len(paths) > 0 {
+			blamePath = paths[0]
+		}
+		return repo.Blame(ctx, gitops.BlameOptions{
+			Path:      blamePath,
+			StartLine: argutil.Int(args, "start_line", 0, 0, math.MaxInt),
+			EndLine:   argutil.Int(args, "end_line", 0, 0, math.MaxInt),
+			Ref:       argutil.Str(args, "ref", ""),
 		})
 	case "branch":
 		return repo.Branch(ctx, gitops.BranchOptions{
-			Action: argutil.Str(args, "branch_action", ""), Name: argutil.Str(args, "name", ""), Start: argutil.Str(args, "start", ""),
+			Action:        argutil.Str(args, "branch_action", ""),
+			Name:          argutil.Str(args, "name", ""),
+			Start:         argutil.Str(args, "start", ""),
+			IncludeRemote: argutil.Bool(args, "include_remote", false),
 		})
 	case "commit":
 		if _, hookErr := hooks.RunOnCommit(ctx, cfg.WorkspaceRoot, repoRoot, mode, app.runComputeCommand); hookErr != nil {
@@ -517,6 +608,7 @@ func (app *Application) CallPiExt(ctx context.Context, name string, args map[str
 		if err := app.piext.Reload(ctx); err != nil {
 			return nil, err
 		}
+		app.notifyToolsListChanged()
 		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
 	case "pkg_list":
 		pkgs, err := app.piext.ListPackages()
@@ -529,17 +621,20 @@ func (app *Application) CallPiExt(ctx context.Context, name string, args map[str
 		if err != nil {
 			return nil, err
 		}
+		app.notifyToolsListChanged()
 		return map[string]any{"ok": true, "package": pkg}, nil
 	case "pkg_remove":
 		if err := app.piext.RemovePackage(ctx, argutil.Str(args, "name", "")); err != nil {
 			return nil, err
 		}
+		app.notifyToolsListChanged()
 		return map[string]any{"ok": true, "removed": argutil.Str(args, "name", "")}, nil
 	case "pkg_update":
 		pkgs, err := app.piext.UpdatePackage(ctx, argutil.Str(args, "name", ""))
 		if err != nil {
 			return nil, err
 		}
+		app.notifyToolsListChanged()
 		return map[string]any{"ok": true, "updated": pkgs, "count": len(pkgs)}, nil
 	case "compat":
 		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
@@ -634,14 +729,19 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 			HostMode: isHost,
 		})
 	case "multi_edit":
-		return app.callMultiEdit(ctx, cfg.WorkspaceRoot, isHost, args)
+		return app.callMultiEdit(ctx, "multi_edit", cfg.WorkspaceRoot, isHost, args)
 	case "test_run":
+		target := argutil.Str(args, "target", "")
+		if strings.TrimSpace(target) == "" {
+			target = argutil.Str(args, "package", "")
+		}
 		res, err := devtools.RunTests(ctx, cfg.WorkspaceRoot, devtools.TestRunOptions{
 			RepoPath:   argutil.Str(args, "repo_path", ""),
 			Runner:     argutil.Str(args, "runner", ""),
 			Command:    argutil.Str(args, "command", ""),
-			Target:     argutil.Str(args, "target", ""),
+			Target:     target,
 			Filter:     argutil.Str(args, "filter", ""),
+			Verbose:    argutil.Bool(args, "verbose", false),
 			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
 			HostMode:   isHost,
 			Executor:   app.runComputeCommand,
@@ -657,6 +757,46 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
 		})
 	case "monitor":
+		var readJobLog func(context.Context, string) (string, error)
+		if app.jobs != nil {
+			readJobLog = func(pollCtx context.Context, jobID string) (string, error) {
+				res, err := app.callJobs(pollCtx, "job_inspect", map[string]any{
+					"job_id":     jobID,
+					"tail_lines": 200,
+				})
+				if err != nil {
+					return "", err
+				}
+				m, ok := res.(map[string]any)
+				if !ok {
+					return "", errors.New("unexpected job_inspect result type")
+				}
+				if tail, ok := m["tail"].(string); ok {
+					return tail, nil
+				}
+				switch lines := m["tail_lines"].(type) {
+				case []string:
+					return strings.Join(lines, "\n"), nil
+				case []any:
+					out := make([]string, 0, len(lines))
+					for _, item := range lines {
+						if s, ok := item.(string); ok {
+							out = append(out, s)
+						}
+					}
+					return strings.Join(out, "\n"), nil
+				default:
+					return "", nil
+				}
+			}
+		}
+		var readPTY func(context.Context, string) (string, error)
+		if app.pty != nil {
+			readPTY = func(_ context.Context, sessionID string) (string, error) {
+				text, _, err := app.pty.ReadTail(sessionID, 64<<10, true)
+				return text, err
+			}
+		}
 		return devtools.Monitor(ctx, cfg.WorkspaceRoot, devtools.MonitorOptions{
 			Kind:       argutil.Str(args, "kind", ""),
 			Target:     argutil.Str(args, "target", ""),
@@ -668,13 +808,17 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
 			IntervalMs: argutil.Int(args, "interval_ms", 0, 0, math.MaxInt),
 			HostMode:   isHost,
+			JobID:      argutil.Str(args, "job_id", ""),
+			SessionID:  argutil.Str(args, "session_id", ""),
+			ReadJobLog: readJobLog,
+			ReadPTY:    readPTY,
 		})
 	default:
 		return nil, fmt.Errorf("unknown devtools operation %q", name)
 	}
 }
 
-func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string, isHost bool, args map[string]any) (any, error) {
+func (app *Application) callMultiEdit(ctx context.Context, opName, workspaceRoot string, isHost bool, args map[string]any) (any, error) {
 	rawEdits, _ := args["edits"].([]any)
 	specs := make([]devtools.EditSpec, 0, len(rawEdits))
 	prePaths := make([]string, 0, len(rawEdits))
@@ -694,6 +838,10 @@ func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string,
 		})
 	}
 	dryRun := argutil.Bool(args, "dry_run", false)
+	var checkpointID string
+	if !dryRun {
+		checkpointID = app.createAutoCheckpoint(opName, prePaths)
+	}
 	started := time.Now()
 	out, err := hooks.RunWithEditMiddleware(ctx, hooks.EditMiddlewareOptions{
 		WorkspaceRoot:   workspaceRoot,
@@ -715,11 +863,12 @@ func (app *Application) callMultiEdit(ctx context.Context, workspaceRoot string,
 		}
 		return out, edited, nil
 	})
-	if err == nil && out != nil {
-		app.attachEditReceipt("multi_edit", prePaths, time.Since(started), out)
-		if !dryRun {
-			app.refreshSemanticPaths(ctx, prePaths)
+	if err == nil && out != nil && !dryRun {
+		if checkpointID != "" {
+			out["checkpoint_id"] = checkpointID
 		}
+		app.attachEditReceipt(opName, prePaths, time.Since(started), out)
+		app.refreshSemanticPaths(ctx, prePaths)
 	}
 	return out, err
 }

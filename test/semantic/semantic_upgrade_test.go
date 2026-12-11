@@ -3,10 +3,13 @@ package semantic_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/semantic"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestMultiRepoPerModuleGoModResolution(t *testing.T) {
@@ -284,5 +287,144 @@ func TestRefreshPathsIncrementalUpdate(t *testing.T) {
 	}
 	if refs := idx.References("RenamedFunc", 5); len(refs) != 1 || refs[0].File != "c.go" {
 		t.Fatalf("expected reference to RenamedFunc in c.go, got %+v", refs)
+	}
+}
+
+func TestSymbolsInPathFiltersBeforeTruncation(t *testing.T) {
+	root := t.TempDir()
+
+	writeRepoFile(t, root, "aaa/many.go", `package aaa
+func AlphaOne() {}
+func AlphaTwo() {}
+func AlphaThree() {}
+func AlphaFour() {}
+func AlphaFive() {}
+func AlphaSix() {}
+`)
+	writeRepoFile(t, root, "hezou/service.go", `package hezou
+type HezouEngine struct{}
+func RunHezou() {}
+`)
+
+	idx, err := semantic.NewIndex(semantic.IndexOptions{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unscoped Symbols with limit 3 truncates before reaching hezou/.
+	unscoped := idx.Symbols("", "", 3)
+	if len(unscoped) != 3 {
+		t.Fatalf("expected 3 unscoped symbols, got %d", len(unscoped))
+	}
+	for _, s := range unscoped {
+		if s.File != "aaa/many.go" {
+			t.Fatalf("expected unscoped top-3 to be in aaa/many.go, got %+v", s)
+		}
+	}
+
+	// SymbolsInPath filters node.Path before scoring/truncating so hezou/ is never dropped.
+	scoped := idx.SymbolsInPath("", "hezou", "", 3)
+	if len(scoped) != 2 {
+		t.Fatalf("expected 2 symbols in hezou, got %+v", scoped)
+	}
+	scopedFunc := idx.SymbolsInPath("Run", "hezou/service.go", semantic.KindFunc, 3)
+	if len(scopedFunc) != 1 || scopedFunc[0].Name != "RunHezou" {
+		t.Fatalf("expected RunHezou in hezou/service.go, got %+v", scopedFunc)
+	}
+	allDot := idx.SymbolsInPath("HezouEngine", ".", semantic.KindStruct, 3)
+	if len(allDot) != 1 || allDot[0].Name != "HezouEngine" {
+		t.Fatalf("expected dot prefix to match all files, got %+v", allDot)
+	}
+}
+
+func TestRefreshPathsDebouncedAsyncPersistenceFlushAndClose(t *testing.T) {
+	root := t.TempDir()
+	statePath := filepath.Join(t.TempDir(), "state", "semantic-index.json")
+
+	writeRepoFile(t, root, "a.go", "package demo\nfunc InitialFunc() {}\n")
+
+	// 1. Long debounce: RefreshPaths does not block or synchronously rewrite statePath; Flush persists it.
+	idx, err := semantic.NewIndex(semantic.IndexOptions{
+		Root:         root,
+		StatePath:    statePath,
+		SaveDebounce: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	infoBefore, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("expected statePath written by Refresh: %v", err)
+	}
+
+	writeRepoFile(t, root, "a.go", "package demo\nfunc FlushedFunc() {}\n")
+	if err := idx.RefreshPaths(context.Background(), []string{"a.go"}); err != nil {
+		t.Fatalf("RefreshPaths: %v", err)
+	}
+	if syms := idx.Symbols("FlushedFunc", semantic.KindFunc, 5); len(syms) != 1 {
+		t.Fatalf("expected in-memory index updated immediately, got %+v", syms)
+	}
+	// Disk state should not have been rewritten synchronously while debounce is 10s.
+	if infoAfter, err := os.Stat(statePath); err != nil || !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("expected RefreshPaths to defer disk write, before=%v after=%v err=%v", infoBefore.ModTime(), infoAfter.ModTime(), err)
+	}
+	if err := idx.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reloaded, err := semantic.NewIndex(semantic.IndexOptions{Root: root, StatePath: statePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syms := reloaded.Symbols("FlushedFunc", semantic.KindFunc, 5); len(syms) != 1 {
+		t.Fatalf("expected FlushedFunc persisted on disk after Flush, got %+v", syms)
+	}
+	_ = reloaded.Close()
+
+	// 2. Short debounce: RefreshPaths persists asynchronously after debounce window, and Close flushes final edit.
+	idxShort, err := semantic.NewIndex(semantic.IndexOptions{
+		Root:         root,
+		StatePath:    statePath,
+		SaveDebounce: 30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepoFile(t, root, "a.go", "package demo\nfunc DebouncedFunc() {}\n")
+	if err := idxShort.RefreshPaths(context.Background(), []string{"a.go"}); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WaitUntil(t, 2*time.Second, "debounced async semantic-index persistence", func() bool {
+		probe, err := semantic.NewIndex(semantic.IndexOptions{Root: root, StatePath: statePath})
+		if err != nil {
+			return false
+		}
+		defer probe.Close()
+		return len(probe.Symbols("DebouncedFunc", semantic.KindFunc, 5)) == 1
+	})
+
+	writeRepoFile(t, root, "a.go", "package demo\nfunc ClosedFunc() {}\n")
+	if err := idxShort.RefreshPaths(context.Background(), []string{"a.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := idxShort.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	finalReload, err := semantic.NewIndex(semantic.IndexOptions{Root: root, StatePath: statePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finalReload.Close()
+	if syms := finalReload.Symbols("ClosedFunc", semantic.KindFunc, 5); len(syms) != 1 {
+		t.Fatalf("expected ClosedFunc persisted by Close, got %+v", syms)
 	}
 }

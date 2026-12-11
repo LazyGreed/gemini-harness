@@ -89,3 +89,52 @@ func TestJobInspectWaitWithoutCursorAndProgressControls(t *testing.T) {
 	// Ensure job2 finishes cleanly.
 	_, _ = m.Call(context.Background(), "job_control", map[string]any{"job_id": id2, "action": "wait", "wait_sec": 4})
 }
+
+func TestJobInspectStripANSIAndRegexPattern(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
+
+	id := enqueue(t, m, `printf '\033[31mERR_RED\033[0m\n\033[32mINFO_GREEN\033[0m\n\033[33mERR_YELLOW\033[0m\n'`)
+	_ = call(t, m, "job_control", map[string]any{"job_id": id, "action": "wait", "wait_sec": 4})
+
+	// 1. Default strip_ansi=true strips escape codes from both tail and tail_lines.
+	defView := call(t, m, "job_inspect", map[string]any{"job_id": id})
+	defTail, _ := defView["tail"].(string)
+	defLines, _ := defView["tail_lines"].([]string)
+	if strings.Contains(defTail, "\x1b[") || !strings.Contains(defTail, "ERR_RED") || !strings.Contains(defTail, "INFO_GREEN") {
+		t.Fatalf("expected ANSI-stripped tail by default, got %q", defTail)
+	}
+	if strings.Contains(strings.Join(defLines, "\n"), "\x1b[") || len(defLines) < 3 {
+		t.Fatalf("expected ANSI-stripped tail_lines by default, got %#v", defLines)
+	}
+
+	// 2. strip_ansi=false preserves raw ANSI escape codes.
+	rawView := call(t, m, "job_inspect", map[string]any{"job_id": id, "strip_ansi": false})
+	rawTail, _ := rawView["tail"].(string)
+	if !strings.Contains(rawTail, "\x1b[31mERR_RED") {
+		t.Fatalf("expected raw ANSI codes when strip_ansi=false, got %q", rawTail)
+	}
+
+	// 3. pattern regex filters both tail and tail_lines (after ANSI stripping by default).
+	filtView := call(t, m, "job_inspect", map[string]any{"job_id": id, "pattern": `^ERR_`})
+	filtTail, _ := filtView["tail"].(string)
+	filtLines, _ := filtView["tail_lines"].([]string)
+	if !strings.Contains(filtTail, "ERR_RED") || !strings.Contains(filtTail, "ERR_YELLOW") || strings.Contains(filtTail, "INFO_GREEN") {
+		t.Fatalf("expected pattern-filtered tail with only ERR_* lines, got %q", filtTail)
+	}
+	if len(filtLines) != 2 || filtLines[0] != "ERR_RED" || filtLines[1] != "ERR_YELLOW" {
+		t.Fatalf("expected pattern-filtered tail_lines=[ERR_RED ERR_YELLOW], got %#v", filtLines)
+	}
+
+	// 4. mode="progress" also applies strip_ansi and pattern.
+	progView := call(t, m, "job_inspect", map[string]any{"job_id": id, "mode": "progress", "pattern": `^ERR_YELLOW$`})
+	progLines, _ := progView["tail_lines"].([]string)
+	if len(progLines) != 1 || progLines[0] != "ERR_YELLOW" {
+		t.Fatalf("expected progress tail_lines=[ERR_YELLOW], got %#v", progLines)
+	}
+
+	// 5. Invalid regex pattern returns an error.
+	if _, err := m.Call(context.Background(), "job_inspect", map[string]any{"job_id": id, "pattern": "[unclosed"}); err == nil {
+		t.Fatal("expected invalid regex pattern to fail")
+	}
+}

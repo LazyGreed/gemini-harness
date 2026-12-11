@@ -402,7 +402,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		"ok": exitCode == 0, "exit_code": exitCode, "timed_out": timedOut, "canceled": canceled,
 		"duration_sec": time.Since(started).Seconds(), "stdout": clip(out, limit), "stderr": clip(errOut, limit),
 		"truncated": truncated, "spill_path": spillPath, "cwd": cwd,
-		"read_only": false, "allow_network": true, "allow_gpu": true,
+		"allow_network": true, "allow_gpu": true,
 	}, nil
 }
 

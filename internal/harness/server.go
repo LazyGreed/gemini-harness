@@ -391,6 +391,12 @@ func startDesktopAsync(base context.Context, app *Application, level string) <-c
 	return done
 }
 
+func (app *Application) notifyToolsListChanged() {
+	if app.gateway != nil {
+		app.gateway.NotifyToolsListChanged()
+	}
+}
+
 func httpServer(base context.Context, handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:           handler,

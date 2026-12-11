@@ -3,6 +3,7 @@ package devtools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/BurntSushi/toml"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
@@ -24,10 +26,11 @@ type ShellExecutor func(ctx context.Context, cwd, command string, timeoutSec int
 // TestRunOptions configures structured test execution.
 type TestRunOptions struct {
 	RepoPath   string
-	Runner     string // auto, go, pytest, unittest, cargo, npm, custom
+	Runner     string // auto, go, pytest, unittest, cargo, npm, vitest, jest, bun, custom
 	Command    string // optional explicit test command overriding runner auto-detection
 	Target     string // optional package/file/test target
-	Filter     string // optional test name filter (-run / -k / --filter)
+	Filter     string // optional test name filter (-run / -k / -t)
+	Verbose    bool   // when true, enables verbose runner flags (e.g. go test -v)
 	TimeoutSec int
 	HostMode   bool
 	Executor   ShellExecutor // when set, executes inside compute engine (sandbox/host) instead of raw exec.CommandContext
@@ -48,24 +51,29 @@ type TestRunResult struct {
 }
 
 var (
-	goFailRe          = regexp.MustCompile(`^---\s+FAIL:\s+(\S+)`)
-	goPassRe          = regexp.MustCompile(`^---\s+PASS:\s+(\S+)`)
-	goPkgPassRe       = regexp.MustCompile(`^ok\s+(\S+)`)
-	goPkgFailRe       = regexp.MustCompile(`^FAIL\s+(\S+)`)
-	pytestFailRe      = regexp.MustCompile(`^FAILED\s+(\S+)`)
-	pytestPassCountRe = regexp.MustCompile(`\b(\d+)\s+passed\b`)
-	pytestFailCountRe = regexp.MustCompile(`\b(\d+)\s+(?:failed|errors?)\b`)
+	goFailRe                = regexp.MustCompile(`^---\s+FAIL:\s+(\S+)`)
+	goPassRe                = regexp.MustCompile(`^---\s+PASS:\s+(\S+)`)
+	goPkgPassRe             = regexp.MustCompile(`^ok\s+(\S+)`)
+	goPkgFailRe             = regexp.MustCompile(`^FAIL\s+(\S+)`)
+	pytestFailRe            = regexp.MustCompile(`^FAILED\s+(\S+)`)
+	pytestPassCountRe       = regexp.MustCompile(`\b(\d+)\s+passed\b`)
+	pytestFailCountRe       = regexp.MustCompile(`\b(\d+)\s+(?:failed|errors?)\b`)
 	unittestPassRe          = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+ok$`)
 	unittestFailRe          = regexp.MustCompile(`^(\S+.*?)\s+\.\.\.\s+(?:FAIL|ERROR)$`)
 	unittestRanRe           = regexp.MustCompile(`^Ran\s+(\d+)\s+tests?\s+in\b`)
 	unittestFailedSummaryRe = regexp.MustCompile(`^FAILED\s+\(([^)]+)\)`)
 	unittestFailureCountRe  = regexp.MustCompile(`\b(?:failures|errors)=(\d+)`)
-	cargoFailRe       = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+FAILED`)
-	cargoPassRe       = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+ok`)
-	genericPassRe     = regexp.MustCompile(`(?i)\b(\d+)\s+(?:passed|passing)\b`)
-	genericFailRe     = regexp.MustCompile(`(?i)\b(\d+)\s+(?:failed|failing)\b`)
-	nodeTestPassRe    = regexp.MustCompile(`^(?:ℹ|#)\s*pass\s+(\d+)\b`)
-	nodeTestFailRe    = regexp.MustCompile(`^(?:ℹ|#)\s*fail\s+(\d+)\b`)
+	cargoFailRe             = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+FAILED`)
+	cargoPassRe             = regexp.MustCompile(`^test\s+(\S+)\s+\.\.\.\s+ok`)
+	genericPassRe           = regexp.MustCompile(`(?i)\b(\d+)\s+(?:passed|passing)\b`)
+	genericFailRe           = regexp.MustCompile(`(?i)\b(\d+)\s+(?:failed|failing)\b`)
+	nodeTestPassRe          = regexp.MustCompile(`^(?:ℹ|#)\s*pass\s+(\d+)\b`)
+	nodeTestFailRe          = regexp.MustCompile(`^(?:ℹ|#)\s*fail\s+(\d+)\b`)
+	bunPassCountRe          = regexp.MustCompile(`^(\d+)\s+pass$`)
+	bunFailCountRe          = regexp.MustCompile(`^(\d+)\s+fail$`)
+	bunFailNameRe           = regexp.MustCompile(`^\(fail\)\s+(.+?)(?:\s+\[[^\]]+\])?$`)
+	jestFailNameRe          = regexp.MustCompile(`^●\s+(.+)$`)
+	vitestFailNameRe        = regexp.MustCompile(`^(?:FAIL|×)\s+(.+)$`)
 )
 
 // RunTests auto-detects (or runs a custom) project test command and returns parsed pass/fail output.
@@ -103,11 +111,11 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 		if runner == "" || runner == "auto" {
 			runner = detectTestRunner(ctx, dir)
 			if runner == "" {
-				return TestRunResult{}, fmt.Errorf("test_run: could not detect test runner in %q (pass command=... or runner=go|pytest|unittest|cargo|npm)", rel)
+				return TestRunResult{}, fmt.Errorf("test_run: could not detect test runner in %q (pass command=... or runner=go|pytest|unittest|cargo|npm|vitest|jest|bun)", rel)
 			}
 		}
 		var buildErr error
-		bin, cmdArgs, buildErr = buildTestCommand(ctx, dir, runner, opts.Target, opts.Filter)
+		bin, cmdArgs, buildErr = buildTestCommand(ctx, dir, runner, opts.Target, opts.Filter, opts.Verbose, opts.Executor != nil)
 		if buildErr != nil {
 			return TestRunResult{}, buildErr
 		}
@@ -158,7 +166,25 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 	}
 	dur := time.Since(start).Seconds()
 
-	passed, failed, failedTests := parseTestOutput(runner, raw, exitCode == 0)
+	displayRaw := raw
+	var (
+		passed      int
+		failed      int
+		failedTests []string
+	)
+	if runner == "go" {
+		if jp, jf, jft, compact, okJSON := parseGoTestJSON(raw); okJSON {
+			passed, failed, failedTests = jp, jf, jft
+			if compact != "" {
+				displayRaw = compact
+			}
+		} else {
+			passed, failed, failedTests = parseTestOutput(runner, raw, exitCode == 0)
+		}
+	} else {
+		passed, failed, failedTests = parseTestOutput(runner, raw, exitCode == 0)
+	}
+
 	res := TestRunResult{
 		OK:          exitCode == 0,
 		Runner:      runner,
@@ -168,10 +194,10 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 		Passed:      passed,
 		Failed:      failed,
 		FailedTests: failedTests,
-		Summary:     summarizeTestLines(raw, exitCode == 0),
+		Summary:     summarizeTestLines(displayRaw, exitCode == 0),
 	}
 	if exitCode != 0 {
-		res.FailureTail = tailChars(raw, 4000)
+		res.FailureTail = tailChars(displayRaw, 4000)
 	}
 	stopProgress(fmt.Sprintf("finished (%d passed, %d failed)", passed, failed))
 	return res, nil
@@ -221,7 +247,6 @@ func detectTestRunner(ctx context.Context, dir string) string {
 		{"Cargo.toml", "cargo"},
 		{"pyproject.toml", "pytest"},
 		{"pytest.ini", "pytest"},
-		{"package.json", "npm"},
 	}
 	for _, c := range checks {
 		if _, err := os.Stat(filepath.Join(dir, c.file)); err == nil {
@@ -232,6 +257,9 @@ func detectTestRunner(ctx context.Context, dir string) string {
 			}
 			return c.runner
 		}
+	}
+	if jsRunner := detectJSTestRunner(dir); jsRunner != "" {
+		return jsRunner
 	}
 	for _, checkDir := range []string{dir, filepath.Join(dir, "tests")} {
 		if entries, err := os.ReadDir(checkDir); err == nil {
@@ -247,6 +275,48 @@ func detectTestRunner(ctx context.Context, dir string) string {
 		}
 	}
 	return ""
+}
+
+func detectJSTestRunner(dir string) string {
+	pkgPath := filepath.Join(dir, "package.json")
+	hasPkg := false
+	if raw, err := os.ReadFile(pkgPath); err == nil {
+		hasPkg = true
+		var pkg struct {
+			Scripts map[string]string `json:"scripts"`
+		}
+		if json.Unmarshal(raw, &pkg) == nil {
+			testScript := strings.ToLower(strings.TrimSpace(pkg.Scripts["test"]))
+			switch {
+			case strings.Contains(testScript, "vitest"):
+				return "vitest"
+			case strings.Contains(testScript, "jest"):
+				return "jest"
+			case strings.Contains(testScript, "bun test"):
+				return "bun"
+			}
+		}
+	}
+	if hasAnyGlob(dir, "vitest.config.*") {
+		return "vitest"
+	}
+	if hasAnyGlob(dir, "jest.config.*") {
+		return "jest"
+	}
+	for _, bunMarker := range []string{"bunfig.toml", "bun.lock", "bun.lockb"} {
+		if _, err := os.Stat(filepath.Join(dir, bunMarker)); err == nil {
+			return "bun"
+		}
+	}
+	if hasPkg {
+		return "npm"
+	}
+	return ""
+}
+
+func hasAnyGlob(dir, pattern string) bool {
+	matches, err := filepath.Glob(filepath.Join(dir, pattern))
+	return err == nil && len(matches) > 0
 }
 
 func shouldDiscoverTestsDir(dir string) bool {
@@ -278,16 +348,93 @@ func buildUnittestArgs(dir, target, filter string) []string {
 	return args
 }
 
-func buildTestCommand(ctx context.Context, dir, runner, target, filter string) (string, []string, error) {
+func resolveCargoPackageTarget(dir, target string) (string, bool) {
+	if strings.HasPrefix(target, "-p ") {
+		if pkg := strings.TrimSpace(strings.TrimPrefix(target, "-p ")); pkg != "" {
+			return pkg, true
+		}
+	}
+	for _, prefix := range []string{"package:", "pkg:"} {
+		if strings.HasPrefix(target, prefix) {
+			if pkg := strings.TrimSpace(strings.TrimPrefix(target, prefix)); pkg != "" {
+				return pkg, true
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tests", target+".rs")); err == nil {
+		return "", false
+	}
+	cargoPath := filepath.Join(dir, "Cargo.toml")
+	raw, err := os.ReadFile(cargoPath)
+	if err != nil {
+		return "", false
+	}
+	var manifest struct {
+		Package struct {
+			Name string `toml:"name"`
+		} `toml:"package"`
+		Workspace struct {
+			Members []string `toml:"members"`
+		} `toml:"workspace"`
+	}
+	if err := toml.Unmarshal(raw, &manifest); err != nil {
+		return "", false
+	}
+	if manifest.Package.Name == target {
+		return target, true
+	}
+	for _, memberPattern := range manifest.Workspace.Members {
+		memberPaths, err := filepath.Glob(filepath.Join(dir, memberPattern))
+		if err != nil {
+			continue
+		}
+		for _, memberDir := range memberPaths {
+			if filepath.Base(memberDir) == target {
+				return target, true
+			}
+			memberRaw, err := os.ReadFile(filepath.Join(memberDir, "Cargo.toml"))
+			if err != nil {
+				continue
+			}
+			var memberManifest struct {
+				Package struct {
+					Name string `toml:"name"`
+				} `toml:"package"`
+			}
+			if toml.Unmarshal(memberRaw, &memberManifest) == nil && memberManifest.Package.Name == target {
+				return target, true
+			}
+		}
+	}
+	return "", false
+}
+
+func resolveRunnerBin(name string, hasExecutor bool) (string, error) {
+	if bin, err := exec.LookPath(name); err == nil {
+		return bin, nil
+	}
+	if hasExecutor {
+		return name, nil
+	}
+	return "", fmt.Errorf("%s binary not found in PATH", name)
+}
+
+func buildTestCommand(ctx context.Context, dir, runner, target, filter string, verbose, hasExecutor bool) (string, []string, error) {
 	target = strings.TrimSpace(target)
 	filter = strings.TrimSpace(filter)
 	switch runner {
 	case "go":
-		bin, err := exec.LookPath("go")
+		bin, err := resolveRunnerBin("go", hasExecutor)
 		if err != nil {
-			return "", nil, errors.New("go binary not found in PATH")
+			return "", nil, err
 		}
-		args := []string{"test", "-v", "-count=1"}
+		args := []string{"test"}
+		if verbose {
+			args = append(args, "-v")
+		} else {
+			args = append(args, "-json")
+		}
+		args = append(args, "-count=1")
 		if filter != "" {
 			args = append(args, "-run", filter)
 		}
@@ -311,43 +458,178 @@ func buildTestCommand(ctx context.Context, dir, runner, target, filter string) (
 		}
 		return bin, args, nil
 	case "unittest":
-		pyBin, err := exec.LookPath("python3")
+		pyBin, err := resolveRunnerBin("python3", hasExecutor)
 		if err != nil {
-			return "", nil, errors.New("python3 binary not found in PATH")
+			return "", nil, err
 		}
 		return pyBin, buildUnittestArgs(dir, target, filter), nil
 	case "cargo":
-		bin, err := exec.LookPath("cargo")
+		bin, err := resolveRunnerBin("cargo", hasExecutor)
 		if err != nil {
-			return "", nil, errors.New("cargo binary not found in PATH")
+			return "", nil, err
 		}
 		args := []string{"test"}
 		if target != "" {
-			args = append(args, "--test", target)
+			if pkg, ok := resolveCargoPackageTarget(dir, target); ok {
+				args = append(args, "-p", pkg)
+			} else {
+				args = append(args, "--test", target)
+			}
 		}
 		if filter != "" {
 			args = append(args, filter)
 		}
 		return bin, args, nil
-	case "npm":
-		bin, err := exec.LookPath("npm")
+	case "bun":
+		bin, err := resolveRunnerBin("bun", hasExecutor)
 		if err != nil {
-			return "", nil, errors.New("npm binary not found in PATH")
+			return "", nil, err
 		}
 		args := []string{"test"}
-		if filter != "" || target != "" {
+		if filter != "" {
+			args = append(args, "-t", filter)
+		}
+		if target != "" {
+			args = append(args, target)
+		}
+		return bin, args, nil
+	case "vitest":
+		bin, err := resolveRunnerBin("npx", hasExecutor)
+		if err != nil {
+			return "", nil, err
+		}
+		args := []string{"vitest", "run"}
+		if filter != "" {
+			args = append(args, "-t", filter)
+		}
+		if target != "" {
+			args = append(args, target)
+		}
+		return bin, args, nil
+	case "jest":
+		bin, err := resolveRunnerBin("npx", hasExecutor)
+		if err != nil {
+			return "", nil, err
+		}
+		args := []string{"jest"}
+		if filter != "" {
+			args = append(args, "-t", filter)
+		}
+		if target != "" {
+			args = append(args, target)
+		}
+		return bin, args, nil
+	case "npm":
+		bin, err := resolveRunnerBin("npm", hasExecutor)
+		if err != nil {
+			return "", nil, err
+		}
+		args := []string{"test"}
+		if target != "" || filter != "" {
 			args = append(args, "--")
-			if filter != "" {
-				args = append(args, filter)
-			}
 			if target != "" {
 				args = append(args, target)
+			}
+			if filter != "" {
+				args = append(args, filter)
 			}
 		}
 		return bin, args, nil
 	default:
 		return "", nil, fmt.Errorf("unsupported test runner %q (use command=... for arbitrary runners)", runner)
 	}
+}
+
+type goTestJSONEvent struct {
+	Action  string `json:"Action"`
+	Package string `json:"Package"`
+	Test    string `json:"Test"`
+	Output  string `json:"Output"`
+}
+
+func parseGoTestJSON(raw string) (passed, failed int, failedTests []string, compact string, ok bool) {
+	type testKey struct {
+		pkg  string
+		test string
+	}
+	testOutputs := make(map[testKey][]string)
+	var pkgLines []string
+	var nonJSONLines []string
+	failedKeys := make(map[testKey]bool)
+	var failedOrder []testKey
+	goPkgPassed := 0
+	goPkgFailed := 0
+	var goPkgFailedNames []string
+	jsonEvents := 0
+
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "{") {
+			nonJSONLines = append(nonJSONLines, line)
+			continue
+		}
+		var ev goTestJSONEvent
+		if err := json.Unmarshal([]byte(trimmed), &ev); err != nil || ev.Action == "" {
+			nonJSONLines = append(nonJSONLines, line)
+			continue
+		}
+		jsonEvents++
+		switch ev.Action {
+		case "output":
+			if ev.Test != "" {
+				k := testKey{pkg: ev.Package, test: ev.Test}
+				testOutputs[k] = append(testOutputs[k], strings.TrimRight(ev.Output, "\r\n"))
+			} else if out := strings.TrimRight(ev.Output, "\r\n"); out != "" {
+				pkgLines = append(pkgLines, out)
+			}
+		case "pass":
+			if ev.Test != "" {
+				passed++
+			} else if ev.Package != "" {
+				goPkgPassed++
+			}
+		case "fail":
+			if ev.Test != "" {
+				failed++
+				failedTests = append(failedTests, ev.Test)
+				k := testKey{pkg: ev.Package, test: ev.Test}
+				if !failedKeys[k] {
+					failedKeys[k] = true
+					failedOrder = append(failedOrder, k)
+				}
+			} else if ev.Package != "" {
+				goPkgFailed++
+				goPkgFailedNames = append(goPkgFailedNames, ev.Package)
+			}
+		}
+	}
+	if jsonEvents == 0 {
+		return 0, 0, nil, "", false
+	}
+	if passed == 0 && goPkgPassed > 0 {
+		passed = goPkgPassed
+	}
+	if failed == 0 && goPkgFailed > 0 {
+		failed = goPkgFailed
+		failedTests = append(failedTests, goPkgFailedNames...)
+	}
+
+	var outLines []string
+	outLines = append(outLines, nonJSONLines...)
+	for _, k := range failedOrder {
+		outLines = append(outLines, testOutputs[k]...)
+	}
+	for _, l := range pkgLines {
+		t := strings.TrimSpace(l)
+		if t == "PASS" || t == "FAIL" {
+			continue
+		}
+		outLines = append(outLines, l)
+	}
+	return passed, failed, failedTests, strings.Join(outLines, "\n"), true
 }
 
 func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTests []string) {
@@ -412,7 +694,7 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 				failed++
 				failedTests = append(failedTests, m[1])
 			}
-		default: // npm, custom
+		default: // npm, vitest, jest, bun, custom
 			if m := goPassRe.FindStringSubmatch(line); len(m) == 2 {
 				goVerbosePassed++
 			} else if m := goFailRe.FindStringSubmatch(line); len(m) == 2 {
@@ -439,6 +721,14 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 				}
 			} else if m := pytestFailRe.FindStringSubmatch(line); len(m) == 2 && !strings.HasPrefix(m[1], "(") {
 				failedTests = append(failedTests, m[1])
+			} else if m := bunFailNameRe.FindStringSubmatch(line); len(m) == 2 {
+				failedTests = append(failedTests, strings.TrimSpace(m[1]))
+			} else if m := jestFailNameRe.FindStringSubmatch(line); len(m) == 2 {
+				failedTests = append(failedTests, strings.TrimSpace(m[1]))
+			} else if (runner == "vitest") && vitestFailNameRe.MatchString(line) {
+				if m := vitestFailNameRe.FindStringSubmatch(line); len(m) == 2 {
+					failedTests = append(failedTests, strings.TrimSpace(m[1]))
+				}
 			}
 			if m := pytestPassCountRe.FindStringSubmatch(line); len(m) == 2 {
 				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryPassed {
@@ -455,12 +745,22 @@ func parseTestOutput(runner, raw string, ok bool) (passed, failed int, failedTes
 					summaryPassed = n
 				}
 			}
-			if m := nodeTestPassRe.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 {
+			if m := nodeTestPassRe.FindStringSubmatch(line); len(m) == 2 {
 				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryPassed {
 					summaryPassed = n
 				}
 			}
-			if m := nodeTestFailRe.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 {
+			if m := nodeTestFailRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryFailed {
+					summaryFailed = n
+				}
+			}
+			if m := bunPassCountRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryPassed {
+					summaryPassed = n
+				}
+			}
+			if m := bunFailCountRe.FindStringSubmatch(line); len(m) == 2 {
 				if n, err := strconv.Atoi(m[1]); err == nil && n > summaryFailed {
 					summaryFailed = n
 				}

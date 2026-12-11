@@ -25,8 +25,10 @@ type filePatch struct {
 }
 
 type patchHunk struct {
-	OldStart int
-	Lines    []string
+	OldStart     int
+	Lines        []string
+	OldNoNewline bool
+	NewNoNewline bool
 }
 
 type pendingPatchWrite struct {
@@ -291,15 +293,18 @@ func parseUnifiedDiff(raw string) ([]filePatch, error) {
 		}
 	}
 
+	var lastLineKind byte
 	for _, line := range lines {
 		switch {
 		case strings.HasPrefix(line, "--- "):
 			flushFile()
+			lastLineKind = 0
 			cur = &filePatch{OldPath: cleanHeader(line[4:], "a/")}
 		case strings.HasPrefix(line, "+++ ") && cur != nil:
 			cur.NewPath = cleanHeader(line[4:], "b/")
 		case strings.HasPrefix(line, "@@ ") && cur != nil:
 			flushHunk()
+			lastLineKind = 0
 			m := hunkHeaderRe.FindStringSubmatch(line)
 			if m == nil {
 				return nil, fmt.Errorf("invalid hunk header %q", line)
@@ -309,7 +314,17 @@ func parseUnifiedDiff(raw string) ([]filePatch, error) {
 		case curHunk != nil:
 			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
 				curHunk.Lines = append(curHunk.Lines, line)
+				lastLineKind = line[0]
 			} else if strings.HasPrefix(line, `\ No newline`) {
+				switch lastLineKind {
+				case '-':
+					curHunk.OldNoNewline = true
+				case '+':
+					curHunk.NewNoNewline = true
+				case ' ':
+					curHunk.OldNoNewline = true
+					curHunk.NewNoNewline = true
+				}
 				continue
 			} else if line == "" {
 				// Trailing empty line at EOF of patch string.
@@ -321,11 +336,25 @@ func parseUnifiedDiff(raw string) ([]filePatch, error) {
 	return patches, nil
 }
 
+func detectDominantEOL(s string) string {
+	crlf := strings.Count(s, "\r\n")
+	lf := strings.Count(s, "\n") - crlf
+	if crlf > 0 && crlf >= lf {
+		return "\r\n"
+	}
+	return "\n"
+}
+
 func applyHunks(orig string, hunks []patchHunk) (string, error) {
-	trailingNL := strings.HasSuffix(orig, "\n")
+	eol := detectDominantEOL(orig)
+	normOrig := strings.ReplaceAll(orig, "\r\n", "\n")
+	trailingNL := strings.HasSuffix(normOrig, "\n")
+	if orig == "" {
+		trailingNL = true
+	}
 	var lines []string
-	if orig != "" {
-		trimmed := strings.TrimSuffix(orig, "\n")
+	if normOrig != "" {
+		trimmed := strings.TrimSuffix(normOrig, "\n")
 		lines = strings.Split(trimmed, "\n")
 	}
 	offset := 0
@@ -351,19 +380,27 @@ func applyHunks(orig string, hunks []patchHunk) (string, error) {
 			}
 			return "", fmt.Errorf("hunk %d failed to match context near line %d:\n%s", hi+1, h.OldStart, snippet)
 		}
+		touchesEOF := pos+len(expected) == len(lines)
 		next := make([]string, 0, len(lines)-len(expected)+len(replacement))
 		next = append(next, lines[:pos]...)
 		next = append(next, replacement...)
 		next = append(next, lines[pos+len(expected):]...)
 		lines = next
 		offset += len(replacement) - len(expected)
+		if touchesEOF {
+			if h.NewNoNewline {
+				trailingNL = false
+			} else if h.OldNoNewline {
+				trailingNL = true
+			}
+		}
 	}
 	if len(lines) == 0 {
 		return "", nil
 	}
-	out := strings.Join(lines, "\n")
-	if trailingNL || orig == "" {
-		out += "\n"
+	out := strings.Join(lines, eol)
+	if trailingNL {
+		out += eol
 	}
 	return out, nil
 }

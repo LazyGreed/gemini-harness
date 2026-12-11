@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -98,18 +99,22 @@ func Load(workspaceRoot string) (Config, bool, error) {
 	return cfg, true, nil
 }
 
+func hasBlockingOnEditConfig(hcfg Config) bool {
+	for _, r := range hcfg.OnEdit {
+		if strings.TrimSpace(r.Command) != "" && r.BlockOnFail != nil && *r.BlockOnFail {
+			return true
+		}
+	}
+	return false
+}
+
 // HasBlockingOnEdit reports whether workspaceRoot configures any blocking on_edit hooks.
 func HasBlockingOnEdit(workspaceRoot string) (bool, error) {
 	hcfg, exists, err := Load(workspaceRoot)
 	if !exists || err != nil {
 		return false, err
 	}
-	for _, r := range hcfg.OnEdit {
-		if strings.TrimSpace(r.Command) != "" && r.BlockOnFail != nil && *r.BlockOnFail {
-			return true, nil
-		}
-	}
-	return false, nil
+	return hasBlockingOnEditConfig(hcfg), nil
 }
 
 // SnapshotEditBackups captures bounded pre-edit snapshots of regular files (and missing-file markers).
@@ -240,8 +245,15 @@ func runShellHook(ctx context.Context, run CommandRunner, cwd, command string, t
 // RunOnEdit runs matching on_edit hooks for each edited path.
 func RunOnEdit(ctx context.Context, workspaceRoot string, paths []string, run CommandRunner) ([]Outcome, error) {
 	hcfg, exists, err := Load(workspaceRoot)
-	if !exists || err != nil || len(hcfg.OnEdit) == 0 || len(paths) == 0 {
+	if !exists || err != nil {
 		return nil, err
+	}
+	return runOnEditWithConfig(ctx, hcfg, paths, run)
+}
+
+func runOnEditWithConfig(ctx context.Context, hcfg Config, paths []string, run CommandRunner) ([]Outcome, error) {
+	if len(hcfg.OnEdit) == 0 || len(paths) == 0 {
+		return nil, nil
 	}
 	outcomes := make([]Outcome, 0)
 	for _, p := range paths {
@@ -314,13 +326,18 @@ func RunWithEditMiddleware(
 	opts EditMiddlewareOptions,
 	apply func() (map[string]any, []string, error),
 ) (map[string]any, error) {
-	var backups []FileBackup
+	var (
+		hcfg     Config
+		hasHooks bool
+		backups  []FileBackup
+	)
 	if !opts.DryRun {
-		blocking, err := HasBlockingOnEdit(opts.WorkspaceRoot)
+		var err error
+		hcfg, hasHooks, err = Load(opts.WorkspaceRoot)
 		if err != nil {
 			return nil, err
 		}
-		if blocking && len(opts.PreEditPaths) > 0 {
+		if hasHooks && hasBlockingOnEditConfig(hcfg) && len(opts.PreEditPaths) > 0 {
 			backups, err = SnapshotEditBackups(opts.WorkspaceRoot, opts.PreEditPaths, opts.HostMode)
 			if err != nil {
 				return nil, fmt.Errorf("pre-edit backup failed: %w", err)
@@ -336,8 +353,8 @@ func RunWithEditMiddleware(
 		return res, nil
 	}
 
-	if len(editedPaths) > 0 {
-		hookRes, hookErr := RunOnEdit(ctx, opts.WorkspaceRoot, editedPaths, opts.RunCommand)
+	if hasHooks && len(editedPaths) > 0 {
+		hookRes, hookErr := runOnEditWithConfig(ctx, hcfg, editedPaths, opts.RunCommand)
 		if hookErr != nil {
 			if len(backups) > 0 {
 				if rbErr := RestoreEditBackups(backups); rbErr != nil {
@@ -358,19 +375,28 @@ func RunWithEditMiddleware(
 		}
 		diagCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		diags := make([]any, 0, len(diagPaths))
-		for _, p := range diagPaths {
-			fd, diagErr := opts.Diagnostics(diagCtx, p)
-			if diagErr != nil {
-				entry := map[string]any{"path": p, "error": diagErr.Error()}
-				if errors.Is(diagErr, context.DeadlineExceeded) {
-					entry["timed_out"] = true
+		diags := make([]any, len(diagPaths))
+		sem := make(chan struct{}, 5)
+		var wg sync.WaitGroup
+		for i, p := range diagPaths {
+			wg.Add(1)
+			go func(idx int, path string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				fd, diagErr := opts.Diagnostics(diagCtx, path)
+				if diagErr != nil {
+					entry := map[string]any{"path": path, "error": diagErr.Error()}
+					if errors.Is(diagErr, context.DeadlineExceeded) {
+						entry["timed_out"] = true
+					}
+					diags[idx] = entry
+					return
 				}
-				diags = append(diags, entry)
-				continue
-			}
-			diags = append(diags, fd)
+				diags[idx] = fd
+			}(i, p)
 		}
+		wg.Wait()
 		res["diagnostics"] = diags
 	}
 	return res, nil

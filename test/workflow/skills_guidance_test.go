@@ -548,6 +548,20 @@ func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 	if strField(pathDocs[0].(map[string]any), "dir") != "." || strField(pathDocs[3].(map[string]any), "dir") != "src/nested" {
 		t.Fatalf("unexpected ancestor ordering in path_guidance: %v", pathDocs)
 	}
+	// Root docs already included in effective_context.merged_content have Content cleared while keeping metadata.
+	for i := 0; i < 3; i++ {
+		rootDoc := pathDocs[i].(map[string]any)
+		if strField(rootDoc, "content") != "" {
+			t.Fatalf("expected deduplicated root path_guidance[%d] to omit content, got %v", i, rootDoc)
+		}
+		if sz, _ := rootDoc["size_bytes"].(float64); sz <= 0 {
+			t.Fatalf("expected deduplicated root path_guidance[%d] to retain size_bytes, got %v", i, rootDoc)
+		}
+	}
+	// Nested docs (dir != ".") still include full content.
+	if !strings.Contains(strField(pathDocs[3].(map[string]any), "content"), "NESTED-SCOPE-RULE") {
+		t.Fatalf("expected nested path_guidance[3] to keep full content, got %v", pathDocs[3])
+	}
 
 	directDocs, err := m.GuidanceForPath("guidance", "src/nested")
 	if err != nil {
@@ -555,6 +569,9 @@ func TestGuidanceClaudeFallbackAndNestedDiscovery(t *testing.T) {
 	}
 	if len(directDocs) != 5 || directDocs[3].Name != "AGENTS.md" || directDocs[4].Name != "CLAUDE.md" {
 		t.Fatalf("unexpected GuidanceForPath result: %+v", directDocs)
+	}
+	if directDocs[0].Content == "" {
+		t.Fatalf("direct GuidanceForPath must still return full root content: %+v", directDocs[0])
 	}
 
 	// 4. Reject path traversal and protected segments.

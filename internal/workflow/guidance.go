@@ -276,6 +276,23 @@ func (ws workspaceService) guidanceForPath(root, targetPath string) ([]NestedGui
 	return docs, nil
 }
 
+func deduplicateRootPathGuidance(docs []NestedGuidanceDocument, effective EffectiveContext) []NestedGuidanceDocument {
+	if len(docs) == 0 || effective.MergedContent == "" || len(effective.Documents) == 0 {
+		return docs
+	}
+	out := make([]NestedGuidanceDocument, len(docs))
+	copy(out, docs)
+	for i := range out {
+		if out[i].Dir != "." {
+			continue
+		}
+		if _, ok := effective.Documents[out[i].Name]; ok {
+			out[i].Content = ""
+		}
+	}
+	return out
+}
+
 func (ws workspaceService) resolveTargetUnderRoot(root, raw string) (string, string, error) {
 	candidate := raw
 	if filepath.IsAbs(candidate) {

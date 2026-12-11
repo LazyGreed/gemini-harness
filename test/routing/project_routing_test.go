@@ -198,3 +198,28 @@ func TestApplyProjectRoutingProjectAlias(t *testing.T) {
 		t.Fatalf("expected project alias stripped from job_start: %#v", jobOut)
 	}
 }
+
+func TestJoinProjectPathAvoidsDoublePrefix(t *testing.T) {
+	cases := []struct {
+		root string
+		raw  string
+		want string
+	}{
+		{"projects/alpha", "", "projects/alpha"},
+		{"projects/alpha", ".", "projects/alpha"},
+		{"projects/alpha", "projects/alpha", "projects/alpha"},
+		{"projects/alpha/", "projects/alpha", "projects/alpha"},
+		{"projects/alpha", "projects/alpha/sub/file.go", filepath.Join("projects", "alpha", "sub", "file.go")},
+		{"projects/alpha/", "./projects/alpha/sub/file.go", filepath.Join("projects", "alpha", "sub", "file.go")},
+		{"projects/alpha", "projects/alpha-beta/file.go", filepath.Join("projects", "alpha", "projects", "alpha-beta", "file.go")},
+		{"projects/alpha", "sub/file.go", filepath.Join("projects", "alpha", "sub", "file.go")},
+		{".", "sub/file.go", filepath.Join("sub", "file.go")},
+		{"projects/alpha", "/abs/path.go", "/abs/path.go"},
+		{"projects/alpha", "~/notes.md", "~/notes.md"},
+	}
+	for _, tc := range cases {
+		if got := routing.JoinProjectPath(tc.root, tc.raw); got != tc.want {
+			t.Fatalf("JoinProjectPath(%q, %q) = %q, want %q", tc.root, tc.raw, got, tc.want)
+		}
+	}
+}

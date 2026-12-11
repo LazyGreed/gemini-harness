@@ -158,3 +158,99 @@ func TestCheckpointListSurfacesCorruptManifestAndRestoreRollsBack(t *testing.T) 
 		t.Fatalf("expected List() to surface corrupt manifest error, got %v", err)
 	}
 }
+
+func TestCheckpointNewFileTrackingAndRestoreRemovesCreatedFile(t *testing.T) {
+	root := t.TempDir()
+	existing := filepath.Join(root, "existing.txt")
+	newFile := filepath.Join(root, "sub", "created.txt")
+	testutil.WriteFile(t, existing, "before\n")
+
+	m, err := checkpoint.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cp, err := m.Create("with-new-file", []string{"existing.txt", "sub/created.txt"})
+	if err != nil {
+		t.Fatalf("Create with non-existent path failed: %v", err)
+	}
+	if len(cp.Files) != 2 || !cp.Files[0].Existed || cp.Files[1].Existed {
+		t.Fatalf("expected Files[0].Existed=true and Files[1].Existed=false, got %+v", cp.Files)
+	}
+
+	// Mutate existing file and create the previously non-existent file.
+	testutil.WriteFile(t, existing, "after\n")
+	testutil.WriteFile(t, newFile, "brand-new\n")
+
+	restored, err := m.Restore(cp.ID)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(restored) != 2 {
+		t.Fatalf("expected 2 restored paths, got %v", restored)
+	}
+	if got := testutil.ReadFile(t, existing); got != "before\n" {
+		t.Fatalf("expected existing.txt reverted to before, got %q", got)
+	}
+	if _, err := os.Stat(newFile); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created file %q to be removed on restore, stat err=%v", newFile, err)
+	}
+
+	// Idempotent restore when new file is already absent.
+	if _, err := m.Restore(cp.ID); err != nil {
+		t.Fatalf("second Restore when file already absent failed: %v", err)
+	}
+}
+
+func TestAutoCheckpointRingBufferPreservesManualCheckpoints(t *testing.T) {
+	root := t.TempDir()
+	testutil.WriteFile(t, filepath.Join(root, "app.txt"), "v0\n")
+
+	m, err := checkpoint.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	man1, err := m.Create("manual-one", []string{"app.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	man2, err := m.Create("manual-two", []string{"app.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var autoIDs []string
+	for _, label := range []string{"auto-a", "auto-b", "auto-c", "auto-d", "auto-e"} {
+		cp, err := m.AutoCheckpoint(label, []string{"app.txt"}, 3)
+		if err != nil {
+			t.Fatalf("AutoCheckpoint %s: %v", label, err)
+		}
+		if !cp.Auto {
+			t.Fatalf("expected Auto=true on %+v", cp)
+		}
+		autoIDs = append(autoIDs, cp.ID)
+	}
+
+	list, err := m.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 5 {
+		t.Fatalf("expected 2 manual + 3 auto checkpoints = 5, got %d: %+v", len(list), list)
+	}
+	present := make(map[string]bool, len(list))
+	for _, cp := range list {
+		present[cp.ID] = true
+	}
+	for _, mustKeep := range []string{man1.ID, man2.ID, autoIDs[2], autoIDs[3], autoIDs[4]} {
+		if !present[mustKeep] {
+			t.Fatalf("expected checkpoint %s to be preserved, present=%v", mustKeep, present)
+		}
+	}
+	for _, mustPrune := range []string{autoIDs[0], autoIDs[1]} {
+		if present[mustPrune] {
+			t.Fatalf("expected oldest auto-checkpoint %s to be pruned", mustPrune)
+		}
+	}
+}

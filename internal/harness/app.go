@@ -307,6 +307,7 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 		return routing.ApplyProjectRouting(ctx, opName, args, app.ResolveProjectRoot)
 	})
 	app.dispatch.SetPostProcessor(app.postProcessOutput)
+	app.dispatch.SetBatchSpiller(app.spillBatchItem)
 	if app.piext != nil {
 		app.wirePiExtHooks()
 	}
@@ -512,6 +513,20 @@ func (app *Application) Close() error {
 	}
 	if app.artifacts != nil {
 		errs = append(errs, app.artifacts.Close())
+	}
+	if app.semantic != nil {
+		errs = append(errs, app.semantic.Close())
+	}
+	app.semanticMu.Lock()
+	extIndexes := make([]*semantic.Index, 0, len(app.externalSemantic))
+	for _, idx := range app.externalSemantic {
+		if idx != nil {
+			extIndexes = append(extIndexes, idx)
+		}
+	}
+	app.semanticMu.Unlock()
+	for _, idx := range extIndexes {
+		errs = append(errs, idx.Close())
 	}
 	if app.workflow != nil {
 		errs = append(errs, app.workflow.Close())

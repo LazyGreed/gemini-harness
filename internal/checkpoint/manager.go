@@ -19,28 +19,36 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
+const defaultMaxAutoCheckpoints = 20
+
 // Entry describes one backed-up file in a workspace checkpoint.
 type Entry struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-	Mode   uint32 `json:"mode"`
-	Blob   string `json:"blob"`
+	Path    string `json:"path"`
+	Existed bool   `json:"existed"`
+	SHA256  string `json:"sha256,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
+	Blob    string `json:"blob,omitempty"`
 }
 
 // Manifest describes a restorable workspace checkpoint.
 type Manifest struct {
 	ID        string    `json:"checkpoint_id"`
 	Label     string    `json:"label,omitempty"`
+	Auto      bool      `json:"auto,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	Files     []Entry   `json:"files"`
 }
 
+// Checkpoint is a domain alias for Manifest.
+type Checkpoint = Manifest
+
 // Manager stores and restores workspace file snapshots under .harness/private/checkpoints.
 type Manager struct {
-	root string
-	dir  string
-	mu   sync.Mutex
+	root          string
+	dir           string
+	mu            sync.Mutex
+	lastCreatedAt time.Time
 }
 
 // New creates a checkpoint manager rooted at workspaceRoot.
@@ -116,20 +124,52 @@ func (m *Manager) List() ([]Manifest, error) {
 	return out, nil
 }
 
-func (m *Manager) create(label string, paths []string) (any, error) {
-	if len(paths) == 0 {
-		return nil, errors.New("paths must contain at least one workspace-relative file")
-	}
-	if len(paths) > 100 {
-		return nil, errors.New("checkpoint supports at most 100 files")
+// Create snapshots the specified workspace-relative paths into a manual checkpoint.
+// Non-existent target paths are recorded with Existed: false so Restore removes newly created files.
+func (m *Manager) Create(label string, paths []string) (Checkpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.createLocked(label, paths, false)
+}
+
+// AutoCheckpoint snapshots paths into an auto-checkpoint and prunes the oldest
+// auto-checkpoints beyond maxKeep without deleting manual checkpoints.
+func (m *Manager) AutoCheckpoint(label string, paths []string, maxKeep int) (Checkpoint, error) {
+	if maxKeep <= 0 {
+		maxKeep = defaultMaxAutoCheckpoints
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	cp, err := m.createLocked(label, paths, true)
+	if err != nil {
+		return Checkpoint{}, err
+	}
+	if err := m.pruneAutoCheckpointsLocked(maxKeep); err != nil {
+		return cp, err
+	}
+	return cp, nil
+}
+
+func (m *Manager) create(label string, paths []string) (any, error) {
+	mf, err := m.Create(label, paths)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "checkpoint": mf}, nil
+}
+
+func (m *Manager) createLocked(label string, paths []string, auto bool) (Checkpoint, error) {
+	if len(paths) == 0 {
+		return Checkpoint{}, errors.New("paths must contain at least one workspace-relative file")
+	}
+	if len(paths) > 100 {
+		return Checkpoint{}, errors.New("checkpoint supports at most 100 files")
+	}
 
 	id := newID()
 	cpDir := filepath.Join(m.dir, id)
 	if err := os.MkdirAll(cpDir, 0o700); err != nil {
-		return nil, err
+		return Checkpoint{}, err
 	}
 	cleanupDir := true
 	defer func() {
@@ -138,52 +178,111 @@ func (m *Manager) create(label string, paths []string) (any, error) {
 		}
 	}()
 
+	now := time.Now().UTC()
+	if !now.After(m.lastCreatedAt) {
+		now = m.lastCreatedAt.Add(time.Nanosecond)
+	}
+	m.lastCreatedAt = now
+
 	mf := Manifest{
 		ID:        id,
 		Label:     strings.TrimSpace(label),
-		CreatedAt: time.Now().UTC(),
+		Auto:      auto,
+		CreatedAt: now,
 	}
 	for i, rawPath := range paths {
 		abs, rel, err := m.resolveFile(rawPath)
 		if err != nil {
-			return nil, fmt.Errorf("path %q: %w", rawPath, err)
+			return Checkpoint{}, fmt.Errorf("path %q: %w", rawPath, err)
 		}
 		info, err := os.Lstat(abs)
+		if errors.Is(err, os.ErrNotExist) {
+			mf.Files = append(mf.Files, Entry{
+				Path:    rel,
+				Existed: false,
+			})
+			continue
+		}
 		if err != nil || !info.Mode().IsRegular() {
 			if err != nil {
-				return nil, fmt.Errorf("path %q must be an existing regular file: %w", rel, err)
+				return Checkpoint{}, fmt.Errorf("path %q must be a regular file: %w", rel, err)
 			}
-			return nil, fmt.Errorf("path %q must be an existing regular file", rel)
+			return Checkpoint{}, fmt.Errorf("path %q must be a regular file", rel)
 		}
 		data, err := safefs.ReadFileNoFollow(abs, 0)
 		if err != nil {
-			return nil, fmt.Errorf("path %q must be an existing regular file: %w", rel, err)
+			return Checkpoint{}, fmt.Errorf("path %q must be a regular file: %w", rel, err)
 		}
 		sum := sha256.Sum256(data)
 		blobName := fmt.Sprintf("f_%03d.blob", i)
 		if err := safefs.WriteFileAtomic(filepath.Join(cpDir, blobName), data, 0o600); err != nil {
-			return nil, err
+			return Checkpoint{}, err
 		}
 		mf.Files = append(mf.Files, Entry{
-			Path:   rel,
-			SHA256: hex.EncodeToString(sum[:]),
-			Size:   int64(len(data)),
-			Mode:   uint32(info.Mode().Perm()),
-			Blob:   blobName,
+			Path:    rel,
+			Existed: true,
+			SHA256:  hex.EncodeToString(sum[:]),
+			Size:    int64(len(data)),
+			Mode:    uint32(info.Mode().Perm()),
+			Blob:    blobName,
 		})
 	}
 	rawMF, err := json.MarshalIndent(mf, "", "  ")
 	if err != nil {
-		return nil, err
+		return Checkpoint{}, err
 	}
 	if err := safefs.WriteFileAtomic(filepath.Join(cpDir, "manifest.json"), rawMF, 0o600); err != nil {
-		return nil, err
+		return Checkpoint{}, err
 	}
 	cleanupDir = false
-	return map[string]any{"ok": true, "checkpoint": mf}, nil
+	return mf, nil
 }
 
-func (m *Manager) restore(id string) (any, error) {
+func (m *Manager) pruneAutoCheckpointsLocked(maxKeep int) error {
+	entries, err := os.ReadDir(m.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	autos := make([]Manifest, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(m.dir, e.Name(), "manifest.json"))
+		if err != nil {
+			continue
+		}
+		var mf Manifest
+		if err := json.Unmarshal(raw, &mf); err != nil {
+			continue
+		}
+		if mf.Auto {
+			autos = append(autos, mf)
+		}
+	}
+	if len(autos) <= maxKeep {
+		return nil
+	}
+	sort.Slice(autos, func(i, j int) bool {
+		if !autos[i].CreatedAt.Equal(autos[j].CreatedAt) {
+			return autos[i].CreatedAt.After(autos[j].CreatedAt)
+		}
+		return autos[i].ID > autos[j].ID
+	})
+	for _, old := range autos[maxKeep:] {
+		if err := os.RemoveAll(filepath.Join(m.dir, old.ID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Restore reverts all files recorded in checkpoint id, removing files that did not exist
+// when the checkpoint was created.
+func (m *Manager) Restore(id string) ([]string, error) {
 	if err := validateID(id); err != nil {
 		return nil, err
 	}
@@ -213,6 +312,30 @@ func (m *Manager) restore(id string) (any, error) {
 		if err != nil {
 			return nil, rollback(err)
 		}
+		// Backwards compatibility: older manifests without Existed always have a Blob.
+		existed := f.Existed || f.Blob != ""
+		if !existed {
+			linfo, lerr := os.Lstat(abs)
+			if errors.Is(lerr, os.ErrNotExist) {
+				restored = append(restored, rel)
+				continue
+			}
+			if lerr != nil {
+				return nil, rollback(lerr)
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+				return nil, rollback(fmt.Errorf("cannot remove non-regular or symlink path %q", rel))
+			}
+			if err := backups.Snapshot(abs); err != nil {
+				return nil, rollback(err)
+			}
+			if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, rollback(err)
+			}
+			restored = append(restored, rel)
+			continue
+		}
+
 		blob, err := os.ReadFile(filepath.Join(cpDir, f.Blob))
 		if err != nil {
 			return nil, rollback(fmt.Errorf("read checkpoint blob %q: %w", f.Blob, err))
@@ -240,6 +363,14 @@ func (m *Manager) restore(id string) (any, error) {
 			return nil, rollback(err)
 		}
 		restored = append(restored, rel)
+	}
+	return restored, nil
+}
+
+func (m *Manager) restore(id string) (any, error) {
+	restored, err := m.Restore(id)
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{"ok": true, "checkpoint_id": id, "restored": restored}, nil
 }

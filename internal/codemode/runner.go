@@ -196,6 +196,9 @@ func (r *Runner) callPlan(ctx context.Context, rawPlan any, args map[string]any)
 			}
 		}
 	}
+	if strings.TrimSpace(plan.ProjectID) == "" {
+		plan.ProjectID = strings.TrimSpace(argutil.Str(args, "project_id", ""))
+	}
 	return r.RunPlan(ctx, plan)
 }
 
@@ -346,7 +349,7 @@ func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *h
 		}
 		writeRPC(w, true, res, "")
 	case "parallel_read":
-		items, err := r.executeParallelReads(runCtx, body.Paths, body.Name, body.MaxConcurrency, maxCalls, callsUsed)
+		items, err := r.executeParallelReads(runCtx, body.Paths, body.Name, body.MaxConcurrency, maxCalls, callsUsed, defaultProjectID, body.Args)
 		if err != nil {
 			writeRPC(w, false, nil, err.Error())
 			return
@@ -635,7 +638,17 @@ async function parallel(tasks) {
 async function parallelRead(paths, opts = {}) {
   const name = (opts && opts.tool) ? opts.tool : "file_read";
   const max_concurrency = (opts && opts.maxConcurrency) ? opts.maxConcurrency : 0;
-  return rpc({ action: "parallel_read", name, paths: paths || [], max_concurrency });
+  const args = {};
+  if (opts && opts.args && typeof opts.args === "object") Object.assign(args, opts.args);
+  if (opts && opts.start_line !== undefined) args.start_line = opts.start_line;
+  if (opts && opts.startLine !== undefined) args.start_line = opts.startLine;
+  if (opts && opts.end_line !== undefined) args.end_line = opts.end_line;
+  if (opts && opts.endLine !== undefined) args.end_line = opts.endLine;
+  if (opts && opts.max_lines !== undefined) args.max_lines = opts.max_lines;
+  if (opts && opts.maxLines !== undefined) args.max_lines = opts.maxLines;
+  if (opts && opts.project_id !== undefined) args.project_id = opts.project_id;
+  if (opts && opts.projectId !== undefined) args.project_id = opts.projectId;
+  return rpc({ action: "parallel_read", name, paths: paths || [], max_concurrency, args });
 }
 const vars = {
   async set(key, value) { return rpc({ action: "var_set", key, value }); },
@@ -665,7 +678,12 @@ async function selectFields(value, fields) {
   if (ret !== undefined) text(ret);
   if (outputs.length > 0) process.stdout.write(outputs.join("\n"));
 })().catch(err => {
-  process.stderr.write(String(err && err.stack || err) + "\n");
+  const raw = String(err && err.stack || err);
+  const adjusted = raw.replace(/(<anonymous>|%5Beval%5D):(\d+)(:\d+)?/g, (m, src, ln, col) => {
+    const n = Number(ln);
+    return n > 2 ? src + ":" + (n - 2) + (col || "") : m;
+  });
+  process.stderr.write(adjusted + "\n");
   process.exit(1);
 });
 `
@@ -729,8 +747,13 @@ def parallel(tasks, max_workers=None):
         futs = [pool.submit(_run, item) for item in items]
         return [f.result() for f in futs]
 
-def parallel_read(paths, max_concurrency=0, tool="file_read"):
-    return _rpc({"action": "parallel_read", "name": tool, "paths": list(paths or []), "max_concurrency": max_concurrency})
+def parallel_read(paths, max_concurrency=0, tool="file_read", start_line=None, end_line=None, max_lines=None, project_id=None, args=None):
+    merged_args = dict(args) if isinstance(args, dict) else {}
+    if start_line is not None: merged_args["start_line"] = start_line
+    if end_line is not None: merged_args["end_line"] = end_line
+    if max_lines is not None: merged_args["max_lines"] = max_lines
+    if project_id is not None: merged_args["project_id"] = project_id
+    return _rpc({"action": "parallel_read", "name": tool, "paths": list(paths or []), "max_concurrency": max_concurrency, "args": merged_args})
 
 class _Vars:
     def set(self, key, value):

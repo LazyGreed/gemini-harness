@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -585,4 +586,136 @@ func TestStoreQueryRegexLineNumbersAndNarrowWindows(t *testing.T) {
 	if !errors.Is(err, contextmode.ErrInvalidRequest) {
 		t.Fatalf("invalid regex err = %v, want ErrInvalidRequest", err)
 	}
+}
+
+func TestStorePerPrincipalEvictionStartupTTLSweepAndLazyRawLoad(t *testing.T) {
+	t.Parallel()
+
+	t.Run("per_principal_eviction", func(t *testing.T) {
+		t.Parallel()
+		store, err := contextmode.NewStore(t.TempDir(), contextmode.IndexOptions{
+			MaxEntries:    2,
+			MaxTotalBytes: 1 << 20,
+			TTL:           time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		now := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
+		store.SetClock(func() time.Time { return now })
+
+		ctxA := contextmode.WithPrincipal(context.Background(), "principal-a")
+		ctxB := contextmode.WithPrincipal(context.Background(), "principal-b")
+
+		entryA, err := store.Index(ctxA, "a/first", "alpha payload\n", nil)
+		if err != nil {
+			t.Fatalf("Index A: %v", err)
+		}
+		now = now.Add(time.Second)
+		entryB1, err := store.Index(ctxB, "b/one", "beta one\n", nil)
+		if err != nil {
+			t.Fatalf("Index B1: %v", err)
+		}
+		now = now.Add(time.Second)
+		entryB2, err := store.Index(ctxB, "b/two", "beta two\n", nil)
+		if err != nil {
+			t.Fatalf("Index B2: %v", err)
+		}
+		now = now.Add(time.Second)
+		entryB3, err := store.Index(ctxB, "b/three", "beta three\n", nil)
+		if err != nil {
+			t.Fatalf("Index B3: %v", err)
+		}
+
+		// Noisy principal B evicts its own oldest entry (B1), NOT principal A's entry.
+		if _, err := store.Get(ctxA, entryA.ID); err != nil {
+			t.Fatalf("principal-a entry must not be evicted by principal-b: %v", err)
+		}
+		if _, err := store.Get(ctxB, entryB1.ID); !errors.Is(err, contextmode.ErrNotFound) {
+			t.Fatalf("expected principal-b oldest entry evicted, got %v", err)
+		}
+		if _, err := store.Get(ctxB, entryB2.ID); err != nil {
+			t.Fatalf("expected principal-b second entry retained, got %v", err)
+		}
+		if _, err := store.Get(ctxB, entryB3.ID); err != nil {
+			t.Fatalf("expected principal-b newest entry retained, got %v", err)
+		}
+	})
+
+	t.Run("startup_ttl_sweep", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		s1, err := contextmode.NewStore(dir, contextmode.IndexOptions{
+			TTL: 10 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("NewStore 1: %v", err)
+		}
+		s1.SetClock(func() time.Time { return time.Now().UTC().Add(-30 * time.Minute) })
+		expired, err := s1.Index(context.Background(), "stale/doc", "expired payload\n", nil)
+		if err != nil {
+			t.Fatalf("Index expired: %v", err)
+		}
+		s1.SetClock(func() time.Time { return time.Now().UTC() })
+		fresh, err := s1.Index(context.Background(), "fresh/doc", "fresh payload\n", nil)
+		if err != nil {
+			t.Fatalf("Index fresh: %v", err)
+		}
+		if err := s1.Close(); err != nil {
+			t.Fatalf("Close 1: %v", err)
+		}
+
+		// Reopening store triggers startup TTL sweep immediately.
+		s2, err := contextmode.NewStore(dir, contextmode.IndexOptions{
+			TTL: 10 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("NewStore 2: %v", err)
+		}
+		defer s2.Close()
+
+		if _, err := s2.Get(context.Background(), expired.ID); !errors.Is(err, contextmode.ErrNotFound) {
+			t.Fatalf("expected expired entry swept on NewStore startup, got %v", err)
+		}
+		if _, err := s2.Get(context.Background(), fresh.ID); err != nil {
+			t.Fatalf("expected fresh entry retained on NewStore startup, got %v", err)
+		}
+	})
+
+	t.Run("lazy_raw_load_skips_non_matching_entries", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		store, err := contextmode.NewStore(dir, contextmode.IndexOptions{})
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		ctx := context.Background()
+		matchEntry, err := store.Index(ctx, "match/doc", "unique_needle_token found here\n", nil)
+		if err != nil {
+			t.Fatalf("Index match: %v", err)
+		}
+		otherEntry, err := store.Index(ctx, "other/doc", "completely unrelated haystack text\n", nil)
+		if err != nil {
+			t.Fatalf("Index other: %v", err)
+		}
+
+		// Remove the .raw file of the non-matching entry to prove Query() does not read it from disk.
+		if err := os.Remove(filepath.Join(dir, string(otherEntry.ID)+".raw")); err != nil {
+			t.Fatalf("remove other .raw: %v", err)
+		}
+
+		res, err := store.Query(ctx, contextmode.QueryRequest{
+			Query: "unique_needle_token",
+		})
+		if err != nil {
+			t.Fatalf("lazy BM25 Query should not read non-matching .raw: %v", err)
+		}
+		if len(res.Hits) != 1 || res.Hits[0].EntryID != matchEntry.ID {
+			t.Fatalf("expected 1 hit for matchEntry, got %+v", res.Hits)
+		}
+	})
 }

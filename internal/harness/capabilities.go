@@ -343,11 +343,6 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 		query := argutil.Str(args, "query", "")
 		kind := semantic.SymbolKind(strings.TrimSpace(argutil.Str(args, "kind", "")))
 		pathFilter := resolvedFilter
-		fetchLimit := limit
-		if pathFilter != "" && pathFilter != "." {
-			fetchLimit = 500
-		}
-		syms := idx.Symbols(query, kind, fetchLimit)
 		if pathFilter != "" {
 			cleanFilter := filepath.ToSlash(filepath.Clean(pathFilter))
 			if filepath.IsAbs(cleanFilter) {
@@ -355,24 +350,9 @@ func (app *Application) callSemantic(ctx context.Context, name string, args map[
 					cleanFilter = filepath.ToSlash(filepath.Clean(rel))
 				}
 			}
-			cleanFilter = strings.TrimPrefix(cleanFilter, "./")
-			if cleanFilter != "" && cleanFilter != "." {
-				prefix := cleanFilter + "/"
-				filtered := make([]semantic.Symbol, 0, min(len(syms), limit))
-				for _, sym := range syms {
-					p := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(sym.File)), "./")
-					if p == cleanFilter || strings.HasPrefix(p, prefix) {
-						filtered = append(filtered, sym)
-						if len(filtered) >= limit {
-							break
-						}
-					}
-				}
-				syms = filtered
-			} else if len(syms) > limit {
-				syms = syms[:limit]
-			}
+			pathFilter = strings.TrimPrefix(cleanFilter, "./")
 		}
+		syms := idx.SymbolsInPath(query, pathFilter, kind, limit)
 		resp := map[string]any{"ok": true, "symbols": syms, "count": len(syms)}
 		if autoStats != nil {
 			resp["auto_indexed"] = true

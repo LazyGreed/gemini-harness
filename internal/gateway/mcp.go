@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/oauth"
@@ -667,7 +668,10 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call RPCMessag
 		if !supportedProtocol(version) {
 			version = currentProtocol
 		}
-		capabilities := map[string]any{"tools": struct{}{}, "resources": struct{}{}}
+		capabilities := map[string]any{
+			"tools":     map[string]bool{"listChanged": true},
+			"resources": struct{}{},
+		}
 		if s.cfg.ListPrompts != nil {
 			capabilities["prompts"] = struct{}{}
 		}
@@ -677,6 +681,15 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, call RPCMessag
 			"instructions": initializeInstructions,
 		})
 	case "ping":
+		rpcResult(w, call.ID, struct{}{})
+	case "logging/setLevel":
+		var params struct {
+			Level string `json:"level"`
+		}
+		if len(call.Params) > 0 && json.Unmarshal(call.Params, &params) != nil {
+			rpcError(w, http.StatusOK, call.ID, -32602, "Invalid logging/setLevel parameters")
+			return
+		}
 		rpcResult(w, call.ID, struct{}{})
 	case "tools/list":
 		rpcResult(w, call.ID, struct {
@@ -744,6 +757,8 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 	if token, ok := extractProgressToken(params); ok && acceptsEventStream(r.Header.Values("Accept")) {
 		if flusher, canFlush := w.(http.Flusher); canFlush {
 			sse = newSSEResponder(w, flusher, token)
+			s.registerSSE(sse)
+			defer s.unregisterSSE(sse)
 			ctx = WithProgressReporter(ctx, sse.emitProgress)
 		}
 	}
@@ -973,4 +988,106 @@ func (s *Server) getPrompt(w http.ResponseWriter, r *http.Request, call RPCMessa
 		res.Messages = []PromptMessage{}
 	}
 	rpcResult(w, call.ID, res)
+}
+
+type mcpNotifyState struct {
+	mu      sync.Mutex
+	streams map[*sseResponder]struct{}
+	seq     uint64
+}
+
+var (
+	mcpNotifyMu    sync.Mutex
+	mcpNotifyBySrv = make(map[*Server]*mcpNotifyState)
+)
+
+func (s *Server) notifyState() *mcpNotifyState {
+	mcpNotifyMu.Lock()
+	defer mcpNotifyMu.Unlock()
+	st := mcpNotifyBySrv[s]
+	if st == nil {
+		st = &mcpNotifyState{streams: make(map[*sseResponder]struct{})}
+		mcpNotifyBySrv[s] = st
+	}
+	return st
+}
+
+func (s *Server) registerSSE(sse *sseResponder) {
+	if s == nil || sse == nil {
+		return
+	}
+	st := s.notifyState()
+	st.mu.Lock()
+	st.streams[sse] = struct{}{}
+	st.mu.Unlock()
+}
+
+func (s *Server) unregisterSSE(sse *sseResponder) {
+	if s == nil || sse == nil {
+		return
+	}
+	mcpNotifyMu.Lock()
+	st := mcpNotifyBySrv[s]
+	mcpNotifyMu.Unlock()
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	delete(st.streams, sse)
+	st.mu.Unlock()
+}
+
+func (r *sseResponder) emitNotification(method string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.startLocked()
+	payload, err := json.Marshal(struct {
+		Version string `json:"jsonrpc"`
+		Method  string `json:"method"`
+	}{"2.0", method})
+	if err != nil {
+		return
+	}
+	_, _ = r.w.Write([]byte("data: "))
+	_, _ = r.w.Write(payload)
+	_, _ = r.w.Write([]byte("\n\n"))
+	r.flusher.Flush()
+}
+
+// NotifyToolsListChanged records a tool catalog change and emits a
+// notifications/tools/list_changed JSON-RPC notification on any active SSE streams.
+func (s *Server) NotifyToolsListChanged() {
+	if s == nil {
+		return
+	}
+	st := s.notifyState()
+	st.mu.Lock()
+	st.seq++
+	targets := make([]*sseResponder, 0, len(st.streams))
+	for sse := range st.streams {
+		targets = append(targets, sse)
+	}
+	st.mu.Unlock()
+	for _, sse := range targets {
+		sse.emitNotification("notifications/tools/list_changed")
+	}
+}
+
+// ToolsListChangedCount returns the number of times NotifyToolsListChanged has been invoked.
+func (s *Server) ToolsListChangedCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	mcpNotifyMu.Lock()
+	st := mcpNotifyBySrv[s]
+	mcpNotifyMu.Unlock()
+	if st == nil {
+		return 0
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.seq
 }

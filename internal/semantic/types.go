@@ -109,4 +109,5 @@ type IndexOptions struct {
 	StatePath    string
 	ExcludeDirs  []string
 	MaxFileBytes int64
+	SaveDebounce time.Duration
 }

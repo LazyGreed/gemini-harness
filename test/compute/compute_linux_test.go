@@ -263,13 +263,14 @@ func TestNativeExecutionMode(t *testing.T) {
 		t.Fatalf("expected Policy() mode=host, got %q", mode)
 	}
 
-	// 1. shell_exec inherits host env, runs in workspace root, reports honest flags.
+	// 1. shell_exec inherits host env, runs in workspace root, reports honest flags (omitting unenforced read_only).
 	r := call(t, e, "shell_exec", map[string]any{
 		"command":   `printf '%s:%s' "$NATIVE_MODE_TEST_VAR" "$PWD"`,
 		"read_only": true,
 	})
+	_, hasReadOnly := r["read_only"]
 	if r["exit_code"] != 0 || r["stdout"] != "from-host:"+e.Root() ||
-		r["read_only"] != false || r["allow_network"] != true || r["allow_gpu"] != true {
+		hasReadOnly || r["allow_network"] != true || r["allow_gpu"] != true {
 		t.Fatalf("unexpected native shell_exec result: %v", r)
 	}
 

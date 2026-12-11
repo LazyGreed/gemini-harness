@@ -271,22 +271,24 @@ func (r *Repo) Diff(ctx context.Context, opts DiffOptions) (DiffResult, error) {
 		common = append(common, "--cached")
 	}
 	if strings.TrimSpace(opts.Ref) != "" {
-		sha, err := r.commitISH(ctx, opts.Ref)
+		spec, err := r.commitRange(ctx, opts.Ref)
 		if err != nil {
 			return DiffResult{}, err
 		}
-		common = append(common, sha)
+		common = append(common, spec)
 	}
-	contextLines := opts.Context
-	if contextLines <= 0 {
-		contextLines = 3
-	}
-	if contextLines > 50 {
-		contextLines = 50
-	}
-	textArgs := append(append([]string{}, common...), fmt.Sprintf("--unified=%d", contextLines))
+	textArgs := append([]string{}, common...)
 	if opts.Stat {
 		textArgs = append(textArgs, "--stat")
+	} else {
+		contextLines := opts.Context
+		if contextLines <= 0 {
+			contextLines = 3
+		}
+		if contextLines > 50 {
+			contextLines = 50
+		}
+		textArgs = append(textArgs, fmt.Sprintf("--unified=%d", contextLines))
 	}
 	textArgs = append(textArgs, "--")
 	textArgs = append(textArgs, specs...)
@@ -338,6 +340,11 @@ type LogOptions struct {
 	Ref      string
 	Paths    []string
 	MaxCount int
+	Grep     string
+	Author   string
+	Since    string
+	Until    string
+	Stat     bool
 }
 
 // LogEntry is one commit summary.
@@ -348,6 +355,7 @@ type LogEntry struct {
 	Email   string `json:"email"`
 	Date    string `json:"date"`
 	Subject string `json:"subject"`
+	Stat    string `json:"stat,omitempty"`
 }
 
 // LogResult contains commit entries.
@@ -369,7 +377,7 @@ func (r *Repo) Log(ctx context.Context, opts LogOptions) (LogResult, error) {
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
 	}
-	sha, err := r.commitISH(ctx, ref)
+	refSpec, err := r.commitRange(ctx, ref)
 	if err != nil {
 		return LogResult{}, err
 	}
@@ -377,45 +385,336 @@ func (r *Repo) Log(ctx context.Context, opts LogOptions) (LogResult, error) {
 	if err != nil {
 		return LogResult{}, err
 	}
-	args := []string{"log", "--no-color", "--no-decorate", "--no-show-signature",
-		"--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s", "-n", strconv.Itoa(count), sha, "--"}
+	args := []string{"log", "--no-color", "--no-decorate", "--no-show-signature"}
+	if opts.Stat {
+		args = append(args, "--stat", "--format=%x1e%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f")
+	} else {
+		args = append(args, "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s")
+	}
+	for _, kv := range []struct {
+		flag  string
+		label string
+		val   string
+	}{
+		{"--grep=", "grep", opts.Grep},
+		{"--author=", "author", opts.Author},
+		{"--since=", "since", opts.Since},
+		{"--until=", "until", opts.Until},
+	} {
+		v := strings.TrimSpace(kv.val)
+		if v == "" {
+			continue
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return LogResult{}, fmt.Errorf("invalid log %s %q", kv.label, kv.val)
+		}
+		args = append(args, kv.flag+v)
+	}
+	args = append(args, "-n", strconv.Itoa(count), refSpec, "--")
 	args = append(args, specs...)
 	res, err := r.exec(ctx, args...)
 	if err != nil {
 		return LogResult{}, err
 	}
-	out := strings.TrimRight(res.stdout, "\n")
 	var entries []LogEntry
-	if out != "" {
-		for _, line := range strings.Split(out, "\n") {
-			if line == "" {
+	if opts.Stat {
+		for _, rec := range strings.Split(res.stdout, "\x1e") {
+			if strings.TrimSpace(rec) == "" {
 				continue
 			}
-			f := strings.SplitN(line, "\x1f", 6)
-			if len(f) != 6 {
+			f := strings.SplitN(rec, "\x1f", 7)
+			if len(f) < 6 {
 				return LogResult{}, errors.New("unexpected git log output")
 			}
-			entries = append(entries, LogEntry{Commit: f[0], Short: f[1], Author: f[2], Email: f[3], Date: f[4], Subject: f[5]})
+			var stat string
+			if len(f) == 7 {
+				stat = strings.TrimSpace(f[6])
+			}
+			entries = append(entries, LogEntry{
+				Commit:  f[0],
+				Short:   f[1],
+				Author:  f[2],
+				Email:   f[3],
+				Date:    f[4],
+				Subject: f[5],
+				Stat:    stat,
+			})
+		}
+	} else {
+		out := strings.TrimRight(res.stdout, "\n")
+		if out != "" {
+			for _, line := range strings.Split(out, "\n") {
+				if line == "" {
+					continue
+				}
+				f := strings.SplitN(line, "\x1f", 6)
+				if len(f) != 6 {
+					return LogResult{}, errors.New("unexpected git log output")
+				}
+				entries = append(entries, LogEntry{Commit: f[0], Short: f[1], Author: f[2], Email: f[3], Date: f[4], Subject: f[5]})
+			}
 		}
 	}
 	return LogResult{Entries: entries, Truncated: res.truncated}, nil
 }
 
+// ShowOptions describes a read-only git show query.
+type ShowOptions struct {
+	Ref   string
+	Stat  bool
+	Paths []string
+}
+
+// ShowResult contains commit metadata, changed files, and rendered diff or stat text.
+type ShowResult struct {
+	Commit    string       `json:"commit"`
+	Short     string       `json:"short"`
+	Author    string       `json:"author"`
+	Email     string       `json:"email"`
+	Date      string       `json:"date"`
+	Subject   string       `json:"subject"`
+	Text      string       `json:"text"`
+	Files     []FileChange `json:"files,omitempty"`
+	Truncated bool         `json:"truncated"`
+}
+
+// Show inspects one commit in read-only mode, optionally limited to stat or explicit paths.
+func (r *Repo) Show(ctx context.Context, opts ShowOptions) (ShowResult, error) {
+	ref := strings.TrimSpace(opts.Ref)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	sha, err := r.commitISH(ctx, ref)
+	if err != nil {
+		return ShowResult{}, err
+	}
+	specs, err := r.pathspecs(opts.Paths)
+	if err != nil {
+		return ShowResult{}, err
+	}
+	metaLine, _, err := r.runLine(ctx, "show", "-s", "--no-color", "--no-show-signature",
+		"--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s", sha)
+	if err != nil {
+		return ShowResult{}, err
+	}
+	mf := strings.SplitN(metaLine, "\x1f", 6)
+	if len(mf) != 6 {
+		return ShowResult{}, errors.New("unexpected git show metadata output")
+	}
+
+	args := []string{"show", "--no-color", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--ignore-submodules=none"}
+	if opts.Stat {
+		args = append(args, "--stat")
+	}
+	args = append(args, sha, "--")
+	args = append(args, specs...)
+	textRes, err := r.exec(ctx, args...)
+	if err != nil {
+		return ShowResult{}, err
+	}
+
+	nameArgs := []string{"diff-tree", "--no-commit-id", "--name-status", "-r", "-z", "--root", sha, "--"}
+	nameArgs = append(nameArgs, specs...)
+	nameRes, err := r.exec(ctx, nameArgs...)
+	if err != nil {
+		return ShowResult{}, err
+	}
+
+	return ShowResult{
+		Commit:    mf[0],
+		Short:     mf[1],
+		Author:    mf[2],
+		Email:     mf[3],
+		Date:      mf[4],
+		Subject:   mf[5],
+		Text:      textRes.stdout,
+		Files:     parseNameStatus(nameRes.stdout),
+		Truncated: textRes.truncated || nameRes.truncated,
+	}, nil
+}
+
+// BlameOptions describes a bounded read-only git blame query for one workspace file.
+type BlameOptions struct {
+	Path      string
+	StartLine int
+	EndLine   int
+	Ref       string
+}
+
+// BlameLine is one annotated source line returned by git blame.
+type BlameLine struct {
+	Line    int    `json:"line"`
+	Commit  string `json:"commit"`
+	Short   string `json:"short"`
+	Author  string `json:"author"`
+	Email   string `json:"email"`
+	Date    string `json:"date"`
+	Content string `json:"content"`
+}
+
+// BlameResult contains annotated lines and formatted text from git blame.
+type BlameResult struct {
+	Path      string      `json:"path"`
+	Ref       string      `json:"ref,omitempty"`
+	Lines     []BlameLine `json:"lines"`
+	Text      string      `json:"text"`
+	Truncated bool        `json:"truncated"`
+}
+
+// Blame annotates lines of a workspace-confined file with commit and author metadata.
+func (r *Repo) Blame(ctx context.Context, opts BlameOptions) (BlameResult, error) {
+	rawPath := strings.TrimSpace(opts.Path)
+	if rawPath == "" {
+		return BlameResult{}, errors.New("blame path is required")
+	}
+	specs, err := r.pathspecs([]string{rawPath})
+	if err != nil {
+		return BlameResult{}, err
+	}
+	if len(specs) != 1 {
+		return BlameResult{}, errors.New("blame path is required")
+	}
+	relPath := strings.TrimPrefix(specs[0], ":(literal)")
+	if opts.StartLine < 0 || opts.EndLine < 0 {
+		return BlameResult{}, errors.New("blame line range must be non-negative")
+	}
+	if opts.StartLine > 0 && opts.EndLine > 0 && opts.EndLine < opts.StartLine {
+		return BlameResult{}, fmt.Errorf("invalid blame line range %d..%d", opts.StartLine, opts.EndLine)
+	}
+
+	args := []string{"blame", "--line-porcelain"}
+	if opts.StartLine > 0 || opts.EndLine > 0 {
+		start := opts.StartLine
+		if start == 0 {
+			start = 1
+		}
+		if opts.EndLine > 0 {
+			args = append(args, "-L", fmt.Sprintf("%d,%d", start, opts.EndLine))
+		} else {
+			args = append(args, "-L", fmt.Sprintf("%d,", start))
+		}
+	}
+	var resolvedRef string
+	if strings.TrimSpace(opts.Ref) != "" {
+		sha, err := r.commitISH(ctx, opts.Ref)
+		if err != nil {
+			return BlameResult{}, err
+		}
+		resolvedRef = sha
+		args = append(args, sha)
+	}
+	args = append(args, "--", relPath)
+
+	res, err := r.exec(ctx, args...)
+	if err != nil {
+		return BlameResult{}, err
+	}
+	lines := parseBlamePorcelain(res.stdout)
+	var b strings.Builder
+	for i, bl := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%s (%s %s %d) %s", bl.Short, bl.Author, bl.Date, bl.Line, bl.Content)
+	}
+	return BlameResult{
+		Path:      relPath,
+		Ref:       resolvedRef,
+		Lines:     lines,
+		Text:      b.String(),
+		Truncated: res.truncated,
+	}, nil
+}
+
+func parseBlamePorcelain(raw string) []BlameLine {
+	var out []BlameLine
+	var cur BlameLine
+	var authorTime int64
+	var authorTZ string
+	inRecord := false
+
+	for _, line := range strings.Split(raw, "\n") {
+		if !inRecord {
+			fields := strings.Fields(line)
+			if len(fields) < 3 || (len(fields[0]) != 40 && len(fields[0]) != 64) {
+				continue
+			}
+			finalLine, err := strconv.Atoi(fields[2])
+			if err != nil {
+				continue
+			}
+			commit := fields[0]
+			short := commit
+			if len(short) > 7 {
+				short = short[:7]
+			}
+			cur = BlameLine{Line: finalLine, Commit: commit, Short: short}
+			authorTime = 0
+			authorTZ = ""
+			inRecord = true
+			continue
+		}
+		if strings.HasPrefix(line, "\t") {
+			cur.Content = line[1:]
+			cur.Date = formatBlameTime(authorTime, authorTZ)
+			out = append(out, cur)
+			inRecord = false
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "author "):
+			cur.Author = strings.TrimPrefix(line, "author ")
+		case strings.HasPrefix(line, "author-mail "):
+			mail := strings.TrimPrefix(line, "author-mail ")
+			cur.Email = strings.Trim(mail, "<>")
+		case strings.HasPrefix(line, "author-time "):
+			if ts, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "author-time ")), 10, 64); err == nil {
+				authorTime = ts
+			}
+		case strings.HasPrefix(line, "author-tz "):
+			authorTZ = strings.TrimSpace(strings.TrimPrefix(line, "author-tz "))
+		}
+	}
+	return out
+}
+
+func formatBlameTime(unixSec int64, tz string) string {
+	if unixSec == 0 {
+		return ""
+	}
+	t := time.Unix(unixSec, 0).UTC()
+	if len(tz) == 5 && (tz[0] == '+' || tz[0] == '-') {
+		hh, errH := strconv.Atoi(tz[1:3])
+		mm, errM := strconv.Atoi(tz[3:5])
+		if errH == nil && errM == nil {
+			offset := (hh*60 + mm) * 60
+			if tz[0] == '-' {
+				offset = -offset
+			}
+			loc := time.FixedZone(tz, offset)
+			return t.In(loc).Format(time.RFC3339)
+		}
+	}
+	return t.Format(time.RFC3339)
+}
+
 // BranchOptions describes a branch action: list (default), create, or delete.
 type BranchOptions struct {
-	Action string
-	Name   string
-	Start  string
+	Action        string
+	Name          string
+	Start         string
+	IncludeRemote bool
 	// Force is deliberately unsupported; it exists only to make refusal explicit.
 	Force bool
 }
 
-// BranchInfo describes one local branch.
+// BranchInfo describes one local or remote-tracking branch.
 type BranchInfo struct {
 	Name     string `json:"name"`
 	Commit   string `json:"commit"`
 	Current  bool   `json:"current"`
 	Upstream string `json:"upstream,omitempty"`
+	Remote   bool   `json:"remote,omitempty"`
 }
 
 // BranchResult contains branch data and the completed action.
@@ -437,7 +736,12 @@ func (r *Repo) Branch(ctx context.Context, opts BranchOptions) (BranchResult, er
 	}
 	switch action {
 	case "list":
-		res, err := r.exec(ctx, "for-each-ref", "--format=%(refname:short)%1f%(objectname)%1f%(HEAD)%1f%(upstream:short)", "refs/heads")
+		patterns := []string{"refs/heads"}
+		if opts.IncludeRemote {
+			patterns = append(patterns, "refs/remotes")
+		}
+		args := append([]string{"for-each-ref", "--format=%(refname)%1f%(refname:short)%1f%(objectname)%1f%(HEAD)%1f%(upstream:short)"}, patterns...)
+		res, err := r.exec(ctx, args...)
 		if err != nil {
 			return BranchResult{}, err
 		}
@@ -446,11 +750,17 @@ func (r *Repo) Branch(ctx context.Context, opts BranchOptions) (BranchResult, er
 			if line == "" {
 				continue
 			}
-			f := strings.SplitN(line, "\x1f", 4)
-			if len(f) != 4 {
+			f := strings.SplitN(line, "\x1f", 5)
+			if len(f) != 5 {
 				return BranchResult{}, errors.New("unexpected git branch output")
 			}
-			branches = append(branches, BranchInfo{Name: f[0], Commit: f[1], Current: strings.TrimSpace(f[2]) == "*", Upstream: f[3]})
+			branches = append(branches, BranchInfo{
+				Name:     f[1],
+				Commit:   f[2],
+				Current:  strings.TrimSpace(f[3]) == "*",
+				Upstream: f[4],
+				Remote:   strings.HasPrefix(f[0], "refs/remotes/"),
+			})
 		}
 		slices.SortFunc(branches, func(a, b BranchInfo) int {
 			return cmp.Compare(a.Name, b.Name)
@@ -884,6 +1194,47 @@ func (r *Repo) Stash(ctx context.Context, opts StashOptions) (StashResult, error
 	default:
 		return StashResult{}, fmt.Errorf("unknown stash action %q", opts.Action)
 	}
+}
+
+func (r *Repo) commitRange(ctx context.Context, raw string) (string, error) {
+	ref := strings.TrimSpace(raw)
+	if ref == "" {
+		return r.commitISH(ctx, "HEAD")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("invalid Git ref %q", raw)
+	}
+	for _, sep := range []string{"...", ".."} {
+		if !strings.Contains(ref, sep) {
+			continue
+		}
+		parts := strings.Split(ref, sep)
+		if len(parts) != 2 {
+			return "", fmt.Errorf("invalid Git ref range %q", raw)
+		}
+		leftRaw := strings.TrimSpace(parts[0])
+		rightRaw := strings.TrimSpace(parts[1])
+		if leftRaw == "" && rightRaw == "" {
+			return "", fmt.Errorf("invalid Git ref range %q", raw)
+		}
+		var leftSHA, rightSHA string
+		if leftRaw != "" {
+			sha, err := r.commitISH(ctx, leftRaw)
+			if err != nil {
+				return "", err
+			}
+			leftSHA = sha
+		}
+		if rightRaw != "" {
+			sha, err := r.commitISH(ctx, rightRaw)
+			if err != nil {
+				return "", err
+			}
+			rightSHA = sha
+		}
+		return leftSHA + sep + rightSHA, nil
+	}
+	return r.commitISH(ctx, ref)
 }
 
 func (r *Repo) commitISH(ctx context.Context, ref string) (string, error) {

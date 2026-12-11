@@ -133,7 +133,8 @@ func (app *Application) enrichWorkspaceBootstrap(ctx context.Context, result map
 	}
 	if app.piext != nil {
 		_, hasTopLevelSkillNames := result["skill_names"]
-		if pi := app.bootstrapPiSummary(full, hasTopLevelSkillNames); len(pi) > 0 {
+		omitSkills := hasTopLevelSkillNames || topLevelSkillsMerged(result, app.piext.Status().Skills)
+		if pi := app.bootstrapPiSummary(full, omitSkills); len(pi) > 0 {
 			result["pi_extensions"] = pi
 		}
 	}
@@ -187,13 +188,41 @@ func (app *Application) bootstrapPiSummary(full, omitSkillNames bool) map[string
 		pi["commands"] = cmds
 	}
 	if len(st.Skills) > 0 {
-		skills := make([]map[string]string, 0, len(st.Skills))
-		for _, sk := range st.Skills {
-			skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
+		if omitSkillNames {
+			pi["skill_count"] = len(st.Skills)
+		} else {
+			skills := make([]map[string]string, 0, len(st.Skills))
+			for _, sk := range st.Skills {
+				skills = append(skills, map[string]string{"name": sk.Name, "description": sk.Description, "scope": sk.Scope})
+			}
+			pi["skills"] = skills
 		}
-		pi["skills"] = skills
 	}
 	return pi
+}
+
+func topLevelSkillsMerged(result map[string]any, piSkills []piext.SkillInfo) bool {
+	if len(piSkills) == 0 {
+		return false
+	}
+	rawSkills, ok := result["skills"].([]any)
+	if !ok || len(rawSkills) == 0 {
+		return false
+	}
+	topNames := make(map[string]struct{}, len(rawSkills))
+	for _, item := range rawSkills {
+		if m, ok := item.(map[string]any); ok {
+			if n, _ := m["name"].(string); n != "" {
+				topNames[n] = struct{}{}
+			}
+		}
+	}
+	for _, sk := range piSkills {
+		if _, found := topNames[sk.Name]; !found {
+			return false
+		}
+	}
+	return true
 }
 
 func (app *Application) bootstrapFullRuntimeSnapshot(ctx context.Context, cfg config.Config, result map[string]any) {
@@ -480,7 +509,26 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 		pi := map[string]any{}
 		if full {
 			if len(st.Extensions) > 0 {
-				pi["extensions"] = st.Extensions
+				exts := make([]handoffExtensionStatus, 0, len(st.Extensions))
+				for _, e := range st.Extensions {
+					exts = append(exts, handoffExtensionStatus{
+						Name:        e.Name,
+						Path:        e.Path,
+						Source:      e.Source,
+						Status:      e.Status,
+						Category:    e.Category,
+						SkipReason:  e.SkipReason,
+						Error:       e.Error,
+						Permissions: e.Permissions,
+						Hooks:       e.Hooks,
+						Warnings:    deduplicateHookWarnings(e.Warnings),
+						PID:         e.PID,
+						LoadedAt:    e.LoadedAt,
+						Restarts:    e.Restarts,
+						LastCrash:   e.LastCrash,
+					})
+				}
+				pi["extensions"] = exts
 			}
 			if len(st.Tools) > 0 {
 				pi["tools"] = st.Tools
@@ -489,7 +537,7 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 				pi["commands"] = st.Commands
 			}
 			if len(st.Warnings) > 0 {
-				pi["warnings"] = st.Warnings
+				pi["warnings"] = deduplicateHookWarnings(st.Warnings)
 			}
 		} else {
 			if len(st.Extensions) > 0 {
@@ -586,6 +634,39 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 			handoff["cdp"] = map[string]any{"connected": false}
 		}
 	}
+}
+
+type handoffExtensionStatus struct {
+	Name        string              `json:"name"`
+	Path        string              `json:"path"`
+	Source      string              `json:"source"`
+	Status      string              `json:"status"`
+	Category    string              `json:"category,omitempty"`
+	SkipReason  string              `json:"skip_reason,omitempty"`
+	Error       string              `json:"error,omitempty"`
+	Permissions piext.Permissions   `json:"rpc_permissions"`
+	Hooks       []string            `json:"hooks,omitempty"`
+	Warnings    []piext.HookWarning `json:"warnings,omitempty"`
+	PID         int                 `json:"pid,omitempty"`
+	LoadedAt    time.Time           `json:"loaded_at,omitempty"`
+	Restarts    int                 `json:"restarts,omitempty"`
+	LastCrash   *time.Time          `json:"last_crash,omitempty"`
+}
+
+func deduplicateHookWarnings(warnings []piext.HookWarning) []piext.HookWarning {
+	if len(warnings) <= 1 {
+		return warnings
+	}
+	seen := make(map[piext.HookWarning]struct{}, len(warnings))
+	out := make([]piext.HookWarning, 0, len(warnings))
+	for _, w := range warnings {
+		if _, dup := seen[w]; dup {
+			continue
+		}
+		seen[w] = struct{}{}
+		out = append(out, w)
+	}
+	return out
 }
 
 // CompactHandoffJobs keeps all active jobs and at most 5 terminal jobs with compact metadata fields.

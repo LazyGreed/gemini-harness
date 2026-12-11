@@ -284,19 +284,15 @@ func TestWorkspaceBootstrapLeanPiExtensions(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected pi_extensions in full bootstrap, got: %+v", fullMap)
 	}
-	skills, ok := fullPi["skills"].([]map[string]string)
-	if !ok || len(skills) == 0 {
-		t.Fatalf("expected full skill objects in full bootstrap, got: %+v", fullPi)
+	if _, dupSkills := fullPi["skills"]; dupSkills {
+		t.Fatalf("expected duplicate pi_extensions.skills omitted when merged into top-level skills[], got: %+v", fullPi)
 	}
-	foundDemo := false
-	for _, sk := range skills {
-		if sk["name"] == "demo-skill" && strings.Contains(sk["description"], "multi-sentence description") {
-			foundDemo = true
-			break
-		}
+	if fullPi["skill_count"] != 1 {
+		t.Fatalf("expected pi_extensions.skill_count=1 in full bootstrap, got: %+v", fullPi)
 	}
-	if !foundDemo {
-		t.Fatalf("expected demo-skill with description in full bootstrap, got: %+v", skills)
+	rawSkills, _ := json.Marshal(fullMap["skills"])
+	if !strings.Contains(string(rawSkills), "demo-skill") || !strings.Contains(string(rawSkills), "multi-sentence description") {
+		t.Fatalf("expected demo-skill with description in top-level skills[], got: %s", rawSkills)
 	}
 }
 

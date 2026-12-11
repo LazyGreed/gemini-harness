@@ -82,6 +82,7 @@ func (ws workspaceService) bootstrap(args map[string]any) (BootstrapReport, erro
 		if err != nil {
 			return BootstrapReport{}, err
 		}
+		pathGuidance = deduplicateRootPathGuidance(pathGuidance, effective)
 	}
 	items := []ActiveTaskSummary{}
 	for _, t := range ws.m.store.state.Tasks {

@@ -325,3 +325,62 @@ func TestApplyPatchRejectsSymlinksHardlinksProtectedAndOversized(t *testing.T) {
 		t.Fatal("expected oversized patch target to fail")
 	}
 }
+
+func TestApplyPatchCRLFPreservedAndEOFNewlineMarkers(t *testing.T) {
+	root := t.TempDir()
+	e, err := compute.New(compute.Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	// 1. CRLF file patched with LF unified diff preserves CRLF.
+	crlfPath := filepath.Join(root, "win.txt")
+	writeFixture(t, crlfPath, "alpha\r\nbeta\r\ngamma\r\n")
+	crlfDiff := "--- a/win.txt\n+++ b/win.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": crlfDiff}); err != nil {
+		t.Fatalf("CRLF patch failed: %v", err)
+	}
+	got, err := os.ReadFile(crlfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "alpha\r\nBETA\r\ngamma\r\n" {
+		t.Fatalf("expected CRLF preserved, got %q", string(got))
+	}
+
+	// 2. Remove trailing newline via "\ No newline at end of file" after '+'.
+	stripPath := filepath.Join(root, "strip.txt")
+	writeFixture(t, stripPath, "first\nsecond\n")
+	stripDiff := "--- a/strip.txt\n+++ b/strip.txt\n@@ -1,2 +1,2 @@\n first\n-second\n+second\n\\ No newline at end of file\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": stripDiff}); err != nil {
+		t.Fatalf("strip trailing newline patch failed: %v", err)
+	}
+	got, _ = os.ReadFile(stripPath)
+	if string(got) != "first\nsecond" {
+		t.Fatalf("expected trailing newline removed, got %q", string(got))
+	}
+
+	// 3. Add trailing newline via "\ No newline at end of file" after '-' only.
+	addNLPath := filepath.Join(root, "addnl.txt")
+	writeFixture(t, addNLPath, "first\nsecond")
+	addNLDiff := "--- a/addnl.txt\n+++ b/addnl.txt\n@@ -1,2 +1,2 @@\n first\n-second\n\\ No newline at end of file\n+second\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": addNLDiff}); err != nil {
+		t.Fatalf("add trailing newline patch failed: %v", err)
+	}
+	got, _ = os.ReadFile(addNLPath)
+	if string(got) != "first\nsecond\n" {
+		t.Fatalf("expected trailing newline added, got %q", string(got))
+	}
+
+	// 4. Create new file without trailing newline when "\ No newline at end of file" follows '+'.
+	newNoNLPath := filepath.Join(root, "new_nonl.txt")
+	newNoNLDiff := "--- /dev/null\n+++ b/new_nonl.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n"
+	if _, err := e.Call(context.Background(), "apply_patch", map[string]any{"patch": newNoNLDiff}); err != nil {
+		t.Fatalf("new file without trailing newline patch failed: %v", err)
+	}
+	got, _ = os.ReadFile(newNoNLPath)
+	if string(got) != "one\ntwo" {
+		t.Fatalf("expected new file without trailing newline, got %q", string(got))
+	}
+}

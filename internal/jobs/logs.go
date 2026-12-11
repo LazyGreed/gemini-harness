@@ -30,6 +30,13 @@ const (
 	maxListCommandChars = 240
 )
 
+var ansiPattern = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+
+type logFilterOptions struct {
+	stripANSI bool
+	pattern   *regexp.Regexp
+}
+
 type logView struct {
 	lines      []string
 	metrics    map[string]any
@@ -46,6 +53,10 @@ func emptyLog() logView {
 }
 
 func (s *Store) inspectLog(r Record, cursor *int64, tail int) (logView, error) {
+	return s.inspectLogWithOptions(r, cursor, tail, logFilterOptions{stripANSI: true})
+}
+
+func (s *Store) inspectLogWithOptions(r Record, cursor *int64, tail int, filter logFilterOptions) (logView, error) {
 	view := emptyLog()
 	file, err := s.file(r.ID+".log", syscall.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
@@ -132,7 +143,10 @@ func (s *Store) inspectLog(r Record, cursor *int64, tail int) (logView, error) {
 		}
 		line = bytes.TrimSuffix(line, []byte{'\r'})
 		text := strings.ToValidUTF8(string(line), "\uFFFD")
-		if tail > 0 {
+		if filter.stripANSI {
+			text = ansiPattern.ReplaceAllString(text, "")
+		}
+		if tail > 0 && (filter.pattern == nil || filter.pattern.MatchString(text)) {
 			view.lines = append(view.lines, text)
 		}
 		if metric := parseMetric(text, pattern); len(metric) > 0 {
@@ -217,6 +231,8 @@ type inspectRequest struct {
 	tailLines      int
 	cursor         *int64
 	wait           time.Duration
+	stripANSI      bool
+	filterPattern  *regexp.Regexp
 }
 
 func parseInspectRequest(args map[string]any) (inspectRequest, error) {
@@ -264,6 +280,23 @@ func parseInspectRequest(args map[string]any) (inspectRequest, error) {
 			return req, err
 		}
 	}
+	req.stripANSI = true
+	if args["strip_ansi"] != nil {
+		req.stripANSI, err = boolArg(args, "strip_ansi")
+		if err != nil {
+			return req, err
+		}
+	}
+	patternRaw, err := stringArg(args, "pattern", "", 1024)
+	if err != nil {
+		return req, err
+	}
+	if patternRaw != "" {
+		req.filterPattern, err = regexp.Compile(patternRaw)
+		if err != nil {
+			return req, fmt.Errorf("invalid pattern: %w", err)
+		}
+	}
 	return req, nil
 }
 
@@ -308,7 +341,10 @@ func (m *Manager) inspectJob(ctx context.Context, owner string, req inspectReque
 		}
 		// Open and read under the manager lock so Close cannot reuse its store FD.
 		r := j.Record
-		log, err := m.store.inspectLog(r, req.cursor, req.tailLines)
+		log, err := m.store.inspectLogWithOptions(r, req.cursor, req.tailLines, logFilterOptions{
+			stripANSI: req.stripANSI,
+			pattern:   req.filterPattern,
+		})
 		if err != nil {
 			m.mu.Unlock()
 			return nil, err
@@ -479,6 +515,25 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 		}
 		includeGPUExplicit = &v
 	}
+	stripANSI := true
+	if args["strip_ansi"] != nil {
+		v, err := boolArg(args, "strip_ansi")
+		if err != nil {
+			return nil, err
+		}
+		stripANSI = v
+	}
+	patternRaw, err := stringArg(args, "pattern", "", 1024)
+	if err != nil {
+		return nil, err
+	}
+	var filterPattern *regexp.Regexp
+	if patternRaw != "" {
+		filterPattern, err = regexp.Compile(patternRaw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pattern: %w", err)
+		}
+	}
 
 	deadline := time.Now().Add(wait)
 	progressEnabled := wait > 0 && gateway.HasProgressReporter(ctx)
@@ -517,7 +572,10 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 			return nil, err
 		}
 		r = j.Record
-		log, err = m.store.inspectLog(r, cursor, int(tail))
+		log, err = m.store.inspectLogWithOptions(r, cursor, int(tail), logFilterOptions{
+			stripANSI: stripANSI,
+			pattern:   filterPattern,
+		})
 		if err != nil {
 			m.mu.Unlock()
 			return nil, err

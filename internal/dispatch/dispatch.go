@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +30,8 @@ const (
 	MaxArgumentJSON = 256 << 10
 	// MaxBatchResult caps serialized JSON size for a single batch item result.
 	MaxBatchResult = 256 << 10
+	// MaxBatchEnvelopeBytes caps cumulative serialized JSON bytes returned inline across a batch_read response before spilling subsequent items.
+	MaxBatchEnvelopeBytes = 64 << 10
 )
 
 // ErrEmergencyStop is returned for mutating calls after emergency stop has been engaged.
@@ -55,6 +59,7 @@ type Dispatcher struct {
 	postProcess   func(context.Context, string, map[string]any, any) any
 	describeExtra func() map[string]any
 	piextLookup   func(toolName string) (Operation, bool)
+	batchSpiller  func(ctx context.Context, opName string, payload any) (any, bool)
 }
 
 // New creates a Dispatcher over the given operation catalog, published tools, routes, audit log, and stop hook.
@@ -121,6 +126,12 @@ func (d *Dispatcher) SetDescribeExtra(fn func() map[string]any) {
 // SetPiExtLookup configures dynamic lookup for pi:<tool> direct operations.
 func (d *Dispatcher) SetPiExtLookup(fn func(toolName string) (Operation, bool)) {
 	d.piextLookup = fn
+}
+
+// SetBatchSpiller configures an optional spiller invoked for oversized batch items
+// or when a batch_read response exceeds MaxBatchEnvelopeBytes.
+func (d *Dispatcher) SetBatchSpiller(fn func(ctx context.Context, opName string, payload any) (any, bool)) {
+	d.batchSpiller = fn
 }
 
 // CatalogOperation looks up an operation in the internal catalog.
@@ -298,6 +309,35 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 			candidates = append(candidates, scoredOp{op: item, score: 1})
 		}
 	}
+	var extra map[string]any
+	if d.describeExtra != nil {
+		extra = d.describeExtra()
+	}
+	if query != "" && len(extra) > 0 {
+		for _, pt := range extractPiDescribeTools(extra) {
+			name := pt.Name
+			if !strings.HasPrefix(name, "pi:") {
+				name = "pi:" + name
+			}
+			if _, exists := d.catalog[name]; exists {
+				continue
+			}
+			piOp := Operation{
+				Name:        name,
+				Description: pt.Description,
+				ReadOnly:    false,
+				backend:     "piext",
+			}
+			if includeSchemas && d.piextLookup != nil {
+				if fullOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
+					piOp = fullOp
+				}
+			}
+			if score := scoreOperationIntent(piOp, query); score > 0 {
+				candidates = append(candidates, scoredOp{op: piOp, score: score})
+			}
+		}
+	}
 	if query != "" {
 		sort.SliceStable(candidates, func(i, j int) bool {
 			if candidates[i].score != candidates[j].score {
@@ -318,11 +358,21 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 			desc = TruncatePiDescription(desc)
 		}
 		if compact {
-			items = append(items, Operation{
+			entry := Operation{
 				Name:        item.Name,
 				Description: truncatePiDescriptionLimit(desc, 80),
 				ReadOnly:    item.ReadOnly,
-			})
+			}
+			if len(item.Actions) > 0 {
+				for _, act := range slices.Sorted(maps.Keys(item.Actions)) {
+					if item.Actions[act] {
+						entry.ReadActions = append(entry.ReadActions, act)
+					} else {
+						entry.WriteActions = append(entry.WriteActions, act)
+					}
+				}
+			}
+			items = append(items, entry)
 			continue
 		}
 		// Concise default discovery entry: name, description, read_only, and action map (schemas load on demand via name=...).
@@ -337,7 +387,7 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 		items = append(items, concise)
 	}
 	resp := map[string]any{"ok": true, "operations": items}
-	if d.describeExtra != nil {
+	if len(extra) > 0 {
 		includeExtra := query == ""
 		if !includeExtra {
 			for _, kw := range []string{"pi", "ext", "extension", "command", "plugin", "skill", "package"} {
@@ -348,7 +398,7 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 			}
 		}
 		if includeExtra {
-			for k, v := range d.describeExtra() {
+			for k, v := range extra {
 				if k == "pi_tools" || k == "pi_commands" {
 					resp[k] = truncatePiExtraEntries(v, compact)
 					continue
@@ -369,41 +419,53 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 				}
 				resp[k] = v
 			}
+		} else if matchedExtra := filterPiDescribeExtra(extra, query, compact); matchedExtra != nil {
+			resp["pi_extensions"] = matchedExtra
 		}
 	}
 	return resp, nil
 }
 
 var intentSynonyms = map[string][]string{
-	"stop":      {"cancel", "kill", "halt", "abort", "control"},
-	"cancel":    {"stop", "kill", "abort", "control"},
-	"kill":      {"stop", "cancel", "control"},
-	"edit":      {"modify", "replace", "patch", "write", "multi"},
-	"modify":    {"edit", "replace", "patch", "write"},
-	"replace":   {"edit", "patch"},
-	"search":    {"find", "grep", "symbol", "query", "lookup"},
-	"find":      {"search", "grep", "symbol", "tree"},
-	"grep":      {"search", "regex", "file_search"},
-	"symbol":    {"search", "file_search", "semantic", "lsp"},
-	"log":       {"tail", "progress", "inspect", "job"},
-	"logs":      {"tail", "progress", "inspect", "job"},
-	"progress":  {"job_inspect", "status", "tail", "metrics"},
-	"job":       {"jobs", "background", "start", "inspect", "control"},
-	"jobs":      {"job", "background", "start", "inspect", "control"},
-	"ext":       {"extension", "extensions", "pi", "compat", "plugin"},
-	"extension": {"extensions", "pi", "compat", "plugin"},
-	"plugin":    {"extension", "extensions", "pi"},
-	"compat":    {"compatibility", "pi_extensions", "verify"},
-	"skill":     {"skills", "skill_manage"},
-	"skills":    {"skill", "skill_manage"},
-	"git":       {"commit", "branch", "diff", "status", "push", "pull", "stash"},
-	"browser":   {"cdp", "chrome", "dom", "screenshot", "web"},
-	"web":       {"fetch", "http", "url", "browser", "cdp"},
-	"test":      {"tests", "pytest", "cargo", "npm", "go"},
-	"terminal":  {"pty", "shell", "exec", "repl"},
-	"shell":     {"exec", "command", "pty", "code"},
-	"lock":      {"lease", "mutex", "resource_lock"},
-	"gpu":       {"vram", "nvidia", "telemetry", "status"},
+	"stop":        {"cancel", "kill", "halt", "abort", "control"},
+	"cancel":      {"stop", "kill", "abort", "control"},
+	"kill":        {"stop", "cancel", "control"},
+	"edit":        {"modify", "replace", "patch", "write", "multi"},
+	"modify":      {"edit", "replace", "patch", "write"},
+	"replace":     {"edit", "patch"},
+	"search":      {"find", "grep", "symbol", "query", "lookup"},
+	"find":        {"search", "grep", "symbol", "tree"},
+	"grep":        {"search", "regex", "file_search"},
+	"symbol":      {"search", "file_search", "semantic", "lsp"},
+	"log":         {"tail", "progress", "inspect", "job"},
+	"logs":        {"tail", "progress", "inspect", "job"},
+	"progress":    {"job_inspect", "status", "tail", "metrics"},
+	"job":         {"jobs", "background", "start", "inspect", "control"},
+	"jobs":        {"job", "background", "start", "inspect", "control"},
+	"ext":         {"extension", "extensions", "pi", "compat", "plugin"},
+	"extension":   {"extensions", "pi", "compat", "plugin"},
+	"plugin":      {"extension", "extensions", "pi"},
+	"compat":      {"compatibility", "pi_extensions", "verify"},
+	"skill":       {"skills", "skill_manage"},
+	"skills":      {"skill", "skill_manage"},
+	"git":         {"commit", "branch", "diff", "status", "push", "pull", "stash", "show", "blame"},
+	"browser":     {"cdp", "chrome", "dom", "screenshot", "web"},
+	"web":         {"fetch", "http", "url", "browser", "cdp"},
+	"test":        {"tests", "pytest", "cargo", "npm", "go"},
+	"terminal":    {"pty", "shell", "exec", "repl"},
+	"shell":       {"exec", "command", "pty", "code"},
+	"lock":        {"lease", "mutex", "resource_lock"},
+	"gpu":         {"vram", "nvidia", "telemetry", "status"},
+	"image":       {"screenshot", "png", "file_read", "browser_cdp", "artifact_manage"},
+	"screenshot":  {"image", "png", "browser_cdp", "artifact_manage", "desktop_manage"},
+	"png":         {"image", "screenshot", "file_read", "browser_cdp", "artifact_manage"},
+	"restart":     {"server", "service", "pty_session", "job_control", "job_start", "desktop_manage"},
+	"server":      {"restart", "service", "pty_session", "job_start", "web_fetch", "lsp_query"},
+	"service":     {"restart", "server", "pty_session", "job_start", "job_control", "monitor"},
+	"blame":       {"git_ops", "git", "history", "commit", "author", "log"},
+	"references":  {"usages", "lsp_query", "semantic_nav", "symbol", "definition"},
+	"usages":      {"references", "lsp_query", "semantic_nav", "symbol", "definition"},
+	"diagnostics": {"lsp_query", "lint", "errors", "warnings", "typecheck", "pi:lsp_diagnostics"},
 }
 
 func scoreOperationIntent(op Operation, query string) int {
@@ -551,7 +613,7 @@ func (d *Dispatcher) Prepare(name string, args map[string]any) (PreparedCall, er
 		}
 	}
 	op, known := d.catalog[name]
-	if name == "code_run" {
+	if name == "code_run" || name == "describe" {
 		op, known = d.published[name]
 	}
 	if !known {
@@ -600,6 +662,7 @@ func (d *Dispatcher) suggestOperations(query string, limit int) []string {
 		dist   int
 	}
 	ranked := make([]candidate, 0, len(names))
+	maxTier3Dist := max(3, len([]rune(q))/2)
 	for _, n := range names {
 		c := strings.ToLower(n)
 		dist := editDistance(q, c)
@@ -612,6 +675,10 @@ func (d *Dispatcher) suggestOperations(query string, limit int) []string {
 			tier = 1
 		case shared > 0:
 			tier = 2
+		default:
+			if q == "" || dist > maxTier3Dist {
+				continue
+			}
 		}
 		ranked = append(ranked, candidate{name: n, tier: tier, shared: shared, dist: dist})
 	}
@@ -713,6 +780,9 @@ func (d *Dispatcher) Execute(ctx context.Context, call PreparedCall, auditCall b
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if call.Op.backend == "gateway" && call.Op.Name == "describe" {
+		return d.handleDescribe(call.Args)
 	}
 	backend, exists := d.routes[call.Op.backend]
 	if !exists {
@@ -820,7 +890,11 @@ func (d *Dispatcher) validateBatchEntry(entry any, index int, parallel bool) (Pr
 		return PreparedCall{}, name, fmt.Errorf("call %d: %w", index+1, err)
 	}
 	if parallel && !call.ReadOnly {
-		return PreparedCall{}, name, fmt.Errorf("call %d: parallel batches require read-only operations", index+1)
+		label := call.Op.Name
+		if act, ok := call.Args["action"].(string); ok && act != "" {
+			label = fmt.Sprintf("%s(%s)", call.Op.Name, act)
+		}
+		return PreparedCall{}, name, fmt.Errorf("call %d: %s is mutating; parallel batches require read-only operations (use act or batch)", index+1, label)
 	}
 	return call, call.Op.Name, nil
 }
@@ -832,7 +906,7 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 	for i, entry := range entries {
 		call, name, err := d.validateBatchEntry(entry, i, parallel)
 		if err != nil {
-			if !parallel {
+			if !parallel && stopOnError {
 				return BatchResponse{}, err
 			}
 			msg := err.Error()
@@ -846,6 +920,8 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 		valid[i] = true
 	}
 	if parallel {
+		values := make([]any, len(entries))
+		alreadySpilled := make([]bool, len(entries))
 		var workers sync.WaitGroup
 		workerCount := min(len(calls), MaxParallelReads)
 		for worker := 0; worker < workerCount; worker++ {
@@ -856,7 +932,10 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 					}
 					select {
 					case d.reads <- struct{}{}:
-						results[i] = d.batchResult(ctx, calls[i])
+						item, rawVal, spilled := d.batchResultWithValue(ctx, calls[i])
+						results[i] = item
+						values[i] = rawVal
+						alreadySpilled[i] = spilled
 						<-d.reads
 					case <-ctx.Done():
 						results[i] = BatchItem{Name: calls[i].Op.Name, Error: ctx.Err().Error(), Skip: true}
@@ -865,9 +944,39 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 			})
 		}
 		workers.Wait()
+		if d.batchSpiller != nil {
+			cumulativeBytes := 0
+			budgetExceeded := false
+			for i := range results {
+				if !results[i].OK || len(results[i].Result) == 0 {
+					continue
+				}
+				itemBytes := len(results[i].Result)
+				if !alreadySpilled[i] && (budgetExceeded || (cumulativeBytes > 0 && cumulativeBytes+itemBytes > MaxBatchEnvelopeBytes)) {
+					budgetExceeded = true
+					if values[i] != nil {
+						if spilled, ok := d.batchSpiller(ctx, results[i].Name, values[i]); ok {
+							if encoded, err := json.Marshal(spilled); err == nil {
+								results[i].Result = encoded
+								results[i].OK = CallSucceeded(spilled, nil)
+								itemBytes = len(encoded)
+							}
+						}
+					}
+				}
+				cumulativeBytes += itemBytes
+				if cumulativeBytes > MaxBatchEnvelopeBytes {
+					budgetExceeded = true
+				}
+			}
+		}
 	} else {
 		failed := false
 		for i, call := range calls {
+			if !valid[i] {
+				failed = true
+				continue
+			}
 			if (failed && stopOnError) || ctx.Err() != nil {
 				results[i] = BatchItem{Name: call.Op.Name, Skip: true}
 				continue
@@ -892,13 +1001,36 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 }
 
 func (d *Dispatcher) batchResult(ctx context.Context, call PreparedCall) BatchItem {
+	item, _, _ := d.batchResultWithValue(ctx, call)
+	return item
+}
+
+func (d *Dispatcher) batchResultWithValue(ctx context.Context, call PreparedCall) (BatchItem, any, bool) {
 	value, err := d.Execute(ctx, call, true)
 	item := BatchItem{Name: call.Op.Name, OK: CallSucceeded(value, err)}
+	spilled := false
 	if err == nil {
 		item.Result, err = json.Marshal(value)
-		if len(item.Result) > MaxBatchResult {
-			item.Result = nil
-			err = errors.New("result exceeds batch output limit; call the operation individually")
+		if err == nil && len(item.Result) > MaxBatchResult {
+			if d.batchSpiller != nil {
+				if replacement, ok := d.batchSpiller(ctx, call.Op.Name, value); ok {
+					if encoded, spillErr := json.Marshal(replacement); spillErr == nil && len(encoded) <= MaxBatchResult {
+						item.Result = encoded
+						item.OK = CallSucceeded(replacement, nil)
+						value = replacement
+						spilled = true
+					} else {
+						item.Result = nil
+						err = errors.New("result exceeds batch output limit; call the operation individually")
+					}
+				} else {
+					item.Result = nil
+					err = errors.New("result exceeds batch output limit; call the operation individually")
+				}
+			} else {
+				item.Result = nil
+				err = errors.New("result exceeds batch output limit; call the operation individually")
+			}
 		}
 	}
 	if err != nil {
@@ -908,7 +1040,7 @@ func (d *Dispatcher) batchResult(ctx context.Context, call PreparedCall) BatchIt
 			item.Error = item.Error[:2048]
 		}
 	}
-	return item
+	return item, value, spilled
 }
 
 func asObject(value any) (map[string]any, error) {
@@ -978,4 +1110,79 @@ func truncatePiDescriptionLimit(desc string, maxChars int) string {
 		return strings.TrimSpace(string(runes[:maxChars-3])) + "..."
 	}
 	return s
+}
+
+func extractPiSummaryEntries(raw any) []PiSummaryEntry {
+	switch entries := raw.(type) {
+	case []PiSummaryEntry:
+		return entries
+	case []map[string]string:
+		out := make([]PiSummaryEntry, 0, len(entries))
+		for _, e := range entries {
+			if e["name"] != "" {
+				out = append(out, PiSummaryEntry{Name: e["name"], Description: e["description"]})
+			}
+		}
+		return out
+	case []map[string]any:
+		out := make([]PiSummaryEntry, 0, len(entries))
+		for _, e := range entries {
+			name, _ := e["name"].(string)
+			desc, _ := e["description"].(string)
+			if name != "" {
+				out = append(out, PiSummaryEntry{Name: name, Description: desc})
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func extractPiDescribeTools(extra map[string]any) []PiSummaryEntry {
+	var out []PiSummaryEntry
+	if pe, ok := extra["pi_extensions"].(map[string]any); ok {
+		out = append(out, extractPiSummaryEntries(pe["tools"])...)
+	}
+	if len(out) == 0 {
+		out = append(out, extractPiSummaryEntries(extra["pi_tools"])...)
+	}
+	return out
+}
+
+func filterPiDescribeExtra(extra map[string]any, query string, compact bool) map[string]any {
+	pe, ok := extra["pi_extensions"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	maxChars := MaxPiSummaryChars
+	if compact {
+		maxChars = 48
+	}
+	matchEntries := func(raw any) []map[string]string {
+		var matched []map[string]string
+		for _, e := range extractPiSummaryEntries(raw) {
+			op := Operation{Name: e.Name, Description: e.Description, backend: "piext"}
+			if scoreOperationIntent(op, query) > 0 {
+				matched = append(matched, map[string]string{
+					"name":        e.Name,
+					"description": truncatePiDescriptionLimit(e.Description, maxChars),
+				})
+			}
+		}
+		return matched
+	}
+	tools := matchEntries(pe["tools"])
+	cmds := matchEntries(pe["commands"])
+	if len(tools) == 0 && len(cmds) == 0 {
+		return nil
+	}
+	res := make(map[string]any, 2)
+	if len(tools) > 0 {
+		res["tools"] = tools
+	}
+	if len(cmds) > 0 {
+		res["commands"] = cmds
+	}
+	return res
 }

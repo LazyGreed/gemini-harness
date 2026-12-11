@@ -279,3 +279,105 @@ return { chosen: filtered.body, count: reads.length, tag: await vars.get("tag"),
 		}
 	}
 }
+
+func TestParallelReadsForwardsProjectAndRangeArgsAndJSLineOffset(t *testing.T) {
+	var captured []map[string]any
+	runner := codemode.New(
+		t.TempDir(),
+		func(_ context.Context, name string, args map[string]any) (any, error) {
+			if name == "file_read" {
+				cp := make(map[string]any, len(args))
+				for k, v := range args {
+					cp[k] = v
+				}
+				captured = append(captured, cp)
+				return map[string]any{"path": args["path"], "project_id": args["project_id"]}, nil
+			}
+			return map[string]any{"tool": name}, nil
+		},
+		func() []codemode.ToolSpec {
+			return []codemode.ToolSpec{{Name: "file_read", ReadOnly: true}}
+		},
+		func(name string) (any, error) { return map[string]any{"name": name}, nil },
+	)
+
+	// 1. Structured Plan forwards project_id and start_line/end_line/max_lines in parallel_reads.
+	planRes, err := runner.RunPlan(context.Background(), codemode.Plan{
+		ProjectID: "proj-plan",
+		Steps: []codemode.Step{
+			{
+				ID:            "reads",
+				ParallelReads: []string{"a.go"},
+				Args: map[string]any{
+					"start_line": 10,
+					"end_line":   25,
+					"max_lines":  16,
+				},
+			},
+		},
+	})
+	if err != nil || !planRes.OK {
+		t.Fatalf("RunPlan failed: err=%v res=%+v", err, planRes)
+	}
+	if len(captured) != 1 || captured[0]["project_id"] != "proj-plan" ||
+		captured[0]["start_line"] != 10 || captured[0]["end_line"] != 25 || captured[0]["max_lines"] != 16 {
+		t.Fatalf("unexpected Plan parallel_reads args: %+v", captured)
+	}
+
+	// 2. Python parallel_read forwards project_id and line range options.
+	if _, err := exec.LookPath("python3"); err == nil {
+		captured = nil
+		res, err := runner.Call(context.Background(), "codemode", map[string]any{
+			"language":   "python",
+			"project_id": "proj-py",
+			"code": `
+reads = parallel_read(["b.go"], start_line=3, end_line=12, max_lines=10)
+text(len(reads))
+`,
+		})
+		if err != nil || res.(map[string]any)["ok"] != true {
+			t.Fatalf("python parallel_read failed: err=%v res=%+v", err, res)
+		}
+		if len(captured) != 1 || captured[0]["project_id"] != "proj-py" ||
+			captured[0]["start_line"] != float64(3) || captured[0]["end_line"] != float64(12) || captured[0]["max_lines"] != float64(10) {
+			t.Fatalf("unexpected python parallel_read args: %+v", captured)
+		}
+	}
+
+	// 3. JS parallelRead forwards project_id and line range options, and JS error stacks adjust line by -2.
+	if _, err := codemode.ResolveJSRuntime(exec.LookPath); err == nil {
+		captured = nil
+		res, err := runner.Call(context.Background(), "codemode", map[string]any{
+			"language":   "js",
+			"project_id": "proj-js",
+			"code": `
+const reads = await parallelRead(["c.go"], { start_line: 5, end_line: 20, max_lines: 16 });
+return reads.length;
+`,
+		})
+		if err != nil || res.(map[string]any)["ok"] != true {
+			t.Fatalf("js parallelRead failed: err=%v res=%+v", err, res)
+		}
+		if len(captured) != 1 || captured[0]["project_id"] != "proj-js" ||
+			captured[0]["start_line"] != float64(5) || captured[0]["end_line"] != float64(20) || captured[0]["max_lines"] != float64(16) {
+			t.Fatalf("unexpected js parallelRead args: %+v", captured)
+		}
+
+		// Error thrown on line 3 of user code must report line 3 (not line 5 from AsyncFunction wrapper).
+		errRes, err := runner.Call(context.Background(), "codemode", map[string]any{
+			"language": "js",
+			"code":     "const a = 1;\nconst b = 2;\nthrow new Error('boom_line_three');",
+		})
+		if err != nil {
+			t.Fatalf("js error call returned Go err: %v", err)
+		}
+		em := errRes.(map[string]any)
+		if em["ok"] == true {
+			t.Fatalf("expected js throw to return ok=false, got %+v", em)
+		}
+		stderr, _ := em["stderr"].(string)
+		if !strings.Contains(stderr, ":3:") {
+			t.Fatalf("expected adjusted line number :3: in JS stack trace, got stderr=%q", stderr)
+		}
+	}
+}

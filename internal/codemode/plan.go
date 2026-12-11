@@ -103,6 +103,7 @@ type Plan struct {
 	TimeoutSec   int            `json:"timeout_sec,omitempty"`
 	MaxToolCalls int            `json:"max_tool_calls,omitempty"`
 	Select       []string       `json:"select,omitempty"`
+	ProjectID    string         `json:"project_id,omitempty"`
 }
 
 // StepResult captures the outcome of a single Plan step.
@@ -138,6 +139,7 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 	defer cancel()
 
 	vars := NewVarStore(plan.Vars)
+	defaultProjectID := strings.TrimSpace(plan.ProjectID)
 	var callsUsed atomic.Int32
 	started := time.Now()
 	results := make([]StepResult, 0, len(plan.Steps))
@@ -187,7 +189,8 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 					resolvedPaths[i] = fmt.Sprint(resolved)
 				}
 			}
-			items, err := r.executeParallelReads(runCtx, resolvedPaths, readTool, step.MaxConcurrency, maxCalls, &callsUsed)
+			stepArgs := vars.InterpolateMap(step.Args)
+			items, err := r.executeParallelReads(runCtx, resolvedPaths, readTool, step.MaxConcurrency, maxCalls, &callsUsed, defaultProjectID, stepArgs)
 			if err != nil {
 				stepErr = err
 			} else {
@@ -216,6 +219,14 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 				stepErr = fmt.Errorf("%w (%d)", ErrBudgetExceeded, maxCalls)
 			} else {
 				resolvedArgs := vars.InterpolateMap(step.Args)
+				if defaultProjectID != "" {
+					if resolvedArgs == nil {
+						resolvedArgs = map[string]any{}
+					}
+					if _, hasPID := resolvedArgs["project_id"]; !hasPID {
+						resolvedArgs["project_id"] = defaultProjectID
+					}
+				}
 				res, err := r.invoke(runCtx, tool, resolvedArgs)
 				if err != nil {
 					stepErr = err
@@ -273,6 +284,8 @@ func (r *Runner) executeParallelReads(
 	maxConcurrency int,
 	maxCalls int,
 	callsUsed *atomic.Int32,
+	defaultProjectID string,
+	extraArgs map[string]any,
 ) ([]ParallelReadItem, error) {
 	if len(paths) == 0 {
 		return []ParallelReadItem{}, nil
@@ -314,7 +327,20 @@ func (r *Runner) executeParallelReads(
 					results[idx] = ParallelReadItem{Path: p, OK: false, Error: err.Error()}
 					continue
 				}
-				res, err := r.invoke(ctx, toolName, map[string]any{"path": p})
+				callArgs := map[string]any{"path": p}
+				if extraArgs != nil {
+					for _, key := range []string{"start_line", "end_line", "max_lines", "project_id"} {
+						if val, ok := extraArgs[key]; ok && val != nil {
+							callArgs[key] = val
+						}
+					}
+				}
+				if defaultProjectID != "" {
+					if _, hasPID := callArgs["project_id"]; !hasPID {
+						callArgs["project_id"] = defaultProjectID
+					}
+				}
+				res, err := r.invoke(ctx, toolName, callArgs)
 				if err != nil {
 					results[idx] = ParallelReadItem{Path: p, OK: false, Error: err.Error()}
 					continue
