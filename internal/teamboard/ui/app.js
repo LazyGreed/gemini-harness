@@ -26,6 +26,15 @@
     el.classList.remove("hidden");
   }
 
+  function setSSEStatus(label, variant) {
+    const pill = $("sse-badge");
+    const dot = $("sse-dot");
+    const text = $("sse-text");
+    pill.className = "pill " + (variant === "ok" ? "pill-ok" : variant === "warn" ? "pill-warn" : "pill-muted");
+    dot.className = "status-dot " + (variant === "ok" ? "" : variant === "warn" ? "warn" : "muted");
+    text.textContent = label;
+  }
+
   async function apiGet(path) {
     const res = await fetch(path, { credentials: "same-origin" });
     const data = await res.json().catch(() => ({ ok: false, error: res.statusText }));
@@ -54,7 +63,7 @@
 
   function emptyNote(text) {
     const d = document.createElement("div");
-    d.className = "empty";
+    d.className = "empty-state";
     d.textContent = text;
     return d;
   }
@@ -68,6 +77,17 @@
     const parts = Array.isArray(snap.participants) ? snap.participants : [];
     const claims = Array.isArray(snap.claims) ? snap.claims : [];
     const members = Array.isArray(snap.members) ? snap.members : [];
+
+    $("board-heading").textContent = `Team Board · ${view.board || state.board}`;
+    $("board-subtitle").textContent = view.profile
+      ? `Remote board via profile "${view.profile}" (read-only).`
+      : "Local operator board with live SSE stream and controls.";
+
+    $("kpi-messages").textContent = String(msgs.length);
+    $("kpi-seq").textContent = `seq ${snap.next_seq || 0}`;
+    $("kpi-blockers").textContent = String(blockers.length);
+    $("kpi-participants").textContent = String(parts.length);
+    $("kpi-claims").textContent = String(claims.length);
 
     $("msg-count").textContent = String(msgs.length);
     $("blocker-count").textContent = String(blockers.length);
@@ -103,16 +123,26 @@
     } else {
       for (const m of filtered) {
         const card = document.createElement("div");
-        card.className = "msg" + (m.kind === "blocker" ? " msg-blocker" : m.kind === "decision" ? " msg-decision" : "");
-        const meta = document.createElement("div");
-        meta.className = "msg-meta";
+        card.className = "tb-msg" + (m.kind === "blocker" ? " blocker" : m.kind === "decision" ? " decision" : "");
+
+        const head = document.createElement("div");
+        head.className = "tb-msg-head";
+
         const sender = document.createElement("span");
-        sender.className = "msg-sender";
+        sender.className = "tb-msg-sender";
         sender.textContent = m.sender_handle || m.sender_principal || "unknown";
-        meta.appendChild(sender);
+        head.appendChild(sender);
+
+        const meta = document.createElement("div");
+        meta.className = "tb-msg-meta";
+
+        const kindPill = document.createElement("span");
+        kindPill.className = "pill " + (m.kind === "blocker" ? "pill-danger" : m.kind === "decision" ? "pill-ok" : "pill-muted");
+        kindPill.textContent = m.kind || "message";
+        meta.appendChild(kindPill);
 
         const seq = document.createElement("span");
-        seq.textContent = `#${m.seq} [${m.kind || "message"}]`;
+        seq.textContent = `#${m.seq}`;
         meta.appendChild(seq);
 
         if (m.to) {
@@ -125,11 +155,13 @@
           ts.textContent = new Date(m.created_at).toLocaleTimeString();
           meta.appendChild(ts);
         }
+        head.appendChild(meta);
+
         const body = document.createElement("div");
-        body.className = "msg-body";
+        body.className = "tb-msg-body";
         body.textContent = m.body || "";
 
-        card.appendChild(meta);
+        card.appendChild(head);
         card.appendChild(body);
         feed.appendChild(card);
       }
@@ -142,7 +174,7 @@
     } else {
       for (const p of parts) {
         const row = document.createElement("div");
-        row.className = "row";
+        row.className = "diag-item";
         const left = document.createElement("div");
         const title = document.createElement("div");
         title.className = "row-title";
@@ -157,7 +189,7 @@
         if (state.capabilities.revoke_member && p.status === "active") {
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.className = "btn btn-danger";
+          btn.className = "btn btn-danger btn-sm";
           btn.textContent = "Revoke";
           btn.addEventListener("click", async () => {
             try {
@@ -176,11 +208,11 @@
     const cList = $("claims-list");
     clearEl(cList);
     if (claims.length === 0) {
-      cList.appendChild(emptyNote("No active claims."));
+      cList.appendChild(emptyNote("No active work claims."));
     } else {
       for (const c of claims) {
         const row = document.createElement("div");
-        row.className = "row";
+        row.className = "diag-item";
         const left = document.createElement("div");
         const title = document.createElement("div");
         title.className = "row-title";
@@ -196,7 +228,7 @@
         if (state.capabilities.revoke_claim) {
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.className = "btn btn-danger";
+          btn.className = "btn btn-danger btn-sm";
           btn.textContent = "Revoke";
           btn.addEventListener("click", async () => {
             try {
@@ -220,7 +252,7 @@
       } else {
         for (const m of members) {
           const row = document.createElement("div");
-          row.className = "row";
+          row.className = "diag-item";
           const left = document.createElement("div");
           const title = document.createElement("div");
           title.className = "row-title";
@@ -235,7 +267,7 @@
           if (!m.revoked && state.capabilities.revoke_member) {
             const btn = document.createElement("button");
             btn.type = "button";
-            btn.className = "btn btn-danger";
+            btn.className = "btn btn-danger btn-sm";
             btn.textContent = "Revoke";
             btn.addEventListener("click", async () => {
               try {
@@ -277,17 +309,14 @@
       state.sse.close();
       state.sse = null;
     }
-    const badge = $("sse-badge");
     const es = new EventSource(`/api/events?${boardQuery()}`);
     state.sse = es;
     es.addEventListener("update", () => {
-      badge.textContent = "SSE: live";
-      badge.className = "badge badge-ok";
+      setSSEStatus("Live", "ok");
       refreshBoard();
     });
     es.onerror = () => {
-      badge.textContent = "SSE: reconnecting";
-      badge.className = "badge badge-warn";
+      setSSEStatus("Reconnecting", "warn");
     };
   }
 
@@ -300,8 +329,8 @@
     state.board = meta.default_board || (state.profiles[0] && state.profiles[0].board) || "default";
 
     const modeBadge = $("mode-badge");
-    modeBadge.textContent = state.mode === "remote" ? "REMOTE VIEWER (READ-ONLY)" : "LOCAL OPERATOR";
-    modeBadge.className = state.mode === "remote" ? "badge badge-warn" : "badge badge-ok";
+    modeBadge.textContent = state.mode === "remote" ? "Remote viewer" : "Local operator";
+    modeBadge.className = state.mode === "remote" ? "pill pill-warn" : "pill pill-ok";
 
     if (state.mode === "remote") {
       const pWrap = $("profile-wrap");

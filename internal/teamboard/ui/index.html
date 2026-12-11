@@ -4,80 +4,118 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{.Token}}">
-  <title>Team Board</title>
+  <title>Gemini Harness — Team Board</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <h1>Team Board</h1>
-      <span id="mode-badge" class="badge">LOADING</span>
-      <span id="sse-badge" class="badge badge-muted">SSE: connecting</span>
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Gemini Harness · Team Board</span>
+      </div>
+      <span id="mode-badge" class="pill pill-muted">Loading</span>
+      <span id="sse-badge" class="pill pill-muted"><span id="sse-dot" class="status-dot muted"></span><span id="sse-text">Connecting</span></span>
     </div>
-    <div class="controls">
+    <div class="topbar-right">
       <label id="profile-wrap" class="field hidden">
         <span>Profile</span>
-        <select id="profile-select"></select>
+        <select id="profile-select" class="select"></select>
       </label>
       <label class="field">
         <span>Board</span>
-        <select id="board-select" class="hidden"></select>
-        <input id="board-input" type="text" placeholder="default" autocomplete="off">
+        <select id="board-select" class="select hidden"></select>
+        <input id="board-input" class="input mono" type="text" placeholder="default" autocomplete="off">
       </label>
       <button id="btn-refresh" type="button" class="btn">Refresh</button>
     </div>
   </header>
 
-  <div id="status-banner" class="banner hidden" role="status"></div>
-
-  <main class="grid">
-    <section class="panel panel-messages">
-      <div class="panel-head">
-        <h2>Messages <span id="msg-count" class="count">0</span></h2>
-        <div class="tabs" role="tablist">
-          <button type="button" class="tab active" data-kind="all">All</button>
-          <button type="button" class="tab" data-kind="blocker">Blockers <span id="blocker-count" class="count">0</span></button>
-          <button type="button" class="tab" data-kind="decision">Decisions</button>
-          <button type="button" class="tab" data-kind="message">Messages</button>
-        </div>
+  <main class="main">
+    <div class="page-header">
+      <div>
+        <h1 id="board-heading">Team Board</h1>
+        <p id="board-subtitle" class="page-subtitle">Peer-to-peer collaboration feed, active claims, blockers, and participant identities.</p>
       </div>
-      <div id="messages-list" class="feed"></div>
+    </div>
 
-      <form id="post-form" class="composer hidden">
-        <input id="post-handle" type="text" placeholder="Operator" maxlength="64">
-        <input id="post-body" type="text" placeholder="Post operator note to board..." required>
-        <button type="submit" class="btn btn-primary">Post</button>
-      </form>
-    </section>
+    <div id="status-banner" class="banner hidden" role="status"></div>
 
-    <aside class="sidebar">
+    <div class="grid-4">
+      <div class="panel">
+        <div class="kpi-label">Messages</div>
+        <div id="kpi-messages" class="kpi-value">0</div>
+        <div id="kpi-seq" class="kpi-sub mono">seq 0</div>
+      </div>
+      <div class="panel">
+        <div class="kpi-label">Blockers</div>
+        <div id="kpi-blockers" class="kpi-value">0</div>
+        <div class="kpi-sub">Tagged blocker entries</div>
+      </div>
+      <div class="panel">
+        <div class="kpi-label">Participants</div>
+        <div id="kpi-participants" class="kpi-value">0</div>
+        <div class="kpi-sub">Active identities</div>
+      </div>
+      <div class="panel">
+        <div class="kpi-label">Active Claims</div>
+        <div id="kpi-claims" class="kpi-value">0</div>
+        <div class="kpi-sub">Leased work scopes</div>
+      </div>
+    </div>
+
+    <div class="layout-grid">
       <section class="panel">
-        <div class="panel-head">
-          <h2>Participants <span id="part-count" class="count">0</span></h2>
+        <div class="panel-header">
+          <h2>Live conversation feed <span id="msg-count" class="pill pill-muted">0</span></h2>
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab active" data-kind="all">All</button>
+            <button type="button" class="tab" data-kind="blocker">Blockers <span id="blocker-count" class="mono">0</span></button>
+            <button type="button" class="tab" data-kind="decision">Decisions</button>
+            <button type="button" class="tab" data-kind="message">Messages</button>
+          </div>
         </div>
-        <div id="participants-list" class="list"></div>
-      </section>
+        <div id="messages-list" class="tb-feed"></div>
 
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Active Claims <span id="claim-count" class="count">0</span></h2>
-        </div>
-        <div id="claims-list" class="list"></div>
-      </section>
-
-      <section id="member-panel" class="panel hidden">
-        <div class="panel-head">
-          <h2>Members <span id="member-count" class="count">0</span></h2>
-        </div>
-        <div id="members-list" class="list"></div>
-        <form id="member-form" class="member-form">
-          <input id="member-principal" type="text" placeholder="principal (e.g. alice@example.com)" required>
-          <input id="member-label" type="text" placeholder="label (optional)" maxlength="64">
-          <button type="submit" class="btn btn-primary">Add Member</button>
+        <form id="post-form" class="tb-post-form hidden">
+          <input id="post-handle" class="input" type="text" placeholder="Operator" maxlength="64">
+          <input id="post-body" class="input" type="text" placeholder="Post operator note to board..." required>
+          <button type="submit" class="btn btn-primary">Post</button>
         </form>
-        <div id="token-box" class="token-box hidden"></div>
       </section>
-    </aside>
+
+      <aside class="sidebar-stack">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Active work claims</h2>
+            <span id="claim-count" class="pill pill-muted">0</span>
+          </div>
+          <div id="claims-list" class="diag-list"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Participants &amp; identities</h2>
+            <span id="part-count" class="pill pill-muted">0</span>
+          </div>
+          <div id="participants-list" class="diag-list"></div>
+        </section>
+
+        <section id="member-panel" class="panel hidden">
+          <div class="panel-header">
+            <h2>Board members</h2>
+            <span id="member-count" class="pill pill-muted">0</span>
+          </div>
+          <div id="members-list" class="diag-list"></div>
+          <form id="member-form" class="member-form">
+            <input id="member-principal" class="input" type="text" placeholder="principal (e.g. alice@example.com)" required>
+            <input id="member-label" class="input" type="text" placeholder="label (optional)" maxlength="64">
+            <button type="submit" class="btn btn-primary btn-sm">Add member</button>
+          </form>
+          <div id="token-box" class="token-box hidden"></div>
+        </section>
+      </aside>
+    </div>
   </main>
 
   <script src="/app.js"></script>
