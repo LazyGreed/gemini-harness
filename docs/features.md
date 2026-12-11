@@ -1,12 +1,12 @@
 # Features Guide (`v0.3.1`)
 
-Usage reference for Gemini Harness operations on the **v0.3.1 Neon native Linux runtime**. Call read-only operations through `inspect` (or `batch_read`) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
+Usage reference for the 35 core Gemini Harness operations on the native Linux runtime (6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). Call read-only operations through `inspect` (or `batch_read`, which spills individual results >= `MinBatchSpillBytes` = 1024 bytes to `context_mode` when envelopes exceed budget) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
 
 ---
 
 ## Context Mode, Masking & Artifacts (Deterministic Output Discipline)
 
-Gemini Harness enforces the **deterministic actionable-output invariant**: Gemini receives only concise, masked, actionable output while full outputs stay locally retrievable on disk—with **zero** LLM summarization, conversation compaction, or extra inference.
+Gemini Harness enforces the deterministic actionable-output invariant: Gemini receives concise, masked, actionable output while full outputs stay locally retrievable on disk, with zero LLM summarization, conversation compaction, or extra inference.
 
 - **`context_mode` (`internal/contextmode`):** Indexes large tool outputs locally into line-and-byte bounded chunks (`EntryID`) for on-demand retrieval without streaming raw blobs into chat.
   - Actions: `index`, `query` (ranked term-frequency search returning bounded excerpts), `read_range` (exact 1-based line ranges), `list`, `get`, and `delete`.
@@ -29,9 +29,9 @@ Gemini Harness enforces the **deterministic actionable-output invariant**: Gemin
 
 - **`semantic_nav` (`internal/semantic`):** Incremental stdlib repository intelligence engine (`go/parser` + `go/ast` for Go, deterministic extractors for TypeScript, JavaScript, and Python) with `ModTime` + `Size` + SHA-256 skip checks and atomic `safefs` persistence.
   - Actions: `refresh`, `symbols` (filter by name/kind/file/exported), `references`, `dependencies` (forward/reverse file and package graphs), and `affected_files` (impact analysis from changed files).
-- **`repo_map`:** Generates a compressed file tree with top-level signatures for Go (AST), Python, TypeScript/JavaScript, Rust, C/C++, Java, Kotlin, Ruby, PHP, Zig, and Shell, or pass a custom regex via `pattern` (`path`, `max_depth`, `max_files`, `max_chars`).
-- **`multi_edit`:** Applies up to 64 exact-text edits across multiple files using unpredictable temp files (`os.CreateTemp`), `Sync()` + `Rename()`, and best-effort rollback reporting any restoration error. Supports `dry_run: true` and inline LSP `diagnostics: true`.
-- **`file_write` / `file_edit` / `apply_patch`:** Atomic edits with optional `expected_sha256` and inline LSP `diagnostics: true`. `apply_patch` supports multi-hunk fuzzy unified diffs and `dry_run: true`.
+- **`file_tree`:** Lists files and directories in a bounded tree (`path`, `max_depth`, `max_entries`, `include_ignored`). Defaults to `format="tree"` (also supports `"both"` and `"json"`).
+- **`repo_map`:** Generates a compressed file tree with top-level signatures for Go (AST), Python, TypeScript/JavaScript, Rust, C/C++, Java, Kotlin, Ruby, PHP, Zig, and Shell, or a custom regex via `pattern` (`path`, `max_depth`, `max_files`, `max_chars`). Ranks files in 3 priority tiers before applying `max_files` (tier 0: primary source files with a signature extractor; tier 1: deprioritized test/doc paths such as `test/`, `tests/`, `__tests__/`, `docs/`, `doc/`, `*_test.*`, `*.test.*`, `*.spec.*`, `test_*`; tier 2: files without an extractor when no custom `pattern` is set) and scales per-file signature caps dynamically (`>100` files -> 8, `>50` files -> 12).
+- **`file_write` / `file_edit` / `apply_patch`:** Atomic edits with optional `expected_sha256`, `dry_run: true`, and inline LSP `diagnostics: true`. `file_edit` handles both single edits and multi-file `edits[]` batches (up to 64 edits with rollback; `multi_edit` remains callable as a hidden deprecated alias). `apply_patch` supports multi-hunk fuzzy unified diffs.
 - **`test_run`:** Executes natively on Linux under process-group lifecycle control (`Setpgid`). Auto-detects `go`, `pytest`, `unittest`, `cargo`, and `npm`, or runs any arbitrary runner via `command` (`runner: "custom"`). Returns structured `passed`/`failed` counts, failing test names, and a bounded failure tail.
 - **`monitor`:** Read-only bounded condition waiter (`inspect`, zero confirmation prompt) supporting five kinds: `http` (status code + regex, SSRF-checked), `tcp` (`host:port`), `file` (exists, `on_change`, or regex), `log` (tail or `from_start` with rotation handling and regex), and `pid` (exit or `invert: true`).
 - **`web_fetch`:** Performs a bounded HTTP(S) `GET` (`url`, `max_chars`, `timeout_sec`), stripping HTML to readable text or pretty-printing JSON. Allows loopback dev servers (`127.0.0.1`, `localhost`) and blocks cloud metadata/link-local IPs.
@@ -57,16 +57,29 @@ Enabled by default (`enable_pi_extensions = true` in `.harness/config.toml`; set
 - Direct dispatch: invoke loaded Pi tools directly via `act` with `name: "pi:<tool>"` or inspect schemas via `describe(name: "pi:<tool>")`. See [Pi Compatibility Matrix](pi-compatibility-matrix.md).
 
 
+## Multi-Machine Routing
+
 - **`machine_route` (`internal/routing`):** Explicit typed routing across registered local or remote Linux machines (`MachineID`, `MachineSpec`, `MachineRegistry` with atomic `safefs` persistence).
   - Actions: `register`, `unregister`, `list`, and `exec`.
   - Supports native `local` execution (`TransportLocal`) and non-interactive `ssh` (`TransportSSH` with `BatchMode=yes` and `ConnectTimeout`).
-  - Actions: `create`, `get`, `consume`, `list`, and `revoke`.
-  - Enforces target-account authorization, TTL expiration, SHA-256 digest verification, atomic `safefs` persistence, and explicit rejection of embedded raw conversation transcripts (`ErrTranscriptRejected`).
+
+## Team Board Collaboration (`team_board` / `internal/teamboard`)
+
+Persistent peer-to-peer collaboration plane for autonomous Gemini conversations across accounts, MCP instances, machines, and projects (`RFC-0007`). Enable with `enable_team_board = true` in `.harness/config.toml` (defaults: `team_board_max_messages = 500`, `team_board_default_lease_sec = 900`).
+
+- **MCP operation (`team_board`):**
+  - Read actions (`inspect`): `status`, `read` (cursor-based incremental retrieval with bounded `wait_sec <= 15s`; `wait_sec > 0` is rejected inside `batch_read` and does not hold `Dispatcher.reads`).
+  - Mutating actions (`act`, supporting `idempotency_key`): `join`, `leave`, `post` (`kind`: `message`, `blocker`, `decision`), `claim` (atomic exclusive scope lease with implicit renewal on caller activity), and `release`.
+- **Standalone CLI (`gemini-harness teamboard`):**
+  - `gemini-harness teamboard serve [--listen 127.0.0.1:8767] [--data-dir DIR] [--max-messages 500] [--default-lease-sec 600]` (serves `/healthz` and `/v1/teamboard/call`).
+  - `gemini-harness teamboard profile set <name> --url URL --token TOKEN | list | delete <name>` (stored in `.harness/private/teamboard-profiles.json`, mode `0600`).
+  - `gemini-harness teamboard member add <board> <principal> [--label LABEL] [--data-dir DIR] | revoke <board> <target> [--data-dir DIR]`.
+- **Control Center:** Adds an optional 7th `Team Board` tab when `enable_team_board = true` for inspecting participants, live feed, active claims, human posting, and claim/member revocation.
 
 ## First-Class Git, Hooks & Discovery
 
 - **`git_ops`:** Structured Git commands with optional `repo_path` for nested repositories (`status`, `diff`, `log`, `branch`, `commit` refusing amending published commits, `fetch`, `pull`, `push` rejecting force-push, `tag`, `stash`).
-- **`symbol_search`:** Go AST indexing (`engine: "go-ast"`) with ripgrep/native fallback.
+- **`file_search`:** Literal, regex, glob, and Go AST symbol search (`mode="go"|"auto"`, `kinds`); `symbol_search` remains callable as a hidden deprecated alias.
 - **Declarative hooks (`.harness/hooks.toml`):** Runs deterministic `[[on_edit]]` (with automatic file rollback on `block_on_fail = true`) and `[[on_commit]]` shell gates directly through `compute.Engine`:
 
 ```toml
@@ -86,7 +99,7 @@ block_on_fail = true
 
 - **Lean Discovery & Live Policy:**
   - `describe`: filter with `query`, `compact: true`, or `name` (including `pi:<tool>`).
-  - `workspace_bootstrap`: lean summary including `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` effective context and nested/path-scoped guidance (`path`) by default (`full: true` adds verbose runtime telemetry and full Pi descriptions).
+  - `workspace_bootstrap`: lean summary including `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` effective context (omitting empty `ContextDocument.Content` via `omitempty`) and nested/path-scoped guidance (`path`) by default (`full: true` adds verbose runtime telemetry and full Pi descriptions).
   - `session_handoff`: single-call resume snapshot with optional `repo_path` and `project_id`.
   - `config_reload`: hot-reloads mutable policy flags (`allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) from `.harness/config.toml` directly from chat.
 
@@ -94,7 +107,7 @@ block_on_fail = true
 
 - **`pty_session`:** Persistent Linux `/dev/ptmx` terminals (`open`, `write`, `read`, `resize`, `close`, `list`) with `project_id`, `expect_regex`, and `settle_ms`.
 - **`lsp_query`:** Lazy stdio LSP clients auto-detecting `gopls`, `ruff`, `rust-analyzer`, `typescript-language-server`, and `clangd`, or arbitrary `server_cmd`.
-- **`job_start` / `job_inspect` / `job_control` / `job_stop`:** Detached background jobs with `dedupe_key`, `priority` queuing, `project_id` routing and filtering, `metric_regex` extraction, and `gpu_status` telemetry.
+- **`job_start` / `job_inspect` / `job_control`:** Detached background jobs with `dedupe_key`, `priority` queuing, `project_id` routing and filtering, `metric_regex` extraction, and `gpu_status` telemetry (`job_stop` and `job_progress` remain callable as hidden deprecated aliases for `job_control(action="stop")` and `job_inspect(mode="progress")`).
 - **`checkpoint_manage`:** Create, list, restore, or delete SHA-256 file rollback checkpoints (supports `project_id`).
 
 ## Multi-User Hub & Tailscale

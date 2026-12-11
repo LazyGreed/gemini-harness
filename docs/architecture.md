@@ -12,18 +12,18 @@ flowchart TD
     G --> C["Native Compute & Files<br/>Process Groups · safefs/hostpath · apply_patch"]
     G --> CM["Adaptive & Advanced Codemode<br/>Planner · Plans/Vars/Parallel · JS/Python"]
     G --> SEM["Semantic Nav & Dev Tools<br/>semantic · PTY · LSP · Chrome CDP · monitor · Jobs"]
-    G --> RT["Multi-Machine Routing<br/>local/SSH routing"]
+    G --> RT["Multi-Machine & Collaboration<br/>local/SSH routing · team_board"]
     G --> PI["Native Pi Sidecar & Desktop<br/>piext + Compat Verifier · Optional Xvfb/CUA"]
-    UI["Control Center :8766 (SSE)"] -.-> G
+    UI["Control Center :8766 (SSE, 6 Core + Team Board)"] -.-> G
 ```
 
 ## Gateway and tool dispatch
 
 - **`cmd/gemini-harness`** is a thin CLI composition root (`main.go` -> `internal/cli`), wired to `internal/harness` and `internal/dispatch` to serve stateless Streamable HTTP at `POST /mcp` (default `127.0.0.1:8765`). It negotiates MCP `2025-11-25`, dynamically prunes disabled subsystems (`cua_*`/`desktop_manage`, `pi_extensions`) from `describe`, enforces `idempotency_key` deduplication and explicit `project_id` / `machine_id` routing (`internal/routing`), propagates MCP `notifications/cancelled` and HTTP disconnects into active process groups, and exposes `/healthz` (reporting `desktop_enabled`, `pi_extensions_enabled`, active PTYs, running LSPs, and uptime).
 - **`internal/gateway`** (backed by shared OAuth and loopback/SSRF primitives in `internal/oauth` and `internal/netguard`) handles MCP initialization, discovery, resources, and OAuth 2.1 authorization-code grants with PKCE S256. Access tokens expire after 1 hour; refresh tokens rotate access tokens automatically.
-- **Control Center (`internal/dashboard`)** binds strictly to `127.0.0.1:8766` (loopback-only, rejecting forwarding headers and non-same-origin requests) and exposes:
-  - `GET /`, `GET /app.js` (under `script-src 'self'`), `GET /api/events` (SSE `state` stream), and `GET /api/job/log?id=<job_id>`.
-  - CSRF-protected (`token` + same-origin + `application/x-www-form-urlencoded`) `POST` endpoints: `/emergency-stop`, `/action/policy` (live `allow_network`, `allow_gpu`, `allow_git`, `cdp_url`, optional `persist`), `/action/reload` (`config.toml`), `/action/job/control`, `/action/project/refresh`, and `/action/piext/reload`.
+- **Control Center (`internal/dashboard`)** binds strictly to `127.0.0.1:8766` (loopback-only, rejecting forwarding headers and non-same-origin requests) and serves 6 core pages (`Overview`, `Projects`, `Jobs`, `Extensions`, `Connections`, `Settings`) plus an optional 7th `Team Board` tab when `enable_team_board = true`. It exposes:
+  - `GET /`, `GET /app.js` (under `script-src 'self'`), `GET /api/events` (SSE `state` stream), `GET /api/job/log?id=<job_id>`, and `GET /api/teamboard`.
+  - CSRF-protected (`token` + same-origin + `application/x-www-form-urlencoded` or JSON API) `POST` endpoints: `/emergency-stop`, `/action/policy` (live `allow_network`, `allow_gpu`, `allow_git`, `cdp_url`, optional `persist`), `/action/reload` (`config.toml`), `/action/job/control`, `/action/project/refresh`, `/action/piext/reload`, `/api/settings/*`, `/api/teamboard/post`, `/api/teamboard/revoke-claim`, and `/api/teamboard/revoke-member`.
 - **Live Reload (`SIGHUP`):** `serve` traps `SIGHUP` to reload mutable policy (`allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) live via `compute.Engine.SetPolicy` without restarting the daemon.
 
 | Catalog mode | Advertised tools |
@@ -45,7 +45,7 @@ flowchart TD
 Gemini Harness enforces a strict context-discipline contract across all tool responses:
 
 1. **Actionable excerpts only:** Responses are post-processed deterministically via `internal/masking` (stripping ANSI escapes, resolving `\r` progress overwrites, collapsing consecutive duplicate lines, and dropping configured boilerplate) before reaching Gemini.
-2. **Full output stays locally retrievable:** When tool outputs exceed configured byte thresholds, `internal/contextmode` indexes the full raw payload locally into line-and-byte bounded chunks (`EntryID`) so Gemini can retrieve exact slices via `query` or `read_range` on demand. Generated reports, screenshots, diffs, binaries, and logs are persisted atomically in `internal/artifacts` (`ArtifactID`).
+2. **Full output stays locally retrievable:** When tool outputs exceed configured byte thresholds (including `batch_read` items >= `MinBatchSpillBytes` = 1024 bytes when an envelope exceeds budget), `internal/contextmode` indexes the full raw payload locally into line-and-byte bounded chunks (`EntryID`) so Gemini can retrieve exact slices via `query` or `read_range` on demand. Generated reports, screenshots, diffs, binaries, and logs are persisted atomically in `internal/artifacts` (`ArtifactID`). `workspace_bootstrap` omits empty `ContextDocument.Content` fields via `omitempty`.
 3. **Zero extra inference:** There is **never** any model-based summarization, conversation compaction, or secondary LLM call in the harness.
 4. **Verifiable receipts:** `internal/receipts` produces compact typed `ExecutionReceipt` records (`edit`, `test`, `command`, `batch`) with SHA-256 digests and references to ground-truth logs stored in `LogStore`.
 
@@ -58,7 +58,7 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
   - `internal/cli`: CLI argument/flag parsing, build info injection, and subcommand execution.
   - `internal/harness`: application lifecycle, runtime assembly, output post-processing middleware, doctor checks, and subsystem orchestration.
   - `internal/dispatch`: MCP tool catalog, schema binding, and request dispatch.
-  - `internal/config`: TOML + environment configuration loading and strict undecoded-key validation.
+  - `internal/config`: 35-key canonical TOML + environment configuration schema (29 active host-mode keys) and strict undecoded-key validation.
   - `internal/routing`: multi-project `project_id` path routing, compact tool receipts, and typed multi-machine execution routing (`MachineRegistry`, `MachineExecutor` over `local` and non-interactive `ssh`).
   - `internal/hooks` & `internal/audit`: `.harness/hooks.toml` edit/commit middleware (backup, rollback, LSP diagnostics) and `0600` JSONL audit logging with `resp_bytes` telemetry.
   - `internal/dashboard`: loopback Control Center HTTP/SSE UI (`127.0.0.1:8766`).
@@ -70,7 +70,7 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
   - `internal/adaptive`: deterministic execution strategy planner (`Sync`, `Background`, `Batched`) driven by typed `Policy`, `Hint`, and `RequestProfile`.
   - `internal/codemode`: loopback JS/Python runner plus structured `Plan`/`RunPlan` execution with `$var`/`${var.path}` variable store, `When` conditions, bounded `ParallelReads`, and deterministic `SelectFields`.
   - `internal/semantic`: incremental repository symbol index (`Go` AST + TS/JS/Python extractors), reference tracking, forward/reverse dependency graphs, and affected-file analysis.
-  - `internal/workflow`, `internal/jobs`, `internal/checkpoint`, `internal/idempotency`, `internal/locks`: projects, worktrees, tasks/streams, verification verdicts, recovery ledgers, job scheduling/telemetry, SHA-256 file rollback checkpoints, bounded WAL/LRU deduplication, and advisory leases.
+  - `internal/workflow`, `internal/jobs`, `internal/checkpoint`, `internal/idempotency`, `internal/locks`, `internal/teamboard`: projects, worktrees, tasks/streams, verification verdicts, recovery ledgers, job scheduling/telemetry, SHA-256 file rollback checkpoints, bounded WAL/LRU deduplication, advisory leases, and persistent peer-to-peer Team Board collaboration.
 - **Infrastructure ACLs & Shared Leaf Primitives:**
   - External-system ACLs: `internal/compute` (native Linux process-group execution & confined file/patch ops), `internal/desktop` & `internal/cua` (native Xvfb/WM/AT-SPI2 & CUA schema/step validation), `internal/cdp` (loopback Chrome CDP + WebSocket + browser intelligence), `internal/gateway` / `internal/hub` / `internal/oauth` (Streamable HTTP MCP, OAuth 2.1 + PKCE, multi-user admin router), `internal/piext` (native Node/Bun Pi sidecar & universal compatibility verifier), `internal/gitops` (Git), `internal/devtools`, `internal/lsp`, `internal/pty`, `internal/search`, `internal/ops`, `internal/release`, and `internal/bench`.
   - Shared leaf primitives: `internal/argutil` (typed argument decoding including `json.Number`), `internal/safefs` (confined path checks, atomic writes, UTF-8/bounded output helpers), `internal/hostpath` (path resolution and `.harness` confinement), and `internal/netguard` (loopback and SSRF validation).
@@ -91,7 +91,8 @@ All workspace operations run directly on the Linux host under unified native saf
 - **File tools, `apply_patch`, `git_ops` & `symbol_search`:** Use `internal/hostpath` and `internal/safefs` to protect `.harness`, block force-pushes and amending published commits, and support `project_id` routing.
 - **`internal/semantic`:** Incrementally indexes Go (`go/parser` + `go/ast`), TypeScript/JavaScript, and Python files using `ModTime` + `Size` + SHA-256 skip checks and atomic persistence, serving `symbols`, `references`, `dependencies`, and `affected_files`.
 - **`internal/piext`:** Runs Pi packages and TypeScript/JS extensions in native Node/Bun sidecars communicating over authenticated loopback JSON-RPC (per-extension bearer tokens, allowlisted environment variables, `O_NOFOLLOW` file confinement). Includes `VerifyPackageCompat` (`CompatReport`) to audit extension manifests and runtime APIs against supported Tier 1/2/3 surfaces and report unsupported capabilities explicitly.
-- **`internal/devtools`:** `repo_map` (Go AST + multi-language/custom regex), `multi_edit` (unpredictable temp files + rollback error reporting), `test_run` (auto-detect or custom `command`), read-only `monitor` (`http`/`tcp`/`file`/`log`/`pid`), and SSRF-hardened `web_fetch`.
+- **`internal/devtools`:** `repo_map` (Go AST + multi-language/custom regex with 3-tier source priority and dynamic per-file signature caps), `multi_edit` (unpredictable temp files + rollback error reporting), `test_run` (auto-detect or custom `command`), read-only `monitor` (`http`/`tcp`/`file`/`log`/`pid`), and SSRF-hardened `web_fetch`.
+- **`internal/teamboard`:** Persistent peer-to-peer boards, principal-bound `participant_id`, atomic scope leases with implicit renewal, bounded `wait_sec <= 15s` cursor polling isolated from `Dispatcher.reads`, `.harness/private/teamboard-profiles.json` (`0600`) credential profiles, and standalone HTTP server (`/healthz`, `/v1/teamboard/call`) with constant-time SHA-256 bearer auth.
 - **`internal/hub`:** Single-port multi-user admin router isolating each Linux user via OS UID (`User=%i`, `ProtectHome=tmpfs`, `0660` Unix sockets) with OAuth 2.1 + PKCE, CSRF/rate limiting, `SIGHUP` live reload, idle worker reaping, `hub` CLI, and loopback Admin Dashboard.
 - **`internal/hooks`:** Declarative `.harness/hooks.toml` (`[[on_edit]]` and `[[on_commit]]`) executed through `compute.Engine` with shared pre-edit backup, rollback on blocking `on_edit` failures, and LSP diagnostics middleware.
 - **`internal/pty`:** Pure-Linux `/dev/ptmx` sessions with bounded 256 KiB output ring buffer, terminated on emergency stop.
@@ -119,6 +120,7 @@ All paths are relative to the workspace root:
 | Registered multi-machine specs | `.harness/private/routing/` |
 | Incremental semantic index | `.harness/private/semantic/` |
 | File rollback checkpoints | `.harness/private/checkpoints/` |
+| Team Board state & remote credential profiles (`0600`) | `.harness/private/teamboard/`, `.harness/private/teamboard-profiles.json` |
 | Workflow, tasks, V2 evidence, and recovery ledger | `.harness/state/workflow-go-v1/state.json` |
 | Tool audit log (`0600` JSONL with `resp_bytes`) | `.harness/go-app/tool-audit.jsonl` |
 | Desktop evidence & screenshots | `.harness/private/desktop-evidence/`, `.harness/evidence/screenshots/` |

@@ -718,3 +718,101 @@ func TestRemoteHTTPServerClientAndIdempotencyForwarding(t *testing.T) {
 		t.Fatalf("expected ErrRevoked over HTTP after revocation, got %v", err)
 	}
 }
+
+func TestCrossBoardMemberTokenIsolation(t *testing.T) {
+	serverWS := t.TempDir()
+	remoteMgr, err := teamboard.New(serverWS, teamboard.Options{})
+	if err != nil {
+		t.Fatalf("New remoteMgr: %v", err)
+	}
+	if _, err := remoteMgr.AddMemberWithToken("board-a", "alice@team", "Alice", "tok-alice-board-a"); err != nil {
+		t.Fatalf("AddMemberWithToken: %v", err)
+	}
+
+	ts := httptest.NewServer(teamboard.NewHTTPServer(remoteMgr, teamboard.ServerConfig{}))
+	defer ts.Close()
+
+	client, err := teamboard.NewRemoteClient(ts.URL, "tok-alice-board-a", ts.Client())
+	if err != nil {
+		t.Fatalf("NewRemoteClient: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := client.Call(ctx, "status", "", map[string]any{"board": "board-a"}); err != nil {
+		t.Fatalf("expected token valid on board-a, got %v", err)
+	}
+	if _, err := client.Call(ctx, "status", "", map[string]any{"board": "board-b"}); !errors.Is(err, teamboard.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on board-b with board-a token, got %v", err)
+	}
+	if _, err := client.Call(ctx, "status", "", map[string]any{"board": ""}); !errors.Is(err, teamboard.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on default board with board-a token, got %v", err)
+	}
+}
+
+func TestLongPollRevokeAndLeaveWakeup(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: RevokeMember wakes active long-poll reader and returns ErrRevoked.
+	ws1 := t.TempDir()
+	mgr1, err := teamboard.New(ws1, teamboard.Options{})
+	if err != nil {
+		t.Fatalf("New mgr1: %v", err)
+	}
+	if _, err := mgr1.AddMember("default", "alice", "Alice"); err != nil {
+		t.Fatalf("AddMember: %v", err)
+	}
+	joinRes1, err := mgr1.Call(ctx, "alice", "", map[string]any{"action": "join", "handle": "Alice"})
+	if err != nil {
+		t.Fatalf("join alice: %v", err)
+	}
+	pid1 := mustStr(t, mustMap(t, joinRes1), "participant_id")
+
+	revokeErrCh := make(chan error, 1)
+	go func() {
+		_, err := mgr1.Call(ctx, "alice", "", map[string]any{
+			"action":         "read",
+			"participant_id": pid1,
+			"cursor":         0,
+			"wait_sec":       10,
+		})
+		revokeErrCh <- err
+	}()
+	if err := mgr1.RevokeMember("default", "alice"); err != nil {
+		t.Fatalf("RevokeMember: %v", err)
+	}
+	if gotErr := testutil.WaitForChan(t, revokeErrCh, 2*time.Second, "long-poll revoke wakeup"); !errors.Is(gotErr, teamboard.ErrRevoked) {
+		t.Fatalf("expected ErrRevoked on long-poll wakeup, got %v", gotErr)
+	}
+
+	// Case 2: leave wakes active long-poll reader and returns ErrForbidden.
+	ws2 := t.TempDir()
+	mgr2, err := teamboard.New(ws2, teamboard.Options{})
+	if err != nil {
+		t.Fatalf("New mgr2: %v", err)
+	}
+	joinRes2, err := mgr2.Call(ctx, "bob", "", map[string]any{"action": "join", "handle": "Bob"})
+	if err != nil {
+		t.Fatalf("join bob: %v", err)
+	}
+	pid2 := mustStr(t, mustMap(t, joinRes2), "participant_id")
+
+	leaveErrCh := make(chan error, 1)
+	go func() {
+		_, err := mgr2.Call(ctx, "bob", "", map[string]any{
+			"action":         "read",
+			"participant_id": pid2,
+			"cursor":         0,
+			"wait_sec":       10,
+		})
+		leaveErrCh <- err
+	}()
+	if _, err := mgr2.Call(ctx, "bob", "", map[string]any{
+		"action":         "leave",
+		"participant_id": pid2,
+	}); err != nil {
+		t.Fatalf("leave bob: %v", err)
+	}
+	if gotErr := testutil.WaitForChan(t, leaveErrCh, 2*time.Second, "long-poll leave wakeup"); !errors.Is(gotErr, teamboard.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden on long-poll leave wakeup, got %v", gotErr)
+	}
+}

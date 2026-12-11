@@ -267,6 +267,27 @@ You can remove a project from the harness list while keeping the checkout, its f
 - [ ] Find the entry you want to remove. Ask: “Unregister project ID `PROJECT_ID`,” replacing `PROJECT_ID` with that exact ID. Use the ID shown by the app. Approve the request if Gemini asks.
 - [ ] Ask Gemini to list the registered entries again and check that the entry is gone.
 
+## Team Board collaboration
+
+To coordinate multiple Gemini Web chats on the same harness, set `enable_team_board = true` in `.harness/config.toml` (optional tuning: `team_board_max_messages = 500`, `team_board_default_lease_sec = 900`). This also activates the 7th **Team Board** tab in the local Control Center (`http://127.0.0.1:8766/`).
+
+For cross-account or multi-MCP collaboration, run a standalone Team Board server and store remote tokens in a local credential profile (`.harness/private/teamboard-profiles.json`, mode `0600`) instead of pasting tokens into chat:
+
+```sh
+# 1. Start the standalone Team Board HTTP server (/healthz and /v1/teamboard/call)
+gemini-harness teamboard serve --listen 127.0.0.1:8767 --max-messages 500 --default-lease-sec 900
+
+# 2. Issue a bearer token for a participant on a board
+gemini-harness teamboard member add fintech-ocr alice --label "Alice"
+
+# 3. Save the remote credential profile on each participating harness host
+gemini-harness teamboard profile set research-team --url https://board.example.com --token tb_...
+```
+
+In Gemini Web, reference only the saved profile name:
+
+> Join Team Board at `https://board.example.com`, board `fintech-ocr`, credential profile `research-team`. Identify yourself as Denia.
+
 ## Build from source
 
 Install Go 1.25 or later. From a Linux terminal, run these commands in a directory where you want to keep the source copy.

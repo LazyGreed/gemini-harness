@@ -913,7 +913,7 @@ func (d *Dispatcher) validateBatchEntry(entry any, index int, parallel bool) (Pr
 		return PreparedCall{}, name, fmt.Errorf("call %d: %s is mutating; parallel batches require read-only operations (use act or batch)", index+1, label)
 	}
 	if parallel && call.Op.Name == "team_board" {
-		if waitSec, err := argutil.ParseInt(call.Args, "wait_sec", 0, 0, 86400); err == nil && waitSec > 0 {
+		if waitSec, err := argutil.ParseInt(call.Args, "wait_sec", 0, 0, 1<<30); err != nil || waitSec > 0 {
 			return PreparedCall{}, name, fmt.Errorf("call %d: team_board(read) with wait_sec > 0 is not allowed inside batch_read; call inspect directly", index+1)
 		}
 	}

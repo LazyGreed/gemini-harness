@@ -39,12 +39,12 @@ Architectural roadmap and completed milestones for Gemini Harness.
 ## 5. Immutable Blind Verifier & Trace-Driven Eval Loop (Planned)
 
 - **Strict isolation:** Keep the benchmark suite, held-out tasks, and grading scripts outside `gemini-harness` (read-only mount or separate OS user).
-- **Raw trace filesystem (zero lossy summaries):** Capture full per-run artifacts—`tool-audit.jsonl` (including `resp_bytes`), raw MCP JSON-RPC transcripts, exit codes, and `git diff`—in an append-only archive.
+- **Raw trace filesystem (zero lossy summaries):** Capture full per-run artifacts (`tool-audit.jsonl` including `resp_bytes`, raw MCP JSON-RPC transcripts, exit codes, and `git diff`) in an append-only archive.
 - **Multi-objective acceptance gate:** Score candidate harness patches on `(pass_rate, median_resp_bytes, tool_call_count, wall_time)` and reject bloat or retry-spam regressions.
 
 ---
 
-## 6. v0.3.0 Implementation Plan — Implemented in `v0.3.0`
+## 6. v0.3.0 Implementation Plan: Implemented in `v0.3.0`
 
 All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Context Discipline plan are implemented and verified with black-box `test/` suites:
 
@@ -75,9 +75,15 @@ All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Co
 - [x] **Universal package compatibility (`internal/piext`):** `VerifyPackageCompat` / `CompatReport` auditing Pi packages against supported runtime APIs and reporting unsupported capabilities explicitly instead of failing silently.
 - [x] **Multi-machine execution (`internal/routing`):** Typed `MachineRegistry` and `MachineExecutor` routing to registered local (`TransportLocal`) or remote Linux machines over non-interactive SSH (`TransportSSH`, `BatchMode=yes`, `ConnectTimeout`).
 
-## 7. v0.3.1 Release — Implemented in `v0.3.1`
+## 7. v0.3.1 Release: Implemented in `v0.3.1`
 
-- [x] **Control Center 6-page redesign & 32-key Settings (`internal/dashboard`, `internal/config`):** Schema-driven `config.toml` editor covering all 32 canonical TOML keys with provenance badges, diff preview, live vs. restart indicators, and cursor-based job log streaming.
+- [x] **Control Center 6-page redesign & schema-driven Settings (`internal/dashboard`, `internal/config`):** Schema-driven `config.toml` editor with provenance badges, diff preview, live vs. restart indicators, and cursor-based job log streaming.
 - [x] **Multi-backend browser automation (`internal/cdp`, `extensions/browser-bridge`):** Added pure-Go WebDriver BiDi backend (LibreWolf/Firefox with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), loopback WebExtension Bridge, and unified cross-backend `dom_snapshot`.
 - [x] **Default secret masking & catalog consolidation (`internal/masking`, `internal/dispatch`):** Rule-based + Luhn secret masking enabled by default (`enable_secret_masking = true`), `account_continuation` removed, and overlapping ops consolidated behind hidden deprecated aliases.
 - [x] **Architecture RFCs (`docs/rfcs/`):** Formalized `RFC-0001` through `RFC-0006` architectural invariants.
+
+## 8. Team Board Collaboration (RFC-0007) & Context Refinements (Implemented)
+
+- [x] **Peer-to-peer Team Board (`internal/teamboard`, `internal/cli`, `internal/dispatch`):** Added the `team_board` operation (35 core ops total, preserving the 6 top-level MCP tools), standalone `gemini-harness teamboard <serve|profile|member>` CLI, `.harness/private/teamboard-profiles.json` (`0600`) credential profiles, `/healthz` and `/v1/teamboard/call` HTTP endpoints, atomic scope leases, and bounded `wait_sec <= 15s` polling isolated from `Dispatcher.reads`.
+- [x] **Canonical config & Control Center tab (`internal/config`, `internal/dashboard`):** Expanded canonical schema to 35 total keys (29 active in host mode) with `enable_team_board`, `team_board_max_messages`, and `team_board_default_lease_sec`, plus the optional 7th `Team Board` Control Center tab (`RFC-0007` accepted).
+- [x] **Context efficiency refinements (`internal/compute`, `internal/devtools`, `internal/dispatch`, `internal/workflow`):** Defaulted `file_tree` to `format="tree"`, added 3-tier source priority and dynamic signature caps to `repo_map`, added `MinBatchSpillBytes = 1024` envelope spilling in `batch_read`, and added `omitempty` on `ContextDocument.Content`.

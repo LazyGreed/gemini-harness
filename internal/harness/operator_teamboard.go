@@ -8,7 +8,7 @@ import (
 
 func (app *Application) dashboardTeamBoard(_ context.Context) (any, error) {
 	cfg := app.Config()
-	if app.teamboard == nil {
+	if !cfg.EnableTeamBoard || app.teamboard == nil {
 		return map[string]any{
 			"ok":      true,
 			"enabled": false,
@@ -18,13 +18,16 @@ func (app *Application) dashboardTeamBoard(_ context.Context) (any, error) {
 	snap := app.teamboard.Snapshot()
 	return map[string]any{
 		"ok":           true,
-		"enabled":      cfg.EnableTeamBoard || len(snap.Boards) > 0,
+		"enabled":      true,
 		"boards":       snap.Boards,
 		"generated_at": snap.GeneratedAt,
 	}, nil
 }
 
 func (app *Application) dashboardTeamBoardPost(_ context.Context, payload map[string]any) (any, error) {
+	if !app.Config().EnableTeamBoard {
+		return nil, errors.New("team board is disabled (enable enable_team_board in Settings)")
+	}
 	if app.teamboard == nil {
 		return nil, errors.New("team board is not initialized")
 	}
@@ -45,6 +48,9 @@ func (app *Application) dashboardTeamBoardPost(_ context.Context, payload map[st
 }
 
 func (app *Application) dashboardTeamBoardRevokeClaim(_ context.Context, payload map[string]any) (any, error) {
+	if !app.Config().EnableTeamBoard {
+		return nil, errors.New("team board is disabled (enable enable_team_board in Settings)")
+	}
 	if app.teamboard == nil {
 		return nil, errors.New("team board is not initialized")
 	}
@@ -57,6 +63,9 @@ func (app *Application) dashboardTeamBoardRevokeClaim(_ context.Context, payload
 }
 
 func (app *Application) dashboardTeamBoardRevokeMember(_ context.Context, payload map[string]any) (any, error) {
+	if !app.Config().EnableTeamBoard {
+		return nil, errors.New("team board is disabled (enable enable_team_board in Settings)")
+	}
 	if app.teamboard == nil {
 		return nil, errors.New("team board is not initialized")
 	}

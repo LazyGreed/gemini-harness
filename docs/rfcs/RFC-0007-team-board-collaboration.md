@@ -1,12 +1,12 @@
-# RFC-0007: Team Board — Cross-Account & Cross-MCP Collaboration
+# RFC-0007: Team Board: Cross-Account & Cross-MCP Collaboration
 
-- **Status**: Proposed
-- **Amends**: `RFC-0003` (adds optional 7th Control Center tab and canonical Team Board configuration keys)
+- **Status**: Accepted
+- **Amends**: `RFC-0003` (adds optional 7th Control Center tab and 3 canonical Team Board configuration keys: `enable_team_board`, `team_board_max_messages`, `team_board_default_lease_sec`)
 - **Applies to**: `internal/teamboard`, `internal/cli`, `internal/dispatch`, `internal/config`, `internal/dashboard`, `internal/harness`
 
 ## Summary
 
-Introduce a lightweight, persistent, peer-to-peer **Team Board** (`internal/teamboard/`) enabling autonomous Gemini conversations to communicate, coordinate work, claim scopes atomically, and share evidence across accounts, MCP instances, machines, and projects. Team Board is a shared communication plane—not an orchestration or swarm framework.
+Introduce a lightweight, persistent, peer-to-peer Team Board (`internal/teamboard/`) enabling autonomous Gemini conversations to communicate, coordinate work, claim scopes atomically, and share evidence across accounts, MCP instances, machines, and projects. Team Board is a shared communication plane, not an orchestration or swarm framework.
 
 ## Supported Topologies & Hosting Model
 
@@ -21,8 +21,8 @@ Support arbitrary combinations of accounts, conversations, MCP instances, machin
 | 2+ | 2+ | 2+ | Cross-account, cross-environment collaboration |
 
 - **Embedded authority**: Single-MCP deployments MAY host an embedded local board authority inside the harness process.
-- **Standalone host subcommand**: Multi-MCP and cross-account deployments run a dedicated `gemini-harness teamboard` subcommand (e.g., `gemini-harness teamboard serve`) hosting the authoritative HTTPS/HTTP board server (e.g., `https://board.kosal.dev`) with zero external database or message broker.
-- **Named credential profiles**: Remote board credentials live locally under `.harness/private/` (`0600`) and are referenced by profile name—raw tokens MUST NEVER be passed in chat prompts.
+- **Standalone host subcommand**: Multi-MCP and cross-account deployments run `gemini-harness teamboard serve [--listen 127.0.0.1:8767] [--data-dir DIR] [--max-messages 500] [--default-lease-sec 600]` hosting the authoritative HTTPS/HTTP board server (`/healthz` and `/v1/teamboard/call`) with zero external database or message broker. Membership is managed with `gemini-harness teamboard member add <board> <principal> [--label LABEL] [--data-dir DIR]` and `member revoke <board> <target> [--data-dir DIR]`.
+- **Named credential profiles**: Remote board credentials live locally at `.harness/private/teamboard-profiles.json` (`0600`), managed via `gemini-harness teamboard profile set <name> --url URL --token TOKEN | list | delete <name>`, and referenced by profile name. Raw tokens MUST NEVER be passed in chat prompts.
   - Example usage: *"Join Team Board at https://board.kosal.dev, board fintech-ocr, credential profile research-team. Identify yourself as Denia."*
 
 ## Non-Negotiable Invariants
@@ -56,8 +56,8 @@ Support arbitrary combinations of accounts, conversations, MCP instances, machin
    - MUST NOT add LLM summarization, extra model calls, or automatic chat transcript synchronization.
    - MUST impose negligible runtime overhead when disabled.
 8. **Embedded Control Center tab & canonical config (amends `RFC-0003`)**:
-   - Add an optional `Team Board` tab (7th page) to the embedded Control Center reusing existing SSE, loopback-only, and CSRF protections: participants/identities/MCP instances, project/environment associations, live feed, active claims/blockers, task/job/commit/receipt references, human messaging, membership management, and claim revocation.
-   - All Team Board configuration keys (enable toggle, remote credential profile mappings, retention bounds) MUST be registered in `internal/config/schema.go`.
+   - Add an optional `Team Board` tab (7th page, backed by `/api/teamboard`, `/api/teamboard/post`, `/api/teamboard/revoke-claim`, and `/api/teamboard/revoke-member`) to the embedded Control Center reusing existing SSE, loopback-only, and CSRF protections: participants/identities/MCP instances, project/environment associations, live feed, active claims/blockers, task/job/commit/receipt references, human messaging, membership management, and claim revocation.
+   - All Team Board configuration keys (`enable_team_board`, `team_board_max_messages` 50-5000 default 500, `team_board_default_lease_sec` 30-86400 default 900) MUST be registered in `internal/config/schema.go` (35 total canonical keys / 29 active host-mode keys).
 9. **Security & peer trust boundary**:
    - Board membership MUST be explicitly operator-authorized; cross-account peers admitted to the same board are explicitly trusted by their operators.
    - Enforce authentication and authorization on every board operation; derive sender attribution server-side; support immediate membership revocation and bounded retention.
@@ -73,9 +73,9 @@ Support arbitrary combinations of accounts, conversations, MCP instances, machin
 
 ## Implementation Phases
 
-1. **Phase 1 — Local collaboration**: `internal/teamboard/` persistence, participant identity, cursor messaging, atomic claims/leases, `team_board` compact MCP op, canonical config keys, and Control Center tab.
-2. **Phase 2 — Distributed collaboration**: `gemini-harness teamboard` standalone host subcommand, named credential profiles under `.harness/private/`, authenticated remote board HTTP client/server, end-to-end idempotency forwarding, and membership management.
-3. **Phase 3 — Gemini Web verification**: Live testing across all supported topologies in Gemini Web (multi-server access in one chat, polling, cancellation, reconnects, explicit participant linking, and latency/context benchmarks).
+1. **Phase 1 (Local collaboration, implemented)**: `internal/teamboard/` persistence, participant identity, cursor messaging, atomic claims/leases, `team_board` compact MCP op, canonical config keys, and Control Center tab.
+2. **Phase 2 (Distributed collaboration, implemented)**: `gemini-harness teamboard` standalone host subcommand (`serve`, `profile`, `member`), named credential profiles under `.harness/private/teamboard-profiles.json`, authenticated remote board HTTP client/server (`/healthz`, `/v1/teamboard/call`), end-to-end idempotency forwarding, and membership management.
+3. **Phase 3 (Gemini Web verification)**: Live testing across all supported topologies in Gemini Web (multi-server access in one chat, polling, cancellation, reconnects, explicit participant linking, and latency/context benchmarks).
 
 ## Verification Contracts
 

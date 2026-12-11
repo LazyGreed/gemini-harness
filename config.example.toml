@@ -15,6 +15,11 @@ allow_network = true
 allow_git = true
 
 default_timeout_sec = 60
-max_timeout_sec = 1800
+max_timeout_sec = 14400
 max_output_chars = 12000
 audit_max_bytes = 10485760
+
+# Optional peer-to-peer Team Board collaboration (RFC-0007)
+enable_team_board = false
+team_board_max_messages = 500
+team_board_default_lease_sec = 900

@@ -128,6 +128,9 @@ func (s *HTTPServer) handleCall(w http.ResponseWriter, r *http.Request) {
 		req.Args["action"] = strings.TrimSpace(req.Action)
 	}
 	boardName := strings.ToLower(strings.TrimSpace(argutil.Str(req.Args, "board", DefaultBoardName)))
+	if boardName == "" {
+		boardName = DefaultBoardName
+	}
 
 	principal, authenticated, revoked := s.authenticate(boardName, rawToken)
 	if !authenticated {

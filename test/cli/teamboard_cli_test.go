@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/cli"
+	"github.com/LazyGreed/gemini-harness/internal/teamboard"
 )
 
 func TestTeamBoardCLIProfileAndMemberLifecycle(t *testing.T) {
@@ -69,5 +71,44 @@ func TestTeamBoardCLIProfileAndMemberLifecycle(t *testing.T) {
 	}, info, &out, &errBuf)
 	if err != nil || code != 0 {
 		t.Fatalf("member revoke failed: code=%d err=%v stderr=%s", code, err, errBuf.String())
+	}
+}
+
+func TestTeamBoardCLIHelpAndValidation(t *testing.T) {
+	root := t.TempDir()
+	info := cli.DefaultBuildInfo()
+
+	// Usage text must match teamboard.DefaultLeaseTTLSec and DefaultMaxMessages.
+	var out, errBuf bytes.Buffer
+	code, err := cli.Run(context.Background(), []string{"teamboard", "--help"}, info, &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("teamboard --help failed: code=%d err=%v", code, err)
+	}
+	wantTTL := fmt.Sprintf("--default-lease-sec %d", teamboard.DefaultLeaseTTLSec)
+	usageText := out.String() + errBuf.String()
+	if !strings.Contains(usageText, wantTTL) {
+		t.Fatalf("expected usage to include %q, got:\n%s", wantTTL, usageText)
+	}
+
+	// Subcommand --help flags must return exit 0.
+	for _, argv := range [][]string{
+		{"--workspace-root", root, "teamboard", "profile", "--help"},
+		{"--workspace-root", root, "teamboard", "member", "--help"},
+		{"--workspace-root", root, "teamboard", "profile", "delete", "--help"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		code, err := cli.Run(context.Background(), argv, info, &out, &errBuf)
+		if err != nil || code != 0 {
+			t.Fatalf("%v: expected code=0 err=nil, got code=%d err=%v stderr=%s", argv, code, err, errBuf.String())
+		}
+	}
+
+	// Unexpected positional arg to serve must fail with exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code, _ = cli.Run(context.Background(), []string{"--workspace-root", root, "teamboard", "serve", "extra-arg"}, info, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("teamboard serve extra-arg: expected exit 2, got %d (stderr=%s)", code, errBuf.String())
 	}
 }

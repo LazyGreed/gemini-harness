@@ -453,6 +453,12 @@ func PruneDisabledOperations(ops []Operation, cfg config.Config) []Operation {
 		if !cfg.WorkflowV2Enabled() && isWorkflowV2Operation(op.Name) {
 			continue
 		}
+		if !cfg.EnableTeamBoard && op.Name == "team_board" {
+			pruned := op
+			pruned.Description = "Collaborate via a remote Team Board (pass url and credential_profile; local embedded board disabled unless enable_team_board=true)."
+			filtered = append(filtered, pruned)
+			continue
+		}
 		filtered = append(filtered, op)
 	}
 	return filtered

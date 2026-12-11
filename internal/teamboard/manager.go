@@ -198,6 +198,16 @@ func (m *Manager) Call(ctx context.Context, principal string, idempotencyKey str
 	}
 }
 
+// IsRemoteCall reports whether args targets a remote Team Board server via
+// url, credential_profile, or a previously joined remote participant_id.
+func (m *Manager) IsRemoteCall(args map[string]any) bool {
+	if args == nil {
+		return false
+	}
+	_, ok, _ := m.resolveRemoteTarget(args)
+	return ok
+}
+
 func (m *Manager) resolveRemoteTarget(args map[string]any) (remoteBinding, bool, error) {
 	rawURL := strings.TrimSpace(argutil.Str(args, "url", ""))
 	profileName := strings.TrimSpace(argutil.Str(args, "credential_profile", ""))
@@ -254,6 +264,12 @@ func (m *Manager) callRemote(ctx context.Context, action, idempotencyKey string,
 				m.remoteParticipants[pid] = remoteBinding{URL: remoteURL, ProfileName: target.ProfileName}
 				m.mu.Unlock()
 			}
+		}
+	} else if action == "leave" {
+		if pid := strings.TrimSpace(argutil.Str(args, "participant_id", "")); pid != "" {
+			m.mu.Lock()
+			delete(m.remoteParticipants, pid)
+			m.mu.Unlock()
 		}
 	}
 	return res, nil
@@ -391,6 +407,7 @@ func (m *Manager) leave(principal, idempotencyKey string, args map[string]any) (
 	if err := m.store.save(); err != nil {
 		return nil, err
 	}
+	m.wakeBoardWaitersLocked(boardName)
 	m.notifySubscribersLocked()
 	return resp, nil
 }
@@ -560,6 +577,21 @@ func (m *Manager) read(ctx context.Context, principal string, args map[string]an
 			return nil, ctx.Err()
 		case <-timer.C:
 			m.mu.Lock()
+			if err := m.checkPrincipalAllowedLocked(boardName, principal); err != nil {
+				m.mu.Unlock()
+				return nil, err
+			}
+			if pid != "" {
+				b, ok := m.store.boards[boardName]
+				if !ok {
+					m.mu.Unlock()
+					return nil, fmt.Errorf("%w: participant %q on board %q", ErrNotFound, pid, boardName)
+				}
+				if _, err := m.verifyParticipantLocked(b, pid, principal); err != nil {
+					m.mu.Unlock()
+					return nil, err
+				}
+			}
 			msgs, nextCursor, hasMore = m.collectMessagesLocked(boardName, cursor, limit)
 			m.mu.Unlock()
 			return buildReadResponse(boardName, cursor, nextCursor, hasMore, msgs), nil
@@ -568,6 +600,17 @@ func (m *Manager) read(ctx context.Context, principal string, args map[string]an
 			if err := m.checkPrincipalAllowedLocked(boardName, principal); err != nil {
 				m.mu.Unlock()
 				return nil, err
+			}
+			if pid != "" {
+				b, ok := m.store.boards[boardName]
+				if !ok {
+					m.mu.Unlock()
+					return nil, fmt.Errorf("%w: participant %q on board %q", ErrNotFound, pid, boardName)
+				}
+				if _, err := m.verifyParticipantLocked(b, pid, principal); err != nil {
+					m.mu.Unlock()
+					return nil, err
+				}
 			}
 			msgs, nextCursor, hasMore = m.collectMessagesLocked(boardName, cursor, limit)
 			m.mu.Unlock()
@@ -1225,39 +1268,39 @@ func (m *Manager) Subscribe() (<-chan struct{}, func()) {
 	return ch, unsubscribe
 }
 
-// authenticateMemberToken checks rawToken against all stored Member token hashes using constant-time comparison.
+// authenticateMemberToken checks rawToken against stored Member token hashes
+// strictly on boardName using constant-time comparison across all members.
 func (m *Manager) authenticateMemberToken(boardName, rawToken string) (string, bool, bool) {
 	candidate := HashToken(rawToken)
 	candidateBytes := []byte(candidate)
 
+	targetBoard := strings.ToLower(strings.TrimSpace(boardName))
+	if targetBoard == "" {
+		targetBoard = DefaultBoardName
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	checkBoard := func(b *Board) (string, bool, bool) {
-		for _, mem := range b.Members {
-			if mem.TokenHash == "" {
-				continue
-			}
-			if subtle.ConstantTimeCompare(candidateBytes, []byte(mem.TokenHash)) == 1 {
-				return mem.Principal, true, mem.Revoked
-			}
-		}
+	b, ok := m.store.boards[targetBoard]
+	if !ok {
 		return "", false, false
 	}
 
-	if boardName != "" {
-		if b, ok := m.store.boards[boardName]; ok {
-			if p, matched, revoked := checkBoard(b); matched {
-				return p, true, revoked
-			}
+	var matchedPrincipal string
+	matched := false
+	revoked := false
+	for _, mem := range b.Members {
+		if mem.TokenHash == "" {
+			continue
+		}
+		if subtle.ConstantTimeCompare(candidateBytes, []byte(mem.TokenHash)) == 1 {
+			matchedPrincipal = mem.Principal
+			matched = true
+			revoked = mem.Revoked
 		}
 	}
-	for _, b := range m.store.boards {
-		if p, matched, revoked := checkBoard(b); matched {
-			return p, true, revoked
-		}
-	}
-	return "", false, false
+	return matchedPrincipal, matched, revoked
 }
 
 func (m *Manager) checkPrincipalAllowedLocked(boardName, principal string) error {

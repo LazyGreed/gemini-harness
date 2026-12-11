@@ -44,7 +44,7 @@ func runTeamBoard(ctx context.Context, workspaceRoot string, rest []string, stdo
 
 func printTeamBoardUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: gemini-harness [--workspace-root DIR] teamboard <serve|profile|member> [flags]")
-	fmt.Fprintln(w, "  serve   [--listen 127.0.0.1:8767] [--data-dir DIR] [--max-messages 500] [--default-lease-sec 900]")
+	fmt.Fprintf(w, "  serve   [--listen 127.0.0.1:8767] [--data-dir DIR] [--max-messages %d] [--default-lease-sec %d]\n", teamboard.DefaultMaxMessages, teamboard.DefaultLeaseTTLSec)
 	fmt.Fprintln(w, "  profile set <name> --url URL --token TOKEN | list | delete <name>")
 	fmt.Fprintln(w, "  member  add <board> <principal> [--label LABEL] [--data-dir DIR] | revoke <board> <target> [--data-dir DIR]")
 }
@@ -70,6 +70,9 @@ func runTeamBoardServe(ctx context.Context, workspaceRoot string, args []string,
 	defaultLease := flags.Int("default-lease-sec", teamboard.DefaultLeaseTTLSec, "default claim lease TTL in seconds")
 	if err := flags.Parse(args); err != nil {
 		return flagError(err)
+	}
+	if flags.NArg() > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments for teamboard serve: %s", strings.Join(flags.Args(), " "))
 	}
 	root, err := resolveTeamBoardWorkspace(workspaceRoot)
 	if err != nil {
@@ -109,6 +112,10 @@ func runTeamBoardProfile(workspaceRoot string, args []string, stdout, stderr io.
 		printTeamBoardUsage(stderr)
 		return 2, nil
 	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printTeamBoardUsage(stderr)
+		return 0, nil
+	}
 	root, err := resolveTeamBoardWorkspace(workspaceRoot)
 	if err != nil {
 		return 1, err
@@ -145,6 +152,10 @@ func runTeamBoardProfile(workspaceRoot string, args []string, stdout, stderr io.
 		}
 		return 0, nil
 	case "delete":
+		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+			printTeamBoardUsage(stderr)
+			return 0, nil
+		}
 		if len(args) != 2 {
 			return 2, errors.New("usage: gemini-harness teamboard profile delete <name>")
 		}
@@ -163,6 +174,10 @@ func runTeamBoardMember(workspaceRoot string, args []string, stdout, stderr io.W
 	if len(args) == 0 {
 		printTeamBoardUsage(stderr)
 		return 2, nil
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printTeamBoardUsage(stderr)
+		return 0, nil
 	}
 	root, err := resolveTeamBoardWorkspace(workspaceRoot)
 	if err != nil {

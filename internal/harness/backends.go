@@ -442,6 +442,9 @@ func (app *Application) callTeamBoard(ctx context.Context, name string, args map
 	if app.teamboard == nil {
 		return nil, errors.New("team board subsystem is unavailable")
 	}
+	if !app.Config().EnableTeamBoard && !app.teamboard.IsRemoteCall(args) {
+		return nil, errors.New("team board is disabled (set enable_team_board = true in config, or pass url and credential_profile for a remote board)")
+	}
 	principal := strings.TrimSpace(gateway.Principal(ctx))
 	if principal == "" {
 		principal = "operator"
