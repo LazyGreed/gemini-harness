@@ -32,7 +32,7 @@ flowchart TB
 
 - The hub never executes user code; workers never run as `root` (`min_uid = 1000` enforced; `root` rejected in `allow_users` and `[tokens]`).
 - Each worker runs as `User=%i`, `Group=%i` with `ProtectHome=tmpfs`, `BindPaths=/home/%i`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, and `--workspace-root /home/%i/gemini-workspace`.
-- Per-user socket directories are `0750 <user>:gemini-harness-hub` and sockets are `0660`.
+- Per-user worker units use `RuntimeDirectoryMode=0700`, `UMask=0077`, no shared `gemini-harness-hub` supplementary group, `--no-desktop`, and disable the loopback Control Center in Hub/Unix-socket mode.
 - `--trusted-proxy` is valid only with `--unix-socket` and is refused on TCP listeners.
 - OAuth 2.1 consent uses single-use `SameSite=Strict` CSRF cookies and per-IP rate limiting.
 
@@ -58,14 +58,15 @@ curl -sS http://127.0.0.1:8765/healthz
 
 ```bash
 sudo gemini-harness hub add-user <user>        # Add user + generate secret
-sudo gemini-harness hub rotate-token <user>    # Replace secret
+sudo gemini-harness hub rotate-token <user>    # Replace secret + purge OAuth grants
 sudo gemini-harness hub revoke-user <user>     # Remove user + purge OAuth grants
 sudo systemctl kill -s HUP gemini-harness-hub  # Reload hub.toml live without disconnecting users
 ```
 
 Optional `/etc/gemini-harness/hub.toml` settings:
 - `idle_timeout_min = 30`: automatically stops idle `gemini-harness@<user>` workers when `pty_active == 0`.
-- `dashboard_listen = "127.0.0.1:8766"`: enables the loopback-only Hub Admin Dashboard (`/`, `/api/status`, one-click reload and stop).
+- `dashboard_listen = "127.0.0.1:8766"` + `dashboard_token = "..."`: enables the authenticated loopback-only Hub Admin Dashboard (`/`, `/api/status`, one-click reload and stop; `dashboard_token` is required when `dashboard_listen` is set).
+- `trusted_proxy_cidrs = [...]` / `trust_cloudflare = false`: optional reverse-proxy IP trust settings for per-client OAuth rate limiting.
 
 ### Per-User Configuration
 

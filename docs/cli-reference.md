@@ -184,10 +184,11 @@ gemini-harness [--workspace-root DIR] teamboard serve [flags]
 | :--- | :--- | :--- | :--- |
 | `--listen` | string | `127.0.0.1:8767` | Listen address for the Team Board HTTP API. |
 | `--ui-listen` | string | `""` (disabled) | Optional separate listen address for the Team Board Web UI (e.g. `127.0.0.1:8768`). |
-| `--ui-allow-non-loopback` | bool | `false` | Allow binding `--ui-listen` to a non-loopback address. |
+| `--ui-allow-non-loopback` | bool | `false` | Allow binding `--ui-listen` to a non-loopback address (requires `--ui-auth-token` or `TEAMBOARD_UI_AUTH_TOKEN`). |
+| `--ui-auth-token` | string | `""` (`$TEAMBOARD_UI_AUTH_TOKEN`) | Bearer/Basic operator auth token required when `--ui-allow-non-loopback` is enabled. |
 | `--data-dir` | string | `<workspace>/.harness/private/teamboard` | Data directory for board JSON state and member hashes. |
 | `--max-messages` | int | `500` | Maximum retained messages per board. |
-| `--default-lease-sec` | int | `900` | Default TTL in seconds for exclusive scope claims. |
+| `--default-lease-sec` | int | `600` | Default TTL in seconds for exclusive scope claims. |
 
 Warning: Do not point both `gemini-harness serve` (with `enable_team_board = true`) and a standalone `teamboard serve` process at the exact same `--data-dir` while writing to both. Each process caches board state in memory. Use a separate `--data-dir` for standalone servers.
 
@@ -210,7 +211,8 @@ gemini-harness [--workspace-root DIR] teamboard ui [flags]
 | `--writable` | bool | `false` | Enable the chat composer even for `viewer` profiles. Profiles with `--role human` enable the composer automatically. |
 | `--handle` | string | `Human` | Default display handle when posting as a human from the UI. |
 | `--poll-sec` | int | `3` | Remote refresh interval in seconds (`>= 1`). |
-| `--allow-non-loopback` | bool | `false` | Allow binding `--listen` to a non-loopback address. |
+| `--allow-non-loopback` | bool | `false` | Allow binding `--listen` to a non-loopback address (requires `--auth-token` or `TEAMBOARD_UI_AUTH_TOKEN`). |
+| `--auth-token` | string | `""` (`$TEAMBOARD_UI_AUTH_TOKEN`) | Bearer/Basic operator auth token required when `--allow-non-loopback` is enabled. |
 
 ---
 
