@@ -98,18 +98,21 @@ func (PackageInstaller) SwapStagingDir(stagingDir, destDir string) error {
 // PackageInfo describes an installed Pi package along with its manifest metadata
 // and discovered extensions/skills counts.
 type PackageInfo struct {
-	Name           string    `json:"name"`
-	Source         string    `json:"source,omitempty"`
-	Kind           string    `json:"kind,omitempty"`
-	Scope          string    `json:"scope"`
-	Path           string    `json:"path"`
-	ReadOnly       bool      `json:"read_only,omitempty"`
-	InstalledAt    time.Time `json:"installed_at,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at,omitempty"`
-	ExtensionCount int       `json:"extension_count"`
-	SkillCount     int       `json:"skill_count"`
-	Extensions     []string  `json:"extensions,omitempty"`
-	Skills         []string  `json:"skills,omitempty"`
+	Name           string          `json:"name"`
+	Source         string          `json:"source,omitempty"`
+	Kind           string          `json:"kind,omitempty"`
+	Scope          string          `json:"scope"`
+	Path           string          `json:"path"`
+	ReadOnly       bool            `json:"read_only,omitempty"`
+	InstalledAt    time.Time       `json:"installed_at,omitempty"`
+	UpdatedAt      time.Time       `json:"updated_at,omitempty"`
+	Category       PackageCategory `json:"category,omitempty"`
+	AutoSkipped    bool            `json:"auto_skipped,omitempty"`
+	AutoSkipReason string          `json:"auto_skip_reason,omitempty"`
+	ExtensionCount int             `json:"extension_count"`
+	SkillCount     int             `json:"skill_count"`
+	Extensions     []string        `json:"extensions,omitempty"`
+	Skills         []string        `json:"skills,omitempty"`
 }
 
 func (m *Manager) workspacePackagesRoot() string {
@@ -981,6 +984,13 @@ func inspectPackageDir(name, dir, scope string, readOnly bool, meta *PackageMani
 		info.Kind = PackageKindGit
 	} else {
 		info.Kind = PackageKindLocal
+	}
+
+	cls := ClassifyPackageDir(dir)
+	info.Category = cls.Category
+	if cls.AutoSkip {
+		info.AutoSkipped = true
+		info.AutoSkipReason = cls.Reason
 	}
 
 	exts, _ := discoverPackageExtensions(dir, "package")

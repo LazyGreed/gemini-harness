@@ -148,6 +148,14 @@
   }
 
   /* ---------------- Navigation & Keyboard ---------------- */
+  function pageFromLocation() {
+    const hash = location.hash.replace(/^#/, "");
+    if (PAGES.includes(hash)) return hash;
+    const path = location.pathname.replace(/^\/+|\/+$/g, "");
+    if (PAGES.includes(path)) return path;
+    return "overview";
+  }
+
   function setPage(page, pushHash) {
     if (!PAGES.includes(page)) page = "overview";
     if (state.page === "jobs" && page !== "jobs" && state.jobLogAutoTail) {
@@ -162,8 +170,14 @@
       if (btn.dataset.nav === page) btn.setAttribute("aria-current", "page");
       else btn.removeAttribute("aria-current");
     });
-    if (pushHash !== false && location.hash !== "#" + page) {
-      history.replaceState(null, "", "#" + page);
+    if (pushHash !== false) {
+      if (location.pathname !== "/" && location.pathname !== "") {
+        if (location.pathname !== "/" + page || location.hash) {
+          history.replaceState(null, "", "/" + page);
+        }
+      } else if (location.hash !== "#" + page) {
+        history.replaceState(null, "", "#" + page);
+      }
     }
     loadPage(page);
   }
@@ -208,6 +222,7 @@
     if (wasDisconnected && state.page === "jobs" && state.selectedJobId && state.jobLogHasNetworkError) {
       fetchJobLog(false);
     }
+    const wasStopped = state.stopped || state.stopping;
     state.stopped = Boolean(s.stopped);
     state.stopping = Boolean(s.stopping);
 
@@ -223,16 +238,21 @@
     updateSidebarPolicy(s);
 
     const estopBtn = $("btn-emergency-stop");
+    const clearBtn = $("btn-emergency-clear");
     if (state.stopping) {
       setSSEStatus("danger", "Stopping runtime…");
       if (estopBtn) { estopBtn.disabled = true; estopBtn.textContent = "Stopping…"; }
+      if (clearBtn) { clearBtn.classList.add("hidden"); clearBtn.disabled = true; }
     } else if (state.stopped) {
       setSSEStatus("danger", "Emergency stopped");
       if (estopBtn) { estopBtn.disabled = true; estopBtn.textContent = "Stopped"; }
-      showGlobalBanner("danger", "<strong>Emergency stop active.</strong> Mutating operations and new jobs are halted. Restart with <code>gemini-harness serve --reset-job-stop</code> to recover.");
+      if (clearBtn) { clearBtn.classList.remove("hidden"); clearBtn.disabled = false; }
+      showGlobalBanner("danger", "<strong>Emergency stop active.</strong> Mutating operations and new jobs are halted. Click <strong>Clear emergency stop</strong> to recover locally, or restart with <code>gemini-harness serve --reset-job-stop</code>.");
     } else {
       setSSEStatus("ok", "Runtime online");
       if (estopBtn) { estopBtn.disabled = false; estopBtn.textContent = "Emergency stop"; }
+      if (clearBtn) { clearBtn.classList.add("hidden"); clearBtn.disabled = false; }
+      if (wasStopped) hideGlobalBanner();
     }
   }
 
@@ -1349,7 +1369,12 @@
     });
     $("btn-resume-admission").addEventListener("click", async () => {
       const r = await apiPost("/api/jobs/control", { action: "resume_admission" });
-      if (!r.ok) showGlobalBanner("danger", esc(r.data.error || "Failed to resume admission"));
+      if (!r.ok) {
+        showGlobalBanner("danger", esc(r.data.error || "Failed to resume admission"));
+      } else if (state.stopped) {
+        hideGlobalBanner();
+        applySSEState({ stopped: false, stopping: false });
+      }
       loadJobs();
     });
 
@@ -1528,6 +1553,21 @@
         showGlobalBanner("danger", "Emergency stop failed.");
       }
     });
+    const clearBtn = $("btn-emergency-clear");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", async () => {
+        clearBtn.disabled = true;
+        const r = await apiPost("/api/emergency/clear", {});
+        if (r.ok) {
+          hideGlobalBanner();
+          applySSEState({ stopped: false, stopping: false });
+          loadPage(state.page);
+        } else {
+          clearBtn.disabled = false;
+          showGlobalBanner("danger", esc((r.data && r.data.error) || "Failed to clear emergency stop."));
+        }
+      });
+    }
 
     document.addEventListener("keydown", (ev) => {
       const tag = (ev.target && ev.target.tagName || "").toLowerCase();
@@ -1556,18 +1596,19 @@
 
     window.addEventListener("beforeunload", () => { state.unloading = true; });
     window.addEventListener("pagehide", () => { state.unloading = true; });
-    window.addEventListener("hashchange", () => {
-      const h = location.hash.replace(/^#/, "");
-      if (PAGES.includes(h) && h !== state.page) setPage(h, false);
-    });
+    const syncPageFromLocation = () => {
+      const p = pageFromLocation();
+      if (p !== state.page) setPage(p, false);
+    };
+    window.addEventListener("hashchange", syncPageFromLocation);
+    window.addEventListener("popstate", syncPageFromLocation);
   }
 
   function init() {
     initTheme();
     bindEvents();
     connectSSE();
-    const initial = location.hash.replace(/^#/, "");
-    setPage(PAGES.includes(initial) ? initial : "overview", false);
+    setPage(pageFromLocation(), false);
   }
 
   if (document.readyState === "loading") {

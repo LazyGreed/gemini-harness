@@ -28,6 +28,9 @@
         <button type="button" class="theme-btn" data-theme-opt="dark" aria-pressed="false">Dark</button>
       </div>
       <span id="uptime-pill" class="pill mono" title="Daemon uptime">Up {{uptime .UptimeSec}}</span>
+      <button id="btn-emergency-clear" type="button" class="btn btn-primary{{if not .Stopped}} hidden{{end}}">
+        Clear emergency stop
+      </button>
       <button id="btn-emergency-stop" type="button" class="btn btn-danger" {{if .Stopped}}disabled{{end}}>
         {{if .Stopped}}Stopped{{else}}Emergency stop{{end}}
       </button>
@@ -63,7 +66,7 @@
       <div id="global-banner" class="banner {{if .Stopped}}banner-danger{{else}}hidden{{end}}" role="alert">
         <div id="global-banner-text">
           {{if .Stopped}}
-            <strong>Emergency stop engaged.</strong> All mutating operations and new jobs are halted.{{if .JobsStopFailed}} <strong>Job cancellation failed.</strong> Inspect active processes immediately.{{end}} Inspect state and restart the daemon with <code>gemini-harness serve --reset-job-stop</code> when ready to recover.
+            <strong>Emergency stop engaged.</strong> All mutating operations and new jobs are halted.{{if .JobsStopFailed}} <strong>Job cancellation failed.</strong> Inspect active processes immediately.{{end}} Inspect state and click <strong>Clear emergency stop</strong> locally (or restart with <code>gemini-harness serve --reset-job-stop</code>) when ready to recover.
           {{end}}
         </div>
         <div class="toolbar">
@@ -413,8 +416,8 @@
       <button type="button" class="btn btn-sm" data-close-modal="modal-estop">Close</button>
     </div>
     <div class="modal-body">
-      <p style="margin-top:0;">This immediately halts active compute commands, PTY sessions, background jobs, and desktop operations. Mutating MCP operations will be blocked until the daemon is restarted.</p>
-      <p class="muted">Recovery command after inspecting state: <code>gemini-harness serve --reset-job-stop</code></p>
+      <p style="margin-top:0;">This immediately halts active compute commands, PTY sessions, background jobs, and desktop operations. Mutating MCP operations and new jobs will be blocked until cleared locally from this Control Center or after a daemon restart.</p>
+      <p class="muted">Local recovery: click <strong>Clear emergency stop</strong> after inspecting state, or restart with <code>gemini-harness serve --reset-job-stop</code>.</p>
     </div>
     <div class="modal-foot">
       <button type="button" class="btn" data-close-modal="modal-estop">Cancel</button>

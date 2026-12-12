@@ -1016,6 +1016,27 @@ func (m *Manager) isAutoSkipOverridden(extName string) bool {
 	return false
 }
 
+func (m *Manager) isPackageAutoSkipOverridden(pkgDir, pkgName string) bool {
+	if m.cfg.AllowUnsupportedPackages {
+		return true
+	}
+	if len(m.cfg.AllowAutoSkipped) == 0 {
+		return false
+	}
+	candidates := []string{pkgName, sanitizeName(pkgName)}
+	if manifest, ok := readClassifyManifest(filepath.Join(pkgDir, "package.json")); ok && manifest != nil {
+		if manifest.Name != "" {
+			candidates = append(candidates, manifest.Name, sanitizeName(manifest.Name))
+		}
+	}
+	for _, cand := range candidates {
+		if cand != "" && m.isAutoSkipOverridden(cand) {
+			return true
+		}
+	}
+	return false
+}
+
 func wrapHeadlessError(toolName string, err error) error {
 	if err == nil {
 		return nil

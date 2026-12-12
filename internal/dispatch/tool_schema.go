@@ -51,7 +51,7 @@ type actionFieldSpec struct {
 var actionSchemasByOp = map[string]map[string]actionFieldSpec{
 	"job_control": {
 		"stop":             {"job_id", "wait_sec"},
-		"kill":             {"job_id", ""},
+		"kill":             {"job_id", "wait_sec"},
 		"wait":             {"job_id", "wait_sec"},
 		"resume_admission": {"", ""},
 	},

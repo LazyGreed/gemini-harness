@@ -310,7 +310,7 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 		}
 		return errors.Join(err, mcpHTTP.Close(), closeErr)
 	}
-	app.dispatch.Record("server_start", "", true, app.started)
+	app.Dispatch().Record("server_start", "", true, app.started)
 	if level == "info" || level == "debug" {
 		if dashboardAddr != "" {
 			fmt.Fprintf(out, "MCP %s/mcp\nDashboard http://%s/\n", LocalURL(cfg), dashboardAddr)
@@ -330,7 +330,7 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	<-desktopStartup
 	shutdown, release := context.WithTimeout(context.Background(), 10*time.Second)
 	defer release()
-	app.dispatch.Record("server_shutdown", "", true, time.Now())
+	app.Dispatch().Record("server_shutdown", "", true, time.Now())
 	var dashShutdownErr error
 	if localHTTP != nil {
 		dashShutdownErr = localHTTP.Shutdown(shutdown)
@@ -435,15 +435,16 @@ func startDesktopAsync(base context.Context, app *Application, level string) <-c
 			return
 		}
 		started := time.Now()
-		call, err := app.dispatch.Prepare("desktop_manage", map[string]any{"action": "start"})
+		d := app.Dispatch()
+		call, err := d.Prepare("desktop_manage", map[string]any{"action": "start"})
 		if err == nil {
 			var value any
-			value, err = app.dispatch.Execute(base, call, false)
+			value, err = d.Execute(base, call, false)
 			if !errors.Is(err, desktop.ErrDriverUnavailable) {
-				app.dispatch.Record("operation", call.Op.Name, dispatch.CallSucceeded(value, err), started)
+				d.Record("operation", call.Op.Name, dispatch.CallSucceeded(value, err), started)
 			}
 		}
-		if err != nil && base.Err() == nil && !app.dispatch.IsStopped() {
+		if err != nil && base.Err() == nil && !app.Dispatch().IsStopped() {
 			logEnabled := level == "debug" || level == "info" || level == "warning"
 			if errors.Is(err, desktop.ErrDriverUnavailable) {
 				if logEnabled {
@@ -451,7 +452,7 @@ func startDesktopAsync(base context.Context, app *Application, level string) <-c
 				}
 				return
 			}
-			app.dispatch.Record("desktop_unavailable", "", false, started)
+			app.Dispatch().Record("desktop_unavailable", "", false, started)
 			if logEnabled {
 				log.Printf("desktop startup failed: %v", err)
 			}

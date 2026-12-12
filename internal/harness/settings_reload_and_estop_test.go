@@ -17,6 +17,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/dashboard"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 	"github.com/LazyGreed/gemini-harness/internal/harness"
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
 )
 
 func doDashJSON(t *testing.T, dash *dashboard.Dashboard, host, method, path string, body any, csrf string) *httptest.ResponseRecorder {
@@ -212,12 +213,47 @@ func TestControlCenterEmergencyStopAndResumeAdmission(t *testing.T) {
 		t.Fatalf("expected job_start to be rejected while admission is paused after emergency stop")
 	}
 
-	// 2. Resume job admission via Control Center /api/jobs/control.
+	// Remote principal must remain blocked from resuming admission or clearing emergency stop.
+	remoteJobCtx := jobs.WithOwner(context.Background(), "link:remote-client")
+	if _, err := app.Jobs().Call(remoteJobCtx, "job_control", map[string]any{"action": "resume_admission"}); err == nil || !strings.Contains(err.Error(), "reserved for local operators") {
+		t.Fatalf("expected remote job_control resume_admission to be rejected, got %v", err)
+	}
+	forwardedReq := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/emergency/clear", bytes.NewReader([]byte(`{}`)))
+	forwardedReq.RemoteAddr = "127.0.0.1:54321"
+	forwardedReq.Header.Set("Content-Type", "application/json")
+	forwardedReq.Header.Set("Origin", "http://"+host)
+	forwardedReq.Header.Set("X-CSRF-Token", token)
+	forwardedReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	forwardedW := httptest.NewRecorder()
+	dash.ServeHTTP(forwardedW, forwardedReq)
+	if forwardedW.Code != http.StatusForbidden {
+		t.Fatalf("expected forwarded POST /api/emergency/clear to return 403, got %d", forwardedW.Code)
+	}
+	if !app.Dispatch().IsStopped() {
+		t.Fatalf("expected dispatcher to remain stopped after rejected remote clear")
+	}
+
+	// 2. Resume job admission and clear in-process kill switch via Control Center /api/jobs/control.
 	resumeResp := doDashJSON(t, dash, host, http.MethodPost, "/api/jobs/control", map[string]any{
 		"action": "resume_admission",
 	}, token)
 	if resumeResp.Code != http.StatusOK {
 		t.Fatalf("POST /api/jobs/control resume_admission returned %d: %s", resumeResp.Code, resumeResp.Body.String())
+	}
+	if app.Dispatch().IsStopped() {
+		t.Fatalf("expected in-process emergency stop kill switch to be cleared without restart")
+	}
+
+	// Mutating MCP act calls must work again immediately without restart.
+	actVal, err := app.Dispatch().Call(context.Background(), "act", map[string]any{
+		"name": "shell_exec",
+		"args": map[string]any{"command": "echo recovered-ok"},
+	})
+	if err != nil {
+		t.Fatalf("expected mutating act(shell_exec) to succeed after local clear, got %v", err)
+	}
+	if m, ok := actVal.(map[string]any); !ok || !strings.Contains(m["stdout"].(string), "recovered-ok") {
+		t.Fatalf("unexpected shell_exec output after recovery: %#v", actVal)
 	}
 
 	// Job admission must accept new jobs again immediately.
@@ -230,5 +266,66 @@ func TestControlCenterEmergencyStopAndResumeAdmission(t *testing.T) {
 	}
 	if id, _ := startVal.(map[string]any)["id"].(string); id == "" {
 		t.Fatalf("expected non-empty job id after resume_admission, got %#v", startVal)
+	}
+
+	// 3. Re-engage emergency stop and verify dedicated POST /api/emergency/clear restores mutating tools too.
+	if w := doDashJSON(t, dash, host, http.MethodPost, "/emergency-stop", map[string]any{}, token); w.Code != http.StatusOK {
+		t.Fatalf("second POST /emergency-stop returned %d: %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-app.Dispatch().StoppedChan():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for second emergency stop callback")
+	}
+	if _, err := app.Dispatch().Call(context.Background(), "act", map[string]any{
+		"name": "shell_exec",
+		"args": map[string]any{"command": "echo blocked-again"},
+	}); !errors.Is(err, dispatch.ErrEmergencyStop) {
+		t.Fatalf("expected ErrEmergencyStop after second stop, got %v", err)
+	}
+	if w := doDashJSON(t, dash, host, http.MethodPost, "/api/emergency/clear", map[string]any{}, token); w.Code != http.StatusOK {
+		t.Fatalf("POST /api/emergency/clear returned %d: %s", w.Code, w.Body.String())
+	}
+	if app.Dispatch().IsStopped() {
+		t.Fatalf("expected dispatcher cleared after POST /api/emergency/clear")
+	}
+	if _, err := app.Dispatch().Call(context.Background(), "act", map[string]any{
+		"name": "shell_exec",
+		"args": map[string]any{"command": "echo cleared-via-api"},
+	}); err != nil {
+		t.Fatalf("expected act(shell_exec) to succeed after POST /api/emergency/clear, got %v", err)
+	}
+}
+
+func TestControlCenterSPASubpathServing(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.WorkspaceRoot = root
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = false
+
+	app, err := harness.New(cfg, true)
+	if err != nil {
+		t.Fatalf("harness.New: %v", err)
+	}
+	defer app.Close()
+
+	const host = "127.0.0.1:8766"
+	dash, err := app.NewDashboard(host, true)
+	if err != nil {
+		t.Fatalf("NewDashboard: %v", err)
+	}
+
+	resp := doDashJSON(t, dash, host, http.MethodGet, "/settings", nil, "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /settings returned %d, want 200", resp.Code)
+	}
+	if !strings.Contains(resp.Body.String(), `id="page-settings"`) {
+		t.Fatalf("GET /settings did not return Control Center SPA HTML")
+	}
+
+	notFound := doDashJSON(t, dash, host, http.MethodGet, "/not-a-real-route", nil, "")
+	if notFound.Code != http.StatusNotFound {
+		t.Fatalf("GET /not-a-real-route returned %d, want 404", notFound.Code)
 	}
 }

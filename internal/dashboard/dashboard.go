@@ -121,6 +121,8 @@ type Actions struct {
 	TeamBoardRevokeClaim  func(ctx context.Context, payload map[string]any) (any, error)
 	TeamBoardRevokeMember func(ctx context.Context, payload map[string]any) (any, error)
 
+	ClearEmergencyStop func(ctx context.Context) (any, error)
+
 	BrowserBridge       http.Handler
 	BrowserBridgeStatus func() any
 }
@@ -207,7 +209,7 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
-	case "/":
+	case "/", "/overview", "/projects", "/jobs", "/extensions", "/connections", "/settings", "/teamboard":
 		if requireMethod(w, r, http.MethodGet) {
 			d.show(w, r)
 		}
@@ -223,6 +225,8 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/emergency-stop":
 		d.handleEmergencyStop(w, r, sameOrigin)
+	case "/api/emergency/clear":
+		d.handleEmergencyClear(w, r, sameOrigin)
 	case "/api/events":
 		if requireMethod(w, r, http.MethodGet) {
 			d.streamEvents(w, r)
@@ -511,6 +515,30 @@ func (d *Dashboard) handleEmergencyStop(w http.ResponseWriter, r *http.Request, 
 		d.controller.EmergencyStop()
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (d *Dashboard) handleEmergencyClear(w http.ResponseWriter, r *http.Request, sameOrigin bool) {
+	d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, _ map[string]any) (int, any) {
+		if d.actions != nil && d.actions.ClearEmergencyStop != nil {
+			res, err := d.actions.ClearEmergencyStop(ctx)
+			if err != nil {
+				return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
+			}
+			return http.StatusOK, map[string]any{
+				"ok":      true,
+				"stopped": d.controller != nil && d.controller.IsStopped(),
+				"result":  res,
+			}
+		}
+		if clearer, ok := d.controller.(interface{ ClearEmergencyStop() }); ok {
+			clearer.ClearEmergencyStop()
+			return http.StatusOK, map[string]any{
+				"ok":      true,
+				"stopped": d.controller != nil && d.controller.IsStopped(),
+			}
+		}
+		return http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "emergency stop clear unavailable"}
+	})
 }
 
 func (d *Dashboard) handleJobLog(w http.ResponseWriter, r *http.Request) {

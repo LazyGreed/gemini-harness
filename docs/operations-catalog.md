@@ -250,7 +250,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 - **Arguments:**
   - `job_id` (string): Target job ID (not required for `resume_admission`).
   - `action` (string, default `"stop"`): `wait | stop | kill | resume_admission`
-  - `wait_sec` (float, default `5.0`): Seconds to wait for `wait` or graceful shutdown.
+  - `wait_sec` (float, default `5.0`): Seconds to wait for `wait`, `stop` (graceful shutdown), or `kill` (process exit after `SIGKILL`).
 
 ### `gpu_status`
 - **Access:** Read-only (`inspect`)

@@ -239,3 +239,38 @@ func TestMaskValueReMasksKnownVaultedSecretsInSkipMaskKeys(t *testing.T) {
 		t.Fatalf("unexpected struct masking result: %+v", maskedSt)
 	}
 }
+
+func TestMaskStringAWSExampleKeyExemptedAndRealKeyMasked(t *testing.T) {
+	v := NewSecretVault()
+
+	// Official AWS documentation example key contains "EXAMPLE" and is intentionally exempted.
+	exampleKey := "AKIAIOSFODNN7EXAMPLE"
+	exampleInput := "aws_access_key_id=" + exampleKey
+	maskedExample, exampleCount := v.MaskString(exampleInput)
+	if exampleCount != 0 {
+		t.Fatalf("expected AWS example key to be exempted (count=0), got count=%d (%q)", exampleCount, maskedExample)
+	}
+	if maskedExample != exampleInput {
+		t.Fatalf("expected AWS example key unchanged: got %q want %q", maskedExample, exampleInput)
+	}
+	if strings.Contains(maskedExample, "{{API_KEY_") {
+		t.Fatalf("AWS example key must not produce placeholder: %q", maskedExample)
+	}
+
+	// Non-example AWS access key ID matching AKIA[0-9A-Z]{16} must be masked and reversible.
+	realKey := "AKIA7F9K2M4Q8X1Z3W5V"
+	realInput := "aws_access_key_id=" + realKey
+	maskedReal, realCount := v.MaskString(realInput)
+	if realCount != 1 {
+		t.Fatalf("expected non-example AWS key to be masked (count=1), got count=%d (%q)", realCount, maskedReal)
+	}
+	if strings.Contains(maskedReal, realKey) {
+		t.Fatalf("non-example AWS key leaked in masked output: %q", maskedReal)
+	}
+	if !strings.Contains(maskedReal, "{{API_KEY_") {
+		t.Fatalf("expected {{API_KEY_...}} placeholder in %q", maskedReal)
+	}
+	if unmasked := v.UnmaskString(maskedReal); unmasked != realInput {
+		t.Fatalf("round-trip failed: got %q want %q", unmasked, realInput)
+	}
+}

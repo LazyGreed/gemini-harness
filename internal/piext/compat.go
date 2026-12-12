@@ -44,6 +44,9 @@ type CompatReport struct {
 	Version          string            `json:"version,omitempty"`
 	Entrypoints      []string          `json:"entrypoints,omitempty"`
 	Compatible       bool              `json:"compatible"`
+	Category         PackageCategory   `json:"category,omitempty"`
+	AutoSkipped      bool              `json:"auto_skipped,omitempty"`
+	AutoSkipReason   string            `json:"auto_skip_reason,omitempty"`
 	SupportedCount   int               `json:"supported_count"`
 	DegradedCount    int               `json:"degraded_count"`
 	UnsupportedCount int               `json:"unsupported_count"`
@@ -219,6 +222,20 @@ func VerifyPackageCompat(ctx context.Context, pkgDir string) (*CompatReport, err
 		inspectEntrypointFile(absDir, entry, perms, acc)
 	}
 
+	cls := ClassifyPackageDir(absDir)
+	report.Category = cls.Category
+	if cls.AutoSkip {
+		report.AutoSkipped = true
+		report.AutoSkipReason = cls.Reason
+		acc.add(CapabilityCheck{
+			Category: "policy",
+			Name:     string(cls.Category),
+			Status:   CapabilityUnsupported,
+			Tier:     3,
+			Reason:   cls.Reason,
+		})
+	}
+
 	report.Checks = acc.sorted()
 	for _, check := range report.Checks {
 		switch check.Status {
@@ -230,7 +247,7 @@ func VerifyPackageCompat(ctx context.Context, pkgDir string) (*CompatReport, err
 			report.UnsupportedCount++
 		}
 	}
-	report.Compatible = report.UnsupportedCount == 0 && len(report.Entrypoints) > 0
+	report.Compatible = report.UnsupportedCount == 0 && len(report.Entrypoints) > 0 && !report.AutoSkipped
 	return report, nil
 }
 
@@ -563,6 +580,16 @@ func classifyHook(hook string, acc *checkAccumulator) {
 			Status:   CapabilityUnsupported,
 			Tier:     3,
 			Reason:   "agent-loop/inference/compaction hook is unsupported (Tier 3)",
+		})
+		return
+	}
+	if _, ok := agentLoopOnlyHooks[hook]; ok {
+		acc.add(CapabilityCheck{
+			Category: "hook",
+			Name:     hook,
+			Status:   CapabilityUnsupported,
+			Tier:     3,
+			Reason:   "agent-loop lifecycle hook is unsupported and auto-skipped by default (Tier 3)",
 		})
 		return
 	}

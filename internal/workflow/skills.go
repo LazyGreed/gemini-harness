@@ -255,6 +255,221 @@ func parseBlockScalar(lines []string, start int, spec blockScalarSpec) (string, 
 	}
 }
 
+func validateScalarTrailing(rest string) error {
+	if rest == "" {
+		return nil
+	}
+	trimmed := strings.TrimLeft(rest, " \t")
+	if trimmed == "" {
+		return nil
+	}
+	if trimmed[0] == '#' && len(trimmed) < len(rest) {
+		return nil
+	}
+	return fmt.Errorf("invalid YAML frontmatter: unexpected trailing content %q", trimmed)
+}
+
+func parseDoubleQuotedScalar(raw string) (string, error) {
+	var b strings.Builder
+	escaped := false
+	for i := 1; i < len(raw); i++ {
+		ch := raw[i]
+		if escaped {
+			switch ch {
+			case '"', '\\', '/':
+				b.WriteByte(ch)
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(ch)
+			}
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			if err := validateScalarTrailing(raw[i+1:]); err != nil {
+				return "", err
+			}
+			return b.String(), nil
+		}
+		b.WriteByte(ch)
+	}
+	return "", errors.New("invalid YAML frontmatter: unclosed double-quoted string")
+}
+
+func parseSingleQuotedScalar(raw string) (string, error) {
+	var b strings.Builder
+	for i := 1; i < len(raw); i++ {
+		if raw[i] == '\'' {
+			if i+1 < len(raw) && raw[i+1] == '\'' {
+				b.WriteByte('\'')
+				i++
+				continue
+			}
+			if err := validateScalarTrailing(raw[i+1:]); err != nil {
+				return "", err
+			}
+			return b.String(), nil
+		}
+		b.WriteByte(raw[i])
+	}
+	return "", errors.New("invalid YAML frontmatter: unclosed single-quoted string")
+}
+
+func parseFlowCollection(lines []string, startIdx int, initial string) (string, int, error) {
+	kind := "flow sequence"
+	if initial[0] == '{' {
+		kind = "flow mapping"
+	}
+	var stack []byte
+	inDouble := false
+	inSingle := false
+	escaped := false
+
+	scanChunk := func(chunk string) (int, bool, error) {
+		for i := 0; i < len(chunk); i++ {
+			ch := chunk[i]
+			if inDouble {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+				if ch == '"' {
+					inDouble = false
+				}
+				continue
+			}
+			if inSingle {
+				if ch == '\'' {
+					if i+1 < len(chunk) && chunk[i+1] == '\'' {
+						i++
+						continue
+					}
+					inSingle = false
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inDouble = true
+			case '\'':
+				inSingle = true
+			case '#':
+				if i == 0 || chunk[i-1] == ' ' || chunk[i-1] == '\t' {
+					return len(chunk), false, nil
+				}
+			case '[', '{':
+				stack = append(stack, ch)
+			case ']', '}':
+				if len(stack) == 0 {
+					return i, false, fmt.Errorf("invalid YAML frontmatter: unexpected closing %q", ch)
+				}
+				open := stack[len(stack)-1]
+				if (open == '[' && ch != ']') || (open == '{' && ch != '}') {
+					return i, false, fmt.Errorf("invalid YAML frontmatter: mismatched flow delimiter %q for %q", ch, open)
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					return i + 1, true, nil
+				}
+			}
+		}
+		return len(chunk), false, nil
+	}
+
+	pos, done, err := scanChunk(initial)
+	if err != nil {
+		return kind, startIdx, err
+	}
+	if done {
+		if err := validateScalarTrailing(initial[pos:]); err != nil {
+			return kind, startIdx, err
+		}
+		return kind, startIdx, nil
+	}
+	if inDouble {
+		return kind, startIdx, errors.New("invalid YAML frontmatter: unclosed double-quoted string in flow collection")
+	}
+	if inSingle {
+		return kind, startIdx, errors.New("invalid YAML frontmatter: unclosed single-quoted string in flow collection")
+	}
+
+	for j := startIdx + 1; j < len(lines); j++ {
+		if lines[j] == "---" {
+			break
+		}
+		pos, done, err = scanChunk(lines[j])
+		if err != nil {
+			return kind, j, err
+		}
+		if done {
+			if err := validateScalarTrailing(lines[j][pos:]); err != nil {
+				return kind, j, err
+			}
+			return kind, j, nil
+		}
+		if inDouble {
+			return kind, j, errors.New("invalid YAML frontmatter: unclosed double-quoted string in flow collection")
+		}
+		if inSingle {
+			return kind, j, errors.New("invalid YAML frontmatter: unclosed single-quoted string in flow collection")
+		}
+	}
+
+	if stack[len(stack)-1] == '{' {
+		return kind, startIdx, errors.New("invalid YAML frontmatter: unclosed flow mapping '{'")
+	}
+	return kind, startIdx, errors.New("invalid YAML frontmatter: unclosed flow sequence '['")
+}
+
+func parseFrontmatterValue(lines []string, lineIdx int, key, rawVal string) (string, int, error) {
+	if rawVal == "" || rawVal[0] == '#' {
+		return "", lineIdx, nil
+	}
+	if spec, isBlock := parseBlockScalarHeader(rawVal); isBlock {
+		parsed, nextIdx := parseBlockScalar(lines, lineIdx+1, spec)
+		return parsed, nextIdx - 1, nil
+	}
+	switch rawVal[0] {
+	case '|', '>':
+		return "", lineIdx, fmt.Errorf("invalid YAML frontmatter: invalid block scalar header %q", rawVal)
+	case '"':
+		parsed, err := parseDoubleQuotedScalar(rawVal)
+		return parsed, lineIdx, err
+	case '\'':
+		parsed, err := parseSingleQuotedScalar(rawVal)
+		return parsed, lineIdx, err
+	case '[', '{':
+		kind, endIdx, err := parseFlowCollection(lines, lineIdx, rawVal)
+		if err != nil {
+			return "", lineIdx, err
+		}
+		if key == "name" || key == "description" {
+			return "", lineIdx, fmt.Errorf("invalid YAML frontmatter: field %q must be a string scalar, not a %s", key, kind)
+		}
+		return "", endIdx, nil
+	case ']', '}':
+		return "", lineIdx, fmt.Errorf("invalid YAML frontmatter: unexpected flow closing indicator %q", rawVal[0])
+	case ',', '@', '`':
+		return "", lineIdx, fmt.Errorf("invalid YAML frontmatter: reserved indicator %q cannot start a plain scalar", rawVal[0])
+	default:
+		return rawVal, lineIdx, nil
+	}
+}
+
 func parseFrontmatterWithWarnings(b []byte, path string) (SkillFrontmatter, []string, error) {
 	if !utf8.Valid(b) {
 		return SkillFrontmatter{}, nil, fmt.Errorf("expected UTF-8 text: %s", path)
@@ -287,16 +502,19 @@ func parseFrontmatterWithWarnings(b []byte, path string) (SkillFrontmatter, []st
 			warnings = append(warnings, fmt.Sprintf("malformed_frontmatter: %s line %d is not a valid key: value entry", path, i+1))
 			continue
 		}
-		rawVal := strings.TrimSpace(value)
-		var parsed string
-		if spec, isBlock := parseBlockScalarHeader(rawVal); isBlock {
-			var nextIdx int
-			parsed, nextIdx = parseBlockScalar(lines, i+1, spec)
-			i = nextIdx - 1
-		} else {
-			parsed = strings.Trim(rawVal, "\"'")
+		trimmedKey := strings.TrimSpace(key)
+		if trimmedKey == "" || strings.ContainsAny(trimmedKey[:1], "[]{}") {
+			msg := fmt.Sprintf("malformed_frontmatter: %s line %d: invalid YAML frontmatter: invalid mapping key %q", path, i+1, key)
+			return SkillFrontmatter{}, append(warnings, msg), errors.New(msg)
 		}
-		switch key {
+		rawVal := strings.TrimSpace(value)
+		parsed, endIdx, err := parseFrontmatterValue(lines, i, trimmedKey, rawVal)
+		if err != nil {
+			msg := fmt.Sprintf("malformed_frontmatter: %s line %d: %v", path, i+1, err)
+			return SkillFrontmatter{}, append(warnings, msg), errors.New(msg)
+		}
+		i = endIdx
+		switch trimmedKey {
 		case "name":
 			meta.Name = parsed
 		case "description":

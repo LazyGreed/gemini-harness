@@ -261,3 +261,139 @@ func TestWorkspaceBootstrapEffectiveContextPrecedenceOrder(t *testing.T) {
 		t.Fatalf("decoded MergedContent = %q, want %q", decoded.MergedContent, ec.MergedContent)
 	}
 }
+
+func TestSkillManageStrictYAMLFrontmatterValidation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ws := t.TempDir()
+
+	// Malformed YAML frontmatter cases that must be rejected and surfaced in invalid_skills + warnings.
+	writeTestFile(t, filepath.Join(ws, "skills", "unclosed-bracket-skill", "SKILL.md"),
+		"---\nname: [unclosed-yaml-bracket\ndescription: malformed bracket\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "unclosed-quote-skill", "SKILL.md"),
+		"---\nname: \"unclosed-quote\ndescription: malformed quote\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "unclosed-single-quote-skill", "SKILL.md"),
+		"---\nname: unclosed-single-quote-skill\ndescription: 'unclosed single\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "unclosed-brace-skill", "SKILL.md"),
+		"---\nname: {unclosed: map\ndescription: malformed brace\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "non-scalar-name-skill", "SKILL.md"),
+		"---\nname: [a, b]\ndescription: non scalar name\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "bad-tags-flow-skill", "SKILL.md"),
+		"---\nname: bad-tags-flow-skill\ndescription: bad extra flow\ntags: [alpha, beta\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "bad-block-header-skill", "SKILL.md"),
+		"---\nname: bad-block-header-skill\ndescription: |invalid\n  line\n---\nBody.\n")
+
+	// Valid YAML frontmatter cases that must load cleanly with zero warnings.
+	writeTestFile(t, filepath.Join(ws, "skills", "valid-plain-skill", "SKILL.md"),
+		"---\nname: valid-plain-skill\ndescription: Run [CPU] jobs cleanly\ntags: [alpha, beta]\nmeta: {owner: \"team\"}\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "valid-quoted-skill", "SKILL.md"),
+		"---\nname: \"valid-quoted-skill\" # inline comment\ndescription: 'it''s valid'\n---\nBody.\n")
+	writeTestFile(t, filepath.Join(ws, "skills", "valid-block-skill", "SKILL.md"),
+		"---\nname: valid-block-skill\ndescription: |-\n  first line\n  second line\n---\nBody.\n")
+
+	m, err := New(ws, nil)
+	if err != nil {
+		t.Fatalf("New manager: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	listed := callWorkflow(t, m, "skill_manage", map[string]any{"action": "list"})
+
+	// Verify only the 3 valid skills are in skills list and none have mangled names.
+	rawSkills, ok := listed["skills"].([]any)
+	if !ok {
+		t.Fatalf("expected skills slice, got %T: %#v", listed["skills"], listed["skills"])
+	}
+	gotValid := map[string]map[string]any{}
+	for _, item := range rawSkills {
+		row, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected skill entry %T: %#v", item, item)
+		}
+		dirName, _ := row["dir_name"].(string)
+		gotValid[dirName] = row
+	}
+	wantValid := []string{"valid-block-skill", "valid-plain-skill", "valid-quoted-skill"}
+	if len(gotValid) != len(wantValid) {
+		t.Fatalf("expected %d valid skills %v, got %d: %#v", len(wantValid), wantValid, len(gotValid), gotValid)
+	}
+	for _, name := range wantValid {
+		if _, exists := gotValid[name]; !exists {
+			t.Fatalf("expected valid skill %q in skills list, got %#v", name, gotValid)
+		}
+	}
+	if got := gotValid["valid-quoted-skill"]["name"]; got != "valid-quoted-skill" {
+		t.Fatalf("valid-quoted-skill name = %q, want %q", got, "valid-quoted-skill")
+	}
+	if got := gotValid["valid-quoted-skill"]["description"]; got != "it's valid" {
+		t.Fatalf("valid-quoted-skill description = %q, want %q", got, "it's valid")
+	}
+
+	// Verify all 7 malformed YAML skills appear in invalid_skills with path and error.
+	rawInvalid, ok := listed["invalid_skills"].([]any)
+	if !ok {
+		t.Fatalf("expected invalid_skills slice, got %T: %#v", listed["invalid_skills"], listed["invalid_skills"])
+	}
+	gotInvalid := map[string]map[string]any{}
+	for _, item := range rawInvalid {
+		row, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected invalid_skills entry %T: %#v", item, item)
+		}
+		dirName, _ := row["dir_name"].(string)
+		gotInvalid[dirName] = row
+	}
+	wantInvalid := []string{
+		"bad-block-header-skill",
+		"bad-tags-flow-skill",
+		"non-scalar-name-skill",
+		"unclosed-brace-skill",
+		"unclosed-bracket-skill",
+		"unclosed-quote-skill",
+		"unclosed-single-quote-skill",
+	}
+	if len(gotInvalid) != len(wantInvalid) {
+		t.Fatalf("expected %d invalid skills, got %d: %#v", len(wantInvalid), len(gotInvalid), gotInvalid)
+	}
+	for _, dirName := range wantInvalid {
+		entry, exists := gotInvalid[dirName]
+		if !exists {
+			t.Fatalf("expected %q in invalid_skills, got %#v", dirName, gotInvalid)
+		}
+		if _, inValid := gotValid[dirName]; inValid {
+			t.Fatalf("malformed skill %q must not appear in valid skills", dirName)
+		}
+		pathStr, _ := entry["path"].(string)
+		errStr, _ := entry["error"].(string)
+		if !strings.HasSuffix(pathStr, filepath.Join(dirName, "SKILL.md")) {
+			t.Fatalf("invalid_skills[%q].path = %q, want suffix %q", dirName, pathStr, filepath.Join(dirName, "SKILL.md"))
+		}
+		if !strings.Contains(errStr, "malformed_frontmatter") {
+			t.Fatalf("invalid_skills[%q].error = %q, want malformed_frontmatter diagnostic", dirName, errStr)
+		}
+	}
+
+	// Verify warnings also surface the malformed frontmatter diagnostics.
+	listWarnings := stringSliceField(t, listed, "warnings")
+	if !hasWarningCode(listWarnings, "unclosed-bracket-skill") || !hasWarningCode(listWarnings, "malformed_frontmatter") {
+		t.Fatalf("expected warnings to mention unclosed-bracket-skill and malformed_frontmatter, got %v", listWarnings)
+	}
+
+	// Verify skill_manage(read) rejects malformed YAML skill instead of returning a mangled name.
+	if _, err := m.Call(context.Background(), "skill_manage", map[string]any{
+		"action": "read",
+		"name":   "unclosed-bracket-skill",
+	}); err == nil {
+		t.Fatalf("expected skill_manage(read) on unclosed-bracket-skill to fail, got nil error")
+	}
+
+	// Verify valid skills read with zero warnings.
+	for _, name := range wantValid {
+		readValid := callWorkflow(t, m, "skill_manage", map[string]any{
+			"action": "read",
+			"name":   name,
+		})
+		if w := stringSliceField(t, readValid, "warnings"); len(w) != 0 {
+			t.Fatalf("expected no warnings reading %q, got %v", name, w)
+		}
+	}
+}

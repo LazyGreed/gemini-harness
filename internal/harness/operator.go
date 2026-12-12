@@ -643,7 +643,11 @@ func (app *Application) DashboardActions() *dashboard.Actions {
 		ReloadConfig:        app.ReloadConfig,
 		BrowserBridge:       app.cdp.BridgeHandler(),
 		BrowserBridgeStatus: func() any { return app.cdp.BridgeStatus() },
+		ClearEmergencyStop: app.ClearEmergencyStop,
 		JobControl: func(ctx context.Context, jobID, action string) (any, error) {
+			if action == "resume_admission" {
+				return app.ClearEmergencyStop(ctx)
+			}
 			return app.jobs.Call(ctx, "job_control", map[string]any{"job_id": jobID, "action": action})
 		},
 		JobLog: func(ctx context.Context, jobID string) (any, error) {
@@ -733,11 +737,12 @@ func (app *Application) dashboardLightState() map[string]any {
 			}
 		}
 	}
-	stopped := app.dispatch != nil && app.dispatch.IsStopped()
+	disp := app.Dispatch()
+	stopped := disp != nil && disp.IsStopped()
 	stopping := false
-	if stopped && app.dispatch != nil {
+	if stopped {
 		select {
-		case <-app.dispatch.StoppedChan():
+		case <-disp.StoppedChan():
 		default:
 			stopping = true
 		}
@@ -785,11 +790,11 @@ func (app *Application) dashboardOverview(ctx context.Context) (any, error) {
 	projRows := routing.FirstRows(projRaw, "projects", 30)
 
 	diagnostics := make([]map[string]any, 0, 8)
-	if app.dispatch != nil && app.dispatch.IsStopped() {
+	if d := app.Dispatch(); d != nil && d.IsStopped() {
 		diagnostics = append(diagnostics, map[string]any{
 			"level":  "danger",
 			"title":  "Emergency stop is active",
-			"detail": "Mutating operations and new jobs are halted. Inspect running state and restart the daemon when ready to recover.",
+			"detail": "Mutating operations and new jobs are halted. Inspect running state and clear emergency stop locally (or restart the daemon) when ready to recover.",
 			"action": "jobs",
 		})
 	}

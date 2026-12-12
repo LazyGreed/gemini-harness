@@ -6,12 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -267,6 +269,20 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 		})
 	}
 
+	t.Run("workspace_reject_dangling_nonprivate_symlink", func(t *testing.T) {
+		target := filepath.Join(root, "nonprivate-bidi-target.png")
+		link := filepath.Join(root, "dangling-nonprivate.png")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.callBiDi(ctx, "screenshot", "", map[string]any{"path": "dangling-nonprivate.png"}); err == nil || !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("callBiDi screenshot through dangling non-private symlink err = %v, want ELOOP", err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("expected target %q not to be created, stat err=%v", target, err)
+		}
+	})
+
 	t.Run("workspace_allow_relative", func(t *testing.T) {
 		resp, err := client.callBiDi(ctx, "screenshot", "", map[string]any{"path": "shots/ok.png"})
 		if err != nil {
@@ -391,7 +407,7 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 		t.Fatalf("outside shot.png must not be created, stat err=%v", err)
 	}
 
-	// 4. Legitimate regular workspace file write succeeds atomically.
+	// 4. Legitimate regular workspace file write succeeds.
 	okPath := filepath.Join(root, "shots", "ok.png")
 	if err := client.writeScreenshotFile(okPath, []byte("png-ok")); err != nil {
 		t.Fatalf("writeScreenshotFile(%q) failed: %v", okPath, err)
@@ -400,6 +416,96 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 	if err != nil || string(gotBytes) != "png-ok" {
 		t.Fatalf("read %q = %q, err=%v; want png-ok", okPath, string(gotBytes), err)
 	}
+
+	// 5. Dangling symlink to non-private workspace path is rejected with ELOOP and target is NOT created (W4).
+	nonPrivateTarget := filepath.Join(root, "nonprivate-target.png")
+	danglingLocal := filepath.Join(root, "dangling-local.png")
+	if err := os.Symlink(nonPrivateTarget, danglingLocal); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := client.resolveScreenshotPath("dangling-local.png"); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("resolveScreenshotPath(dangling-local.png) = (%q, %v), want ELOOP error", got, err)
+	}
+	if err := client.writeScreenshotFile(danglingLocal, []byte("png-data")); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("writeScreenshotFile(dangling-local.png) err = %v, want ELOOP error", err)
+	}
+	if _, err := os.Stat(nonPrivateTarget); !os.IsNotExist(err) {
+		t.Fatalf("non-private dangling symlink target %q must not be created, stat err=%v", nonPrivateTarget, err)
+	}
+
+	// 6. Symlinked parent dir to non-private workspace dir is rejected with ELOOP and target is NOT created.
+	realSubDir := filepath.Join(root, "real-shots")
+	if err := os.MkdirAll(realSubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realSubDir, filepath.Join(root, "local-dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := client.resolveScreenshotPath("local-dirlink/shot.png"); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("resolveScreenshotPath(local-dirlink/shot.png) = (%q, %v), want ELOOP error", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(realSubDir, "shot.png")); !os.IsNotExist(err) {
+		t.Fatalf("target under symlinked local dir must not be created, stat err=%v", err)
+	}
+
+	// 7. Host mode: dangling symlink to non-private path under temp dir is rejected; normal temp path succeeds.
+	client.SetHostMode(func() bool { return true })
+	hostTarget := filepath.Join(outsideDir, "host-nonprivate-target.png")
+	hostDangling := filepath.Join(outsideDir, "host-dangling.png")
+	if err := os.Symlink(hostTarget, hostDangling); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := client.resolveScreenshotPath(hostDangling); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("resolveScreenshotPath(%q) in host mode = (%q, %v), want ELOOP error", hostDangling, got, err)
+	}
+	if err := client.writeScreenshotFile(hostDangling, []byte("png-data")); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("writeScreenshotFile(%q) in host mode err = %v, want ELOOP error", hostDangling, err)
+	}
+	if _, err := os.Stat(hostTarget); !os.IsNotExist(err) {
+		t.Fatalf("host dangling symlink target %q must not be created, stat err=%v", hostTarget, err)
+	}
+	hostRegular := filepath.Join(outsideDir, "host-regular.png")
+	if got, _, err := client.resolveScreenshotPath(hostRegular); err != nil || got == "" {
+		t.Fatalf("resolveScreenshotPath(%q) in host mode failed: got=%q err=%v", hostRegular, got, err)
+	}
+	if err := client.writeScreenshotFile(hostRegular, []byte("host-ok")); err != nil {
+		t.Fatalf("writeScreenshotFile(%q) in host mode failed: %v", hostRegular, err)
+	}
+}
+
+func TestBiDiLaunchTimeout(t *testing.T) {
+	t.Run("default_30s", func(t *testing.T) {
+		t.Setenv(bidiLaunchTimeoutEnv, "")
+		if got := bidiLaunchTimeout(); got != 30*time.Second {
+			t.Fatalf("bidiLaunchTimeout() = %v, want 30s", got)
+		}
+	})
+	t.Run("env_override", func(t *testing.T) {
+		t.Setenv(bidiLaunchTimeoutEnv, "45")
+		if got := bidiLaunchTimeout(); got != 45*time.Second {
+			t.Fatalf("bidiLaunchTimeout() = %v, want 45s", got)
+		}
+	})
+	t.Run("env_override_trimmed", func(t *testing.T) {
+		t.Setenv(bidiLaunchTimeoutEnv, " 60 ")
+		if got := bidiLaunchTimeout(); got != 60*time.Second {
+			t.Fatalf("bidiLaunchTimeout() = %v, want 60s", got)
+		}
+	})
+	t.Run("invalid_falls_back_to_default", func(t *testing.T) {
+		for _, bad := range []string{"0", "-10", "not-a-number"} {
+			t.Setenv(bidiLaunchTimeoutEnv, bad)
+			if got := bidiLaunchTimeout(); got != defaultBiDiLaunchTimeout {
+				t.Fatalf("bidiLaunchTimeout(%q) = %v, want %v", bad, got, defaultBiDiLaunchTimeout)
+			}
+		}
+	})
+	t.Run("clamped_to_max", func(t *testing.T) {
+		t.Setenv(bidiLaunchTimeoutEnv, "999")
+		if got := bidiLaunchTimeout(); got != maxBiDiLaunchTimeout {
+			t.Fatalf("bidiLaunchTimeout(999) = %v, want %v", got, maxBiDiLaunchTimeout)
+		}
+	})
 }
 
 func TestIsAllowedBridgeOrigin(t *testing.T) {

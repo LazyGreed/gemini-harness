@@ -79,10 +79,14 @@ type Application struct {
 	idempotency    *idempotency.Store
 	secretVault    *masking.SecretVault
 	secretMasking  atomic.Bool
-	dispatch       *dispatch.Dispatcher
-	gateway        *gateway.Server
-	started        time.Time
-	jobsStopFailed atomic.Bool
+	dispatch          atomic.Pointer[dispatch.Dispatcher]
+	estopMu           sync.Mutex
+	dispatchOps       []dispatch.Operation
+	dispatchPublished []dispatch.Operation
+	dispatchAudit     *audit.Log
+	gateway           *gateway.Server
+	started           time.Time
+	jobsStopFailed    atomic.Bool
 
 	projectImport sync.RWMutex
 }
@@ -293,7 +297,24 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	}
 	published := dispatch.ToolSignatures(cfg.ToolMode, catalog)
 	app.initCodeMode(cfg, catalog)
-	app.dispatch = dispatch.New(ops, published, map[string]dispatch.CallBackend{
+	app.dispatchOps = ops
+	app.dispatchPublished = published
+	app.dispatchAudit = audit.NewForConfig(cfg)
+	app.dispatch.Store(app.buildDispatcher(ops, published, app.dispatchAudit))
+	var err error
+	app.gateway, err = gateway.New(gateway.Config{
+		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: GatewayHosts(cfg), Tools: dispatch.GatewayTools(published, cfg.StructuredOutput),
+		Call: func(ctx context.Context, tool string, args map[string]any) (any, error) {
+			return app.Dispatch().Call(ctx, tool, args)
+		}, Piggyback: app.teamBoardPiggyback, Resources: WorkspaceResources, ResourceTemplates: WorkspaceResourceTemplates,
+		ReadResource: app.ReadResource, ListPrompts: app.ListPrompts, GetPrompt: app.GetPrompt, Health: app.Health,
+		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy,
+	})
+	return err
+}
+
+func (app *Application) buildDispatcher(ops, published []dispatch.Operation, auditLog *audit.Log) *dispatch.Dispatcher {
+	d := dispatch.New(ops, published, map[string]dispatch.CallBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "locks": app.locks.Call, "teamboard": app.callTeamBoard, "workflow": app.CallWorkflow, "desktop": app.callDesktop,
 		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
@@ -304,9 +325,9 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 		"contextmode": app.callContextMode, "artifacts": app.callArtifacts,
 		"semantic": app.callSemantic, "machine_route": app.callMachineRoute,
 		"adaptive": app.callAdaptive,
-	}, audit.NewForConfig(cfg), app.Stop)
-	app.dispatch.SetIdempotency(app.idempotency)
-	app.dispatch.SetProjectRouter(func(ctx context.Context, opName string, args map[string]any) (map[string]any, error) {
+	}, auditLog, app.Stop)
+	d.SetIdempotency(app.idempotency)
+	d.SetProjectRouter(func(ctx context.Context, opName string, args map[string]any) (map[string]any, error) {
 		if app.secretVault != nil && app.SecretMaskingEnabled() && args != nil {
 			if unmasked, ok := app.secretVault.UnmaskValue(args).(map[string]any); ok {
 				args = unmasked
@@ -314,35 +335,29 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 		}
 		return routing.ApplyProjectRouting(ctx, opName, args, app.ResolveProjectRoot)
 	})
-	app.dispatch.SetPostProcessor(app.postProcessOutput)
-	app.dispatch.SetBatchSpiller(app.spillBatchItem)
+	d.SetPostProcessor(app.postProcessOutput)
+	d.SetBatchSpiller(app.spillBatchItem)
 	if app.piext != nil {
-		app.wirePiExtHooks()
+		app.wirePiExtHooks(d)
 	}
-	var err error
-	app.gateway, err = gateway.New(gateway.Config{
-		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: GatewayHosts(cfg), Tools: dispatch.GatewayTools(published, cfg.StructuredOutput),
-		Call: app.dispatch.Call, Piggyback: app.teamBoardPiggyback, Resources: WorkspaceResources, ResourceTemplates: WorkspaceResourceTemplates,
-		ReadResource: app.ReadResource, ListPrompts: app.ListPrompts, GetPrompt: app.GetPrompt, Health: app.Health,
-		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy,
-	})
-	return err
+	return d
 }
 
 func (app *Application) initCodeMode(cfg config.Config, catalog map[string]dispatch.Operation) {
 	app.codemode = codemode.New(
 		cfg.WorkspaceRoot,
 		func(ctx context.Context, name string, args map[string]any) (any, error) {
-			if _, exists := app.dispatch.CatalogOperation(name); !exists {
-				return nil, app.dispatch.UnknownOperationError(name)
+			d := app.Dispatch()
+			if _, exists := d.CatalogOperation(name); !exists {
+				return nil, d.UnknownOperationError(name)
 			}
-			call, err := app.dispatch.Prepare(name, args)
+			call, err := d.Prepare(name, args)
 			if err != nil {
 				return nil, err
 			}
 			started := time.Now()
-			val, callErr := app.dispatch.Execute(ctx, call, call.Op.ReadOnly)
-			app.dispatch.RecordValue("operation", name, dispatch.CallSucceeded(val, callErr), started, val)
+			val, callErr := d.Execute(ctx, call, call.Op.ReadOnly)
+			d.RecordValue("operation", name, dispatch.CallSucceeded(val, callErr), started, val)
 			return val, callErr
 		},
 		func() []codemode.ToolSpec {
@@ -356,16 +371,16 @@ func (app *Application) initCodeMode(cfg config.Config, catalog map[string]dispa
 			return specs
 		},
 		func(name string) (any, error) {
-			return app.dispatch.Call(context.Background(), "describe", map[string]any{"name": name})
+			return app.Dispatch().Call(context.Background(), "describe", map[string]any{"name": name})
 		},
 	)
 	app.codemode.SetHostMode(app.hostModeFunc())
 }
 
-func (app *Application) wirePiExtHooks() {
-	app.dispatch.SetBeforeTool(app.interceptPiToolCall)
-	app.dispatch.SetAfterTool(app.processPiToolResult)
-	app.dispatch.SetDescribeExtra(func() map[string]any {
+func (app *Application) wirePiExtHooks(d *dispatch.Dispatcher) {
+	d.SetBeforeTool(app.interceptPiToolCall)
+	d.SetAfterTool(app.processPiToolResult)
+	d.SetDescribeExtra(func() map[string]any {
 		st := app.piext.Status()
 		tools := make([]map[string]string, 0, len(st.Tools))
 		for _, t := range st.Tools {
@@ -385,7 +400,7 @@ func (app *Application) wirePiExtHooks() {
 			},
 		}
 	})
-	app.dispatch.SetPiExtLookup(func(toolName string) (dispatch.Operation, bool) {
+	d.SetPiExtLookup(func(toolName string) (dispatch.Operation, bool) {
 		for _, t := range app.piext.Tools() {
 			if t.Name == toolName {
 				desc := t.Description
@@ -455,7 +470,7 @@ func (app *Application) SetVersion(version string) {
 }
 
 // Dispatch returns the application's tool dispatcher.
-func (app *Application) Dispatch() *dispatch.Dispatcher { return app.dispatch }
+func (app *Application) Dispatch() *dispatch.Dispatcher { return app.dispatch.Load() }
 
 // Gateway returns the application's MCP HTTP server.
 func (app *Application) Gateway() *gateway.Server { return app.gateway }
@@ -487,18 +502,82 @@ func (app *Application) TryRLockProjectImport() bool { return app.projectImport.
 // RUnlockProjectImport releases a shared compute/job admission lock.
 func (app *Application) RUnlockProjectImport() { app.projectImport.RUnlock() }
 
+type appEmergencyController struct {
+	app *Application
+}
+
+func (c appEmergencyController) EmergencyStop() {
+	if d := c.app.Dispatch(); d != nil {
+		d.EmergencyStop()
+	}
+}
+
+func (c appEmergencyController) IsStopped() bool {
+	d := c.app.Dispatch()
+	return d != nil && d.IsStopped()
+}
+
+func (c appEmergencyController) StoppedChan() <-chan struct{} {
+	if d := c.app.Dispatch(); d != nil {
+		return d.StoppedChan()
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+// ClearEmergencyStop clears both durable job-admission stop and the in-process
+// mutating-tool kill switch for local operators without restarting the daemon.
+func (app *Application) ClearEmergencyStop(ctx context.Context) (any, error) {
+	if gateway.Principal(ctx) != "" {
+		return nil, errors.New("emergency stop clear is reserved for local operators")
+	}
+	app.estopMu.Lock()
+	defer app.estopMu.Unlock()
+
+	cur := app.Dispatch()
+	if cur != nil && cur.IsStopped() {
+		select {
+		case <-cur.StoppedChan():
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	res, err := app.jobs.Call(ctx, "job_control", map[string]any{"action": "resume_admission"})
+	if err != nil {
+		return nil, err
+	}
+	app.jobsStopFailed.Store(false)
+	if cur != nil && cur.IsStopped() {
+		fresh := app.buildDispatcher(app.dispatchOps, app.dispatchPublished, app.dispatchAudit)
+		app.dispatch.Store(fresh)
+		fresh.Record("emergency_stop_cleared", "", true, time.Now())
+	}
+	if m, ok := res.(map[string]any); ok {
+		out := make(map[string]any, len(m)+2)
+		for k, v := range m {
+			out[k] = v
+		}
+		out["emergency_stop"] = false
+		out["stopped"] = false
+		return out, nil
+	}
+	return map[string]any{"ok": true, "emergency_stop": false, "stopped": false, "result": res}, nil
+}
+
 // NewDashboard constructs the Control Center HTTP handler bound to host.
 func (app *Application) NewDashboard(host string, withActions bool) (*dashboard.Dashboard, error) {
+	ctrl := appEmergencyController{app: app}
 	if withActions {
-		return dashboard.NewWithActions(host, app.dispatch, app.DashboardData, app.DashboardActions())
+		return dashboard.NewWithActions(host, ctrl, app.DashboardData, app.DashboardActions())
 	}
-	return dashboard.New(host, app.dispatch, app.DashboardData)
+	return dashboard.New(host, ctrl, app.DashboardData)
 }
 
 // Close shuts down all initialized subsystems and returns any joined errors.
 func (app *Application) Close() error {
-	if app.dispatch != nil && app.dispatch.IsStopped() {
-		<-app.dispatch.StoppedChan()
+	if d := app.Dispatch(); d != nil && d.IsStopped() {
+		<-d.StoppedChan()
 	}
 	var errs []error
 	if app.gateway != nil {
@@ -565,7 +644,9 @@ func (app *Application) Stop() {
 		started := time.Now()
 		if err := app.jobs.Stop(); err != nil {
 			app.jobsStopFailed.Store(true)
-			app.dispatch.Record("job_stop_error", "", false, started)
+			if d := app.Dispatch(); d != nil {
+				d.Record("job_stop_error", "", false, started)
+			}
 		}
 	})
 	if app.desktop != nil {
@@ -575,7 +656,9 @@ func (app *Application) Stop() {
 			defer cancel()
 			value, err := app.desktop.Call(ctx, "desktop_manage", map[string]any{"action": "stop"})
 			if !dispatch.CallSucceeded(value, err) {
-				app.dispatch.Record("stop_error", "", false, started)
+				if d := app.Dispatch(); d != nil {
+					d.Record("stop_error", "", false, started)
+				}
 			}
 		})
 	}
@@ -635,8 +718,8 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, enab
 			return fmt.Errorf("save config.toml: %w", res.Validation.Error())
 		}
 	}
-	if app.dispatch != nil {
-		app.dispatch.Record("policy_update", "", true, time.Now())
+	if d := app.Dispatch(); d != nil {
+		d.Record("policy_update", "", true, time.Now())
 	}
 	return nil
 }
@@ -693,8 +776,8 @@ func (app *Application) SaveSettings(expectedRevision string, patch map[string]a
 	}
 	res, err := config.ApplyPatch(cur.WorkspaceRoot, cfgPath, expectedRevision, patch, os.Getenv, cliOv, false)
 	if err != nil || !res.Valid {
-		if app.dispatch != nil {
-			app.dispatch.Record("settings_save_error", "", false, time.Now())
+		if d := app.Dispatch(); d != nil {
+			d.Record("settings_save_error", "", false, time.Now())
 		}
 		return res, err
 	}
@@ -706,14 +789,14 @@ func (app *Application) SaveSettings(expectedRevision string, patch map[string]a
 			} else {
 				_ = os.Remove(cfgPath)
 			}
-			if app.dispatch != nil {
-				app.dispatch.Record("settings_save_rollback", "", false, time.Now())
+			if d := app.Dispatch(); d != nil {
+				d.Record("settings_save_rollback", "", false, time.Now())
 			}
 			return res, fmt.Errorf("live policy apply failed (rolled back config.toml): %w", applyErr)
 		}
 	}
-	if app.dispatch != nil {
-		app.dispatch.Record("settings_save", "", true, time.Now())
+	if d := app.Dispatch(); d != nil {
+		d.Record("settings_save", "", true, time.Now())
 	}
 	return res, nil
 }
@@ -739,16 +822,16 @@ func (app *Application) ReloadConfig() error {
 	app.cfgMu.RUnlock()
 	next, _, err := config.Load(cur.WorkspaceRoot, cfgPath, os.Getenv)
 	if err != nil {
-		if app.dispatch != nil {
-			app.dispatch.Record("config_reload_error", "", false, time.Now())
+		if d := app.Dispatch(); d != nil {
+			d.Record("config_reload_error", "", false, time.Now())
 		}
 		return err
 	}
 	if err := app.updatePolicy(next.AllowNetwork, next.AllowGPU, next.AllowGit, &next.EnableSecretMasking, next.CDPURL, false); err != nil {
 		return err
 	}
-	if app.dispatch != nil {
-		app.dispatch.Record("config_reload", "", true, time.Now())
+	if d := app.Dispatch(); d != nil {
+		d.Record("config_reload", "", true, time.Now())
 	}
 	return nil
 }
@@ -778,7 +861,7 @@ func (app *Application) Health(context.Context) (any, error) {
 		"pty_active":      ptyActive,
 		"lsp_running":     lspRunning,
 		"desktop_enabled": app.desktop != nil, "pi_extensions_enabled": app.piext != nil,
-		"emergency_stop": app.dispatch.IsStopped(),
+		"emergency_stop": app.Dispatch().IsStopped(),
 		"uptime_sec":     time.Since(app.started).Seconds(),
 	}, nil
 }

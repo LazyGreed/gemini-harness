@@ -47,7 +47,7 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 	flags.StringVar(&cfg.tokenFile, "token-file", "", "private regular file containing only the bearer token (alternative to GEMINI_HARNESS_BENCH_TOKEN)")
 	flags.StringVar(&cfg.profile, "profile", "auto", "tool profile: auto, direct, compact, or agy")
 	flags.StringVar(&cfg.agyWorkspace, "agy-workspace", "", "absolute server-side fixture directory for the agy read alias")
-	flags.StringVar(&cfg.fixtureDir, "fixture-dir", "", "optional local workspace directory for temporary .bench_fixture/ files (auto-created and cleaned up on exit)")
+	flags.StringVar(&cfg.fixtureDir, "fixture-dir", "", "optional local workspace directory for temporary bench_fixture/ files (auto-created and cleaned up on exit)")
 	flags.IntVar(&cfg.iterations, "iterations", 10, "samples per operation per concurrency level")
 	flags.IntVar(&cfg.concurrency, "concurrency", 4, "worker count for the concurrent pass (1 runs only sequential)")
 	flags.DurationVar(&cfg.timeout, "timeout", 5*time.Second, "timeout per HTTP request including response parsing")

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -473,6 +474,34 @@ func (c *Client) ensureBiDiSession(ctx context.Context) (*bidiSession, error) {
 	return sess, nil
 }
 
+const (
+	defaultBiDiLaunchTimeout  = 30 * time.Second
+	minBiDiLaunchTimeout      = 1 * time.Second
+	maxBiDiLaunchTimeout      = 180 * time.Second
+	bidiLaunchTimeoutEnv      = "GEMINI_HARNESS_BIDI_LAUNCH_TIMEOUT_SEC"
+	bidiPollInterval          = 250 * time.Millisecond
+	bidiConnectAttemptTimeout = 2 * time.Second
+)
+
+func bidiLaunchTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv(bidiLaunchTimeoutEnv))
+	if raw == "" {
+		return defaultBiDiLaunchTimeout
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 {
+		return defaultBiDiLaunchTimeout
+	}
+	d := time.Duration(secs) * time.Second
+	if d < minBiDiLaunchTimeout {
+		return minBiDiLaunchTimeout
+	}
+	if d > maxBiDiLaunchTimeout {
+		return maxBiDiLaunchTimeout
+	}
+	return d
+}
+
 func bidiLaunchEnv(baseEnv []string) []string {
 	out := make([]string, 0, len(baseEnv)+1)
 	for _, kv := range baseEnv {
@@ -516,27 +545,53 @@ func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, head
 	}
 
 	wsEndpoint := fmt.Sprintf("ws://127.0.0.1:%d/session", port)
-	deadline := time.Now().Add(15 * time.Second)
+	launchTimeout := bidiLaunchTimeout()
+	deadline := time.Now().Add(launchTimeout)
 	var sess *bidiSession
 	var lastErr error
-	for time.Now().Before(deadline) {
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
 		if ctx.Err() != nil {
 			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
 			_ = os.RemoveAll(profileDir)
 			return nil, ctx.Err()
 		}
-		tryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		attemptTimeout := bidiConnectAttemptTimeout
+		if remaining < attemptTimeout {
+			attemptTimeout = remaining
+		}
+		tryCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		sess, lastErr = connectBiDi(tryCtx, wsEndpoint)
 		cancel()
 		if lastErr == nil && sess != nil {
 			break
 		}
-		time.Sleep(250 * time.Millisecond)
+		sleepFor := bidiPollInterval
+		if rem := time.Until(deadline); rem <= 0 {
+			break
+		} else if rem < sleepFor {
+			sleepFor = rem
+		}
+		timer := time.NewTimer(sleepFor)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+			_ = os.RemoveAll(profileDir)
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
 	if sess == nil {
 		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
 		_ = os.RemoveAll(profileDir)
-		return nil, fmt.Errorf("%s started (pid %d) but WebDriver BiDi endpoint %s did not become ready: %v", binName, cmd.Process.Pid, wsEndpoint, lastErr)
+		return nil, fmt.Errorf("%s started (pid %d) but WebDriver BiDi endpoint %s did not become ready within %s: %v", binName, cmd.Process.Pid, wsEndpoint, launchTimeout, lastErr)
 	}
 
 	c.mu.Lock()

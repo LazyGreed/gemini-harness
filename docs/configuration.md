@@ -43,7 +43,7 @@ All 35 canonical keys accepted by `config.Config` (`internal/config/config.go`):
 | `max_output_chars` | `GEMINI_HARNESS_MAX_OUTPUT_CHARS` | int | `12000` | Positive integer; output truncation/indexing threshold per tool response. |
 | `repository_roots` | `GEMINI_HARNESS_REPOSITORY_ROOTS` | []string | `[]` | Workspace-relative subdirectories registered as repository roots (`filepath.IsLocal`). |
 | `audit_max_bytes` | `GEMINI_HARNESS_AUDIT_MAX_BYTES` | int | `10485760` (10 MiB) | Positive integer; rotation size for `.harness/go-app/tool-audit.jsonl`. |
-| `enable_secret_masking` | `GEMINI_HARNESS_ENABLE_SECRET_MASKING` | bool | `true` | Redact detected secret patterns before returning tool output. |
+| `enable_secret_masking` | `GEMINI_HARNESS_ENABLE_SECRET_MASKING` | bool | `true` | Redact detected secret patterns before returning tool output (see [Secret Masking](#secret-masking)). **Hot-reloadable**. |
 
 ### Runtime Capabilities and Job Queue
 
@@ -114,6 +114,24 @@ block_on_fail = true
 
 - `[[on_edit]]`: Matches edited file paths against `glob`. When `block_on_fail = true` and the hook exits non-zero, the file edit is automatically rolled back.
 - `[[on_commit]]`: Runs before `git_ops(action="commit")` finalizes. Non-zero exit with `block_on_fail = true` aborts the commit.
+
+---
+
+---
+
+## Secret Masking
+
+When `enable_secret_masking = true` (default; live-reloadable via Settings or `GEMINI_HARNESS_ENABLE_SECRET_MASKING`), `internal/masking` replaces high-confidence secrets in outbound tool results with deterministic per-process `{{KIND_xxxxxxxx}}` placeholders and transparently unmasks those placeholders on inbound tool arguments. Mappings live strictly in process memory with a per-process random HMAC salt and are never persisted to disk.
+
+Detected patterns include vendor API keys (AWS `AKIA`/`ASIA`, OpenAI `sk-proj-`, GitHub `ghp_`/`github_pat_`, GitLab `glpat-`, Slack `xox*`, Hugging Face `hf_`, etc.), PEM private keys, JWTs, `Bearer` tokens, database URL passwords, key-value secret assignments, and Luhn-validated payment cards.
+
+### Dummy & AWS Example-Key Exemption
+
+To avoid false-positive redaction in documentation, configs, and test fixtures, API-key and secret validators (`isLikelyRealAPIKey`) intentionally skip values that:
+- Contain common placeholder substrings (case-insensitive): `example`, `changeme`, `placeholder`, `your_`, `your-`, `replace_me`, `redacted`, `dummy`, `test_secret`, `xxxxxxxx`.
+- Consist of low-entropy or repeated character runs (6+ identical consecutive characters or `<= 2` unique characters after the prefix).
+
+As a result, AWS's official documentation example key `AKIAIOSFODNN7EXAMPLE` is **intentionally not masked** (because it contains `EXAMPLE`), while non-example AWS access keys matching `(?:AKIA|ASIA)[0-9A-Z]{16}` and real-looking keys such as `ghp_...` or `sk-proj-...` are masked normally.
 
 ---
 

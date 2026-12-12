@@ -19,7 +19,7 @@ const (
 	// SecondFile is the secondary benchmark fixture filename.
 	SecondFile = "harness-bench-second.txt"
 	// FixtureDir is the temporary fixture directory created during self-contained runs.
-	FixtureDir = ".bench_fixture"
+	FixtureDir = "bench_fixture"
 	// Marker is the expected content of FirstFile and command output.
 	Marker = "harness_bench_ok"
 	// SecondMarker is the expected content of SecondFile.
@@ -412,12 +412,6 @@ func prepareFixtures(ctx context.Context, c *Client, cfg options, tools catalog,
 	f2 := path.Join(FixtureDir, SecondFile)
 	w1 := makeToolCall(tools, "file_write", "act", map[string]any{"path": f1, "content": Marker + "\n"})
 	w2 := makeToolCall(tools, "file_write", "act", map[string]any{"path": f2, "content": SecondMarker + "\n"})
-	if _, _, err := c.CallTool(ctx, w1); err != nil {
-		return FirstFile, SecondFile, noop, nil
-	}
-	if _, _, err := c.CallTool(ctx, w2); err != nil {
-		return FirstFile, SecondFile, noop, nil
-	}
 	cleanup := func() {
 		if !tools.has("shell_exec") && !tools.hasDispatcher("act") {
 			return
@@ -431,6 +425,13 @@ func prepareFixtures(ctx context.Context, c *Client, cfg options, tools catalog,
 			"timeout_sec": 2,
 		})
 		_, _, _ = c.CallTool(cleanCtx, rm)
+	}
+	if _, _, err := c.CallTool(ctx, w1); err != nil {
+		return FirstFile, SecondFile, noop, nil
+	}
+	if _, _, err := c.CallTool(ctx, w2); err != nil {
+		cleanup()
+		return FirstFile, SecondFile, noop, nil
 	}
 	return f1, f2, cleanup, nil
 }

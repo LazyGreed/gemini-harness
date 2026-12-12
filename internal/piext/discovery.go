@@ -768,7 +768,15 @@ func collectPackageSkillDirs(pkgDir, source string) []PackageSkillDir {
 //  2. ~/.pi/agent/packages
 //  3. ~/.pi/packages
 //  4. ~/.pi/agent/npm/node_modules (and local packages declared in ~/.pi/agent/settings.json)
+//
+// Bundled skills from packages that are auto-skipped by default policy (such as
+// agent_loop, subagent, or tui packages) are excluded so stale skills do not
+// advertise unavailable tools.
 func DiscoverPackageSkillDirs(workspaceRoot, home string) []PackageSkillDir {
+	return discoverPackageSkillDirs(workspaceRoot, home, nil)
+}
+
+func discoverPackageSkillDirs(workspaceRoot, home string, allowSkipped func(pkgDir, pkgName string) bool) []PackageSkillDir {
 	type pkgRootSpec struct {
 		dir    string
 		source string
@@ -790,12 +798,17 @@ func DiscoverPackageSkillDirs(workspaceRoot, home string) []PackageSkillDir {
 	var out []PackageSkillDir
 	seenPkg := map[string]bool{}
 	seenSkillDir := map[string]bool{}
-	addPkg := func(dir, source string) {
+	addPkg := func(name, dir, source string) {
 		abs, err := filepath.Abs(dir)
 		if err != nil || seenPkg[abs] {
 			return
 		}
 		seenPkg[abs] = true
+		if cls := ClassifyPackageDir(abs); cls.AutoSkip {
+			if allowSkipped == nil || !allowSkipped(abs, name) {
+				return
+			}
+		}
 		for _, sd := range collectPackageSkillDirs(abs, source) {
 			if len(out) >= maxSkillEntries {
 				return
@@ -810,16 +823,16 @@ func DiscoverPackageSkillDirs(workspaceRoot, home string) []PackageSkillDir {
 
 	for _, pr := range pkgRoots {
 		for _, pkgDir := range listPackageDirs(pr.dir, nil) {
-			addPkg(pkgDir.path, pr.source)
+			addPkg(pkgDir.name, pkgDir.path, pr.source)
 		}
 	}
 	if strings.TrimSpace(home) != "" {
 		for _, pkgDir := range discoverAgentNPMPackages(home, nil) {
-			addPkg(pkgDir.path, "user_pi_npm_packages")
+			addPkg(pkgDir.name, pkgDir.path, "user_pi_npm_packages")
 		}
 		npmNodeModules := filepath.Join(home, ".pi", "agent", "npm", "node_modules")
 		for _, pkgDir := range listPackageDirs(npmNodeModules, nil) {
-			addPkg(pkgDir.path, "user_pi_npm_packages")
+			addPkg(pkgDir.name, pkgDir.path, "user_pi_npm_packages")
 		}
 	}
 	return out
@@ -864,7 +877,7 @@ func (m *Manager) discoverSkills() []SkillInfo {
 			addSkill(SkillInfo{Name: name, Description: description, Scope: root.scope, Path: path})
 		}
 	}
-	for _, sd := range DiscoverPackageSkillDirs(m.cfg.WorkspaceRoot, home) {
+	for _, sd := range discoverPackageSkillDirs(m.cfg.WorkspaceRoot, home, m.isPackageAutoSkipOverridden) {
 		path := filepath.Join(sd.Dir, "SKILL.md")
 		name, description := SkillFrontmatter(path)
 		if name == "" {

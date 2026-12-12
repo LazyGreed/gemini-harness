@@ -217,3 +217,293 @@ export default function(pi) {
 		}
 	}
 }
+
+func TestAutoSkippedPackageSkillsExcluded(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	workspace := filepath.Join(tmp, "ws")
+	home := filepath.Join(tmp, "home")
+
+	// 1. Auto-skipped subagent package in ~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents
+	// bundling a stale skill (workflow-authoring) referencing an unavailable tool.
+	subagentPkg := filepath.Join(home, ".pi", "agent", "npm", "node_modules", "@tintinweb", "pi-subagents")
+	subagentSkillDir := filepath.Join(subagentPkg, "skills", "workflow-authoring")
+	if err := os.MkdirAll(subagentSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subagentPkg, "package.json"), []byte(`{
+  "name": "@tintinweb/pi-subagents",
+  "description": "Subagent workflow orchestration",
+  "keywords": ["pi-package", "subagent"],
+  "pi": { "extensions": ["./index.js"], "skills": ["./skills"] }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subagentPkg, "index.js"), []byte(`
+export default function(pi) {
+  pi.registerTool({ name: "SubagentWorkflow", description: "Run workflow", async execute() { return {}; } });
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subagentSkillDir, "SKILL.md"), []byte("---\nname: workflow-authoring\ndescription: Author SubagentWorkflow definitions\n---\nUse SubagentWorkflow.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Supported stateless package in <workspace>/.pi/packages/calc-tool with a valid skill.
+	calcPkg := filepath.Join(workspace, ".pi", "packages", "calc-tool")
+	calcSkillDir := filepath.Join(calcPkg, "skills", "calc-guide")
+	if err := os.MkdirAll(calcSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(calcPkg, "package.json"), []byte(`{
+  "name": "calc-tool",
+  "description": "Stateless arithmetic helper",
+  "pi": { "extensions": ["./index.js"], "skills": ["./skills"] }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(calcPkg, "index.js"), []byte(`
+export default function(pi) {
+  pi.registerTool({ name: "calc_add", description: "Add numbers", async execute() { return {}; } });
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(calcSkillDir, "SKILL.md"), []byte("---\nname: calc-guide\ndescription: Guide for calc_add\n---\nUse calc_add.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// DiscoverPackageSkillDirs (used by skill_manage(list)) must exclude auto-skipped package skills.
+	dirs := DiscoverPackageSkillDirs(workspace, home)
+	foundCalc := false
+	for _, sd := range dirs {
+		if sd.DirName == "workflow-authoring" {
+			t.Fatalf("DiscoverPackageSkillDirs must exclude skill from auto-skipped package, got %+v", sd)
+		}
+		if sd.DirName == "calc-guide" {
+			foundCalc = true
+		}
+	}
+	if !foundCalc {
+		t.Fatalf("expected calc-guide in DiscoverPackageSkillDirs, got %+v", dirs)
+	}
+
+	// Manager.discoverSkills (default config) must also exclude auto-skipped package skills.
+	mgr, err := New(Config{
+		WorkspaceRoot:  workspace,
+		HomeDir:        home,
+		StartTimeout:   10 * time.Second,
+		DefaultTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer mgr.Close()
+
+	skills := mgr.discoverSkills()
+	foundCalc = false
+	for _, s := range skills {
+		if s.Name == "workflow-authoring" {
+			t.Fatalf("Manager.discoverSkills must exclude skill from auto-skipped package, got %+v", s)
+		}
+		if s.Name == "calc-guide" {
+			foundCalc = true
+		}
+	}
+	if !foundCalc {
+		t.Fatalf("expected calc-guide in Manager.discoverSkills, got %+v", skills)
+	}
+
+	// Explicit AllowAutoSkipped override re-enables the package's bundled skill.
+	mgrOptIn, err := New(Config{
+		WorkspaceRoot:    workspace,
+		HomeDir:          home,
+		AllowAutoSkipped: []string{"@tintinweb/pi-subagents"},
+		StartTimeout:     10 * time.Second,
+		DefaultTimeout:   10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New (opt-in) failed: %v", err)
+	}
+	defer mgrOptIn.Close()
+
+	foundOptIn := false
+	for _, s := range mgrOptIn.discoverSkills() {
+		if s.Name == "workflow-authoring" {
+			foundOptIn = true
+		}
+	}
+	if !foundOptIn {
+		t.Fatalf("expected workflow-authoring when package is explicitly allowed via AllowAutoSkipped")
+	}
+}
+
+func TestCompatMatchesRuntimeAutoSkip(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	workspace := filepath.Join(tmp, "ws")
+	home := filepath.Join(tmp, "home")
+
+	// 1. agent_loop package modeled on @monotykamary/pi-tps (nested ./extensions/pi-tps/index.ts with loop hooks).
+	tpsDir := filepath.Join(workspace, ".pi", "packages", "@monotykamary", "pi-tps")
+	tpsExtDir := filepath.Join(tpsDir, "extensions", "pi-tps")
+	if err := os.MkdirAll(tpsExtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tpsDir, "package.json"), []byte(`{
+  "name": "@monotykamary/pi-tps",
+  "version": "1.3.20",
+  "description": "Tokens-per-second tracker for pi",
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./extensions"] }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tpsExtDir, "index.ts"), []byte(`
+export default function(pi: any) {
+  pi.on('before_agent_start', () => {});
+  pi.on('session_start', () => {});
+  pi.on('turn_start', () => {});
+  pi.on('turn_end', () => {});
+  pi.registerCommand('tps-export', { description: 'Export TPS', handler: async () => {} });
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. subagent package modeled on @tintinweb/pi-subagents.
+	subDir := filepath.Join(workspace, ".pi", "packages", "@tintinweb", "pi-subagents")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "package.json"), []byte(`{
+  "name": "@tintinweb/pi-subagents",
+  "version": "0.26.3",
+  "description": "Subagents and workflow orchestration",
+  "keywords": ["pi-package", "subagent"],
+  "pi": { "extensions": ["./index.js"] }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "index.js"), []byte(`
+export default function(pi) {
+  pi.registerTool({ name: "subagent", description: "Spawn subagent", async execute() { return {}; } });
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Supported stateless tool package.
+	okDir := filepath.Join(workspace, ".pi", "packages", "stateless-helper")
+	if err := os.MkdirAll(okDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(okDir, "package.json"), []byte(`{
+  "name": "stateless-helper",
+  "version": "1.0.0",
+  "description": "Simple stateless helper tool",
+  "pi": { "extensions": ["./index.js"] }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(okDir, "index.js"), []byte(`
+export default function(pi) {
+  pi.registerTool({ name: "helper_ping", description: "Ping", async execute() { return { ok: true }; } });
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := New(Config{
+		WorkspaceRoot:  workspace,
+		HomeDir:        home,
+		StartTimeout:   10 * time.Second,
+		DefaultTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer mgr.Close()
+
+	pkgs, err := mgr.ListPackages()
+	if err != nil {
+		t.Fatalf("ListPackages failed: %v", err)
+	}
+	pkgByName := map[string]PackageInfo{}
+	for _, p := range pkgs {
+		pkgByName[p.Name] = p
+	}
+
+	ctx := context.Background()
+
+	// Verify agent_loop package: compat reports compatible=false, auto_skipped=true, and matches pkg_list.
+	tpsReport, err := VerifyPackageCompat(ctx, tpsDir)
+	if err != nil {
+		t.Fatalf("VerifyPackageCompat(tps) failed: %v", err)
+	}
+	if tpsReport.Compatible {
+		t.Fatalf("expected compatible=false for agent_loop package, got %+v", tpsReport)
+	}
+	if !tpsReport.AutoSkipped || tpsReport.Category != CategoryAgentLoop || tpsReport.AutoSkipReason == "" {
+		t.Fatalf("expected auto_skipped=true category=agent_loop with reason, got %+v", tpsReport)
+	}
+	for _, hookName := range []string{"before_agent_start", "turn_start", "turn_end"} {
+		matched := false
+		for _, chk := range tpsReport.Checks {
+			if chk.Category == "hook" && chk.Name == hookName {
+				matched = true
+				if chk.Status != CapabilityUnsupported {
+					t.Fatalf("expected hook %s status=%s, got %+v", hookName, CapabilityUnsupported, chk)
+				}
+			}
+		}
+		if !matched {
+			t.Fatalf("expected hook check for %s in %+v", hookName, tpsReport.Checks)
+		}
+	}
+	tpsPkg, ok := pkgByName["@monotykamary/pi-tps"]
+	if !ok {
+		t.Fatalf("expected @monotykamary/pi-tps in ListPackages, got %+v", pkgs)
+	}
+	if !tpsPkg.AutoSkipped || tpsPkg.Category != CategoryAgentLoop || tpsPkg.AutoSkipReason != tpsReport.AutoSkipReason {
+		t.Fatalf("compat/pkg_list mismatch for pi-tps: pkg=%+v report=%+v", tpsPkg, tpsReport)
+	}
+
+	// Verify subagent package: compat reports compatible=false, auto_skipped=true, and matches pkg_list.
+	subReport, err := VerifyPackageCompat(ctx, subDir)
+	if err != nil {
+		t.Fatalf("VerifyPackageCompat(subagents) failed: %v", err)
+	}
+	if subReport.Compatible {
+		t.Fatalf("expected compatible=false for subagent package, got %+v", subReport)
+	}
+	if !subReport.AutoSkipped || subReport.Category != CategorySubagent || subReport.AutoSkipReason == "" {
+		t.Fatalf("expected auto_skipped=true category=subagent with reason, got %+v", subReport)
+	}
+	subPkg, ok := pkgByName["@tintinweb/pi-subagents"]
+	if !ok {
+		t.Fatalf("expected @tintinweb/pi-subagents in ListPackages, got %+v", pkgs)
+	}
+	if !subPkg.AutoSkipped || subPkg.Category != CategorySubagent || subPkg.AutoSkipReason != subReport.AutoSkipReason {
+		t.Fatalf("compat/pkg_list mismatch for pi-subagents: pkg=%+v report=%+v", subPkg, subReport)
+	}
+
+	// Verify supported stateless package: compatible=true, auto_skipped=false, matches pkg_list.
+	okReport, err := VerifyPackageCompat(ctx, okDir)
+	if err != nil {
+		t.Fatalf("VerifyPackageCompat(stateless-helper) failed: %v", err)
+	}
+	if !okReport.Compatible || okReport.AutoSkipped || okReport.AutoSkipReason != "" || okReport.Category != CategorySupported {
+		t.Fatalf("expected compatible=true auto_skipped=false for stateless package, got %+v", okReport)
+	}
+	okPkg, ok := pkgByName["stateless-helper"]
+	if !ok {
+		t.Fatalf("expected stateless-helper in ListPackages, got %+v", pkgs)
+	}
+	if okPkg.AutoSkipped || okPkg.AutoSkipReason != "" || okPkg.Category != CategorySupported {
+		t.Fatalf("expected stateless-helper not auto-skipped in ListPackages, got %+v", okPkg)
+	}
+}

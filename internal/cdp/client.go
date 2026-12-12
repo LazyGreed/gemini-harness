@@ -172,9 +172,11 @@ func (c *Client) isHostMode() bool {
 func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 	cleaned := filepath.Clean(fullPath)
 	if fi, err := os.Lstat(cleaned); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to write screenshot through symlink %q", cleaned)
+		return fmt.Errorf("refusing to write screenshot through symlink %q: %w", cleaned, syscall.ELOOP)
 	}
 	dirPath := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	var dirFD *os.File
 	if c.root != "" {
 		root := filepath.Clean(c.root)
 		if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
@@ -186,18 +188,123 @@ func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 				return err
 			}
 			defer rootFD.Close()
-			dirFD, err := safefs.OpenDirUnder(rootFD, relDir, true, 0o755)
+			dirFD, err = safefs.OpenDirUnder(rootFD, relDir, true, 0o755)
 			if err != nil {
 				return err
 			}
-			_ = dirFD.Close()
-			return safefs.WriteFileAtomic(cleaned, data, 0o644)
 		}
 	}
-	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+	if dirFD == nil {
+		if fi, err := os.Lstat(dirPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write screenshot through symlink %q: %w", dirPath, syscall.ELOOP)
+		}
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			return err
+		}
+		var err error
+		dirFD, err = os.Open(dirPath)
+		if err != nil {
+			return err
+		}
+	}
+	defer dirFD.Close()
+
+	f, err := safefs.OpenAtNoFollow(dirFD, base, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC, 0o644)
+	if err != nil {
 		return err
 	}
-	return safefs.WriteFileAtomic(cleaned, data, 0o644)
+	if fi, err := f.Stat(); err != nil {
+		_ = f.Close()
+		return err
+	} else if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("refusing to write screenshot to non-regular file %q", cleaned)
+	}
+	if n, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	} else if n != len(data) {
+		_ = f.Close()
+		return io.ErrShortWrite
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return dirFD.Sync()
+}
+
+func (c *Client) rejectSymlinkScreenshotPath(rawPath string, isHost bool) error {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return nil
+	}
+	if isHost && (p == "~" || strings.HasPrefix(p, "~/")) {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return errors.New("cannot resolve home directory")
+		}
+		if p == "~" {
+			p = home
+		} else {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	candidate := p
+	if !filepath.IsAbs(candidate) && c.root != "" {
+		candidate = filepath.Join(filepath.Clean(c.root), candidate)
+	}
+	candidate = filepath.Clean(candidate)
+
+	if fi, err := os.Lstat(candidate); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write screenshot through symlink %q: %w", candidate, syscall.ELOOP)
+	}
+
+	if c.root != "" {
+		cleanRoot := filepath.Clean(c.root)
+		if rel, err := filepath.Rel(cleanRoot, candidate); err == nil && filepath.IsLocal(rel) {
+			cur := cleanRoot
+			for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+				if part == "" || part == "." {
+					continue
+				}
+				cur = filepath.Join(cur, part)
+				fi, lerr := os.Lstat(cur)
+				if errors.Is(lerr, os.ErrNotExist) {
+					break
+				}
+				if lerr != nil {
+					return lerr
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("refusing to write screenshot through symlink %q: %w", cur, syscall.ELOOP)
+				}
+			}
+			return nil
+		}
+	}
+
+	// Host-mode path outside workspace root: reject symlinked parent components
+	// while permitting standard system temp/root symlinks (e.g. /tmp, /var).
+	for cur := filepath.Dir(candidate); cur != filepath.Dir(cur); cur = filepath.Dir(cur) {
+		if cur == "/tmp" || cur == "/var" {
+			break
+		}
+		fi, lerr := os.Lstat(cur)
+		if errors.Is(lerr, os.ErrNotExist) {
+			continue
+		}
+		if lerr != nil {
+			break
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write screenshot through symlink %q: %w", cur, syscall.ELOOP)
+		}
+	}
+	return nil
 }
 
 func (c *Client) resolveScreenshotPath(rawPath string) (fullPath, displayPath string, err error) {
@@ -209,6 +316,12 @@ func (c *Client) resolveScreenshotPath(rawPath string) (fullPath, displayPath st
 	resolved, err := hostpath.Resolve(c.root, rawPath, isHost)
 	if err != nil {
 		return "", "", err
+	}
+	if err := c.rejectSymlinkScreenshotPath(rawPath, isHost); err != nil {
+		return "", "", err
+	}
+	if fi, lerr := os.Lstat(resolved); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("refusing to write screenshot through symlink %q: %w", resolved, syscall.ELOOP)
 	}
 	if isHost {
 		return resolved, resolved, nil
