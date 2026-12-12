@@ -99,6 +99,10 @@ socket_dir = "/run/gemini-harness"
 min_uid = 1000
 wake_timeout_sec = 5
 allow_users = [%s]
+# dashboard_listen = "127.0.0.1:8766"
+# dashboard_token = "<strong-random-admin-secret>"
+# trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]
+# trust_cloudflare = false
 
 [tokens]
 # "<bearer-token>" = "<linux-username>"
@@ -127,32 +131,34 @@ WantedBy=multi-user.target
 `, group)
 }
 
-func renderWorkerUnit(group string) string {
-	return fmt.Sprintf(`[Unit]
-Description=Gemini Harness Isolated Worker for %%i
+func renderWorkerUnit(_ string) string {
+	return `[Unit]
+Description=Gemini Harness Isolated Worker for %i
 After=network.target
 
 [Service]
 Type=simple
-User=%%i
-Group=%%i
-SupplementaryGroups=%s
-WorkingDirectory=/home/%%i
-RuntimeDirectory=gemini-harness/%%i
-RuntimeDirectoryMode=0750
+User=%i
+Group=%i
+UMask=0077
+WorkingDirectory=/home/%i
+RuntimeDirectory=gemini-harness/%i
+RuntimeDirectoryMode=0700
 ProtectHome=tmpfs
-BindPaths=/home/%%i
+BindPaths=/home/%i
 PrivateTmp=yes
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-ExecStartPre=/bin/mkdir -p -m 700 /home/%%i/gemini-workspace
-ExecStart=/usr/local/bin/gemini-harness --workspace-root /home/%%i/gemini-workspace serve --unix-socket /run/gemini-harness/%%i/mcp.sock --trusted-proxy
+ExecStartPre=/bin/mkdir -p -m 700 /home/%i/gemini-workspace
+# Workers share the host network namespace for outbound access; keep --no-desktop enabled
+# unless per-user network namespace isolation is configured to avoid cross-tenant loopback CDP exposure.
+ExecStart=/usr/local/bin/gemini-harness --workspace-root /home/%i/gemini-workspace serve --unix-socket /run/gemini-harness/%i/mcp.sock --trusted-proxy --no-desktop
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-`, group)
+`
 }
 
 func writeFileMode(path, content string, mode os.FileMode) error {

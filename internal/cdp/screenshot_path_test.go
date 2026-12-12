@@ -1,9 +1,12 @@
 package cdp
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -324,6 +327,236 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 		}
 		if _, err := os.Stat(hostOK); err != nil {
 			t.Fatalf("expected host screenshot file to exist: %v", err)
+		}
+	})
+}
+
+func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
+	baseDir := t.TempDir()
+	root := filepath.Join(baseDir, "workspace")
+	outsideDir := filepath.Join(baseDir, "outside")
+	for _, d := range []string{
+		root,
+		filepath.Join(root, ".harness", "private"),
+		outsideDir,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	client, err := New(root, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+	defer client.Close()
+	client.SetHostMode(func() bool { return false })
+
+	// 1. Dangling symlink to outside workspace and .harness must be rejected by resolveScreenshotPath.
+	outsideTarget := filepath.Join(outsideDir, "pwn.png")
+	harnessTarget := filepath.Join(root, ".harness", "private", "pwn.png")
+	if err := os.Symlink(outsideTarget, filepath.Join(root, "dangling-outside.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(harnessTarget, filepath.Join(root, "dangling-harness.png")); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"dangling-outside.png", "dangling-harness.png"} {
+		if got, _, err := client.resolveScreenshotPath(raw); err == nil {
+			t.Fatalf("resolveScreenshotPath(%q) = %q, want error", raw, got)
+		}
+	}
+
+	// 2. Direct symlink at destination path is refused by writeScreenshotFile (TOCTOU defense).
+	swappedLeaf := filepath.Join(root, "swapped.png")
+	if err := os.Symlink(outsideTarget, swappedLeaf); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.writeScreenshotFile(swappedLeaf, []byte("png-data")); err == nil {
+		t.Fatalf("writeScreenshotFile accepted symlink leaf %q", swappedLeaf)
+	}
+	if _, err := os.Stat(outsideTarget); !os.IsNotExist(err) {
+		t.Fatalf("symlink target %q must not be created, stat err=%v", outsideTarget, err)
+	}
+
+	// 3. Symlinked intermediate directory inside workspace is refused via O_NOFOLLOW traversal.
+	if err := os.Symlink(outsideDir, filepath.Join(root, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	dirEscape := filepath.Join(root, "dirlink", "shot.png")
+	if err := client.writeScreenshotFile(dirEscape, []byte("png-data")); err == nil {
+		t.Fatalf("writeScreenshotFile accepted symlinked parent dir %q", dirEscape)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "shot.png")); !os.IsNotExist(err) {
+		t.Fatalf("outside shot.png must not be created, stat err=%v", err)
+	}
+
+	// 4. Legitimate regular workspace file write succeeds atomically.
+	okPath := filepath.Join(root, "shots", "ok.png")
+	if err := client.writeScreenshotFile(okPath, []byte("png-ok")); err != nil {
+		t.Fatalf("writeScreenshotFile(%q) failed: %v", okPath, err)
+	}
+	gotBytes, err := os.ReadFile(okPath)
+	if err != nil || string(gotBytes) != "png-ok" {
+		t.Fatalf("read %q = %q, err=%v; want png-ok", okPath, string(gotBytes), err)
+	}
+}
+
+func TestIsAllowedBridgeOrigin(t *testing.T) {
+	allowed := []string{
+		"",
+		"http://localhost",
+		"http://localhost:8766",
+		"HTTP://LOCALHOST:8766",
+		"http://127.0.0.1",
+		"http://127.0.0.1:8766",
+		"http://[::1]",
+		"http://[::1]:8766",
+		"moz-extension://1234-abcd-5678",
+		"chrome-extension://abcdefghijklmnop",
+	}
+	for _, origin := range allowed {
+		if !isAllowedBridgeOrigin(origin) {
+			t.Errorf("isAllowedBridgeOrigin(%q) = false, want true", origin)
+		}
+	}
+
+	rejected := []string{
+		"http://localhost.evil.com",
+		"http://localhost.example:8766",
+		"http://127.0.0.1.evil.com",
+		"http://127.0.0.1.example:8766",
+		"http://localhost@evil.com",
+		"http://127.0.0.1:8766/path",
+		"http://127.0.0.1:8766?x=1",
+		"http://127.0.0.1:8766#frag",
+		"http://127.0.0.1:0",
+		"http://127.0.0.1:",
+		"https://localhost:8766",
+		"https://evil.com",
+		"moz-extension://",
+		"chrome-extension://",
+		"moz-extension://ext/page.html",
+		"chrome-extension://ext:1234",
+		"null",
+	}
+	for _, origin := range rejected {
+		if isAllowedBridgeOrigin(origin) {
+			t.Errorf("isAllowedBridgeOrigin(%q) = true, want false", origin)
+		}
+	}
+
+	// Verify ServeHTTP rejects spoofed origin with 403 Forbidden.
+	hub := newBridgeHub(t.TempDir())
+	req := httptest.NewRequest(http.MethodGet, "/ws/browser-bridge?token="+hub.Token(), nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("Origin", "http://localhost.evil.com")
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("BridgeHub.ServeHTTP spoofed origin status = %d, want %d", rec.Code, http.StatusForbidden)
+	}
+}
+
+func writeRawWSFrame(conn net.Conn, fin bool, opcode byte, payload []byte) error {
+	b0 := opcode & 0x0F
+	if fin {
+		b0 |= 0x80
+	}
+	n := len(payload)
+	var hdr []byte
+	hdr = append(hdr, b0)
+	switch {
+	case n < 126:
+		hdr = append(hdr, byte(n))
+	case n < 65536:
+		hdr = append(hdr, 126, byte(n>>8), byte(n))
+	default:
+		hdr = append(hdr, 127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(n))
+		hdr = append(hdr, ext[:]...)
+	}
+	if _, err := conn.Write(hdr); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		if _, err := conn.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestWSReadTextContinuationFrameLimits(t *testing.T) {
+	t.Run("reject_oversized_continuation_frames", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
+		chunk := make([]byte, 17<<20) // 17 MiB each -> 34 MiB total > 32 MiB cap
+		go func() {
+			_ = writeRawWSFrame(c1, false, 0x1, chunk)
+			_ = writeRawWSFrame(c1, true, 0x0, chunk)
+			_ = c1.Close()
+		}()
+
+		if _, err := ws.readText(); err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("readText() err = %v, want message too large error", err)
+		}
+	})
+
+	t.Run("reject_oversized_control_frame", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
+		go func() {
+			_ = writeRawWSFrame(c1, true, 0x9, make([]byte, 126))
+			_ = c1.Close()
+		}()
+
+		if _, err := ws.readText(); err == nil || !strings.Contains(err.Error(), "control frame") {
+			t.Fatalf("readText() err = %v, want invalid control frame error", err)
+		}
+	})
+
+	t.Run("reject_fragmented_control_frame", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
+		go func() {
+			_ = writeRawWSFrame(c1, false, 0x9, []byte("ping"))
+			_ = c1.Close()
+		}()
+
+		if _, err := ws.readText(); err == nil || !strings.Contains(err.Error(), "control frame") {
+			t.Fatalf("readText() err = %v, want invalid control frame error", err)
+		}
+	})
+
+	t.Run("allow_valid_fragmented_message_with_interleaved_pong", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
+		go func() {
+			_ = writeRawWSFrame(c1, false, 0x1, []byte("hello "))
+			_ = writeRawWSFrame(c1, true, 0xA, []byte("pong"))
+			_ = writeRawWSFrame(c1, true, 0x0, []byte("world"))
+		}()
+
+		got, err := ws.readText()
+		if err != nil {
+			t.Fatalf("readText() unexpected error: %v", err)
+		}
+		if string(got) != "hello world" {
+			t.Fatalf("readText() = %q, want %q", string(got), "hello world")
 		}
 	})
 }

@@ -165,8 +165,15 @@ func (w *wsConn) writePong(payload []byte) error {
 	return w.writeFrame(0x8A, payload) // FIN + pong frame
 }
 
+const (
+	maxWSMessageBytes  = 32 << 20 // 32 MiB max reassembled WebSocket message
+	maxWSControlBytes  = 125      // RFC 6455 §5.5 control frame payload limit
+	maxWSMessageFrames = 16384    // bound continuation frame count
+)
+
 func (w *wsConn) readText() ([]byte, error) {
 	var full []byte
+	frames := 0
 	for {
 		var hdr [2]byte
 		if _, err := io.ReadFull(w.br, hdr[:]); err != nil {
@@ -195,8 +202,19 @@ func (w *wsConn) readText() ([]byte, error) {
 				return nil, err
 			}
 		}
-		if length > 32<<20 {
-			return nil, errors.New("websocket frame too large")
+		isControl := opcode&0x08 != 0
+		if isControl {
+			if !fin || length > maxWSControlBytes {
+				return nil, errors.New("invalid websocket control frame")
+			}
+		} else {
+			frames++
+			if frames > maxWSMessageFrames {
+				return nil, errors.New("websocket message too many frames")
+			}
+			if length > maxWSMessageBytes || uint64(len(full)) > maxWSMessageBytes-length {
+				return nil, errors.New("websocket message too large")
+			}
 		}
 		buf := make([]byte, length)
 		if _, err := io.ReadFull(w.br, buf); err != nil {

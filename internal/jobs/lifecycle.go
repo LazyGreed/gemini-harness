@@ -376,6 +376,9 @@ func (m *Manager) control(ctx context.Context, owner string, args map[string]any
 }
 
 func (m *Manager) resumeAdmission(owner string) (any, error) {
+	if owner != "" {
+		return nil, errors.New("resume_admission is reserved for local operators")
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()

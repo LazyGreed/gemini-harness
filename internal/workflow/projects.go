@@ -212,11 +212,11 @@ func (ps projectService) matchProjectForPath(targetPath string) *Project {
 	if raw == "" {
 		return nil
 	}
-	candidate := raw
-	if rel, err := ps.m.store.relative(raw); err == nil {
-		candidate = rel
+	rel, err := ps.m.store.relative(raw)
+	if err != nil {
+		return nil
 	}
-	normTarget := normalizeProjectPath(candidate)
+	normTarget := normalizeProjectPath(rel)
 	if normTarget == "" {
 		return nil
 	}

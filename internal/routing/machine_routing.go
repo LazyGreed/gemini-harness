@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -360,6 +361,13 @@ func WithMaxOutputBytes(n int) MachineExecutorOption {
 	}
 }
 
+// WithAllowNetwork configures a policy check invoked before SSH remote execution.
+func WithAllowNetwork(fn func() bool) MachineExecutorOption {
+	return func(e *MachineExecutor) {
+		e.allowNetwork = fn
+	}
+}
+
 // MachineExecutor executes commands on local or remote SSH machines registered
 // in a MachineRegistry.
 type MachineExecutor struct {
@@ -367,6 +375,7 @@ type MachineExecutor struct {
 	sshBinary      string
 	connectTimeout time.Duration
 	maxOutputBytes int
+	allowNetwork   func() bool
 }
 
 // NewMachineExecutor creates a MachineExecutor backed by registry.
@@ -414,6 +423,9 @@ func (e *MachineExecutor) Execute(ctx context.Context, req ExecRequest) (ExecRes
 	case TransportLocal:
 		cmd, err = e.buildLocalCommand(runCtx, spec, req)
 	case TransportSSH:
+		if e.allowNetwork != nil && !e.allowNetwork() {
+			return ExecResult{}, errors.New("routing: ssh execution is disabled by allow_network=false policy")
+		}
 		cmd, err = e.buildSSHCommand(runCtx, spec, req)
 	default:
 		return ExecResult{}, fmt.Errorf("%w: unsupported transport %q", ErrInvalidMachine, spec.Transport)
@@ -463,14 +475,19 @@ func (e *MachineExecutor) Execute(ctx context.Context, req ExecRequest) (ExecRes
 }
 
 func (e *MachineExecutor) buildLocalCommand(ctx context.Context, spec MachineSpec, req ExecRequest) (*exec.Cmd, error) {
-	workDir := resolveWorkDir(spec.WorkspaceRoot, req.WorkDir)
+	workDir, err := resolveLocalWorkDir(spec.WorkspaceRoot, req.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	env, err := buildSafeLocalEnv(os.Environ(), req.Env)
+	if err != nil {
+		return nil, err
+	}
 	cmd := exec.CommandContext(ctx, req.Command, req.Args...)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	if len(req.Env) > 0 {
-		cmd.Env = append(os.Environ(), req.Env...)
-	}
+	cmd.Env = env
 	return cmd, nil
 }
 
@@ -479,7 +496,126 @@ func (e *MachineExecutor) buildSSHCommand(ctx context.Context, spec MachineSpec,
 	if err != nil {
 		return nil, err
 	}
-	return exec.CommandContext(ctx, e.sshBinary, args...), nil
+	cmd := exec.CommandContext(ctx, e.sshBinary, args...)
+	cmd.Env = filterBaseEnv(os.Environ(), true)
+	return cmd, nil
+}
+
+func resolveLocalWorkDir(workspaceRoot, workDir string) (string, error) {
+	baseRoot := strings.TrimSpace(workspaceRoot)
+	if baseRoot == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("%w: resolve current directory: %v", ErrInvalidMachine, err)
+		}
+		baseRoot = cwd
+	}
+	resolved, err := hostpath.Resolve(baseRoot, workDir, false)
+	if err != nil {
+		return "", fmt.Errorf("%w: work_dir: %v", ErrInvalidMachine, err)
+	}
+	if seg := protectedWorkDirSegment(resolved); seg != "" {
+		return "", fmt.Errorf("%w: work_dir cannot access protected %s directory", ErrInvalidMachine, seg)
+	}
+	return resolved, nil
+}
+
+func protectedWorkDirSegment(p string) string {
+	for _, part := range strings.Split(filepath.Clean(p), string(filepath.Separator)) {
+		if part == ".harness" || part == ".git" || part == ".wt" {
+			return part
+		}
+	}
+	return ""
+}
+
+func buildSafeLocalEnv(base []string, extra []string) ([]string, error) {
+	env := filterBaseEnv(base, false)
+	for _, entry := range extra {
+		if strings.ContainsRune(entry, 0) {
+			return nil, fmt.Errorf("%w: env entry contains NUL byte", ErrInvalidMachine)
+		}
+		key, _, hasEq := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		if !hasEq || key == "" {
+			return nil, fmt.Errorf("%w: invalid env entry %q", ErrInvalidMachine, entry)
+		}
+		if isBlockedOverrideEnvKey(key) {
+			return nil, fmt.Errorf("%w: forbidden env override %q", ErrInvalidMachine, key)
+		}
+		env = append(env, entry)
+	}
+	return env, nil
+}
+
+func filterBaseEnv(base []string, allowSSHAgent bool) []string {
+	out := make([]string, 0, len(base))
+	hasPath := false
+	for _, entry := range base {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq || key == "" {
+			continue
+		}
+		if isSensitiveEnvKey(key, allowSSHAgent) {
+			continue
+		}
+		if key == "PATH" {
+			hasPath = true
+		}
+		out = append(out, entry)
+	}
+	if !hasPath {
+		out = append(out, "PATH=/usr/local/bin:/usr/bin:/bin")
+	}
+	return out
+}
+
+func isBlockedOverrideEnvKey(key string) bool {
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "PROMPT_COMMAND":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSensitiveEnvKey(key string, allowSSHAgent bool) bool {
+	k := strings.ToUpper(strings.TrimSpace(key))
+	if k == "" {
+		return true
+	}
+	if isBlockedOverrideEnvKey(k) {
+		return true
+	}
+	if !allowSSHAgent && (k == "SSH_AUTH_SOCK" || k == "SSH_AGENT_PID" || k == "GPG_AGENT_INFO") {
+		return true
+	}
+	for _, prefix := range []string{
+		"GEMINI_", "MCP_", "HARNESS_", "NIGHTCORD_", "CUA_",
+		"AWS_", "AZURE_", "GCP_", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_",
+		"OPENAI_", "ANTHROPIC_", "HUGGING_FACE_", "HF_TOKEN",
+		"GITHUB_", "GH_TOKEN", "GITLAB_", "BITBUCKET_",
+		"NPM_TOKEN", "PYPI_", "CARGO_REGISTRY_TOKEN", "DOCKER_", "KUBECONFIG",
+		"STRIPE_", "TWILIO_", "SLACK_", "DISCORD_", "TELEGRAM_",
+	} {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	for _, sub := range []string{
+		"SECRET", "TOKEN", "PASSWORD", "PASSWD",
+		"API_KEY", "APIKEY", "PRIVATE_KEY", "CREDENTIAL",
+		"AUTH", "COOKIE", "SESSION", "SIGNING", "ENCRYPTION",
+		"BEARER", "OAUTH", "ACCESS_KEY", "DATABASE_URL", "DSN",
+	} {
+		if allowSSHAgent && k == "SSH_AUTH_SOCK" {
+			continue
+		}
+		if strings.Contains(k, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildSSHArgs builds non-interactive SSH arguments enforcing BatchMode=yes,

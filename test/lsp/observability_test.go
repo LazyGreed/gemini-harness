@@ -29,6 +29,7 @@ func TestLSPStderrCapturedOnStartupFailureAndCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetAllowedServerCmds([]string{failBin})
 
 	_, err = m.Call(context.Background(), "lsp_query", map[string]any{
 		"action":     "hover",
@@ -73,6 +74,7 @@ while True:
 	if err := os.WriteFile(crashBin, []byte(crashScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	m.SetAllowedServerCmds([]string{failBin, crashBin})
 
 	_, err = m.Call(context.Background(), "lsp_query", map[string]any{
 		"action":     "hover",
@@ -124,6 +126,7 @@ while True:
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetAllowedServerCmds([]string{silentBin})
 
 	// Prime the client first so initialize finishes before the short diagnostics deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -222,6 +225,7 @@ while True:
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetAllowedServerCmds([]string{mockBin})
 
 	// Definition: 1-indexed line/col, workspace-relative path, snippet.
 	defRes, err := m.Call(context.Background(), "lsp_query", map[string]any{
@@ -358,6 +362,7 @@ while True:
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetAllowedServerCmds([]string{mockBin})
 
 	// Diagnostics during active $/progress begin token must report indexing=true.
 	diagRes, err := m.Call(context.Background(), "lsp_query", map[string]any{

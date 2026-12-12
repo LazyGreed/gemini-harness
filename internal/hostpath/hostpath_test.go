@@ -81,3 +81,81 @@ func TestResolveBlocksWorkspaceWTInHostMode(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveBlocksDanglingSymlinks(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "ws")
+	outside := filepath.Join(parent, "outside")
+	for _, d := range []string{
+		root,
+		filepath.Join(root, ".harness", "private"),
+		filepath.Join(root, ".git", "hooks"),
+		filepath.Join(root, ".wt", "stream-1"),
+		outside,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Dangling symlinks pointing to non-existent targets in forbidden/outside locations.
+	mustSymlink := func(target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", link, target, err)
+		}
+	}
+
+	mustSymlink(filepath.Join(outside, "missing.png"), filepath.Join(root, "escape-leaf.png"))
+	mustSymlink(filepath.Join(outside, "missingdir"), filepath.Join(root, "escape-dir"))
+	mustSymlink(filepath.Join(root, ".harness", "private", "pwn.png"), filepath.Join(root, "harness-link.png"))
+	mustSymlink(filepath.Join(root, ".git", "hooks", "pwn.png"), filepath.Join(root, "git-link.png"))
+	mustSymlink(filepath.Join(root, ".wt", "stream-1", "pwn.png"), filepath.Join(root, "wt-link.png"))
+	mustSymlink("chain-b.png", filepath.Join(root, "chain-a.png"))
+	mustSymlink(filepath.Join("..", "outside", "chain-missing.png"), filepath.Join(root, "chain-b.png"))
+	mustSymlink("loop-b", filepath.Join(root, "loop-a"))
+	mustSymlink("loop-a", filepath.Join(root, "loop-b"))
+	mustSymlink(filepath.Join("shots", "ok.png"), filepath.Join(root, "in-ws-link.png"))
+
+	workspaceBlocked := []string{
+		"escape-leaf.png",
+		filepath.Join("escape-dir", "sub", "file.png"),
+		"harness-link.png",
+		"git-link.png",
+		"wt-link.png",
+		"chain-a.png",
+		"loop-a",
+	}
+	for _, raw := range workspaceBlocked {
+		if got, err := Resolve(root, raw, false); err == nil {
+			t.Errorf("Resolve(%q, allowHost=false) = %q, want error", raw, got)
+		}
+	}
+
+	// Protected workspace directories remain blocked even in host mode.
+	hostBlocked := []string{
+		"harness-link.png",
+		"git-link.png",
+		"wt-link.png",
+		"loop-a",
+	}
+	for _, raw := range hostBlocked {
+		if got, err := Resolve(root, raw, true); err == nil {
+			t.Errorf("Resolve(%q, allowHost=true) = %q, want error", raw, got)
+		}
+	}
+
+	// Dangling symlink staying inside workspace resolves cleanly.
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Resolve(root, "in-ws-link.png", false)
+	if err != nil {
+		t.Fatalf("Resolve(in-ws-link.png, allowHost=false) unexpected error: %v", err)
+	}
+	want := filepath.Join(canonicalRoot, "shots", "ok.png")
+	if got != want {
+		t.Errorf("Resolve(in-ws-link.png) = %q, want %q", got, want)
+	}
+}

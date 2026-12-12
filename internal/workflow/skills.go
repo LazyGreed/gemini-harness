@@ -369,11 +369,11 @@ func dirEntriesInRoot(root *os.Root, rel string, limit int) ([]os.DirEntry, erro
 	return items, nil
 }
 
-func readFileInExternalRoot(root *os.Root, resolvedDir, rel string) ([]byte, error) {
+func readFileInExternalRoot(root *os.Root, rel string) ([]byte, error) {
 	if err := noSymlinksInRoot(root, rel); err != nil {
 		return nil, err
 	}
-	return safefs.ReadFileNoFollow(filepath.Join(resolvedDir, rel), maxContextFile)
+	return readFileNoFollowInRoot(root, rel, maxContextFile)
 }
 
 func skillFilesInRoot(root *os.Root, baseDir string) ([]string, error) {
@@ -433,21 +433,18 @@ func resolveExternalSkillDir(entryPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve skill directory %s: %w", entryPath, err)
 	}
+	if hasPrivateHarnessPath(resolved) {
+		return "", fmt.Errorf("access denied to private harness path: %q", entryPath)
+	}
+	if seg, restricted := safefs.HasProtectedSegment(resolved, ".wt"); restricted {
+		return "", fmt.Errorf("restricted skill directory %q resolves to protected segment %q", entryPath, seg)
+	}
 	return resolved, nil
 }
 
-func loadExternalSkillMetadata(dir, dirName, scope, source string) (SkillSummary, []string, error) {
+func loadExternalSkillMetadataInRoot(rootFS *os.Root, dir, dirName, scope, source string) (SkillSummary, []string, error) {
 	skillMD := filepath.Join(dir, "SKILL.md")
-	resolvedDir, resolveErr := resolveExternalSkillDir(dir)
-	if resolveErr != nil {
-		return SkillSummary{}, nil, resolveErr
-	}
-	rootFS, openErr := safefs.OpenRoot(resolvedDir)
-	if openErr != nil {
-		return SkillSummary{}, nil, fmt.Errorf("open skill directory %s: %w", dir, openErr)
-	}
-	defer rootFS.Close()
-	b, readErr := readFileInExternalRoot(rootFS, resolvedDir, "SKILL.md")
+	b, readErr := readFileInExternalRoot(rootFS, "SKILL.md")
 	if readErr != nil {
 		return SkillSummary{}, nil, readErr
 	}
@@ -469,6 +466,19 @@ func loadExternalSkillMetadata(dir, dirName, scope, source string) (SkillSummary
 		Path:        skillMD,
 		Frontmatter: &fm,
 	}, warnings, nil
+}
+
+func loadExternalSkillMetadata(dir, dirName, scope, source string) (SkillSummary, []string, error) {
+	resolvedDir, resolveErr := resolveExternalSkillDir(dir)
+	if resolveErr != nil {
+		return SkillSummary{}, nil, resolveErr
+	}
+	rootFS, openErr := safefs.OpenRoot(resolvedDir)
+	if openErr != nil {
+		return SkillSummary{}, nil, fmt.Errorf("open skill directory %s: %w", dir, openErr)
+	}
+	defer rootFS.Close()
+	return loadExternalSkillMetadataInRoot(rootFS, dir, dirName, scope, source)
 }
 
 func (ws workspaceService) loadSkillMetadata(sr skillRoot, name string) (SkillSummary, []string, error) {
@@ -501,15 +511,16 @@ func (ws workspaceService) listRootEntries(sr skillRoot) ([]os.DirEntry, error) 
 	if !sr.external {
 		return ws.dirEntries(sr.dir, maxSkillEntries)
 	}
-	entries, err := os.ReadDir(sr.dir)
+	resolvedDir, err := resolveExternalSkillDir(sr.dir)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	if len(entries) > maxSkillEntries {
-		return nil, fmt.Errorf("directory entry limit exceeded: %s", sr.dir)
+	rootFS, err := safefs.OpenRoot(resolvedDir)
+	if err != nil {
+		return nil, err
 	}
-	return entries, nil
+	defer rootFS.Close()
+	return dirEntriesInRoot(rootFS, ".", maxSkillEntries)
 }
 
 func (ws workspaceService) isSkillDirEntry(sr skillRoot, entry os.DirEntry) bool {
@@ -665,14 +676,10 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 }
 
 func readExternalSkillDir(dir, dirName, scope, source, act, file string) (SkillDetail, bool, error) {
-	meta, metaWarnings, err := loadExternalSkillMetadata(dir, dirName, scope, source)
-	if errors.Is(err, os.ErrNotExist) {
+	resolvedDir, resolveErr := resolveExternalSkillDir(dir)
+	if errors.Is(resolveErr, os.ErrNotExist) {
 		return SkillDetail{}, false, nil
 	}
-	if err != nil {
-		return SkillDetail{}, true, err
-	}
-	resolvedDir, resolveErr := resolveExternalSkillDir(dir)
 	if resolveErr != nil {
 		return SkillDetail{}, true, resolveErr
 	}
@@ -681,7 +688,14 @@ func readExternalSkillDir(dir, dirName, scope, source, act, file string) (SkillD
 		return SkillDetail{}, true, fmt.Errorf("open skill directory %s: %w", dir, openErr)
 	}
 	defer rootFS.Close()
-	b, readErr := readFileInExternalRoot(rootFS, resolvedDir, file)
+	meta, metaWarnings, err := loadExternalSkillMetadataInRoot(rootFS, dir, dirName, scope, source)
+	if errors.Is(err, os.ErrNotExist) {
+		return SkillDetail{}, false, nil
+	}
+	if err != nil {
+		return SkillDetail{}, true, err
+	}
+	b, readErr := readFileInExternalRoot(rootFS, file)
 	if errors.Is(readErr, os.ErrNotExist) {
 		return SkillDetail{}, true, errors.New("skill file not found")
 	}

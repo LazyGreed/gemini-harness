@@ -87,9 +87,15 @@ func NewRemoteClient(baseURL, token string, httpClient *http.Client) (*RemoteCli
 	if cleanToken == "" {
 		return nil, fmt.Errorf("%w: bearer token is required", ErrUnauthorized)
 	}
-	client := httpClient
-	if client == nil {
+	var client *http.Client
+	if httpClient == nil {
 		client = remoteBoardNetPolicy.NewHTTPClient(defaultRemoteHTTPTime, defaultRemoteDialTime)
+	} else {
+		cloned := *httpClient
+		client = &cloned
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	return &RemoteClient{
 		baseURL:    cleanURL,
@@ -149,6 +155,9 @@ func (c *RemoteClient) Call(ctx context.Context, action string, idempotencyKey s
 		return nil, fmt.Errorf("read remote teamboard response: %w", err)
 	}
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("remote teamboard HTTP %d: redirects are not allowed", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, decodeRemoteError(resp.StatusCode, bodyBytes)
 	}
@@ -179,6 +188,9 @@ func (c *RemoteClient) Health(ctx context.Context) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("remote teamboard health status %d: redirects are not allowed", resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("remote teamboard health status %d", resp.StatusCode)
 	}

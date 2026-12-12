@@ -2,6 +2,8 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"html"
@@ -23,7 +25,31 @@ type HubUserStatus struct {
 	OAuthGrants int    `json:"oauth_grants"`
 }
 
+func (s *Server) authenticateDashboard(r *http.Request) (configured bool, ok bool) {
+	s.mu.Lock()
+	wantHash := s.dashboardTokenHash
+	s.mu.Unlock()
+	if len(wantHash) == 0 {
+		return false, false
+	}
+	var candidate string
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if bearer, isBearer := strings.CutPrefix(authz, "Bearer "); isBearer {
+		candidate = strings.TrimSpace(bearer)
+	} else if _, pass, isBasic := r.BasicAuth(); isBasic {
+		candidate = strings.TrimSpace(pass)
+	}
+	if candidate == "" {
+		return true, false
+	}
+	sum := sha256.Sum256([]byte(candidate))
+	return true, subtle.ConstantTimeCompare(wantHash, sum[:]) == 1
+}
+
 // DashboardHandler serves the loopback-only Hub Admin Control Center.
+// When dashboard_token is configured, all endpoints require admin authentication
+// (Bearer token or HTTP Basic password). When dashboard_token is unset, mutating
+// actions (/action/reload, /action/stop) are disabled to prevent cross-user control.
 func (s *Server) DashboardHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +57,10 @@ func (s *Server) DashboardHandler() http.Handler {
 		oauth.WriteJSON(w, http.StatusOK, s.dashboardSnapshot())
 	})
 	mux.HandleFunc("/action/reload", func(w http.ResponseWriter, r *http.Request) {
+		if configured, ok := s.authenticateDashboard(r); !configured || !ok {
+			http.Error(w, "Forbidden: admin authentication required", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
@@ -45,7 +75,7 @@ func (s *Server) DashboardHandler() http.Handler {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		if !s.csrf.Verify(r, "dash:", DashboardCSRFCookieName, r.FormValue("csrf_token")) {
+		if !s.dashCSRF.Verify(r, "dash:", DashboardCSRFCookieName, r.FormValue("csrf_token")) {
 			http.Error(w, "Forbidden: invalid CSRF token", http.StatusForbidden)
 			return
 		}
@@ -63,6 +93,10 @@ func (s *Server) DashboardHandler() http.Handler {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("/action/stop", func(w http.ResponseWriter, r *http.Request) {
+		if configured, ok := s.authenticateDashboard(r); !configured || !ok {
+			http.Error(w, "Forbidden: admin authentication required", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
@@ -77,7 +111,7 @@ func (s *Server) DashboardHandler() http.Handler {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		if !s.csrf.Verify(r, "dash:", DashboardCSRFCookieName, r.FormValue("csrf_token")) {
+		if !s.dashCSRF.Verify(r, "dash:", DashboardCSRFCookieName, r.FormValue("csrf_token")) {
 			http.Error(w, "Forbidden: invalid CSRF token", http.StatusForbidden)
 			return
 		}
@@ -99,7 +133,12 @@ func (s *Server) DashboardHandler() http.Handler {
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		snap := s.dashboardSnapshot()
-		csrfTok := html.EscapeString(s.csrf.Issue(w, "dash:", DashboardCSRFCookieName, "/", false))
+		configured, authed := s.authenticateDashboard(r)
+		canMutate := configured && authed
+		var csrfTok string
+		if canMutate {
+			csrfTok = html.EscapeString(s.dashCSRF.Issue(w, "dash:", DashboardCSRFCookieName, "/", false))
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		var rows strings.Builder
@@ -109,10 +148,21 @@ func (s *Server) DashboardHandler() http.Handler {
 				status = "running"
 			}
 			eu := html.EscapeString(u.Username)
+			actionCell := `<span style="color:var(--muted)">read-only</span>`
+			if canMutate {
+				actionCell = fmt.Sprintf(
+					`<form method="POST" action="/action/stop" style="margin:0"><input type="hidden" name="csrf_token" value="%s"><input type="hidden" name="username" value="%s"><button type="submit">Stop</button></form>`,
+					csrfTok, eu,
+				)
+			}
 			rows.WriteString(fmt.Sprintf(
-				`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td><form method="POST" action="/action/stop" style="margin:0"><input type="hidden" name="csrf_token" value="%s"><input type="hidden" name="username" value="%s"><button type="submit">Stop</button></form></td></tr>`,
-				eu, status, html.EscapeString(u.LastActive), u.OAuthGrants, csrfTok, eu,
+				`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%s</td></tr>`,
+				eu, status, html.EscapeString(u.LastActive), u.OAuthGrants, actionCell,
 			))
+		}
+		reloadBar := `<span style="color:var(--muted)">Mutations disabled (set dashboard_token)</span>`
+		if canMutate {
+			reloadBar = fmt.Sprintf(`<form method="POST" action="/action/reload"><input type="hidden" name="csrf_token" value="%s"><button type="submit">Reload hub.toml</button></form>`, csrfTok)
 		}
 		fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gemini Harness Hub — Admin</title>
 <style>
@@ -141,14 +191,14 @@ code{background:var(--subtle);padding:2px 5px;border-radius:4px}
 <input type="radio" name="theme" id="theme-dark"><label for="theme-dark">Dark</label>
 </div></div>
 <p>Listen: <code>%s</code> · Socket Dir: <code>%s</code> · Idle Timeout: <code>%dm</code></p>
-<div class="bar"><form method="POST" action="/action/reload"><input type="hidden" name="csrf_token" value="%s"><button type="submit">Reload hub.toml</button></form>
+<div class="bar">%s
 <a href="/api/status">JSON Status</a></div>
 <table><thead><tr><th>User</th><th>Worker</th><th>Last Active</th><th>OAuth Grants</th><th>Action</th></tr></thead><tbody>%s</tbody></table>
 </body></html>`,
 			html.EscapeString(snap.Listen),
 			html.EscapeString(snap.SocketDir),
 			snap.IdleTimeoutMin,
-			csrfTok,
+			reloadBar,
 			rows.String(),
 		)
 	})
@@ -158,6 +208,12 @@ code{background:var(--subtle);padding:2px 5px;border-radius:4px}
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'")
 		if !oauth.IsLoopbackRequest(r) {
 			http.Error(w, "Forbidden: loopback request required", http.StatusForbidden)
+			return
+		}
+		if configured, ok := s.authenticateDashboard(r); configured && !ok {
+			oauth.NoStore(w)
+			w.Header().Set("WWW-Authenticate", `Basic realm="Gemini Harness Hub Admin", charset="UTF-8"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -224,6 +280,12 @@ func (s *Server) startDashboard(ctx context.Context) (*http.Server, <-chan error
 	}
 	if err := oauth.ValidateLoopbackListen(addr); err != nil {
 		return nil, nil, fmt.Errorf("hub: %w", err)
+	}
+	s.mu.Lock()
+	hasAdminToken := len(s.dashboardTokenHash) > 0
+	s.mu.Unlock()
+	if !hasAdminToken {
+		return nil, nil, errors.New("hub: dashboard_token is required when dashboard_listen is set")
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // ScreenshotResult carries a captured PNG screenshot and implements gateway's
@@ -166,6 +167,37 @@ func (c *Client) isHostMode() bool {
 	fn := c.hostMode
 	c.mu.RUnlock()
 	return fn != nil && fn()
+}
+
+func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
+	cleaned := filepath.Clean(fullPath)
+	if fi, err := os.Lstat(cleaned); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write screenshot through symlink %q", cleaned)
+	}
+	dirPath := filepath.Dir(cleaned)
+	if c.root != "" {
+		root := filepath.Clean(c.root)
+		if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolvedRoot
+		}
+		if relDir, err := filepath.Rel(root, dirPath); err == nil && (relDir == "." || filepath.IsLocal(relDir)) {
+			rootFD, err := os.Open(root)
+			if err != nil {
+				return err
+			}
+			defer rootFD.Close()
+			dirFD, err := safefs.OpenDirUnder(rootFD, relDir, true, 0o755)
+			if err != nil {
+				return err
+			}
+			_ = dirFD.Close()
+			return safefs.WriteFileAtomic(cleaned, data, 0o644)
+		}
+	}
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		return err
+	}
+	return safefs.WriteFileAtomic(cleaned, data, 0o644)
 }
 
 func (c *Client) resolveScreenshotPath(rawPath string) (fullPath, displayPath string, err error) {
@@ -685,10 +717,7 @@ func (c *Client) callScreenshot(ctx context.Context, targetID, projectID string,
 		return nil, err
 	}
 	if fullPath != "" {
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(fullPath, raw, 0o644); err != nil {
+		if err := c.writeScreenshotFile(fullPath, raw); err != nil {
 			return nil, err
 		}
 	}

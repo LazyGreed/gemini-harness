@@ -392,7 +392,7 @@ func (m *Manager) delete(id string) (any, error) {
 }
 
 func (m *Manager) resolveFile(raw string) (string, string, error) {
-	cleaned, err := safefs.ValidateRelativePath(raw)
+	cleaned, err := safefs.ValidateRelativePath(raw, ".wt")
 	if err != nil {
 		return "", "", err
 	}
@@ -401,7 +401,7 @@ func (m *Manager) resolveFile(raw string) (string, string, error) {
 	if linfo, err := os.Lstat(literalAbs); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
 		return "", "", errors.New("cannot checkpoint or restore symlink")
 	}
-	canonical, err := safefs.ResolveRelative(m.root, cleaned)
+	canonical, err := safefs.ResolveRelative(m.root, cleaned, ".wt")
 	if err != nil {
 		return "", "", err
 	}

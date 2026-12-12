@@ -88,9 +88,12 @@ func hasProtectedSegment(p string, includeWT bool) string {
 	return ""
 }
 
+const maxSymlinkHops = 40
+
 func evalDeepestAncestor(p string) (string, error) {
 	cur := filepath.Clean(p)
 	var tail []string
+	hops := 0
 	for {
 		resolved, err := filepath.EvalSymlinks(cur)
 		if err == nil {
@@ -102,9 +105,28 @@ func evalDeepestAncestor(p string) (string, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", errors.New("too many levels of symbolic links")
+			}
+			target, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+			continue
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return filepath.Clean(p), nil
+			resolved := cur
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent

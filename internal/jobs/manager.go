@@ -704,9 +704,15 @@ func (m *Manager) admissionDeniedError(owner string) error {
 	}
 	_, summary := m.activeSummary(owner)
 	if m.stopped {
+		if owner != "" {
+			return fmt.Errorf("job manager is paused due to emergency stop (%s); a local operator must inspect jobs and recover via the local Control Center dashboard", summary)
+		}
 		return fmt.Errorf("job manager is paused due to emergency stop (%s); inspect jobs and recover with job_control(action=\"resume_admission\") or the local Control Center dashboard", summary)
 	}
 	if m.unclean {
+		if owner != "" {
+			return fmt.Errorf("job manager is paused after an unclean shutdown (%s); a local operator must inspect jobs and recover via the local Control Center dashboard", summary)
+		}
 		return fmt.Errorf("job manager is paused after an unclean shutdown (%s); inspect jobs and recover with job_control(action=\"resume_admission\") or the local Control Center dashboard", summary)
 	}
 	return errors.New("job manager is not accepting jobs")

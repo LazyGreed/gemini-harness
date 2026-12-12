@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,21 +210,166 @@ func (s *stateStore) readBound(name string, limit int) ([]byte, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("file exceeds %d bytes: %s", limit, name)
 	}
-	absPath := name
-	if !filepath.IsAbs(absPath) {
-		absPath = filepath.Join(s.root, name)
+	if filepath.IsAbs(name) {
+		return readAbsFileNoFollow(name, int64(limit))
 	}
-	if limit == 0 {
-		data, err := safefs.ReadFileNoFollow(absPath, 1)
+	return readFileNoFollowInRoot(s.files, name, int64(limit))
+}
+
+func hasPrivateHarnessPath(p string) bool {
+	slash := filepath.ToSlash(filepath.Clean(p))
+	return slash == ".harness/private" ||
+		strings.HasPrefix(slash, ".harness/private/") ||
+		strings.Contains(slash, "/.harness/private/") ||
+		strings.HasSuffix(slash, "/.harness/private")
+}
+
+func evalDeepestAncestor(p string) (string, error) {
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func noSymlinksAbs(cleaned string) error {
+	if cleaned == string(filepath.Separator) {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(cleaned, string(filepath.Separator)), string(filepath.Separator))
+	prefix := string(filepath.Separator)
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		prefix = filepath.Join(prefix, part)
+		fi, err := os.Lstat(prefix)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink is disallowed: %s", prefix)
+		}
+	}
+	return nil
+}
+
+func openAbsDirNoFollow(absPath string) (*os.File, error) {
+	cleaned := filepath.Clean(absPath)
+	if !filepath.IsAbs(cleaned) {
+		return nil, fmt.Errorf("expected absolute path: %q", absPath)
+	}
+	rootFile, err := os.OpenFile(string(filepath.Separator), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer rootFile.Close()
+	rel := strings.TrimPrefix(cleaned, string(filepath.Separator))
+	if rel == "" {
+		rel = "."
+	}
+	f, err := safefs.OpenDirUnder(rootFile, rel, false, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("not a directory: %q", absPath)
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func readBoundedRegularFile(f *os.File, name string, maxBytes int64) ([]byte, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", safefs.ErrInvalidPath, name)
+	}
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("file exceeds %d bytes: %s", maxBytes, name)
+	}
+	if maxBytes == 0 {
+		data, err := io.ReadAll(io.LimitReader(f, 1))
 		if err != nil {
 			return nil, err
 		}
 		if len(data) > 0 {
-			return nil, fmt.Errorf("file exceeds %d bytes: %s", limit, name)
+			return nil, fmt.Errorf("file exceeds %d bytes: %s", maxBytes, name)
 		}
 		return data, nil
 	}
-	return safefs.ReadFileNoFollow(absPath, int64(limit))
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes: %s", maxBytes, name)
+	}
+	return data, nil
+}
+
+func readFileNoFollowInRoot(root *os.Root, rel string, maxBytes int64) ([]byte, error) {
+	cleaned := filepath.Clean(rel)
+	if cleaned == "" || cleaned == "." || !filepath.IsLocal(cleaned) {
+		return nil, fmt.Errorf("invalid relative path: %q", rel)
+	}
+	rootDir, err := root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer rootDir.Close()
+
+	parentDir := rootDir
+	if dirRel := filepath.Dir(cleaned); dirRel != "." {
+		subDir, err := safefs.OpenDirUnder(rootDir, dirRel, false, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer subDir.Close()
+		parentDir = subDir
+	}
+
+	f, err := safefs.OpenAtNoFollow(parentDir, filepath.Base(cleaned), syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBoundedRegularFile(f, rel, maxBytes)
+}
+
+func readAbsFileNoFollow(absPath string, maxBytes int64) ([]byte, error) {
+	cleaned := filepath.Clean(absPath)
+	parentDir, err := openAbsDirNoFollow(filepath.Dir(cleaned))
+	if err != nil {
+		return nil, err
+	}
+	defer parentDir.Close()
+
+	f, err := safefs.OpenAtNoFollow(parentDir, filepath.Base(cleaned), syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBoundedRegularFile(f, absPath, maxBytes)
 }
 
 func (s *stateStore) relative(raw string) (string, error) {
@@ -232,10 +378,17 @@ func (s *stateStore) relative(raw string) (string, error) {
 	}
 	cleanInput := filepath.Clean(raw)
 	// Always protect .harness/private regardless of host mode.
-	if strings.Contains(filepath.ToSlash(cleanInput), ".harness/private") {
+	if hasPrivateHarnessPath(cleanInput) {
 		return "", fmt.Errorf("access denied to private harness path: %q", raw)
 	}
 	if filepath.IsAbs(raw) {
+		resolved, err := evalDeepestAncestor(cleanInput)
+		if err != nil {
+			return "", fmt.Errorf("resolve workspace path %q: %w", raw, err)
+		}
+		if hasPrivateHarnessPath(resolved) {
+			return "", fmt.Errorf("access denied to private harness path: %q", raw)
+		}
 		if rel, err := filepath.Rel(s.root, cleanInput); err == nil && filepath.IsLocal(rel) {
 			return filepath.Clean(rel), nil
 		}
@@ -245,15 +398,22 @@ func (s *stateStore) relative(raw string) (string, error) {
 	if !filepath.IsLocal(cleanInput) {
 		return "", fmt.Errorf("path outside workspace: %q", raw)
 	}
+	if resolved, err := evalDeepestAncestor(filepath.Join(s.root, cleanInput)); err == nil && hasPrivateHarnessPath(resolved) {
+		return "", fmt.Errorf("access denied to private harness path: %q", raw)
+	}
 	return cleanInput, nil
 }
 
 func (s *stateStore) noSymlinks(name string) error {
 	if filepath.IsAbs(name) {
-		if strings.Contains(filepath.ToSlash(filepath.Clean(name)), ".harness/private") {
+		cleaned := filepath.Clean(name)
+		if hasPrivateHarnessPath(cleaned) {
 			return fmt.Errorf("access denied to private harness path: %q", name)
 		}
-		return nil
+		if resolved, err := evalDeepestAncestor(cleaned); err == nil && hasPrivateHarnessPath(resolved) {
+			return fmt.Errorf("access denied to private harness path: %q", name)
+		}
+		return noSymlinksAbs(cleaned)
 	}
 	if !filepath.IsLocal(name) {
 		return fmt.Errorf("invalid relative path: %q", name)
@@ -297,17 +457,49 @@ func (s *stateStore) userDir(raw string, allowWorktree bool) (string, error) {
 	if _, restricted := safefs.HasProtectedSegment(rel, extra...); restricted {
 		return "", fmt.Errorf("restricted workspace path: %q", raw)
 	}
+	fullPath := rel
+	if !filepath.IsAbs(rel) {
+		fullPath = filepath.Join(s.root, rel)
+	}
+	resolved, err := evalDeepestAncestor(fullPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace path %q: %w", raw, err)
+	}
+	if hasPrivateHarnessPath(resolved) {
+		return "", fmt.Errorf("access denied to private harness path: %q", raw)
+	}
+	if !filepath.IsAbs(rel) {
+		relResolved, relErr := filepath.Rel(s.root, resolved)
+		if relErr != nil || (relResolved != "." && !filepath.IsLocal(relResolved)) {
+			return "", fmt.Errorf("path outside workspace: %q", raw)
+		}
+		if _, restricted := safefs.HasProtectedSegment(relResolved, extra...); restricted {
+			return "", fmt.Errorf("restricted workspace path: %q", raw)
+		}
+	} else {
+		if _, restricted := safefs.HasProtectedSegment(resolved, extra...); restricted {
+			return "", fmt.Errorf("restricted workspace path: %q", raw)
+		}
+	}
 	if err := s.noSymlinks(rel); err != nil {
 		return "", err
 	}
-	var fi os.FileInfo
+	var f *os.File
 	if filepath.IsAbs(rel) {
-		fi, err = os.Stat(rel)
+		f, err = openAbsDirNoFollow(rel)
 	} else {
-		fi, err = s.files.Stat(rel)
+		f, err = s.files.OpenFile(rel, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if errors.Is(err, syscall.ENOTDIR) {
+			return "", fmt.Errorf("not a directory: %q", raw)
+		}
 	}
 	if err != nil {
 		return "", err
+	}
+	fi, statErr := f.Stat()
+	_ = f.Close()
+	if statErr != nil {
+		return "", statErr
 	}
 	if !fi.IsDir() {
 		return "", fmt.Errorf("not a directory: %q", raw)

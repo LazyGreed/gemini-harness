@@ -129,3 +129,113 @@ func TestMaskStringInvalidCardFormatsRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestUnmaskValueSkipsStructuralKeys(t *testing.T) {
+	v := NewSecretVault()
+	secret := "sk-live-AbCdEf1234567890GhIjKlMnOp"
+	tok, count := v.MaskString(secret)
+	if count != 1 || tok == secret {
+		t.Fatalf("failed to vault secret: count=%d tok=%q", count, tok)
+	}
+
+	args := map[string]any{
+		"name":       tok,
+		"session_id": "sess-" + tok,
+		"project_id": tok,
+		"job_id":     tok,
+		"path":       "/tmp/" + tok,
+	}
+	unmasked, ok := v.UnmaskValue(args).(map[string]any)
+	if !ok {
+		t.Fatalf("expected map[string]any, got %T", unmasked)
+	}
+	for _, skipped := range []string{"name", "session_id", "project_id", "job_id"} {
+		got, _ := unmasked[skipped].(string)
+		if strings.Contains(got, secret) {
+			t.Fatalf("skipMaskKeys[%q] was unmasked: got %q", skipped, got)
+		}
+		if !strings.Contains(got, tok) {
+			t.Fatalf("skipMaskKeys[%q] placeholder altered: got %q want containing %q", skipped, got, tok)
+		}
+	}
+	if gotPath, _ := unmasked["path"].(string); gotPath != "/tmp/"+secret {
+		t.Fatalf("non-skipped key path not unmasked: got %q want %q", gotPath, "/tmp/"+secret)
+	}
+}
+
+func TestMaskStringReMasksKnownVaultedSecretsWithoutContext(t *testing.T) {
+	v := NewSecretVault()
+	secret := "OpaqueProdSecretValue98765"
+	maskedLine, count := v.MaskString("API_KEY=" + secret)
+	if count != 1 {
+		t.Fatalf("expected 1 vaulted secret, got %d (%q)", count, maskedLine)
+	}
+	tok := strings.TrimPrefix(maskedLine, "API_KEY=")
+	if !strings.HasPrefix(tok, "{{SECRET_") {
+		t.Fatalf("unexpected token %q", tok)
+	}
+
+	// Secret echoed in a filesystem error without KEY= prefix must still be re-masked.
+	errMsg := "open /nonexistent/" + secret + ": no such file or directory"
+	maskedErr, errCount := v.MaskString(errMsg)
+	if errCount != 1 {
+		t.Fatalf("expected 1 known-secret replacement, got %d (%q)", errCount, maskedErr)
+	}
+	if strings.Contains(maskedErr, secret) {
+		t.Fatalf("vaulted secret leaked in error string: %q", maskedErr)
+	}
+	if want := "open /nonexistent/" + tok + ": no such file or directory"; maskedErr != want {
+		t.Fatalf("got %q want %q", maskedErr, want)
+	}
+}
+
+func TestMaskValueReMasksKnownVaultedSecretsInSkipMaskKeys(t *testing.T) {
+	v := NewSecretVault()
+	secret := "OpaqueSessionLeakSecret42"
+	maskedLine, count := v.MaskString("PASSWORD=" + secret)
+	if count != 1 {
+		t.Fatalf("expected 1 vaulted secret, got %d", count)
+	}
+	tok := strings.TrimPrefix(maskedLine, "PASSWORD=")
+
+	// Map with skipMaskKeys containing already-vaulted plaintext secret.
+	m := map[string]any{
+		"name":       secret,
+		"session_id": "s-" + secret,
+		"sha256":     "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+	}
+	maskedMapAny, n := v.MaskValue(m)
+	if n != 2 {
+		t.Fatalf("expected 2 replacements in map, got %d", n)
+	}
+	maskedMap := maskedMapAny.(map[string]any)
+	if maskedMap["name"] != tok {
+		t.Fatalf("name not re-masked: got %q want %q", maskedMap["name"], tok)
+	}
+	if maskedMap["session_id"] != "s-"+tok {
+		t.Fatalf("session_id not re-masked: got %q want %q", maskedMap["session_id"], "s-"+tok)
+	}
+	if maskedMap["sha256"] != m["sha256"] {
+		t.Fatalf("sha256 unexpectedly altered: got %q", maskedMap["sha256"])
+	}
+
+	// Struct with json:"name" and json:"session_id" fields.
+	type resultStruct struct {
+		Name      string `json:"name"`
+		SessionID string `json:"session_id"`
+		SHA256    string `json:"sha256"`
+	}
+	st := resultStruct{
+		Name:      secret,
+		SessionID: "s-" + secret,
+		SHA256:    "0123456789abcdef",
+	}
+	maskedStructAny, sn := v.MaskValue(st)
+	if sn != 2 {
+		t.Fatalf("expected 2 replacements in struct, got %d", sn)
+	}
+	maskedSt := maskedStructAny.(resultStruct)
+	if maskedSt.Name != tok || maskedSt.SessionID != "s-"+tok || maskedSt.SHA256 != st.SHA256 {
+		t.Fatalf("unexpected struct masking result: %+v", maskedSt)
+	}
+}

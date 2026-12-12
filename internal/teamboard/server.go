@@ -178,7 +178,13 @@ func (s *HTTPServer) authenticate(boardName, rawToken string) (string, bool, boo
 		s.mgr.mu.Lock()
 		err := s.mgr.checkPrincipalAllowedLocked(boardName, matchedPrincipal)
 		s.mgr.mu.Unlock()
-		return matchedPrincipal, true, errors.Is(err, ErrRevoked)
+		if err != nil {
+			if errors.Is(err, ErrRevoked) {
+				return matchedPrincipal, true, true
+			}
+			return "", false, false
+		}
+		return matchedPrincipal, true, false
 	}
 
 	// Fallback to board-level Member token hashes stored in Manager.

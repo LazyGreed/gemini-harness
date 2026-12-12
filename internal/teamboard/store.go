@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
@@ -28,10 +29,40 @@ type persistedState struct {
 	Idempotency []idempotencyRecord `json:"idempotency,omitempty"`
 }
 
+type fileStamp struct {
+	exists      bool
+	size        int64
+	modTimeNano int64
+	dev         uint64
+	ino         uint64
+}
+
+func statFileStamp(path string) (fileStamp, error) {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fileStamp{exists: false}, nil
+	}
+	if err != nil {
+		return fileStamp{}, fmt.Errorf("stat teamboard state: %w", err)
+	}
+	st := fileStamp{
+		exists:      true,
+		size:        fi.Size(),
+		modTimeNano: fi.ModTime().UnixNano(),
+	}
+	if sys, ok := fi.Sys().(*syscall.Stat_t); ok && sys != nil {
+		st.dev = uint64(sys.Dev)
+		st.ino = uint64(sys.Ino)
+	}
+	return st, nil
+}
+
 type stateStore struct {
 	dir                   string
 	filePath              string
+	lockPath              string
 	maxIdempotencyEntries int
+	lastStamp             fileStamp
 
 	boards           map[string]*Board
 	idempotencyOrder []idempotencyRecord
@@ -51,6 +82,7 @@ func newStateStore(dir string, maxIdempotencyEntries int) (*stateStore, error) {
 	s := &stateStore{
 		dir:                   dir,
 		filePath:              filepath.Join(dir, "state.json"),
+		lockPath:              filepath.Join(dir, "state.lock"),
 		maxIdempotencyEntries: maxIdempotencyEntries,
 		boards:                make(map[string]*Board),
 		idempotencyIndex:      make(map[string]json.RawMessage),
@@ -61,23 +93,31 @@ func newStateStore(dir string, maxIdempotencyEntries int) (*stateStore, error) {
 	return s, nil
 }
 
-func (s *stateStore) load() error {
-	data, err := os.ReadFile(s.filePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+func (s *stateStore) withFileLock(exclusive bool, fn func() error) error {
+	f, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return fmt.Errorf("read teamboard state: %w", err)
+		return fmt.Errorf("open teamboard state lock: %w", err)
 	}
+	defer func() { _ = f.Close() }()
+	how := syscall.LOCK_SH
+	if exclusive {
+		how = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		return fmt.Errorf("lock teamboard state: %w", err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+func parsePersistedState(data []byte, maxIdempotencyEntries int) (map[string]*Board, []idempotencyRecord, map[string]json.RawMessage, error) {
+	boards := make(map[string]*Board)
 	if len(strings.TrimSpace(string(data))) == 0 {
-		return nil
+		return boards, nil, make(map[string]json.RawMessage), nil
 	}
 	var ps persistedState
 	if err := json.Unmarshal(data, &ps); err != nil {
-		return fmt.Errorf("parse teamboard state: %w", err)
-	}
-	if ps.Boards == nil {
-		ps.Boards = make(map[string]*Board)
+		return nil, nil, nil, fmt.Errorf("parse teamboard state: %w", err)
 	}
 	for name, b := range ps.Boards {
 		if b == nil {
@@ -98,37 +138,175 @@ func (s *stateStore) load() error {
 		if b.Messages == nil {
 			b.Messages = make([]Message, 0)
 		}
-		s.boards[b.Name] = b
+		boards[b.Name] = b
 	}
-	if len(ps.Idempotency) > s.maxIdempotencyEntries {
-		ps.Idempotency = ps.Idempotency[len(ps.Idempotency)-s.maxIdempotencyEntries:]
+	if len(ps.Idempotency) > maxIdempotencyEntries {
+		ps.Idempotency = ps.Idempotency[len(ps.Idempotency)-maxIdempotencyEntries:]
 	}
-	s.idempotencyOrder = make([]idempotencyRecord, 0, len(ps.Idempotency))
-	s.idempotencyIndex = make(map[string]json.RawMessage, len(ps.Idempotency))
+	order := make([]idempotencyRecord, 0, len(ps.Idempotency))
+	idx := make(map[string]json.RawMessage, len(ps.Idempotency))
 	for _, rec := range ps.Idempotency {
 		if rec.Principal == "" || rec.Key == "" || len(rec.Response) == 0 {
 			continue
 		}
-		s.idempotencyOrder = append(s.idempotencyOrder, rec)
-		s.idempotencyIndex[idempotencyCompositeKey(rec.Principal, rec.Key)] = rec.Response
+		order = append(order, rec)
+		idx[idempotencyCompositeKey(rec.Principal, rec.Key)] = rec.Response
 	}
+	return boards, order, idx, nil
+}
+
+func (s *stateStore) load() error {
+	return s.withFileLock(false, s.loadUnlocked)
+}
+
+func (s *stateStore) loadUnlocked() error {
+	stamp, err := statFileStamp(s.filePath)
+	if err != nil {
+		return err
+	}
+	if !stamp.exists {
+		s.boards = make(map[string]*Board)
+		s.idempotencyOrder = nil
+		s.idempotencyIndex = make(map[string]json.RawMessage)
+		s.lastStamp = stamp
+		return nil
+	}
+	data, err := os.ReadFile(s.filePath)
+	if errors.Is(err, os.ErrNotExist) {
+		s.boards = make(map[string]*Board)
+		s.idempotencyOrder = nil
+		s.idempotencyIndex = make(map[string]json.RawMessage)
+		s.lastStamp = fileStamp{exists: false}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read teamboard state: %w", err)
+	}
+	boards, order, idx, err := parsePersistedState(data, s.maxIdempotencyEntries)
+	if err != nil {
+		return err
+	}
+	s.boards = boards
+	s.idempotencyOrder = order
+	s.idempotencyIndex = idx
+	s.lastStamp = stamp
 	return nil
 }
 
-func (s *stateStore) save() error {
-	ps := persistedState{
-		Version:     stateSchemaVersion,
-		Boards:      s.boards,
-		Idempotency: s.idempotencyOrder,
-	}
-	data, err := json.MarshalIndent(ps, "", "  ")
+// reloadIfChanged checks whether state.json changed on disk (e.g. out-of-band CLI
+// member add/revoke) and reloads it under a shared advisory lock when modified.
+func (s *stateStore) reloadIfChanged() (bool, error) {
+	stamp, err := statFileStamp(s.filePath)
 	if err != nil {
-		return fmt.Errorf("marshal teamboard state: %w", err)
+		return false, err
 	}
-	if err := safefs.WriteFileAtomic(s.filePath, data, 0o600); err != nil {
-		return fmt.Errorf("write teamboard state: %w", err)
+	if stamp == s.lastStamp {
+		return false, nil
 	}
-	return nil
+	reloaded := false
+	err = s.withFileLock(false, func() error {
+		cur, err := statFileStamp(s.filePath)
+		if err != nil {
+			return err
+		}
+		if cur == s.lastStamp {
+			return nil
+		}
+		if err := s.loadUnlocked(); err != nil {
+			return err
+		}
+		reloaded = true
+		return nil
+	})
+	return reloaded, err
+}
+
+func (s *stateStore) mergeExternalMembersLocked(diskBoards map[string]*Board) {
+	for boardName, diskBoard := range diskBoards {
+		if diskBoard == nil {
+			continue
+		}
+		memBoard, ok := s.boards[boardName]
+		if !ok {
+			s.boards[boardName] = diskBoard
+			continue
+		}
+		for prin, diskMem := range diskBoard.Members {
+			memMem, exists := memBoard.Members[prin]
+			if !exists {
+				memBoard.Members[prin] = diskMem
+				continue
+			}
+			if diskMem.Revoked && !memMem.Revoked {
+				memMem.Revoked = true
+				memMem.RevokedAt = diskMem.RevokedAt
+				memBoard.Members[prin] = memMem
+				for pid, p := range memBoard.Participants {
+					if p.BoundPrincipal == prin && p.Status == ParticipantStatusActive {
+						p.Status = ParticipantStatusRevoked
+						p.RevokedAt = diskMem.RevokedAt
+						memBoard.Participants[pid] = p
+					}
+				}
+				for scope, c := range memBoard.Claims {
+					if c.HolderPrincipal == prin {
+						delete(memBoard.Claims, scope)
+					}
+				}
+			} else if diskMem.TokenHash != memMem.TokenHash && diskMem.AddedAt.After(memMem.AddedAt) {
+				memBoard.Members[prin] = diskMem
+			}
+		}
+		for pid, diskP := range diskBoard.Participants {
+			if diskP.Status != ParticipantStatusRevoked {
+				continue
+			}
+			if memP, ok := memBoard.Participants[pid]; ok && memP.Status != ParticipantStatusRevoked {
+				memP.Status = ParticipantStatusRevoked
+				memP.RevokedAt = diskP.RevokedAt
+				memBoard.Participants[pid] = memP
+			}
+			for scope, c := range memBoard.Claims {
+				if c.ParticipantID == pid {
+					delete(memBoard.Claims, scope)
+				}
+			}
+		}
+	}
+}
+
+func (s *stateStore) save() error {
+	return s.withFileLock(true, func() error {
+		diskStamp, err := statFileStamp(s.filePath)
+		if err != nil {
+			return err
+		}
+		if diskStamp != s.lastStamp && diskStamp.exists {
+			if data, readErr := os.ReadFile(s.filePath); readErr == nil {
+				if diskBoards, _, _, parseErr := parsePersistedState(data, s.maxIdempotencyEntries); parseErr == nil {
+					s.mergeExternalMembersLocked(diskBoards)
+				}
+			}
+		}
+		ps := persistedState{
+			Version:     stateSchemaVersion,
+			Boards:      s.boards,
+			Idempotency: s.idempotencyOrder,
+		}
+		data, err := json.MarshalIndent(ps, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal teamboard state: %w", err)
+		}
+		if err := safefs.WriteFileAtomic(s.filePath, data, 0o600); err != nil {
+			return fmt.Errorf("write teamboard state: %w", err)
+		}
+		newStamp, err := statFileStamp(s.filePath)
+		if err != nil {
+			return err
+		}
+		s.lastStamp = newStamp
+		return nil
+	})
 }
 
 func idempotencyCompositeKey(principal, key string) string {

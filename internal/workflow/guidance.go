@@ -188,7 +188,7 @@ func (ws workspaceService) readDirBounded(path string, limit int) ([]os.DirEntry
 		err error
 	)
 	if filepath.IsAbs(path) {
-		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+		f, err = openAbsDirNoFollow(path)
 	} else {
 		f, err = ws.m.store.files.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	}
@@ -218,6 +218,26 @@ func (ws workspaceService) guidanceForPath(root, targetPath string) ([]NestedGui
 	}
 	if _, restricted := safefs.HasProtectedSegment(wsPath, ".wt"); restricted {
 		return nil, fmt.Errorf("restricted guidance path: %q", targetPath)
+	}
+	fullTarget := wsPath
+	if !filepath.IsAbs(wsPath) {
+		fullTarget = filepath.Join(ws.m.store.root, wsPath)
+	}
+	if resolved, rErr := evalDeepestAncestor(fullTarget); rErr == nil {
+		if hasPrivateHarnessPath(resolved) {
+			return nil, fmt.Errorf("access denied to private harness path: %q", targetPath)
+		}
+		if !filepath.IsAbs(wsPath) {
+			relResolved, relErr := filepath.Rel(ws.m.store.root, resolved)
+			if relErr != nil || (relResolved != "." && !filepath.IsLocal(relResolved)) {
+				return nil, fmt.Errorf("guidance path outside workspace: %q", targetPath)
+			}
+			if _, restricted := safefs.HasProtectedSegment(relResolved, ".wt"); restricted {
+				return nil, fmt.Errorf("restricted guidance path: %q", targetPath)
+			}
+		} else if _, restricted := safefs.HasProtectedSegment(resolved, ".wt"); restricted {
+			return nil, fmt.Errorf("restricted guidance path: %q", targetPath)
+		}
 	}
 	if err := ws.m.store.noSymlinks(wsPath); err != nil {
 		return nil, fmt.Errorf("guidance path symlink check: %w", err)

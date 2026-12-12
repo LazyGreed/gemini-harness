@@ -48,8 +48,8 @@ func runTeamBoard(ctx context.Context, workspaceRoot string, rest []string, stdo
 
 func printTeamBoardUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: gemini-harness [--workspace-root DIR] teamboard <serve|ui|profile|member> [flags]")
-	fmt.Fprintf(w, "  serve   [--listen 127.0.0.1:8767] [--ui-listen 127.0.0.1:8768] [--data-dir DIR] [--max-messages %d] [--default-lease-sec %d]\n", teamboard.DefaultMaxMessages, teamboard.DefaultLeaseTTLSec)
-	fmt.Fprintln(w, "  ui      [--listen 127.0.0.1:8768] [--profile NAME] [--board NAME] [--profiles-file PATH] [--writable] [--handle Human] [--poll-sec 3]")
+	fmt.Fprintf(w, "  serve   [--listen 127.0.0.1:8767] [--ui-listen 127.0.0.1:8768] [--ui-allow-non-loopback --ui-auth-token TOKEN] [--data-dir DIR] [--max-messages %d] [--default-lease-sec %d]\n", teamboard.DefaultMaxMessages, teamboard.DefaultLeaseTTLSec)
+	fmt.Fprintln(w, "  ui      [--listen 127.0.0.1:8768] [--allow-non-loopback --auth-token TOKEN] [--profile NAME] [--board NAME] [--profiles-file PATH] [--writable] [--handle Human] [--poll-sec 3]")
 	fmt.Fprintln(w, "  profile set <name> --url URL --token TOKEN [--board BOARD] [--role viewer|human] [--profiles-file PATH] | list [--profiles-file PATH] | delete <name> [--profiles-file PATH]")
 	fmt.Fprintln(w, "  member  add <board> <principal> [--label LABEL] [--data-dir DIR] | revoke <board> <target> [--data-dir DIR]")
 }
@@ -71,7 +71,8 @@ func runTeamBoardServe(ctx context.Context, workspaceRoot string, args []string,
 	flags.SetOutput(stderr)
 	listen := flags.String("listen", "127.0.0.1:8767", "HTTP listen address for standalone Team Board API server")
 	uiListen := flags.String("ui-listen", "", "optional separate loopback HTTP listen address for Team Board dashboard UI (e.g. 127.0.0.1:8768)")
-	uiAllowNonLoopback := flags.Bool("ui-allow-non-loopback", false, "allow binding --ui-listen to a non-loopback interface")
+	uiAllowNonLoopback := flags.Bool("ui-allow-non-loopback", false, "allow binding --ui-listen to a non-loopback interface (requires --ui-auth-token or TEAMBOARD_UI_AUTH_TOKEN)")
+	uiAuthToken := flags.String("ui-auth-token", "", "operator auth token required for --ui-allow-non-loopback (or set TEAMBOARD_UI_AUTH_TOKEN)")
 	dataDir := flags.String("data-dir", "", "optional data directory overriding <workspace>/.harness/private/teamboard")
 	maxMessages := flags.Int("max-messages", teamboard.DefaultMaxMessages, "maximum retained messages per board")
 	defaultLease := flags.Int("default-lease-sec", teamboard.DefaultLeaseTTLSec, "default claim lease TTL in seconds")
@@ -85,6 +86,13 @@ func runTeamBoardServe(ctx context.Context, workspaceRoot string, args []string,
 	uiAddr := strings.TrimSpace(*uiListen)
 	if uiAddr != "" && !*uiAllowNonLoopback && !teamboardui.IsLoopbackAddr(uiAddr) {
 		return 2, fmt.Errorf("--ui-listen %q must be a loopback address (or pass --ui-allow-non-loopback)", uiAddr)
+	}
+	resolvedUIAuthToken := strings.TrimSpace(*uiAuthToken)
+	if resolvedUIAuthToken == "" {
+		resolvedUIAuthToken = strings.TrimSpace(os.Getenv("TEAMBOARD_UI_AUTH_TOKEN"))
+	}
+	if uiAddr != "" && *uiAllowNonLoopback && resolvedUIAuthToken == "" {
+		return 2, errors.New("--ui-allow-non-loopback requires --ui-auth-token or TEAMBOARD_UI_AUTH_TOKEN")
 	}
 
 	root, err := resolveTeamBoardWorkspace(workspaceRoot)
@@ -125,6 +133,7 @@ func runTeamBoardServe(ctx context.Context, workspaceRoot string, args []string,
 		uiHandler, err := teamboardui.NewLocalServer(mgr, teamboardui.ServerOptions{
 			Host:             uiLn.Addr().String(),
 			AllowNonLoopback: *uiAllowNonLoopback,
+			AuthToken:        resolvedUIAuthToken,
 		})
 		if err != nil {
 			return 1, err
@@ -196,7 +205,8 @@ func runTeamBoardUI(ctx context.Context, workspaceRoot string, args []string, st
 	writable := flags.Bool("writable", false, "enable chat composer even for viewer profiles (profiles with --role human enable composer automatically)")
 	handle := flags.String("handle", "Human", "default display handle when posting from remote human profile")
 	pollSec := flags.Int("poll-sec", 3, "remote refresh/long-poll interval in seconds")
-	allowNonLoopback := flags.Bool("allow-non-loopback", false, "allow binding --listen to a non-loopback interface")
+	allowNonLoopback := flags.Bool("allow-non-loopback", false, "allow binding --listen to a non-loopback interface (requires --auth-token or TEAMBOARD_UI_AUTH_TOKEN)")
+	authToken := flags.String("auth-token", "", "auth token required for --allow-non-loopback (or set TEAMBOARD_UI_AUTH_TOKEN)")
 	if err := flags.Parse(args); err != nil {
 		return flagError(err)
 	}
@@ -207,6 +217,13 @@ func runTeamBoardUI(ctx context.Context, workspaceRoot string, args []string, st
 	addr := strings.TrimSpace(*listen)
 	if !*allowNonLoopback && !teamboardui.IsLoopbackAddr(addr) {
 		return 2, fmt.Errorf("--listen %q must be a loopback address (or pass --allow-non-loopback)", addr)
+	}
+	resolvedAuthToken := strings.TrimSpace(*authToken)
+	if resolvedAuthToken == "" {
+		resolvedAuthToken = strings.TrimSpace(os.Getenv("TEAMBOARD_UI_AUTH_TOKEN"))
+	}
+	if *allowNonLoopback && resolvedAuthToken == "" {
+		return 2, errors.New("--allow-non-loopback requires --auth-token or TEAMBOARD_UI_AUTH_TOKEN")
 	}
 	if *pollSec < 1 {
 		return 2, errors.New("--poll-sec must be >= 1")
@@ -231,6 +248,7 @@ func runTeamBoardUI(ctx context.Context, workspaceRoot string, args []string, st
 	}, teamboardui.ServerOptions{
 		Host:             ln.Addr().String(),
 		AllowNonLoopback: *allowNonLoopback,
+		AuthToken:        resolvedAuthToken,
 	})
 	if err != nil {
 		return 1, err

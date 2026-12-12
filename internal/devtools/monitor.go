@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -101,7 +102,6 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 
 	// Validate kind-specific inputs up front before entering the poll loop.
 	var (
-		resolvedPath string
 		httpURL      string
 		pid          int
 		initMod      time.Time
@@ -179,12 +179,11 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 				return MonitorResult{}, err
 			}
 		case "file":
-			p, err := hostpath.Resolve(workspaceRoot, target, opts.HostMode)
-			if err != nil {
+			if _, err := hostpath.Resolve(workspaceRoot, target, opts.HostMode); err != nil {
 				return MonitorResult{}, err
 			}
-			resolvedPath = p
-			if info, err := os.Stat(resolvedPath); err == nil {
+			if f, info, err := openMonitorFileNoFollow(workspaceRoot, target, opts.HostMode); err == nil {
+				_ = f.Close()
 				initExists = true
 				initMod = info.ModTime()
 				initSize = info.Size()
@@ -193,13 +192,12 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 			if re == nil {
 				return MonitorResult{}, errors.New("monitor: pattern is required for log kind")
 			}
-			p, err := hostpath.Resolve(workspaceRoot, target, opts.HostMode)
-			if err != nil {
+			if _, err := hostpath.Resolve(workspaceRoot, target, opts.HostMode); err != nil {
 				return MonitorResult{}, err
 			}
-			resolvedPath = p
 			if !opts.FromStart {
-				if info, err := os.Stat(resolvedPath); err == nil {
+				if f, info, err := openMonitorFileNoFollow(workspaceRoot, target, opts.HostMode); err == nil {
+					_ = f.Close()
 					logOffset = info.Size()
 				}
 			}
@@ -337,7 +335,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 				}
 
 			case "file":
-				info, err := os.Stat(resolvedPath)
+				f, info, err := openMonitorFileNoFollow(workspaceRoot, target, opts.HostMode)
 				if err != nil {
 					lastDetail = err.Error()
 					if opts.Invert {
@@ -350,18 +348,24 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 						cond = !initExists || !info.ModTime().Equal(initMod) || info.Size() != initSize
 					}
 					if cond && re != nil {
-						data, readErr := readLimitedPrefix(resolvedPath, 512<<10)
-						if readErr != nil {
+						if !info.Mode().IsRegular() {
 							cond = false
-							lastDetail = readErr.Error()
+							lastDetail = "target is not a regular file"
 						} else {
-							loc := re.FindString(string(data))
-							cond = loc != ""
-							if cond {
-								matchText = safefs.TrimAndTruncateUTF8(loc, 400)
+							data, readErr := io.ReadAll(io.LimitReader(f, 512<<10))
+							if readErr != nil {
+								cond = false
+								lastDetail = readErr.Error()
+							} else {
+								loc := re.FindString(string(data))
+								cond = loc != ""
+								if cond {
+									matchText = safefs.TrimAndTruncateUTF8(loc, 400)
+								}
 							}
 						}
 					}
+					_ = f.Close()
 					if opts.Invert {
 						matched = !cond
 					} else {
@@ -370,12 +374,13 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 				}
 
 			case "log":
-				f, err := os.Open(resolvedPath)
+				f, info, err := openMonitorFileNoFollow(workspaceRoot, target, opts.HostMode)
 				if err != nil {
 					lastDetail = err.Error()
 				} else {
-					info, statErr := f.Stat()
-					if statErr == nil {
+					if !info.Mode().IsRegular() {
+						lastDetail = "target is not a regular file"
+					} else {
 						if info.Size() < logOffset {
 							logOffset = 0 // file was truncated or rotated
 						}
@@ -459,13 +464,59 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-func readLimitedPrefix(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+// openMonitorFileNoFollow re-validates confinement on every poll iteration and
+// opens the target without following symlinks (component-by-component from
+// workspaceRoot when hostMode is false, or O_NOFOLLOW from parent dir in hostMode).
+func openMonitorFileNoFollow(workspaceRoot, target string, hostMode bool) (*os.File, os.FileInfo, error) {
+	p, err := hostpath.Resolve(workspaceRoot, target, hostMode)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxBytes))
+	if !hostMode {
+		root := workspaceRoot
+		if realRoot, err := filepath.EvalSymlinks(workspaceRoot); err == nil {
+			root = realRoot
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil || !filepath.IsLocal(rel) || rel == "." {
+			return nil, nil, fmt.Errorf("%w: %q", safefs.ErrPathEscape, target)
+		}
+		rootDir, err := os.Open(root)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer rootDir.Close()
+		parentDir, err := safefs.OpenDirUnder(rootDir, filepath.Dir(rel), false, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer parentDir.Close()
+		f, err := safefs.OpenAtNoFollow(parentDir, filepath.Base(rel), syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
+		return f, info, nil
+	}
+	parentDir, err := os.Open(filepath.Dir(p))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer parentDir.Close()
+	f, err := safefs.OpenAtNoFollow(parentDir, filepath.Base(p), syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
 }
 
 func roundSec(d time.Duration) float64 {

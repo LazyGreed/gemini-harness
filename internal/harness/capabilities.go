@@ -38,6 +38,15 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 		source := strings.TrimSpace(argutil.Str(args, "source", ""))
 		content := argutil.Str(args, "content", "")
 		meta := stringMapFromArg(args["metadata"])
+		if app.secretVault != nil && app.SecretMaskingEnabled() {
+			content = app.maskText(content)
+			if source != "" {
+				source = app.maskText(source)
+			}
+			for k, v := range meta {
+				meta[k] = app.maskText(v)
+			}
+		}
 		entry, err := app.contextmode.Index(ctx, source, content, meta)
 		if err != nil {
 			return nil, fmt.Errorf("context_mode index: %w", err)
@@ -441,14 +450,19 @@ func (app *Application) callMachineRoute(ctx context.Context, name string, args 
 		}
 		return map[string]any{"ok": true, "machines": specs, "count": len(specs)}, nil
 	case "register":
+		wsRoot := strings.TrimSpace(argutil.Str(args, "workspace_root", ""))
+		transport := routing.MachineTransport(strings.TrimSpace(argutil.Str(args, "transport", string(routing.TransportLocal))))
+		if transport == routing.TransportLocal && wsRoot == "" {
+			wsRoot = app.Config().WorkspaceRoot
+		}
 		spec := routing.MachineSpec{
 			ID:            routing.MachineID(strings.TrimSpace(argutil.Str(args, "machine_id", ""))),
 			Label:         argutil.Str(args, "label", ""),
-			Transport:     routing.MachineTransport(strings.TrimSpace(argutil.Str(args, "transport", string(routing.TransportLocal)))),
+			Transport:     transport,
 			Host:          argutil.Str(args, "host", ""),
 			User:          argutil.Str(args, "user", ""),
 			Port:          argutil.Int(args, "port", 0, 0, 65535),
-			WorkspaceRoot: argutil.Str(args, "workspace_root", ""),
+			WorkspaceRoot: wsRoot,
 			Tags:          routing.StringValues(args["tags"]),
 			Enabled:       argutil.Bool(args, "enabled", true),
 		}
@@ -472,6 +486,9 @@ func (app *Application) callMachineRoute(ctx context.Context, name string, args 
 			Env:       routing.StringValues(args["env"]),
 			Stdin:     argutil.Str(args, "stdin", ""),
 			Timeout:   time.Duration(timeoutSec) * time.Second,
+		}
+		if spec, resolveErr := app.machines.Resolve(req.MachineID); resolveErr == nil && spec.Transport == routing.TransportSSH && !app.Config().AllowNetwork {
+			return nil, errors.New("machine_route exec: ssh execution is disabled by allow_network=false policy")
 		}
 		res, err := app.machineExec.Execute(ctx, req)
 		if err != nil {

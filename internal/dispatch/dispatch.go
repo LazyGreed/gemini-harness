@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -59,6 +60,7 @@ type Dispatcher struct {
 	beforeTool    func(context.Context, string, map[string]any) (map[string]any, error)
 	afterTool     func(context.Context, string, map[string]any, any) (any, error)
 	postProcess   func(context.Context, string, map[string]any, any) any
+	maskError     func(error) error
 	describeExtra func() map[string]any
 	piextLookup   func(toolName string) (Operation, bool)
 	batchSpiller  func(ctx context.Context, opName string, payload any) (any, bool)
@@ -118,6 +120,11 @@ func (d *Dispatcher) SetAfterTool(fn func(context.Context, string, map[string]an
 // SetPostProcessor configures deterministic output post-processing (masking + context indexing).
 func (d *Dispatcher) SetPostProcessor(fn func(context.Context, string, map[string]any, any) any) {
 	d.postProcess = fn
+}
+
+// SetErrorMasker configures an optional error masking hook applied to errors returned by Execute.
+func (d *Dispatcher) SetErrorMasker(fn func(error) error) {
+	d.maskError = fn
 }
 
 // SetDescribeExtra configures extra metadata merged into full describe responses.
@@ -231,8 +238,11 @@ func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) 
 		if err != nil {
 			return nil, err
 		}
-		if tool == "inspect" && !call.ReadOnly {
-			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.Op.Name, routeFor(call.ReadOnly))
+		if tool == "inspect" {
+			if !call.ReadOnly {
+				return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.Op.Name, routeFor(call.ReadOnly))
+			}
+			call.requireReadOnly = true
 		}
 		if tool == "act" && call.ReadOnly && len(call.Op.Actions) == 0 {
 			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.Op.Name, routeFor(call.ReadOnly))
@@ -601,9 +611,10 @@ func routeFor(readOnly bool) string {
 
 // PreparedCall holds a validated operation ready for Execute.
 type PreparedCall struct {
-	Op       Operation
-	Args     map[string]any
-	ReadOnly bool
+	Op              Operation
+	Args            map[string]any
+	ReadOnly        bool
+	requireReadOnly bool
 }
 
 // Prepare binds and validates arguments for operation name.
@@ -775,12 +786,61 @@ func editDistance(a, b string) int {
 	return prev[len(rb)]
 }
 
-// Execute runs a PreparedCall through project routing, tool hooks, backend dispatch, and receipt compaction.
+func cloneArgValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneArgMap(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		cp := make([]any, len(x))
+		for i, item := range x {
+			cp[i] = cloneArgValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func cloneArgMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = cloneArgValue(v)
+	}
+	return cp
+}
+
+func (d *Dispatcher) sanitizeError(ctx context.Context, opName string, args map[string]any, err error) error {
+	if err == nil {
+		return nil
+	}
+	if d.maskError != nil {
+		err = d.maskError(err)
+		if err == nil {
+			return nil
+		}
+	}
+	if d.postProcess != nil {
+		orig := err.Error()
+		if masked, ok := d.postProcess(ctx, opName, args, orig).(string); ok && masked != orig {
+			return errors.New(masked)
+		}
+	}
+	return err
+}
+
+// Execute runs a PreparedCall through tool hooks, policy enforcement, project routing, backend dispatch, and receipt compaction.
 func (d *Dispatcher) Execute(ctx context.Context, call PreparedCall, auditCall bool) (value any, err error) {
 	if auditCall {
 		started := time.Now()
 		defer func() { d.RecordValue("operation", call.Op.Name, CallSucceeded(value, err), started, value) }()
 	}
+	latchAttached := false
 	if !call.ReadOnly {
 		if d.latch.Err() != nil {
 			return nil, ErrEmergencyStop
@@ -790,6 +850,7 @@ func (d *Dispatcher) Execute(ctx context.Context, call PreparedCall, auditCall b
 		detach := context.AfterFunc(d.latch, cancel)
 		defer cancel()
 		defer detach()
+		latchAttached = true
 		if d.latch.Err() != nil {
 			return nil, ErrEmergencyStop
 		}
@@ -805,32 +866,61 @@ func (d *Dispatcher) Execute(ctx context.Context, call PreparedCall, auditCall b
 		return nil, fmt.Errorf("%s is unavailable", call.Op.Name)
 	}
 	callArgs := call.Args
+	if call.Op.backend != "piext" && d.beforeTool != nil {
+		mutated, hookErr := d.beforeTool(ctx, call.Op.Name, cloneArgMap(callArgs))
+		if hookErr != nil {
+			return nil, d.sanitizeError(ctx, call.Op.Name, callArgs, hookErr)
+		}
+		if mutated != nil && !reflect.DeepEqual(mutated, callArgs) {
+			rebindArgs := stripUntouchedCrossActionDefaults(call.Op, callArgs, mutated)
+			reprepared, prepErr := d.Prepare(call.Op.Name, rebindArgs)
+			if prepErr != nil {
+				return nil, d.sanitizeError(ctx, call.Op.Name, mutated, prepErr)
+			}
+			if !reprepared.ReadOnly {
+				if d.latch.Err() != nil {
+					return nil, ErrEmergencyStop
+				}
+				if call.requireReadOnly {
+					return nil, fmt.Errorf("inspect: operation %s must be called through %s", reprepared.Op.Name, routeFor(reprepared.ReadOnly))
+				}
+				if !latchAttached {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					detach := context.AfterFunc(d.latch, cancel)
+					defer cancel()
+					defer detach()
+					latchAttached = true
+					if d.latch.Err() != nil {
+						return nil, ErrEmergencyStop
+					}
+				}
+			}
+			call.ReadOnly = reprepared.ReadOnly
+			callArgs = reprepared.Args
+		}
+	}
+	preRouteArgs := callArgs
 	if d.projectRouter != nil {
 		routed, routeErr := d.projectRouter(ctx, call.Op.Name, callArgs)
 		if routeErr != nil {
-			return nil, routeErr
+			return nil, d.sanitizeError(ctx, call.Op.Name, callArgs, routeErr)
 		}
 		if routed != nil {
 			callArgs = routed
 		}
 	}
-	if call.Op.backend != "piext" && d.beforeTool != nil {
-		mutated, hookErr := d.beforeTool(ctx, call.Op.Name, callArgs)
-		if hookErr != nil {
-			return nil, hookErr
-		}
-		if mutated != nil {
-			callArgs = mutated
-		}
-	}
 	res, err := backend(ctx, call.Op.Name, callArgs)
 	if err != nil {
-		return res, err
+		if res != nil && d.postProcess != nil {
+			res = d.postProcess(ctx, call.Op.Name, callArgs, res)
+		}
+		return res, d.sanitizeError(ctx, call.Op.Name, callArgs, err)
 	}
 	if call.Op.backend != "piext" && d.afterTool != nil {
-		modified, hookErr := d.afterTool(ctx, call.Op.Name, callArgs, res)
+		modified, hookErr := d.afterTool(ctx, call.Op.Name, preRouteArgs, res)
 		if hookErr != nil {
-			return nil, hookErr
+			return nil, d.sanitizeError(ctx, call.Op.Name, preRouteArgs, hookErr)
 		}
 		if modified != nil {
 			res = modified
@@ -905,12 +995,15 @@ func (d *Dispatcher) validateBatchEntry(entry any, index int, parallel bool) (Pr
 	if err != nil {
 		return PreparedCall{}, name, fmt.Errorf("call %d: %w", index+1, err)
 	}
-	if parallel && !call.ReadOnly {
-		label := call.Op.Name
-		if act, ok := call.Args["action"].(string); ok && act != "" {
-			label = fmt.Sprintf("%s(%s)", call.Op.Name, act)
+	if parallel {
+		if !call.ReadOnly {
+			label := call.Op.Name
+			if act, ok := call.Args["action"].(string); ok && act != "" {
+				label = fmt.Sprintf("%s(%s)", call.Op.Name, act)
+			}
+			return PreparedCall{}, name, fmt.Errorf("call %d: %s is mutating; parallel batches require read-only operations (use act or batch)", index+1, label)
 		}
-		return PreparedCall{}, name, fmt.Errorf("call %d: %s is mutating; parallel batches require read-only operations (use act or batch)", index+1, label)
+		call.requireReadOnly = true
 	}
 	if parallel && call.Op.Name == "team_board" {
 		if waitSec, err := argutil.ParseInt(call.Args, "wait_sec", 0, 0, 1<<30); err != nil || waitSec > 0 {
@@ -1217,4 +1310,21 @@ func filterPiDescribeExtra(extra map[string]any, query string, compact bool) map
 		res["commands"] = cmds
 	}
 	return res
+}
+
+// stripUntouchedCrossActionDefaults removes default-populated keys from prev
+// that beforeTool did not modify so re-running Prepare after a hook mutation
+// does not reject untouched defaults belonging to other actions. Any key added
+// or modified by beforeTool is preserved and strictly validated by Prepare.
+func stripUntouchedCrossActionDefaults(op Operation, prev, mutated map[string]any) map[string]any {
+	out := make(map[string]any, len(mutated))
+	for k, v := range mutated {
+		if pv, existed := prev[k]; existed && reflect.DeepEqual(pv, v) {
+			if arg, ok := op.Arguments[k]; ok && arg.Default != nil && reflect.DeepEqual(v, arg.Default) {
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
 }

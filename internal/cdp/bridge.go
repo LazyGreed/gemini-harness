@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 // BridgeStatus summarizes the live WebExtension browser bridge state.
@@ -131,11 +133,22 @@ func isAllowedBridgeOrigin(origin string) bool {
 	if origin == "" {
 		return true
 	}
-	lower := strings.ToLower(origin)
-	return strings.HasPrefix(lower, "moz-extension://") ||
-		strings.HasPrefix(lower, "chrome-extension://") ||
-		strings.HasPrefix(lower, "http://127.0.0.1") ||
-		strings.HasPrefix(lower, "http://localhost")
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(origin, "?#") {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "moz-extension", "chrome-extension":
+		return u.Hostname() != "" && u.Port() == ""
+	case "http":
+		if _, ok := netguard.ParseOrigin(strings.ToLower(origin)); !ok {
+			return false
+		}
+		host := strings.ToLower(u.Hostname())
+		return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	default:
+		return false
+	}
 }
 
 // ServeHTTP handles loopback WebSocket upgrades from the browser-bridge extension.
@@ -334,10 +347,7 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 		if len(rawBytes) == 0 {
 			return nil, errors.New("bridge screenshot decoded to 0 bytes")
 		}
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(outPath, rawBytes, 0o644); err != nil {
+		if err := c.writeScreenshotFile(outPath, rawBytes); err != nil {
 			return nil, err
 		}
 		if inlineImage || rawPath == "" {

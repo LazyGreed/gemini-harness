@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,10 +31,25 @@ func systemdStopUser(ctx context.Context, username string) error {
 	return nil
 }
 
-// ReloadConfig atomically reloads allow_users, tokens, and timeouts from disk,
-// reloads OAuth state, and purges in-memory OAuth tokens/codes for revoked users.
+func userTokenFingerprints(bindings []tokenBinding) map[string][]string {
+	byUser := make(map[string][]string)
+	for _, b := range bindings {
+		byUser[b.user] = append(byUser[b.user], hex.EncodeToString(b.hash))
+	}
+	for u := range byUser {
+		slices.Sort(byUser[u])
+	}
+	return byUser
+}
+
+// ReloadConfig atomically reloads allow_users, tokens, dashboard auth, proxy trust, and timeouts from disk,
+// reloads OAuth state, and purges OAuth tokens/codes for revoked or token-rotated users.
 func (s *Server) ReloadConfig(path string) error {
 	next, err := LoadConfig(path)
+	if err != nil {
+		return err
+	}
+	clientIPFn, err := buildClientIPFunc(next.TrustedProxyCIDRs, next.TrustCloudflare)
 	if err != nil {
 		return err
 	}
@@ -46,13 +62,26 @@ func (s *Server) ReloadConfig(path string) error {
 		sum := sha256.Sum256([]byte(tok))
 		bindings = append(bindings, tokenBinding{hash: sum[:], user: u})
 	}
+	newFingerprints := userTokenFingerprints(bindings)
+
 	s.mu.Lock()
+	oldFingerprints := userTokenFingerprints(s.tokens)
+	rotatedUsers := make(map[string]bool)
+	for u, oldHashes := range oldFingerprints {
+		if !slices.Equal(oldHashes, newFingerprints[u]) {
+			rotatedUsers[u] = true
+		}
+	}
 	s.cfg.AllowUsers = next.AllowUsers
 	s.cfg.Tokens = next.Tokens
+	s.cfg.DashboardToken = next.DashboardToken
+	s.cfg.TrustedProxyCIDRs = next.TrustedProxyCIDRs
+	s.cfg.TrustCloudflare = next.TrustCloudflare
 	s.cfg.IdleTimeoutMin = next.IdleTimeoutMin
 	s.cfg.WakeTimeoutSec = next.WakeTimeoutSec
 	s.allowed = allowed
 	s.tokens = bindings
+	s.dashboardTokenHash = hashDashboardToken(next.DashboardToken)
 	for u := range s.proxies {
 		if !allowed[u] {
 			delete(s.proxies, u)
@@ -60,10 +89,14 @@ func (s *Server) ReloadConfig(path string) error {
 	}
 	s.mu.Unlock()
 
+	if s.limiter != nil {
+		s.limiter.SetClientIP(clientIPFn)
+	}
+
 	if err := s.loadOAuthState(); err != nil {
 		return err
 	}
-	return s.purgeDisallowedOAuthState(allowed)
+	return s.purgeRevokedOAuthState(allowed, rotatedUsers)
 }
 
 func (s *Server) workerIsIdle(ctx context.Context, sockPath string) bool {
@@ -173,7 +206,7 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 
 	res := ManageUserResult{Action: action, Username: username, ConfigPath: configPath}
 	switch action {
-	case "add-user", "rotate-token":
+	case "add-user":
 		for tok, u := range cfg.Tokens {
 			if u == username {
 				delete(cfg.Tokens, tok)
@@ -184,6 +217,22 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 		if !slices.Contains(cfg.AllowUsers, username) {
 			cfg.AllowUsers = append(cfg.AllowUsers, username)
 			slices.Sort(cfg.AllowUsers)
+		}
+		res.Token = newTok
+	case "rotate-token":
+		for tok, u := range cfg.Tokens {
+			if u == username {
+				delete(cfg.Tokens, tok)
+			}
+		}
+		newTok := "ghs_" + oauth.RandomToken(32)
+		cfg.Tokens[newTok] = username
+		if !slices.Contains(cfg.AllowUsers, username) {
+			cfg.AllowUsers = append(cfg.AllowUsers, username)
+			slices.Sort(cfg.AllowUsers)
+		}
+		if err := purgeUserFromStateFile(ctx, cfg.StatePath, username); err != nil {
+			return ManageUserResult{}, fmt.Errorf("hub: purge OAuth state for %s: %w", username, err)
 		}
 		res.Token = newTok
 	case "revoke-user":

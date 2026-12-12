@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -344,6 +345,74 @@ func (v *SecretVault) tokenFor(kind, secret string) string {
 	return tok
 }
 
+type vaultEntry struct {
+	val string
+	tok string
+}
+
+func (v *SecretVault) knownEntries() []vaultEntry {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if len(v.valToToken) == 0 {
+		return nil
+	}
+	entries := make([]vaultEntry, 0, len(v.valToToken))
+	for val, tok := range v.valToToken {
+		if val != "" {
+			entries = append(entries, vaultEntry{val: val, tok: tok})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if len(entries[i].val) != len(entries[j].val) {
+			return len(entries[i].val) > len(entries[j].val)
+		}
+		return entries[i].val < entries[j].val
+	})
+	return entries
+}
+
+func (v *SecretVault) maskKnownVaulted(input string) (string, int) {
+	if v == nil || input == "" {
+		return input, 0
+	}
+	entries := v.knownEntries()
+	if len(entries) == 0 {
+		return input, 0
+	}
+	out := input
+	total := 0
+	for _, e := range entries {
+		if strings.Contains(out, e.val) {
+			n := strings.Count(out, e.val)
+			out = strings.ReplaceAll(out, e.val, e.tok)
+			total += n
+		}
+	}
+	return out, total
+}
+
+func (v *SecretVault) maskKnownReflectValue(rv reflect.Value) (reflect.Value, int) {
+	if !rv.IsValid() {
+		return rv, 0
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		masked, n := v.maskKnownVaulted(rv.String())
+		if n == 0 {
+			return rv, 0
+		}
+		v.maskedCount.Add(uint64(n))
+		return reflect.ValueOf(masked).Convert(rv.Type()), n
+	case reflect.Interface:
+		if rv.IsNil() {
+			return rv, 0
+		}
+		return v.maskKnownReflectValue(rv.Elem())
+	default:
+		return rv, 0
+	}
+}
+
 // MaskString replaces all rule-matched secrets in input with stable in-memory placeholders.
 func (v *SecretVault) MaskString(input string) (string, int) {
 	if v == nil || input == "" {
@@ -423,6 +492,10 @@ func (v *SecretVault) MaskString(input string) (string, int) {
 			out = b.String()
 		}
 	}
+	if knownMasked, kn := v.maskKnownVaulted(out); kn > 0 {
+		out = knownMasked
+		total += kn
+	}
 	if total > 0 {
 		v.maskedCount.Add(uint64(total))
 	}
@@ -463,10 +536,20 @@ func (v *SecretVault) MaskValue(val any) (any, int) {
 		var out map[string]any
 		total := 0
 		for k, item := range x {
+			var masked any
+			var n int
 			if skipMaskKeys[k] {
-				continue
+				if s, ok := item.(string); ok {
+					var ks string
+					ks, n = v.maskKnownVaulted(s)
+					if n > 0 {
+						v.maskedCount.Add(uint64(n))
+						masked = ks
+					}
+				}
+			} else {
+				masked, n = v.MaskValue(item)
 			}
-			masked, n := v.MaskValue(item)
 			if n > 0 {
 				if out == nil {
 					out = make(map[string]any, len(x))
@@ -580,10 +663,16 @@ func (v *SecretVault) maskReflectValue(rv reflect.Value, visited map[uintptr]boo
 		rt := rv.Type()
 		for i := 0; i < rv.NumField(); i++ {
 			sf := rt.Field(i)
-			if !sf.IsExported() || shouldSkipStructField(sf) {
+			if !sf.IsExported() {
 				continue
 			}
-			masked, n := v.maskReflectValue(rv.Field(i), visited)
+			var masked reflect.Value
+			var n int
+			if shouldSkipStructField(sf) {
+				masked, n = v.maskKnownReflectValue(rv.Field(i))
+			} else {
+				masked, n = v.maskReflectValue(rv.Field(i), visited)
+			}
 			if n > 0 {
 				if !out.IsValid() {
 					out = reflect.New(rt).Elem()
@@ -657,10 +746,13 @@ func (v *SecretVault) maskReflectValue(rv reflect.Value, visited map[uintptr]boo
 		iter := rv.MapRange()
 		for iter.Next() {
 			k := iter.Key()
+			var masked reflect.Value
+			var n int
 			if k.Kind() == reflect.String && skipMaskKeys[k.String()] {
-				continue
+				masked, n = v.maskKnownReflectValue(iter.Value())
+			} else {
+				masked, n = v.maskReflectValue(iter.Value(), visited)
 			}
-			masked, n := v.maskReflectValue(iter.Value(), visited)
 			if n > 0 {
 				if !out.IsValid() {
 					out = reflect.MakeMapWithSize(rv.Type(), rv.Len())
@@ -693,6 +785,9 @@ func (v *SecretVault) UnmaskValue(val any) any {
 	case map[string]any:
 		var out map[string]any
 		for k, item := range x {
+			if skipMaskKeys[k] {
+				continue
+			}
 			unmasked := v.UnmaskValue(item)
 			if sOrig, ok := item.(string); ok {
 				if sNew, ok2 := unmasked.(string); ok2 && sNew != sOrig {

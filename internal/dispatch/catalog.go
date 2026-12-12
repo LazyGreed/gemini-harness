@@ -825,6 +825,13 @@ func (op Operation) resolveAction(args map[string]any) (string, bool, error) {
 			}
 		}
 	}
+	if op.Name == "lsp_query" {
+		if rawCmd, exists := args["server_cmd"]; exists && rawCmd != nil {
+			if strings.TrimSpace(fmt.Sprint(rawCmd)) != "" {
+				readOnly = false
+			}
+		}
+	}
 	args["action"] = action
 	return action, readOnly, nil
 }

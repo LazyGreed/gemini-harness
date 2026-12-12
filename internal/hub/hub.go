@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -47,16 +48,19 @@ const (
 
 // Config configures the single-port multi-user hub.
 type Config struct {
-	Listen          string            `toml:"listen"`
-	DashboardListen string            `toml:"dashboard_listen"`
-	PublicURL       string            `toml:"public_url"`
-	SocketDir       string            `toml:"socket_dir"`
-	StatePath       string            `toml:"state_path"`
-	AllowUsers      []string          `toml:"allow_users"`
-	Tokens          map[string]string `toml:"tokens"` // bearer_token -> linux_username
-	MinUID          int               `toml:"min_uid"`
-	IdleTimeoutMin  int               `toml:"idle_timeout_min"`
-	WakeTimeoutSec  int               `toml:"wake_timeout_sec"`
+	Listen            string            `toml:"listen"`
+	DashboardListen   string            `toml:"dashboard_listen"`
+	DashboardToken    string            `toml:"dashboard_token"`
+	PublicURL         string            `toml:"public_url"`
+	SocketDir         string            `toml:"socket_dir"`
+	StatePath         string            `toml:"state_path"`
+	AllowUsers        []string          `toml:"allow_users"`
+	Tokens            map[string]string `toml:"tokens"` // bearer_token -> linux_username
+	TrustedProxyCIDRs []string          `toml:"trusted_proxy_cidrs"`
+	TrustCloudflare   bool              `toml:"trust_cloudflare"`
+	MinUID            int               `toml:"min_uid"`
+	IdleTimeoutMin    int               `toml:"idle_timeout_min"`
+	WakeTimeoutSec    int               `toml:"wake_timeout_sec"`
 
 	// Optional dependency hooks for testing; ignored by TOML encoding/decoding.
 	LookupUID   func(username string) (int, error)          `toml:"-"`
@@ -108,6 +112,12 @@ func (c *Config) Validate() error {
 		if err := oauth.ValidateLoopbackListen(dash); err != nil {
 			return fmt.Errorf("hub: invalid dashboard_listen: %w", err)
 		}
+		if strings.TrimSpace(c.DashboardToken) == "" {
+			return errors.New("hub: dashboard_token is required when dashboard_listen is set")
+		}
+	}
+	if _, err := oauth.ParseTrustedProxyCIDRs(c.TrustedProxyCIDRs); err != nil {
+		return fmt.Errorf("hub: %w", err)
 	}
 	for _, u := range c.AllowUsers {
 		if !validLinuxUsername(u) {
@@ -151,27 +161,60 @@ type tokenBinding struct {
 
 // Server is the single-port reverse-proxy and auth router.
 type Server struct {
-	cfg        Config
-	configPath string
-	allowed    map[string]bool
-	tokens     []tokenBinding
-	lookupUID  func(username string) (int, error)
-	wakeUser   func(ctx context.Context, username string) error
-	stopUser   func(ctx context.Context, username string) error
-	now        func() time.Time
-	mu         sync.Mutex
-	proxies    map[string]*httputil.ReverseProxy
-	lastActive map[string]time.Time
-	oauthMu    sync.Mutex
-	oauth      oauthState
-	codes      map[string]authCodeRecord
-	csrf       *oauth.CSRFStore
-	limiter    *oauth.RateLimiter
+	cfg                Config
+	configPath         string
+	allowed            map[string]bool
+	tokens             []tokenBinding
+	dashboardTokenHash []byte
+	lookupUID          func(username string) (int, error)
+	wakeUser           func(ctx context.Context, username string) error
+	stopUser           func(ctx context.Context, username string) error
+	now                func() time.Time
+	mu                 sync.Mutex
+	proxies            map[string]*httputil.ReverseProxy
+	lastActive         map[string]time.Time
+	oauthMu            sync.Mutex
+	oauth              oauthState
+	codes              map[string]authCodeRecord
+	csrf               *oauth.CSRFStore
+	dashCSRF           *oauth.CSRFStore
+	limiter            *oauth.RateLimiter
+	maxClients         int
+}
+
+func buildClientIPFunc(cidrs []string, trustCloudflare bool) (func(*http.Request) string, error) {
+	prefixes, err := oauth.ParseTrustedProxyCIDRs(cidrs)
+	if err != nil {
+		return nil, err
+	}
+	if len(prefixes) == 0 && trustCloudflare {
+		prefixes = []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/32"),
+			netip.MustParsePrefix("::1/128"),
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil, nil
+	}
+	return oauth.TrustedProxyClientIP(prefixes, trustCloudflare), nil
+}
+
+func hashDashboardToken(raw string) []byte {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return sum[:]
 }
 
 // New creates a validated hub Server.
 func New(cfg Config) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	clientIPFn, err := buildClientIPFunc(cfg.TrustedProxyCIDRs, cfg.TrustCloudflare)
+	if err != nil {
 		return nil, err
 	}
 	allowed := make(map[string]bool, len(cfg.AllowUsers))
@@ -202,17 +245,20 @@ func New(cfg Config) (*Server, error) {
 		nowFn = time.Now
 	}
 	srv := &Server{
-		cfg:        cfg,
-		allowed:    allowed,
-		tokens:     bindings,
-		lookupUID:  lookupUID,
-		wakeUser:   wakeUser,
-		stopUser:   stopUser,
-		now:        nowFn,
-		proxies:    make(map[string]*httputil.ReverseProxy),
-		lastActive: make(map[string]time.Time),
-		csrf:       oauth.NewCSRFStore(csrfTokenTTL),
-		limiter:    oauth.NewRateLimiter(rateLimitWindow, rateLimitMaxHits),
+		cfg:                cfg,
+		allowed:            allowed,
+		tokens:             bindings,
+		dashboardTokenHash: hashDashboardToken(cfg.DashboardToken),
+		lookupUID:          lookupUID,
+		wakeUser:           wakeUser,
+		stopUser:           stopUser,
+		now:                nowFn,
+		proxies:            make(map[string]*httputil.ReverseProxy),
+		lastActive:         make(map[string]time.Time),
+		csrf:               oauth.NewBoundedCSRFStore(csrfTokenTTL, maxOAuthCSRFTokens),
+		dashCSRF:           oauth.NewBoundedCSRFStore(csrfTokenTTL, maxDashboardCSRFTokens),
+		limiter:            oauth.NewRateLimiterWithClientIP(rateLimitWindow, rateLimitMaxHits, clientIPFn),
+		maxClients:         maxRegisteredClients,
 	}
 	if err := srv.loadOAuthState(); err != nil {
 		return nil, err

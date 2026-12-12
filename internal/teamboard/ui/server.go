@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -29,12 +30,15 @@ const (
 type ServerOptions struct {
 	Host             string
 	AllowNonLoopback bool
+	AuthToken        string
 }
 
 // Server serves the dedicated Team Board dashboard UI, JSON endpoints, and SSE stream.
 type Server struct {
 	host             string
 	allowNonLoopback bool
+	requireAuth      bool
+	authTokenHash    [32]byte
 	token            string
 	provider         Provider
 	poster           PostActions
@@ -51,6 +55,10 @@ func NewServer(provider Provider, opts ServerOptions) (*Server, error) {
 	if host == "" {
 		return nil, errors.New("teamboard ui: host is required")
 	}
+	authToken := strings.TrimSpace(opts.AuthToken)
+	if opts.AllowNonLoopback && authToken == "" {
+		return nil, errors.New("teamboard ui: AuthToken is required when AllowNonLoopback is enabled")
+	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, fmt.Errorf("generate csrf token: %w", err)
@@ -63,14 +71,19 @@ func NewServer(provider Provider, opts ServerOptions) (*Server, error) {
 	if v, ok := provider.(OperatorActions); ok {
 		op = v
 	}
-	return &Server{
+	s := &Server{
 		host:             host,
 		allowNonLoopback: opts.AllowNonLoopback,
 		token:            hex.EncodeToString(raw),
 		provider:         provider,
 		poster:           poster,
 		operator:         op,
-	}, nil
+	}
+	if authToken != "" {
+		s.requireAuth = true
+		s.authTokenHash = sha256.Sum256([]byte(authToken))
+	}
+	return s, nil
 }
 
 // NewLocalServer creates a local operator UIServer backed by mgr.
@@ -122,6 +135,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		peer, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil || !net.ParseIP(peer).IsLoopback() || r.Host != s.host || hasForwardingHeaders(r.Header) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+	}
+
+	if s.requireAuth && r.URL.Path != "/healthz" {
+		if !s.isAuthorized(r) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="Team Board UI", charset="UTF-8"`)
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+			} else {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			}
 			return
 		}
 	}
@@ -235,6 +260,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) isAuthorized(r *http.Request) bool {
+	if !s.requireAuth {
+		return true
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		parts := strings.SplitN(auth, " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			if tok := strings.TrimSpace(parts[1]); tok != "" {
+				sum := sha256.Sum256([]byte(tok))
+				if subtle.ConstantTimeCompare(sum[:], s.authTokenHash[:]) == 1 {
+					return true
+				}
+			}
+		}
+	}
+	if user, pass, ok := r.BasicAuth(); ok {
+		cand := strings.TrimSpace(pass)
+		if cand == "" {
+			cand = strings.TrimSpace(user)
+		}
+		if cand != "" {
+			sum := sha256.Sum256([]byte(cand))
+			if subtle.ConstantTimeCompare(sum[:], s.authTokenHash[:]) == 1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter) {

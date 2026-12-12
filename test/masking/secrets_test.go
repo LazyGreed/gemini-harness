@@ -99,10 +99,11 @@ func TestSecretVaultMaskValueStructsPointersAndTypedSlices(t *testing.T) {
 	}
 
 	secretKey := "sk-live-AbCdEfGhIjKlMnOpQrStUvWx"
+	skipSecret := "sk-proj-skipmaskfield9876543210abcdef"
 	secretTok := "ghp_1234567890abcdefABCDEF1234567890"
 	orig := &diffResult{
 		Text:   "diff line: OPENAI_API_KEY=" + secretKey,
-		SHA256: secretKey, // skipMaskKeys protects sha256
+		SHA256: skipSecret, // skipMaskKeys protects sha256 from regex matching
 		Hits: []nestedHit{
 			{Excerpt: "token=" + secretTok, Source: "git:diff"},
 		},
@@ -133,7 +134,7 @@ func TestSecretVaultMaskValueStructsPointersAndTypedSlices(t *testing.T) {
 	if strings.Contains(maskedPtr.Metadata["note"], secretKey) {
 		t.Fatalf("typed map leaked secret: %q", maskedPtr.Metadata["note"])
 	}
-	if maskedPtr.SHA256 != secretKey {
+	if maskedPtr.SHA256 != skipSecret {
 		t.Fatalf("skipMaskKeys field SHA256 should remain untouched, got %q", maskedPtr.SHA256)
 	}
 	rawJSON, err := json.Marshal(maskedPtr)

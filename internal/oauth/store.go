@@ -155,6 +155,17 @@ func WriteBytesRoot(root *os.Root, dirName, name string, raw []byte, mode os.Fil
 	return nil
 }
 
+// EncodedJSONSize returns the serialized byte length of data using the same JSON encoder as WriteJSONRoot.
+func EncodedJSONSize(data any) (int64, error) {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(data); err != nil {
+		return 0, err
+	}
+	return int64(encoded.Len()), nil
+}
+
 // WriteJSONRoot encodes data as JSON (bounded by max) and publishes it atomically inside root.
 func WriteJSONRoot(root *os.Root, dirName, name string, data any, max int64, syncDir func(*os.File) error) error {
 	var encoded bytes.Buffer

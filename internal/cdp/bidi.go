@@ -728,10 +728,7 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		if err != nil {
 			return nil, fmt.Errorf("decode screenshot: %w", err)
 		}
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(outPath, rawBytes, 0o644); err != nil {
+		if err := c.writeScreenshotFile(outPath, rawBytes); err != nil {
 			return nil, err
 		}
 		if inlineImage || rawPath == "" {

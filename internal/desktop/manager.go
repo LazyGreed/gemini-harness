@@ -16,10 +16,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 const (
@@ -39,12 +41,59 @@ type Config struct {
 }
 
 type Manager struct {
-	cfg     Config
-	private string
-	session string
-	gate    chan struct{}
-	closed  bool
-	child   *desktopProcess
+	cfg            Config
+	private        string
+	session        string
+	gate           chan struct{}
+	closed         bool
+	child          *desktopProcess
+	cdpPortMu      sync.Mutex
+	blockedCDPPort uint16
+}
+
+func (m *Manager) syncBlockedCDPPort(port uint16) {
+	m.cdpPortMu.Lock()
+	defer m.cdpPortMu.Unlock()
+	if port == 0 {
+		if m.blockedCDPPort != 0 {
+			netguard.UnregisterBlockedLoopbackPort(m.blockedCDPPort)
+			m.blockedCDPPort = 0
+		}
+		return
+	}
+	if m.blockedCDPPort != 0 && m.blockedCDPPort != port {
+		netguard.UnregisterBlockedLoopbackPort(m.blockedCDPPort)
+	}
+	netguard.RegisterBlockedLoopbackPort(port)
+	m.blockedCDPPort = port
+}
+
+func (m *Manager) clearBlockedCDPPort() {
+	m.syncBlockedCDPPort(0)
+}
+
+func extractCDPPort(v any) uint16 {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 && n <= 65535 && n == float64(uint16(n)) {
+			return uint16(n)
+		}
+	case int:
+		if n > 0 && n <= 65535 {
+			return uint16(n)
+		}
+	case int64:
+		if n > 0 && n <= 65535 {
+			return uint16(n)
+		}
+	case uint16:
+		return n
+	case json.Number:
+		if parsed, err := n.Int64(); err == nil && parsed > 0 && parsed <= 65535 {
+			return uint16(parsed)
+		}
+	}
+	return 0
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -344,6 +393,7 @@ func (m *Manager) Close() error {
 		var result map[string]any
 		_ = driverRPC(ctx, m.cfg.SocketPath, driverRequest{Method: "session_end", SessionID: m.session, ClientKind: "cli"}, &result)
 	}
+	m.clearBlockedCDPPort()
 	m.closed = true
 	return nil
 }
@@ -411,6 +461,7 @@ func (m *Manager) controlPath() string {
 
 func (m *Manager) control(ctx context.Context, req controlRequest) (map[string]any, error) {
 	if _, err := os.Lstat(m.controlPath()); os.IsNotExist(err) {
+		m.clearBlockedCDPPort()
 		return nil, errStopped
 	} else if err != nil {
 		return nil, err
@@ -426,6 +477,7 @@ func (m *Manager) control(ctx context.Context, req controlRequest) (map[string]a
 	var result map[string]any
 	if err := exchange(ctx, m.controlPath(), req, &result); err != nil {
 		if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrNotExist) {
+			m.clearBlockedCDPPort()
 			return nil, errStopped
 		}
 		return nil, err
@@ -435,6 +487,18 @@ func (m *Manager) control(ctx context.Context, req controlRequest) (map[string]a
 			return nil, fmt.Errorf("desktop control %s: %w", req.Op, errVal)
 		}
 		return nil, fmt.Errorf("desktop control %s: %v", req.Op, result["error"])
+	}
+	switch req.Op {
+	case "browser":
+		m.syncBlockedCDPPort(extractCDPPort(result["cdp_port"]))
+	case "ping":
+		if browser, ok := result["browser"].(map[string]any); ok && browser["running"] == true {
+			m.syncBlockedCDPPort(extractCDPPort(browser["cdp_port"]))
+		} else {
+			m.clearBlockedCDPPort()
+		}
+	case "stop":
+		m.clearBlockedCDPPort()
 	}
 	return result, nil
 }

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -36,6 +38,9 @@ var ErrForcePush = errors.New("force push is not allowed")
 
 // ErrAmendPublished is returned when --amend targets a commit already on a remote.
 var ErrAmendPublished = errors.New("cannot amend a commit that has been published")
+
+// ErrDisallowedRemote is returned when a remote name or resolved remote URL violates policy.
+var ErrDisallowedRemote = errors.New("disallowed git remote")
 
 // CommandError describes a failed Git invocation.
 type CommandError struct {
@@ -948,10 +953,6 @@ func (r *Repo) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 	if opts.Force {
 		return PushResult{}, ErrForcePush
 	}
-	remote, err := normalizeRemote(opts.Remote)
-	if err != nil {
-		return PushResult{}, err
-	}
 	refspecs := make([]string, 0, len(opts.Refspecs))
 	for _, spec := range opts.Refspecs {
 		spec = strings.TrimSpace(spec)
@@ -962,6 +963,10 @@ func (r *Repo) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 			return PushResult{}, ErrForcePush
 		}
 		refspecs = append(refspecs, spec)
+	}
+	remote, err := r.resolveConfiguredRemote(ctx, opts.Remote, true)
+	if err != nil {
+		return PushResult{}, err
 	}
 	args := []string{"push", "--porcelain"}
 	if opts.SetUpstream {
@@ -991,7 +996,7 @@ type FetchResult struct {
 
 // Fetch updates remote-tracking refs without modifying the working tree.
 func (r *Repo) Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
-	remote, err := normalizeRemote(opts.Remote)
+	remote, err := r.resolveConfiguredRemote(ctx, opts.Remote, false)
 	if err != nil {
 		return FetchResult{}, err
 	}
@@ -1031,7 +1036,7 @@ type PullResult struct {
 
 // Pull integrates remote changes using --ff-only by default (or --rebase when requested).
 func (r *Repo) Pull(ctx context.Context, opts PullOptions) (PullResult, error) {
-	remote, err := normalizeRemote(opts.Remote)
+	remote, err := r.resolveConfiguredRemote(ctx, opts.Remote, false)
 	if err != nil {
 		return PullResult{}, err
 	}
@@ -1282,7 +1287,127 @@ func normalizeRemote(raw string) (string, error) {
 	if remote == "" {
 		return "origin", nil
 	}
-	return validateRequiredGitArg("remote", remote)
+	remote, err := validateRequiredGitArg("remote", remote)
+	if err != nil {
+		return "", err
+	}
+	// Reject inline URLs, remote-helper prefixes (ext::, fd::), local paths, and whitespace.
+	if strings.Contains(remote, "://") ||
+		strings.Contains(remote, "::") ||
+		strings.ContainsAny(remote, ":\\ \t") ||
+		strings.HasPrefix(remote, "/") ||
+		strings.HasPrefix(remote, ".") ||
+		strings.Contains(remote, "..") {
+		return "", fmt.Errorf("%w: remote %q must be a configured remote name, not a URL or path", ErrDisallowedRemote, raw)
+	}
+	return remote, nil
+}
+
+func (r *Repo) resolveConfiguredRemote(ctx context.Context, raw string, forPush bool) (string, error) {
+	remote, err := normalizeRemote(raw)
+	if err != nil {
+		return "", err
+	}
+	res, err := r.exec(ctx, "remote")
+	if err != nil {
+		return "", fmt.Errorf("list configured git remotes: %w", err)
+	}
+	found := false
+	for _, line := range strings.Split(res.stdout, "\n") {
+		if strings.TrimSpace(line) == remote {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("%w: remote %q is not configured", ErrDisallowedRemote, remote)
+	}
+	urlArgs := []string{"remote", "get-url", "--all"}
+	if forPush {
+		urlArgs = append(urlArgs, "--push")
+	}
+	urlArgs = append(urlArgs, remote)
+	urlRes, err := r.exec(ctx, urlArgs...)
+	if err != nil {
+		return "", fmt.Errorf("resolve git remote %q URL: %w", remote, err)
+	}
+	var urls []string
+	for _, line := range strings.Split(urlRes.stdout, "\n") {
+		if u := strings.TrimSpace(line); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	if len(urls) == 0 {
+		return "", fmt.Errorf("%w: remote %q has no configured URL", ErrDisallowedRemote, remote)
+	}
+	for _, rawURL := range urls {
+		if err := validateRemoteURL(ctx, rawURL); err != nil {
+			return "", fmt.Errorf("remote %q URL %q: %w", remote, rawURL, err)
+		}
+	}
+	return remote, nil
+}
+
+func validateRemoteURL(ctx context.Context, rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return fmt.Errorf("%w: empty or control characters in remote URL", ErrDisallowedRemote)
+	}
+	if strings.Contains(trimmed, "::") {
+		return fmt.Errorf("%w: remote helper syntax is not allowed", ErrDisallowedRemote)
+	}
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("%w: invalid remote URL: %v", ErrDisallowedRemote, err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
+		case "https":
+			if strings.TrimSpace(u.Hostname()) == "" {
+				return fmt.Errorf("%w: missing host in https remote URL", ErrDisallowedRemote)
+			}
+			if err := netguard.ValidateFetchURL(ctx, u); err != nil {
+				return fmt.Errorf("%w: %v", ErrDisallowedRemote, err)
+			}
+			return nil
+		case "ssh":
+			host := strings.TrimSpace(u.Hostname())
+			if host == "" {
+				return fmt.Errorf("%w: missing host in ssh remote URL", ErrDisallowedRemote)
+			}
+			if err := netguard.ValidateFetchURL(ctx, &url.URL{Scheme: "https", Host: u.Host}); err != nil {
+				return fmt.Errorf("%w: %v", ErrDisallowedRemote, err)
+			}
+			return nil
+		default:
+			return fmt.Errorf("%w: protocol %q is not allowed (only https and ssh are permitted)", ErrDisallowedRemote, scheme)
+		}
+	}
+	// Accept SCP-like SSH syntax ([user@]host:path) while rejecting local paths.
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, ".") {
+		return fmt.Errorf("%w: local path remotes are not allowed", ErrDisallowedRemote)
+	}
+	colonIdx := strings.IndexByte(trimmed, ':')
+	if colonIdx <= 0 {
+		return fmt.Errorf("%w: local path remotes are not allowed", ErrDisallowedRemote)
+	}
+	hostPart := trimmed[:colonIdx]
+	pathPart := trimmed[colonIdx+1:]
+	if strings.ContainsAny(hostPart, "/\\") || pathPart == "" || strings.HasPrefix(pathPart, "//") {
+		return fmt.Errorf("%w: invalid SCP-like SSH remote URL", ErrDisallowedRemote)
+	}
+	if atIdx := strings.LastIndexByte(hostPart, '@'); atIdx >= 0 {
+		hostPart = hostPart[atIdx+1:]
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(hostPart, "]"), "[")
+	if host == "" || strings.HasPrefix(host, "-") {
+		return fmt.Errorf("%w: invalid host in SSH remote URL", ErrDisallowedRemote)
+	}
+	if err := netguard.ValidateFetchHost(ctx, host); err != nil {
+		return fmt.Errorf("%w: %v", ErrDisallowedRemote, err)
+	}
+	return nil
 }
 
 func validateRequiredGitArg(label, raw string) (string, error) {
@@ -1345,6 +1470,7 @@ func (r *Repo) exec(ctx context.Context, args ...string) (execResult, error) {
 func (r *Repo) execRemote(ctx context.Context, args ...string) (execResult, error) {
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
+		"GIT_ALLOW_PROTOCOL=https:ssh",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_PAGER=cat",

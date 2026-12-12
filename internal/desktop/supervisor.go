@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 // RunInternal dispatches the native desktop supervisor before normal CLI initialization.
@@ -468,8 +470,10 @@ func (s *supervisor) browser(ctx context.Context, target string) (map[string]any
 		if err != nil {
 			return nil, err
 		}
+		netguard.RegisterBlockedLoopbackPort(uint16(cdpPort))
 		argv := s.browserArgs(browserBin, target, cdpPort)
 		if err := s.spawnService("chromium", argv); err != nil {
+			netguard.UnregisterBlockedLoopbackPort(uint16(cdpPort))
 			return nil, err
 		}
 		proc, s.browserURL, s.browserCDPPort = s.services["chromium"], target, cdpPort
@@ -512,6 +516,9 @@ func (s *supervisor) browser(ctx context.Context, target string) (map[string]any
 	if err != nil {
 		if !alreadyRunning {
 			terminate(proc)
+			if s.browserCDPPort > 0 && s.browserCDPPort <= 65535 {
+				netguard.UnregisterBlockedLoopbackPort(uint16(s.browserCDPPort))
+			}
 			s.browserCDPPort = 0
 		}
 		return nil, err
@@ -532,6 +539,10 @@ func terminate(p *desktopProcess) {
 }
 
 func (s *supervisor) shutdown() {
+	if s.browserCDPPort > 0 && s.browserCDPPort <= 65535 {
+		netguard.UnregisterBlockedLoopbackPort(uint16(s.browserCDPPort))
+		s.browserCDPPort = 0
+	}
 	if s.listener != nil {
 		s.listener.Close()
 	}

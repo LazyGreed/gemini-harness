@@ -51,19 +51,100 @@ type ServerStatus struct {
 	OpenDocs  int        `json:"open_docs"`
 }
 
+// allowedLSPBinaries lists known-safe LSP server executables permitted via bare
+// server_cmd names without an explicit configured override on Manager.
+var allowedLSPBinaries = map[string]bool{
+	"gopls":                           true,
+	"ruff":                            true,
+	"rust-analyzer":                   true,
+	"typescript-language-server":      true,
+	"clangd":                          true,
+	"pyright-langserver":              true,
+	"basedpyright-langserver":         true,
+	"pylsp":                           true,
+	"jedi-language-server":            true,
+	"zls":                             true,
+	"lua-language-server":             true,
+	"nil":                             true,
+	"nixd":                            true,
+	"solargraph":                      true,
+	"ruby-lsp":                        true,
+	"jdtls":                           true,
+	"kotlin-language-server":          true,
+	"omnisharp":                       true,
+	"csharp-ls":                       true,
+	"sourcekit-lsp":                   true,
+	"terraform-ls":                    true,
+	"yaml-language-server":            true,
+	"bash-language-server":            true,
+	"dockerfile-language-server":      true,
+	"marksman":                        true,
+	"taplo":                           true,
+	"vtsls":                           true,
+	"svelte-language-server":          true,
+	"vscode-eslint-language-server":   true,
+	"vscode-html-language-server":     true,
+	"vscode-css-language-server":      true,
+	"vscode-json-language-server":     true,
+	"haskell-language-server-wrapper": true,
+	"elixir-ls":                       true,
+	"ocamllsp":                        true,
+	"erlang_ls":                       true,
+	"intelephense":                    true,
+	"phpactor":                        true,
+	"tinymist":                        true,
+	"texlab":                          true,
+	"sqls":                            true,
+	"helm_ls":                         true,
+}
+
 // Manager lazily spawns and reuses local LSP servers over JSON-RPC stdio.
 type Manager struct {
-	root     string
-	hostMode func() bool
-	mu       sync.Mutex
-	clients  map[string]*client // key: language + ":" + root
-	closed   bool
+	root              string
+	hostMode          func() bool
+	execGuard         func(binary string, args []string) error
+	allowedServerCmds map[string]bool
+	mu                sync.Mutex
+	clients           map[string]*client // key: language + ":" + root
+	closed            bool
 }
 
 // SetHostMode registers a dynamic check for execution_mode == "host".
 func (m *Manager) SetHostMode(fn func() bool) {
 	m.mu.Lock()
 	m.hostMode = fn
+	m.mu.Unlock()
+}
+
+// SetExecGuard registers an optional execution-policy check invoked before
+// spawning any language server process (e.g. emergency stop or policy gate).
+func (m *Manager) SetExecGuard(fn func(binary string, args []string) error) {
+	m.mu.Lock()
+	m.execGuard = fn
+	m.mu.Unlock()
+}
+
+// SetAllowedServerCmds configures explicit additional LSP server binary names
+// or absolute paths permitted for server_cmd overrides.
+func (m *Manager) SetAllowedServerCmds(binaries []string) {
+	allowed := make(map[string]bool, len(binaries))
+	for _, raw := range binaries {
+		b := strings.TrimSpace(raw)
+		if b == "" || strings.ContainsRune(b, 0) {
+			continue
+		}
+		if strings.ContainsAny(b, `/\`) {
+			cleaned := filepath.Clean(b)
+			allowed[cleaned] = true
+			if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+				allowed[filepath.Clean(resolved)] = true
+			}
+		} else {
+			allowed[b] = true
+		}
+	}
+	m.mu.Lock()
+	m.allowedServerCmds = allowed
 	m.mu.Unlock()
 }
 
@@ -676,19 +757,66 @@ func (m *Manager) clientFor(ctx context.Context, language, projectRoot, relRoot 
 	return m.clientForCmd(ctx, language, "", projectRoot, relRoot)
 }
 
-func resolveCustomSpec(language, serverCmd string) (serverSpec, string, error) {
+func (m *Manager) resolveCustomSpec(language, serverCmd string) (serverSpec, string, error) {
+	if strings.ContainsAny(serverCmd, "\x00\r\n") {
+		return serverSpec{}, "", errors.New("server_cmd contains invalid control characters")
+	}
 	fields := strings.Fields(serverCmd)
 	if len(fields) == 0 {
 		return serverSpec{}, "", errors.New("server_cmd must be non-empty")
 	}
-	binPath, err := exec.LookPath(fields[0])
+	bin := fields[0]
+	args := fields[1:]
+
+	m.mu.Lock()
+	configured := m.allowedServerCmds
+	m.mu.Unlock()
+
+	explicitlyAllowed := false
+	if len(configured) > 0 {
+		if strings.ContainsAny(bin, `/\`) {
+			cleaned := filepath.Clean(bin)
+			if configured[cleaned] {
+				explicitlyAllowed = true
+			} else if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && configured[filepath.Clean(resolved)] {
+				explicitlyAllowed = true
+			}
+		} else if configured[bin] {
+			explicitlyAllowed = true
+		}
+	}
+
+	if !explicitlyAllowed {
+		if strings.ContainsAny(bin, `/\`) || filepath.Base(bin) != bin {
+			return serverSpec{}, "", fmt.Errorf("server_cmd binary %q is not allowed: path-based executables require an explicit configured override", bin)
+		}
+		if !allowedLSPBinaries[bin] {
+			return serverSpec{}, "", fmt.Errorf("server_cmd binary %q is not an allowlisted language server", bin)
+		}
+		if bin == "ruff" && (len(args) == 0 || args[0] != "server") {
+			return serverSpec{}, "", errors.New("server_cmd \"ruff\" requires the \"server\" subcommand")
+		}
+	}
+
+	binPath, err := exec.LookPath(bin)
 	if err != nil {
-		return serverSpec{}, "", fmt.Errorf("language server binary %q not found in PATH: %w", fields[0], err)
+		return serverSpec{}, "", fmt.Errorf("language server binary %q not found in PATH: %w", bin, err)
+	}
+	if !explicitlyAllowed {
+		absBin, absErr := filepath.Abs(binPath)
+		if absErr == nil {
+			if resolvedBin, evalErr := filepath.EvalSymlinks(absBin); evalErr == nil {
+				absBin = resolvedBin
+			}
+			if rel, relErr := filepath.Rel(m.root, absBin); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return serverSpec{}, "", fmt.Errorf("server_cmd binary %q resolved inside workspace (%s) without an explicit configured override", bin, rel)
+			}
+		}
 	}
 	return serverSpec{
 		Language: language,
-		Binary:   fields[0],
-		Args:     fields[1:],
+		Binary:   bin,
+		Args:     args,
 	}, binPath, nil
 }
 
@@ -702,6 +830,7 @@ func (m *Manager) clientForCmd(ctx context.Context, language, serverCmd, project
 		m.mu.Unlock()
 		return nil, errors.New("lsp manager is closed")
 	}
+	execGuard := m.execGuard
 	if c, ok := m.clients[key]; ok {
 		if !c.isClosed() {
 			m.mu.Unlock()
@@ -717,12 +846,17 @@ func (m *Manager) clientForCmd(ctx context.Context, language, serverCmd, project
 		err     error
 	)
 	if serverCmd != "" {
-		spec, binPath, err = resolveCustomSpec(language, serverCmd)
+		spec, binPath, err = m.resolveCustomSpec(language, serverCmd)
 	} else {
 		spec, binPath, err = resolveSpec(language)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if execGuard != nil {
+		if err := execGuard(binPath, spec.Args); err != nil {
+			return nil, fmt.Errorf("language server execution blocked by policy: %w", err)
+		}
 	}
 	onExit := func(dead *client) {
 		m.mu.Lock()
@@ -1254,35 +1388,55 @@ func (m *Manager) uriToRelPath(rawURI string) (string, string) {
 	if err != nil || parsed.Scheme != "file" {
 		return rawURI, ""
 	}
-	abs := filepath.Clean(parsed.Path)
-	rel, err := filepath.Rel(m.root, abs)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return filepath.ToSlash(rel), abs
+	if parsed.Host != "" && parsed.Host != "localhost" {
+		return rawURI, ""
 	}
-	return filepath.ToSlash(abs), abs
+	abs := filepath.Clean(parsed.Path)
+	confined, err := safefs.ResolveConfined(m.root, abs, ".wt")
+	if err != nil {
+		// Unconfined or protected path (.harness, .git, .wt, or symlink escape):
+		// never return a readable absPath for snippet extraction.
+		if rel, relErr := filepath.Rel(m.root, abs); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return filepath.ToSlash(rel), ""
+		}
+		return filepath.ToSlash(abs), ""
+	}
+	rel, err := filepath.Rel(m.root, confined)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.ToSlash(rel), confined
+	}
+	return filepath.ToSlash(confined), ""
 }
 
 type snippetReader struct {
+	root  string
 	lines map[string][]string
 }
 
-func newSnippetReader() *snippetReader {
-	return &snippetReader{lines: make(map[string][]string)}
+func newSnippetReader(root string) *snippetReader {
+	return &snippetReader{
+		root:  root,
+		lines: make(map[string][]string),
+	}
 }
 
 func (sr *snippetReader) lineAt(absPath string, line1 int) string {
-	if absPath == "" || line1 <= 0 {
+	if absPath == "" || line1 <= 0 || strings.TrimSpace(sr.root) == "" {
 		return ""
 	}
-	ls, cached := sr.lines[absPath]
+	confined, err := safefs.ResolveConfined(sr.root, absPath, ".wt")
+	if err != nil {
+		return ""
+	}
+	ls, cached := sr.lines[confined]
 	if !cached {
-		raw, err := os.ReadFile(absPath)
+		raw, err := os.ReadFile(confined)
 		if err != nil {
-			sr.lines[absPath] = nil
+			sr.lines[confined] = nil
 			return ""
 		}
 		ls = strings.Split(string(raw), "\n")
-		sr.lines[absPath] = ls
+		sr.lines[confined] = ls
 	}
 	if line1 > len(ls) {
 		return ""
@@ -1415,7 +1569,7 @@ func (m *Manager) normalizeLocations(raw json.RawMessage, limit int) ([]Normaliz
 		all = all[:limit]
 		truncated = true
 	}
-	sr := newSnippetReader()
+	sr := newSnippetReader(m.root)
 	out := make([]NormalizedLocation, len(all))
 	for i, item := range all {
 		item.loc.Snippet = sr.lineAt(item.absPath, item.loc.Line)
@@ -1507,7 +1661,7 @@ func (m *Manager) normalizeSymbols(raw json.RawMessage, defaultRelPath, defaultA
 		all = all[:limit]
 		truncated = true
 	}
-	sr := newSnippetReader()
+	sr := newSnippetReader(m.root)
 	out := make([]NormalizedSymbol, len(all))
 	for i, item := range all {
 		item.sym.Snippet = sr.lineAt(item.absPath, item.sym.Line)

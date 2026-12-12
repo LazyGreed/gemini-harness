@@ -19,14 +19,22 @@ import (
 )
 
 const (
-	oauthScope        = oauth.ScopeMCP
-	authCodeTTL       = 5 * time.Minute
-	accessTokenTTL    = 24 * time.Hour
-	refreshTokenTTL   = 30 * 24 * time.Hour
-	csrfTokenTTL      = 15 * time.Minute
-	rateLimitWindow   = 5 * time.Minute
-	rateLimitMaxHits  = 25
-	maxOAuthStateSize = 32 << 20
+	oauthScope             = oauth.ScopeMCP
+	authCodeTTL            = 5 * time.Minute
+	accessTokenTTL         = 24 * time.Hour
+	refreshTokenTTL        = 30 * 24 * time.Hour
+	csrfTokenTTL           = 15 * time.Minute
+	rateLimitWindow        = 5 * time.Minute
+	rateLimitMaxHits       = 25
+	maxOAuthStateSize      = 32 << 20
+	maxDCRStateSize        = maxOAuthStateSize / 2
+	maxOAuthCSRFTokens     = 1024
+	maxDashboardCSRFTokens = 256
+	maxRegisteredClients   = 256
+	maxAuthCodes           = 1024
+	maxClientNameLen       = 256
+	maxRedirectURILen      = 512
+	dcrIdleTTL             = 30 * 24 * time.Hour
 
 	// CSRFCookieName is the cookie carrying the OAuth consent CSRF token.
 	CSRFCookieName = "ghub_csrf"
@@ -35,11 +43,13 @@ const (
 )
 
 type oauthClient struct {
-	ID           string   `json:"client_id"`
-	AuthMethod   string   `json:"token_endpoint_auth_method"`
-	SecretHash   string   `json:"secret_sha256,omitempty"`
-	Name         string   `json:"client_name,omitempty"`
-	RedirectURIs []string `json:"redirect_uris"`
+	ID           string    `json:"client_id"`
+	AuthMethod   string    `json:"token_endpoint_auth_method"`
+	SecretHash   string    `json:"secret_sha256,omitempty"`
+	Name         string    `json:"client_name,omitempty"`
+	RedirectURIs []string  `json:"redirect_uris"`
+	CreatedAt    time.Time `json:"created_at,omitempty"`
+	LastUsedAt   time.Time `json:"last_used_at,omitempty"`
 }
 
 type authCodeRecord struct {
@@ -112,18 +122,18 @@ func (s *Server) loadOAuthState() error {
 	return nil
 }
 
-func (s *Server) purgeDisallowedOAuthState(allowed map[string]bool) error {
+func (s *Server) purgeRevokedOAuthState(allowed, rotated map[string]bool) error {
 	s.oauthMu.Lock()
 	defer s.oauthMu.Unlock()
 	changed := false
 	for k, rec := range s.oauth.Tokens {
-		if !allowed[rec.Username] {
+		if !allowed[rec.Username] || rotated[rec.Username] {
 			delete(s.oauth.Tokens, k)
 			changed = true
 		}
 	}
 	for code, rec := range s.codes {
-		if !allowed[rec.Username] {
+		if !allowed[rec.Username] || rotated[rec.Username] {
 			delete(s.codes, code)
 		}
 	}
@@ -269,7 +279,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		oauth.WriteProblem(w, oauth.BadRequest("invalid_redirect_uri", "One to eight trusted callback URLs are required"))
 		return
 	}
+	clientName := strings.TrimSpace(req.ClientName)
+	if len(clientName) > maxClientNameLen {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_client_metadata", "client_name exceeds maximum length"))
+		return
+	}
 	for _, rawURI := range req.RedirectURIs {
+		if len(rawURI) > maxRedirectURILen {
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_redirect_uri", "Callback URL exceeds maximum length"))
+			return
+		}
 		if !oauth.IsTrustedRedirectURI(rawURI, true, true) {
 			oauth.WriteProblem(w, oauth.BadRequest("invalid_redirect_uri", "Callback URL is outside the allowlist"))
 			return
@@ -283,11 +302,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		oauth.WriteProblem(w, oauth.BadRequest("invalid_client_metadata", "Unsupported token_endpoint_auth_method"))
 		return
 	}
+	now := s.now()
 	client := oauthClient{
 		ID:           "gemini-hub-" + oauth.RandomToken(16),
 		AuthMethod:   authMethod,
-		Name:         strings.TrimSpace(req.ClientName),
+		Name:         clientName,
 		RedirectURIs: req.RedirectURIs,
+		CreatedAt:    now,
+		LastUsedAt:   now,
 	}
 	var rawSecret string
 	if authMethod != oauth.AuthNone {
@@ -295,7 +317,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		client.SecretHash = oauth.SHA256Hex(rawSecret)
 	}
 	s.oauthMu.Lock()
+	if !s.makeRoomForClientLocked(now) {
+		s.oauthMu.Unlock()
+		oauth.WriteProblem(w, oauth.Capacity("Client registration capacity reached"))
+		return
+	}
 	s.oauth.Clients[client.ID] = client
+	if size, err := oauth.EncodedJSONSize(s.oauth); err != nil || size > maxDCRStateSize {
+		delete(s.oauth.Clients, client.ID)
+		s.oauthMu.Unlock()
+		oauth.WriteProblem(w, oauth.Capacity("OAuth client state capacity reached"))
+		return
+	}
 	if err := s.saveOAuthStateLocked(r.Context()); err != nil && !oauth.IsUncertainDurability(err) {
 		delete(s.oauth.Clients, client.ID)
 		s.oauthMu.Unlock()
@@ -306,7 +339,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]any{
 		"client_id":                  client.ID,
-		"client_id_issued_at":        time.Now().Unix(),
+		"client_id_issued_at":        now.Unix(),
 		"client_name":                client.Name,
 		"redirect_uris":              client.RedirectURIs,
 		"grant_types":                []string{oauth.GrantCode, oauth.GrantRefresh},
@@ -319,6 +352,69 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		resp["client_secret_expires_at"] = 0
 	}
 	oauth.WriteJSON(w, http.StatusCreated, resp)
+}
+
+func clientActivityTime(c oauthClient) time.Time {
+	if !c.LastUsedAt.IsZero() {
+		return c.LastUsedAt
+	}
+	return c.CreatedAt
+}
+
+// makeRoomForClientLocked prunes expired tokens/codes and idle or LRU unreferenced DCR clients
+// so inserting one new client stays within s.maxClients. Returns false if all slots are pinned by active grants.
+func (s *Server) makeRoomForClientLocked(now time.Time) bool {
+	capLimit := s.maxClients
+	if capLimit <= 0 {
+		capLimit = maxRegisteredClients
+	}
+	for h, rec := range s.oauth.Tokens {
+		if now.After(rec.ExpiresAt) {
+			delete(s.oauth.Tokens, h)
+		}
+	}
+	for code, rec := range s.codes {
+		if now.After(rec.ExpiresAt) {
+			delete(s.codes, code)
+		}
+	}
+	active := make(map[string]bool)
+	for _, rec := range s.oauth.Tokens {
+		active[rec.ClientID] = true
+	}
+	for _, rec := range s.codes {
+		active[rec.ClientID] = true
+	}
+	idleCutoff := now.Add(-dcrIdleTTL)
+	for id, c := range s.oauth.Clients {
+		if active[id] {
+			continue
+		}
+		if t := clientActivityTime(c); !t.IsZero() && t.Before(idleCutoff) {
+			delete(s.oauth.Clients, id)
+		}
+	}
+	for len(s.oauth.Clients) >= capLimit {
+		var victimID string
+		var victimTime time.Time
+		found := false
+		for id, c := range s.oauth.Clients {
+			if active[id] {
+				continue
+			}
+			t := clientActivityTime(c)
+			if !found || t.Before(victimTime) || (t.Equal(victimTime) && id < victimID) {
+				victimID = id
+				victimTime = t
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+		delete(s.oauth.Clients, victimID)
+	}
+	return true
 }
 
 func (s *Server) validRegisteredRedirect(clientID, redirectURI string) bool {
@@ -339,6 +435,11 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.limiter.Allow(r, "authorize") {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		return
 	}
 	if len(r.URL.RawQuery) > oauth.MaxOAuthBody {
@@ -476,13 +577,33 @@ func (s *Server) handleConsent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	code := oauth.RandomToken(32)
+	now := s.now()
 	s.oauthMu.Lock()
+	for k, rec := range s.codes {
+		if now.After(rec.ExpiresAt) {
+			delete(s.codes, k)
+		}
+	}
+	for len(s.codes) >= maxAuthCodes {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, rec := range s.codes {
+			if oldestKey == "" || rec.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = rec.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.codes, oldestKey)
+	}
 	s.codes[oauth.SHA256Hex(code)] = authCodeRecord{
 		ClientID:      clientID,
 		RedirectURI:   redirectURI,
 		CodeChallenge: codeChallenge,
 		Username:      username,
-		ExpiresAt:     time.Now().Add(authCodeTTL),
+		ExpiresAt:     now.Add(authCodeTTL),
 	}
 	s.oauthMu.Unlock()
 
@@ -512,6 +633,8 @@ func (s *Server) authenticateClientLocked(r *http.Request, params url.Values) (s
 	if err := oauth.VerifyClientSecret(c.AuthMethod, c.SecretHash, secret, usedBasic, params.Has("client_secret")); err != nil {
 		return "", oauthClient{}, err
 	}
+	c.LastUsedAt = s.now()
+	s.oauth.Clients[id] = c
 	return id, c, nil
 }
 

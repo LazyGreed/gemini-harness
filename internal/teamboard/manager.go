@@ -1391,6 +1391,10 @@ func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.syncStoreLocked(); err != nil && m.logf != nil {
+		m.logf("teamboard: reload state before snapshot: %v", err)
+	}
+
 	now := m.now()
 	if m.pruneAllExpiredLocked() {
 		if err := m.store.save(); err != nil && m.logf != nil {
@@ -1450,6 +1454,10 @@ func (m *Manager) Snapshot() Snapshot {
 func (m *Manager) Summary(projectID string) Summary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if err := m.syncStoreLocked(); err != nil && m.logf != nil {
+		m.logf("teamboard: reload state before summary: %v", err)
+	}
 
 	if m.pruneAllExpiredLocked() {
 		if err := m.store.save(); err != nil && m.logf != nil {
@@ -1541,6 +1549,10 @@ func (m *Manager) OperatorPostEx(board, handle, body, rawKind, to string, replyT
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.syncStoreLocked(); err != nil {
+		return Message{}, err
+	}
+
 	now := m.now()
 	b := m.store.getOrCreateBoard(boardName, now)
 	b.NextSeq++
@@ -1584,6 +1596,10 @@ func (m *Manager) RevokeClaim(board, scope string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.syncStoreLocked(); err != nil {
+		return err
+	}
+
 	b, ok := m.store.boards[boardName]
 	if !ok {
 		return fmt.Errorf("%w: board %q", ErrNotFound, boardName)
@@ -1613,6 +1629,10 @@ func (m *Manager) RevokeMember(board, principalOrParticipant string) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if err := m.syncStoreLocked(); err != nil {
+		return err
+	}
 
 	now := m.now()
 	b := m.store.getOrCreateBoard(boardName, now)
@@ -1696,6 +1716,10 @@ func (m *Manager) AddMemberWithToken(board, principal, label, rawToken string) (
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.syncStoreLocked(); err != nil {
+		return Member{}, err
+	}
+
 	now := m.now()
 	b := m.store.getOrCreateBoard(boardName, now)
 	mem, exists := b.Members[cleanPrincipal]
@@ -1756,6 +1780,13 @@ func (m *Manager) authenticateMemberToken(boardName, rawToken string) (string, b
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.syncStoreLocked(); err != nil {
+		if m.logf != nil {
+			m.logf("teamboard: reload state before member auth: %v", err)
+		}
+		return "", false, false
+	}
+
 	b, ok := m.store.boards[targetBoard]
 	if !ok {
 		return "", false, false
@@ -1777,7 +1808,24 @@ func (m *Manager) authenticateMemberToken(boardName, rawToken string) (string, b
 	return matchedPrincipal, matched, revoked
 }
 
+func (m *Manager) syncStoreLocked() error {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	changed, err := m.store.reloadIfChanged()
+	if err != nil {
+		return err
+	}
+	if changed {
+		m.notifySubscribersLocked()
+	}
+	return nil
+}
+
 func (m *Manager) checkPrincipalAllowedLocked(boardName, principal string) error {
+	if err := m.syncStoreLocked(); err != nil {
+		return err
+	}
 	if b, ok := m.store.boards[boardName]; ok {
 		if mem, exists := b.Members[principal]; exists && mem.Revoked {
 			return fmt.Errorf("%w: principal %q is revoked on board %q", ErrRevoked, principal, boardName)

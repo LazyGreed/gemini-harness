@@ -100,6 +100,7 @@ while True:
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetAllowedServerCmds([]string{mockBin})
 
 	hoverRes, err := m.Call(context.Background(), "lsp_query", map[string]any{
 		"action": "hover", "path": "demo.py", "line": 1, "character": 5,
@@ -178,6 +179,7 @@ while True:
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetAllowedServerCmds([]string{mockBin})
 
 	if _, err := m.Call(context.Background(), "lsp_query", map[string]any{
 		"action": "format", "path": "khmer_emoji.py",
@@ -262,6 +264,7 @@ while True:
 		t.Fatal(err)
 	}
 	defer m.Close()
+	m.SetAllowedServerCmds([]string{mockBin})
 
 	ctx := context.Background()
 	renameTarget := func(uri string) (any, error) {

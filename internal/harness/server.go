@@ -75,7 +75,7 @@ func (app *Application) ListPrompts(ctx context.Context) ([]gateway.Prompt, erro
 		desc, _ := m["description"].(string)
 		prompts = append(prompts, gateway.Prompt{
 			Name:        name,
-			Description: desc,
+			Description: app.maskText(desc),
 			Arguments: []gateway.PromptArgument{
 				{Name: "project_id", Description: "Optional registered project ID to scope skill resolution", Required: false},
 			},
@@ -99,18 +99,34 @@ func (app *Application) GetPrompt(ctx context.Context, name string, args map[str
 	desc, _ := payload["description"].(string)
 	content, _ := payload["content"].(string)
 	return &gateway.PromptResult{
-		Description: desc,
+		Description: app.maskText(desc),
 		Messages: []gateway.PromptMessage{
 			{
 				Role:    "user",
-				Content: gateway.TextContent{Type: "text", Text: content},
+				Content: gateway.TextContent{Type: "text", Text: app.maskText(content)},
 			},
 		},
 	}, nil
 }
 
+func (app *Application) maskText(s string) string {
+	if s != "" && app.secretVault != nil && app.SecretMaskingEnabled() {
+		masked, _ := app.secretVault.MaskString(s)
+		return masked
+	}
+	return s
+}
+
 // ReadResource reads one of the built-in or parameterized MCP workspace resources.
 func (app *Application) ReadResource(ctx context.Context, uri string) (string, error) {
+	content, err := app.readResourceRaw(ctx, uri)
+	if err != nil {
+		return "", err
+	}
+	return app.maskText(content), nil
+}
+
+func (app *Application) readResourceRaw(ctx context.Context, uri string) (string, error) {
 	if uri == "harness://workflow/v2" {
 		return workflow.QuintetV2Workflow, nil
 	}
@@ -236,7 +252,9 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	if cleanupDashboard != nil {
 		defer cleanupDashboard()
 	}
-	defer dashboardListener.Close()
+	if dashboardListener != nil {
+		defer dashboardListener.Close()
+	}
 
 	if noDesktop {
 		cfg.DisableDesktop = true
@@ -252,10 +270,17 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	}
 	defer func() { err = errors.Join(err, app.Close()) }()
 
-	dashboardAddr := dashboardListener.Addr().String()
-	dash, err := app.NewDashboard(dashboardAddr, true)
-	if err != nil {
-		return err
+	var (
+		dashboardAddr string
+		localHTTP     *http.Server
+	)
+	if dashboardListener != nil {
+		dashboardAddr = dashboardListener.Addr().String()
+		dash, dashErr := app.NewDashboard(dashboardAddr, true)
+		if dashErr != nil {
+			return dashErr
+		}
+		localHTTP = httpServer(context.Background(), dash)
 	}
 	if resetJobStop {
 		if err := app.jobs.ResetStop(); err != nil {
@@ -269,17 +294,31 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	defer stopWatch()
 
 	mcpHTTP := httpServer(base, app.gateway)
-	localHTTP := httpServer(base, dash)
+	if localHTTP != nil {
+		localHTTP.BaseContext = func(net.Listener) context.Context { return base }
+	}
 	errs := make(chan error, 2)
 	go func() { errs <- mcpHTTP.Serve(gatewayListener) }()
-	go func() { errs <- localHTTP.Serve(dashboardListener) }()
+	if dashboardListener != nil && localHTTP != nil {
+		go func() { errs <- localHTTP.Serve(dashboardListener) }()
+	}
 
 	if err := notifySupervisorReady(ready); err != nil {
-		return errors.Join(err, mcpHTTP.Close(), localHTTP.Close())
+		var closeErr error
+		if localHTTP != nil {
+			closeErr = localHTTP.Close()
+		}
+		return errors.Join(err, mcpHTTP.Close(), closeErr)
 	}
 	app.dispatch.Record("server_start", "", true, app.started)
 	if level == "info" || level == "debug" {
-		fmt.Fprintf(out, "MCP %s/mcp\nDashboard http://%s/\n", LocalURL(cfg), dashboardAddr)
+		if dashboardAddr != "" {
+			fmt.Fprintf(out, "MCP %s/mcp\nDashboard http://%s/\n", LocalURL(cfg), dashboardAddr)
+		} else if cfg.UnixSocket != "" {
+			fmt.Fprintf(out, "MCP unix://%s\n", cfg.UnixSocket)
+		} else {
+			fmt.Fprintf(out, "MCP %s/mcp\n", LocalURL(cfg))
+		}
 	}
 
 	desktopStartup := startDesktopAsync(base, app, level)
@@ -292,7 +331,11 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	shutdown, release := context.WithTimeout(context.Background(), 10*time.Second)
 	defer release()
 	app.dispatch.Record("server_shutdown", "", true, time.Now())
-	return errors.Join(err, mcpHTTP.Shutdown(shutdown), localHTTP.Shutdown(shutdown))
+	var dashShutdownErr error
+	if localHTTP != nil {
+		dashShutdownErr = localHTTP.Shutdown(shutdown)
+	}
+	return errors.Join(err, mcpHTTP.Shutdown(shutdown), dashShutdownErr)
 }
 
 func listenMCP(cfg config.Config) (net.Listener, func(), error) {
@@ -319,12 +362,18 @@ func listenMCP(cfg config.Config) (net.Listener, func(), error) {
 	return l, func() { _ = os.Remove(cfg.UnixSocket) }, nil
 }
 
+// dashboardEnabled reports whether the unauthenticated loopback Control Center
+// may be started. In multi-user Hub mode (UnixSocket or TrustedProxy), loopback
+// TCP is shared across host OS users, so the loopback dashboard is disabled.
+func dashboardEnabled(cfg config.Config) bool {
+	return strings.TrimSpace(cfg.UnixSocket) == "" && !cfg.TrustedProxy
+}
+
 func listenDashboard(cfg config.Config) (net.Listener, func(), error) {
-	dashboardPort := cfg.DashboardPort
-	if cfg.UnixSocket != "" {
-		dashboardPort = 0
+	if !dashboardEnabled(cfg) {
+		return nil, nil, nil
 	}
-	l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(dashboardPort)))
+	l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.DashboardPort)))
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen for loopback dashboard: %w", err)
 	}

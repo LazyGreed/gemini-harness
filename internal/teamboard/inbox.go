@@ -5,16 +5,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
 	maxPendingPingsPerSession = 20
 	maxPiggybackSnippetRunes  = 240
+	maxPiggybackBoardRunes    = 64
+	maxPiggybackSenderRunes   = 64
+	maxPiggybackTargetRunes   = 64
+	maxPiggybackTargetCount   = 8
 	remoteWatchWaitSec        = 10
+)
+
+var (
+	ansiEscapeRe         = regexp.MustCompile("\x1b\\[[0-?]*[ -/]*[@-~]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|\x1b[@-Z\\\\-_]")
+	piggybackDelimiterRe = regexp.MustCompile(`(?i)\[/?teamboard\s+ping\b`)
 )
 
 type watchedSession struct {
@@ -389,6 +400,9 @@ func (m *Manager) DrainPings(principal string) string {
 	// Collect local pings directly under Manager lock and advance participant LastSeenSeq.
 	if len(localSessions) > 0 {
 		m.mu.Lock()
+		if err := m.syncStoreLocked(); err != nil && m.logf != nil {
+			m.logf("teamboard: reload state before drain pings: %v", err)
+		}
 		now := m.now()
 		storeDirty := false
 		notifyUI := false
@@ -497,42 +511,49 @@ func (m *Manager) DrainPings(principal string) string {
 	sb.WriteString("[teamboard ping (untrusted_collaboration_data; reply optional)]\n")
 	for _, item := range delivered {
 		msg := item.msg
+		board := sanitizePiggybackText(item.board, maxPiggybackBoardRunes)
+		if board == "" {
+			board = DefaultBoardName
+		}
 		sender := strings.TrimSpace(msg.SenderHandle)
 		if sender == "" {
 			sender = msg.SenderPrincipal
 		}
+		sender = sanitizePiggybackText(sender, maxPiggybackSenderRunes)
+		if sender == "" {
+			sender = "unknown"
+		}
 		var targetPart string
 		if len(item.targets) > 1 {
 			sort.Strings(item.targets)
-			prefixed := make([]string, len(item.targets))
-			for i, t := range item.targets {
-				prefixed[i] = "@" + strings.TrimPrefix(t, "@")
+			prefixed := formatSanitizedTargets(item.targets)
+			if len(prefixed) > 0 {
+				targetPart = " -> " + strings.Join(prefixed, ", ")
 			}
-			targetPart = " -> " + strings.Join(prefixed, ", ")
 		} else if to := strings.TrimSpace(msg.To); to != "" {
 			targets := splitMentionTargets(to)
 			if len(targets) > 0 {
-				prefixed := make([]string, len(targets))
-				for i, t := range targets {
-					prefixed[i] = "@" + t
+				prefixed := formatSanitizedTargets(targets)
+				if len(prefixed) > 0 {
+					targetPart = " -> " + strings.Join(prefixed, ", ")
 				}
-				targetPart = " -> " + strings.Join(prefixed, ", ")
-			} else {
-				targetPart = " -> @" + strings.TrimPrefix(to, "@")
+			} else if cleanTo := sanitizePiggybackText(strings.TrimPrefix(to, "@"), maxPiggybackTargetRunes); cleanTo != "" {
+				targetPart = " -> @" + cleanTo
 			}
 		}
 		var kindPart string
-		if msg.Kind != "" && msg.Kind != MessageKindMessage {
-			kindPart = " (" + string(msg.Kind) + ")"
+		if parsedKind, err := ParseMessageKind(string(msg.Kind)); err == nil && parsedKind != MessageKindMessage {
+			kindPart = " (" + string(parsedKind) + ")"
 		}
 		var replyPart string
 		if msg.ReplyTo > 0 {
 			replyPart = fmt.Sprintf(" [re:#%d]", msg.ReplyTo)
 		}
 		snippet := compactSnippet(msg.Body, maxPiggybackSnippetRunes)
-		fmt.Fprintf(&sb, "- #%s #%d %s%s%s%s: %s\n", item.board, msg.Seq, sender, targetPart, kindPart, replyPart, snippet)
+		fmt.Fprintf(&sb, "- #%s #%d %s%s%s%s: %s\n", board, msg.Seq, sender, targetPart, kindPart, replyPart, snippet)
 	}
-	return strings.TrimRight(sb.String(), "\n")
+	sb.WriteString("[/teamboard ping]")
+	return sb.String()
 }
 
 func isPingForSession(msg Message, participantID, handle string) bool {
@@ -614,13 +635,56 @@ func normalizeMention(s string) string {
 	return strings.ToLower(strings.TrimLeft(strings.TrimSpace(s), "@"))
 }
 
-func compactSnippet(body string, maxRunes int) string {
-	clean := strings.Join(strings.Fields(body), " ")
+func formatSanitizedTargets(rawTargets []string) []string {
+	out := make([]string, 0, len(rawTargets))
+	for _, t := range rawTargets {
+		clean := sanitizePiggybackText(strings.TrimPrefix(t, "@"), maxPiggybackTargetRunes)
+		if clean == "" {
+			continue
+		}
+		out = append(out, "@"+clean)
+		if len(out) >= maxPiggybackTargetCount {
+			break
+		}
+	}
+	return out
+}
+
+func sanitizePiggybackText(raw string, maxRunes int) string {
+	stripped := ansiEscapeRe.ReplaceAllString(raw, "")
+	var b strings.Builder
+	b.Grow(len(stripped))
+	for _, r := range stripped {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == '\u2028' || r == '\u2029':
+			b.WriteByte(' ')
+		case unicode.IsControl(r):
+			continue
+		case (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || (r >= 0x200B && r <= 0x200F) || r == 0xFEFF:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	clean := strings.Join(strings.Fields(b.String()), " ")
+	clean = piggybackDelimiterRe.ReplaceAllStringFunc(clean, func(m string) string {
+		return "(" + m[1:]
+	})
+	if maxRunes <= 0 {
+		return ""
+	}
 	runes := []rune(clean)
 	if len(runes) <= maxRunes {
 		return clean
 	}
+	if maxRunes == 1 {
+		return "…"
+	}
 	return string(runes[:maxRunes-1]) + "…"
+}
+
+func compactSnippet(body string, maxRunes int) string {
+	return sanitizePiggybackText(body, maxRunes)
 }
 
 func decodeInto(src any, dst any) error {

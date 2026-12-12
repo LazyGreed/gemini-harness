@@ -2,12 +2,21 @@ package desktop
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 func TestCreateXauthorityPermissionsAndFormat(t *testing.T) {
@@ -195,4 +204,136 @@ func TestBrowserArgsHardening(t *testing.T) {
 			t.Fatalf("unexpected remote debugging flag when cdpPort=0: %v", noCDP)
 		}
 	}
+}
+
+func TestManagerRegistersAndClearsCDPPortWithNetguard(t *testing.T) {
+	ws, err := os.MkdirTemp("", "dt-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(ws) })
+	m, err := New(Config{Root: ws})
+	if err != nil {
+		t.Fatalf("New manager: %v", err)
+	}
+	token, err := m.EnsureControlToken()
+	if err != nil {
+		t.Fatalf("EnsureControlToken: %v", err)
+	}
+
+	ipcDir := filepath.Dir(m.SocketPath())
+	if err := os.MkdirAll(ipcDir, 0o700); err != nil {
+		t.Fatalf("mkdir ipcDir: %v", err)
+	}
+	ctlPath := m.ControlPath()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: ctlPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("listen control socket: %v", err)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(ctlPath)
+	}()
+
+	const testPort = 49321
+	defer netguard.UnregisterBlockedLoopbackPort(testPort)
+
+	var browserRunning atomic.Bool
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		for {
+			conn, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			line, err := readLine(conn, maxRequest)
+			if err != nil {
+				_ = conn.Close()
+				continue
+			}
+			var req controlRequest
+			_ = json.Unmarshal(line, &req)
+			var resp map[string]any
+			if req.Token != token {
+				resp = map[string]any{"ok": false, "error": "unauthorized"}
+			} else {
+				switch req.Op {
+				case "browser":
+					browserRunning.Store(true)
+					resp = map[string]any{"ok": true, "cdp_port": testPort, "url": req.URL}
+				case "ping":
+					if browserRunning.Load() {
+						resp = map[string]any{"ok": true, "browser": map[string]any{"running": true, "cdp_port": testPort}}
+					} else {
+						resp = map[string]any{"ok": true, "browser": map[string]any{"running": false}}
+					}
+				case "stop":
+					browserRunning.Store(false)
+					resp = map[string]any{"ok": true}
+				}
+			}
+			if encoded, err := marshalLine(resp, maxResponse); err == nil {
+				_, _ = conn.Write(encoded)
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cdpURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d/json/version", testPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netguard.ValidateFetchURL(ctx, cdpURL); err != nil {
+		t.Fatalf("expected port %d to be unblocked initially, got: %v", testPort, err)
+	}
+
+	// Launching browser via control registers the CDP port with netguard.
+	if _, err := m.control(ctx, controlRequest{Op: "browser", URL: "about:blank"}); err != nil {
+		t.Fatalf("control browser: %v", err)
+	}
+	if err := netguard.ValidateFetchURL(ctx, cdpURL); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Fatalf("expected ErrBlockedPort after browser launch, got: %v", err)
+	}
+	if err := netguard.SafeDialControl("tcp", fmt.Sprintf("127.0.0.1:%d", testPort), nil); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Fatalf("expected SafeDialControl ErrBlockedPort, got: %v", err)
+	}
+
+	// Stopping clears the blocked CDP port.
+	if _, err := m.control(ctx, controlRequest{Op: "stop"}); err != nil {
+		t.Fatalf("control stop: %v", err)
+	}
+	if err := netguard.ValidateFetchURL(ctx, cdpURL); err != nil {
+		t.Fatalf("expected port %d to be unblocked after stop, got: %v", testPort, err)
+	}
+
+	// Ping discovers a running browser's CDP port and registers it; supervisor shutdown clears its own.
+	browserRunning.Store(true)
+	if _, err := m.control(ctx, controlRequest{Op: "ping"}); err != nil {
+		t.Fatalf("control ping: %v", err)
+	}
+	if err := netguard.ValidateFetchURL(ctx, cdpURL); !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Fatalf("expected ErrBlockedPort after ping with running browser, got: %v", err)
+	}
+	browserRunning.Store(false)
+	if _, err := m.control(ctx, controlRequest{Op: "ping"}); err != nil {
+		t.Fatalf("control ping after browser exit: %v", err)
+	}
+	if err := netguard.ValidateFetchURL(ctx, cdpURL); err != nil {
+		t.Fatalf("expected port %d unblocked after ping shows browser stopped, got: %v", testPort, err)
+	}
+
+	// Supervisor shutdown unregisters its own tracked browserCDPPort.
+	s := &supervisor{browserCDPPort: testPort}
+	netguard.RegisterBlockedLoopbackPort(testPort)
+	s.shutdown()
+	if err := netguard.ValidateFetchURL(ctx, cdpURL); err != nil {
+		t.Fatalf("expected supervisor.shutdown to unregister port %d, got: %v", testPort, err)
+	}
+
+	_ = ln.Close()
+	<-serverDone
 }

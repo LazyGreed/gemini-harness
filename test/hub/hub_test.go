@@ -864,7 +864,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 func TestHubDashboardSecurity(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "hub.toml")
-	if err := os.WriteFile(cfgPath, []byte("listen = \"127.0.0.1:8765\"\npublic_url = \"https://mcp.example.com\"\nsocket_dir = \""+dir+"\"\nmin_uid = 1000\nallow_users = [\"alice\"]\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("listen = \"127.0.0.1:8765\"\npublic_url = \"https://mcp.example.com\"\nsocket_dir = \""+dir+"\"\nmin_uid = 1000\nallow_users = [\"alice\"]\ndashboard_token = \"test-dashboard-token\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := hub.LoadConfig(cfgPath)
@@ -877,6 +877,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 		stopped = append(stopped, username)
 		return nil
 	}
+	cfg.DashboardToken = "test-dashboard-token"
 	srv, err := hub.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -923,6 +924,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8766/", nil)
 		req.Host = tc.host
 		req.RemoteAddr = tc.remote
+		req.Header.Set("Authorization", "Bearer test-dashboard-token")
 		rec := httptest.NewRecorder()
 		dash.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -940,6 +942,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8766/", nil)
 		req.RemoteAddr = "127.0.0.1:49439"
+		req.Header.Set("Authorization", "Bearer test-dashboard-token")
 		rec := httptest.NewRecorder()
 		dash.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -964,6 +967,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 	rec = httptest.NewRecorder()
 	reloadNoCSRF := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8766/action/reload", nil)
 	reloadNoCSRF.RemoteAddr = "127.0.0.1:49439"
+	reloadNoCSRF.Header.Set("Authorization", "Bearer test-dashboard-token")
 	dash.ServeHTTP(rec, reloadNoCSRF)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for /action/reload without CSRF, got %d", rec.Code)
@@ -974,6 +978,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 	form := url.Values{"csrf_token": {csrf.Value}}
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8766/action/reload", strings.NewReader(form.Encode()))
 	req.RemoteAddr = "127.0.0.1:49439"
+		req.Header.Set("Authorization", "Bearer test-dashboard-token")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(csrf)
 	rec = httptest.NewRecorder()
@@ -986,6 +991,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 	form = url.Values{"username": {"alice"}}
 	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8766/action/stop", strings.NewReader(form.Encode()))
 	req.RemoteAddr = "127.0.0.1:49439"
+		req.Header.Set("Authorization", "Bearer test-dashboard-token")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	dash.ServeHTTP(rec, req)
@@ -998,6 +1004,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 	form = url.Values{"csrf_token": {csrf.Value}, "username": {"bob"}}
 	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8766/action/stop", strings.NewReader(form.Encode()))
 	req.RemoteAddr = "127.0.0.1:49439"
+		req.Header.Set("Authorization", "Bearer test-dashboard-token")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(csrf)
 	rec = httptest.NewRecorder()
@@ -1014,6 +1021,7 @@ func TestHubDashboardSecurity(t *testing.T) {
 	form = url.Values{"csrf_token": {csrf.Value}, "username": {"alice"}}
 	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8766/action/stop", strings.NewReader(form.Encode()))
 	req.RemoteAddr = "127.0.0.1:49439"
+		req.Header.Set("Authorization", "Bearer test-dashboard-token")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(csrf)
 	rec = httptest.NewRecorder()
