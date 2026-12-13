@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -381,15 +382,19 @@ func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID st
 	if projectID != "" {
 		taskArgs["project_id"] = projectID
 	}
-	var taskRows []map[string]any
+	var allTaskRows []map[string]any
 	if tasks, err := app.workflow.Call(ctx, "task_manage", taskArgs); err == nil {
-		taskRows = routing.FirstRows(tasks, "tasks", 30)
+		allTaskRows = routing.FirstRows(tasks, "tasks", math.MaxInt)
+		taskRows := allTaskRows
+		if len(taskRows) > 30 {
+			taskRows = taskRows[:30:30]
+		}
 		handoff["tasks"] = taskRows
 	}
 	var ledgerFilter map[string]bool
 	if projectID != "" {
-		ledgerFilter = make(map[string]bool, len(taskRows))
-		for _, row := range taskRows {
+		ledgerFilter = make(map[string]bool, len(allTaskRows))
+		for _, row := range allTaskRows {
 			if tid := strings.TrimSpace(argutil.Str(row, "task_id", "")); tid != "" {
 				ledgerFilter[tid] = true
 			}

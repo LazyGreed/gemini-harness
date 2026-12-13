@@ -206,20 +206,7 @@ func ManageUser(configPath, action, username string) (ManageUserResult, error) {
 
 	res := ManageUserResult{Action: action, Username: username, ConfigPath: configPath}
 	switch action {
-	case "add-user":
-		for tok, u := range cfg.Tokens {
-			if u == username {
-				delete(cfg.Tokens, tok)
-			}
-		}
-		newTok := "ghs_" + oauth.RandomToken(32)
-		cfg.Tokens[newTok] = username
-		if !slices.Contains(cfg.AllowUsers, username) {
-			cfg.AllowUsers = append(cfg.AllowUsers, username)
-			slices.Sort(cfg.AllowUsers)
-		}
-		res.Token = newTok
-	case "rotate-token":
+	case "add-user", "rotate-token":
 		for tok, u := range cfg.Tokens {
 			if u == username {
 				delete(cfg.Tokens, tok)

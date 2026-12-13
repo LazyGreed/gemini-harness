@@ -81,6 +81,10 @@ type Application struct {
 	secretMasking  atomic.Bool
 	dispatch          atomic.Pointer[dispatch.Dispatcher]
 	estopMu           sync.Mutex
+	estopEpoch        uint64
+	estopStopping     int
+	estopStopDone     chan struct{}
+	closed            bool
 	dispatchOps       []dispatch.Operation
 	dispatchPublished []dispatch.Operation
 	dispatchAudit     *audit.Log
@@ -507,7 +511,13 @@ type appEmergencyController struct {
 }
 
 func (c appEmergencyController) EmergencyStop() {
-	if d := c.app.Dispatch(); d != nil {
+	c.app.estopMu.Lock()
+	defer c.app.estopMu.Unlock()
+	c.app.estopEpoch++
+	if c.app.closed {
+		return
+	}
+	if d := c.app.dispatch.Load(); d != nil {
 		d.EmergencyStop()
 	}
 }
@@ -533,36 +543,82 @@ func (app *Application) ClearEmergencyStop(ctx context.Context) (any, error) {
 		return nil, errors.New("emergency stop clear is reserved for local operators")
 	}
 	app.estopMu.Lock()
-	defer app.estopMu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			app.estopMu.Unlock()
+		}
+	}()
 
-	cur := app.Dispatch()
-	if cur != nil && cur.IsStopped() {
-		select {
-		case <-cur.StoppedChan():
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	for {
+		if app.closed {
+			return nil, errors.New("application is closed")
 		}
-	}
-	res, err := app.jobs.Call(ctx, "job_control", map[string]any{"action": "resume_admission"})
-	if err != nil {
-		return nil, err
-	}
-	app.jobsStopFailed.Store(false)
-	if cur != nil && cur.IsStopped() {
-		fresh := app.buildDispatcher(app.dispatchOps, app.dispatchPublished, app.dispatchAudit)
-		app.dispatch.Store(fresh)
-		fresh.Record("emergency_stop_cleared", "", true, time.Now())
-	}
-	if m, ok := res.(map[string]any); ok {
-		out := make(map[string]any, len(m)+2)
-		for k, v := range m {
-			out[k] = v
+		cur := app.dispatch.Load()
+		if cur != nil && cur.IsStopped() {
+			stoppedCh := cur.StoppedChan()
+			select {
+			case <-stoppedCh:
+			default:
+				locked = false
+				app.estopMu.Unlock()
+				select {
+				case <-stoppedCh:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				app.estopMu.Lock()
+				locked = true
+				continue
+			}
 		}
-		out["emergency_stop"] = false
-		out["stopped"] = false
-		return out, nil
+		if app.estopStopping > 0 && app.estopStopDone != nil {
+			stopDone := app.estopStopDone
+			locked = false
+			app.estopMu.Unlock()
+			select {
+			case <-stopDone:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			app.estopMu.Lock()
+			locked = true
+			continue
+		}
+
+		wasStopped := cur != nil && cur.IsStopped()
+		epoch := app.estopEpoch
+
+		res, err := app.jobs.Call(ctx, "job_control", map[string]any{"action": "resume_admission"})
+		if err != nil {
+			return nil, err
+		}
+		app.jobsStopFailed.Store(false)
+
+		if app.closed {
+			return nil, errors.New("application is closed")
+		}
+		if app.estopEpoch != epoch || (!wasStopped && cur != nil && cur.IsStopped()) {
+			return nil, dispatch.ErrEmergencyStop
+		}
+		if wasStopped {
+			fresh := app.buildDispatcher(app.dispatchOps, app.dispatchPublished, app.dispatchAudit)
+			if !app.dispatch.CompareAndSwap(cur, fresh) {
+				return nil, dispatch.ErrEmergencyStop
+			}
+			fresh.Record("emergency_stop_cleared", "", true, time.Now())
+		}
+		if m, ok := res.(map[string]any); ok {
+			out := make(map[string]any, len(m)+2)
+			for k, v := range m {
+				out[k] = v
+			}
+			out["emergency_stop"] = false
+			out["stopped"] = false
+			return out, nil
+		}
+		return map[string]any{"ok": true, "emergency_stop": false, "stopped": false, "result": res}, nil
 	}
-	return map[string]any{"ok": true, "emergency_stop": false, "stopped": false, "result": res}, nil
 }
 
 // NewDashboard constructs the Control Center HTTP handler bound to host.
@@ -576,8 +632,18 @@ func (app *Application) NewDashboard(host string, withActions bool) (*dashboard.
 
 // Close shuts down all initialized subsystems and returns any joined errors.
 func (app *Application) Close() error {
-	if d := app.Dispatch(); d != nil && d.IsStopped() {
+	app.estopMu.Lock()
+	app.closed = true
+	app.estopEpoch++
+	d := app.dispatch.Load()
+	stopDone := app.estopStopDone
+	app.estopMu.Unlock()
+
+	if d != nil && d.IsStopped() {
 		<-d.StoppedChan()
+	}
+	if stopDone != nil {
+		<-stopDone
 	}
 	var errs []error
 	if app.gateway != nil {
@@ -635,6 +701,23 @@ func (app *Application) Close() error {
 
 // Stop halts active compute, PTYs, jobs, desktop, and workflow execution during emergency stop.
 func (app *Application) Stop() {
+	app.estopMu.Lock()
+	app.estopEpoch++
+	app.estopStopping++
+	if app.estopStopDone == nil {
+		app.estopStopDone = make(chan struct{})
+	}
+	app.estopMu.Unlock()
+	defer func() {
+		app.estopMu.Lock()
+		app.estopStopping--
+		if app.estopStopping == 0 && app.estopStopDone != nil {
+			close(app.estopStopDone)
+			app.estopStopDone = nil
+		}
+		app.estopMu.Unlock()
+	}()
+
 	app.compute.Stop()
 	if app.pty != nil {
 		app.pty.Stop()

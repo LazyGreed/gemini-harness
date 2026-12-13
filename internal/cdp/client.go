@@ -2,6 +2,7 @@ package cdp
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
+	"golang.org/x/sys/unix"
 )
 
 // ScreenshotResult carries a captured PNG screenshot and implements gateway's
@@ -169,6 +171,25 @@ func (c *Client) isHostMode() bool {
 	return fn != nil && fn()
 }
 
+func checkScreenshotTarget(dirFD *os.File, base, cleaned string) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(int(dirFD.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return &os.PathError{Op: "fstatat", Path: cleaned, Err: err}
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFLNK:
+		return fmt.Errorf("refusing to write screenshot through symlink %q: %w", cleaned, syscall.ELOOP)
+	case unix.S_IFREG:
+		return nil
+	default:
+		return fmt.Errorf("refusing to write screenshot to non-regular file %q", cleaned)
+	}
+}
+
 func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 	cleaned := filepath.Clean(fullPath)
 	if fi, err := os.Lstat(cleaned); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -178,12 +199,20 @@ func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 	base := filepath.Base(cleaned)
 	var dirFD *os.File
 	if c.root != "" {
-		root := filepath.Clean(c.root)
-		if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
-			root = resolvedRoot
+		rawRoot := filepath.Clean(c.root)
+		openRoot := ""
+		relDir := ""
+		if rel, err := filepath.Rel(rawRoot, dirPath); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+			openRoot = rawRoot
+			relDir = rel
+		} else if resolvedRoot, err := filepath.EvalSymlinks(rawRoot); err == nil && resolvedRoot != rawRoot {
+			if rel, err := filepath.Rel(resolvedRoot, dirPath); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+				openRoot = resolvedRoot
+				relDir = rel
+			}
 		}
-		if relDir, err := filepath.Rel(root, dirPath); err == nil && (relDir == "." || filepath.IsLocal(relDir)) {
-			rootFD, err := os.Open(root)
+		if openRoot != "" {
+			rootFD, err := os.Open(openRoot)
 			if err != nil {
 				return err
 			}
@@ -209,10 +238,41 @@ func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 	}
 	defer dirFD.Close()
 
-	f, err := safefs.OpenAtNoFollow(dirFD, base, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC, 0o644)
-	if err != nil {
+	if err := checkScreenshotTarget(dirFD, base, cleaned); err != nil {
 		return err
 	}
+
+	var (
+		tmpName string
+		f       *os.File
+	)
+	for range 16 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		cand := fmt.Sprintf(".screenshot-%x.tmp", rnd)
+		opened, err := safefs.OpenAtNoFollow(dirFD, cand, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		tmpName = cand
+		f = opened
+		break
+	}
+	if f == nil {
+		return errors.New("failed to create temporary screenshot file")
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = unix.Unlinkat(int(dirFD.Fd()), tmpName, 0)
+		}
+	}()
+
 	if fi, err := f.Stat(); err != nil {
 		_ = f.Close()
 		return err
@@ -234,6 +294,13 @@ func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if err := checkScreenshotTarget(dirFD, base, cleaned); err != nil {
+		return err
+	}
+	if err := unix.Renameat(int(dirFD.Fd()), tmpName, int(dirFD.Fd()), base); err != nil {
+		return &os.PathError{Op: "renameat", Path: cleaned, Err: err}
+	}
+	cleanup = false
 	return dirFD.Sync()
 }
 

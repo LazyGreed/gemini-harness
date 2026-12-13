@@ -403,12 +403,21 @@ func (m *Manager) RecoverySnapshots(filterTaskIDs map[string]bool, full bool) an
 				PendingAttempt: row.PendingAttempt,
 				BlockSequence:  row.BlockSequence,
 			}
-			if len(row.History) > 0 {
-				last := row.History[len(row.History)-1]
-				item.ProgressKey = last.ProgressKey
-				item.ProgressEvidence = last.ProgressEvidence
-				if len(last.Failures) > 0 {
-					item.Failures = slices.Clone(last.Failures)
+			var failuresDone, progressDone bool
+			for i := len(row.History) - 1; i >= 0 && (!failuresDone || !progressDone); i-- {
+				ev := row.History[i]
+				if !failuresDone {
+					if len(ev.Failures) > 0 {
+						item.Failures = slices.Clone(ev.Failures)
+						failuresDone = true
+					} else if ev.Action == "finish" && ev.Result == "pass" {
+						failuresDone = true
+					}
+				}
+				if !progressDone && (ev.ProgressKey != "" || ev.ProgressEvidence != "") {
+					item.ProgressKey = ev.ProgressKey
+					item.ProgressEvidence = ev.ProgressEvidence
+					progressDone = true
 				}
 			}
 			scopes[scope] = item

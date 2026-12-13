@@ -224,9 +224,12 @@ func hasPrivateHarnessPath(p string) bool {
 		strings.HasSuffix(slash, "/.harness/private")
 }
 
+const maxSymlinkHops = 40
+
 func evalDeepestAncestor(p string) (string, error) {
 	cur := filepath.Clean(p)
 	var tail []string
+	hops := 0
 	for {
 		resolved, err := filepath.EvalSymlinks(cur)
 		if err == nil {
@@ -238,9 +241,32 @@ func evalDeepestAncestor(p string) (string, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", errors.New("too many levels of symbolic links")
+			}
+			target, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				baseDir := filepath.Dir(cur)
+				if resolvedDir, derr := filepath.EvalSymlinks(baseDir); derr == nil {
+					baseDir = resolvedDir
+				}
+				target = filepath.Join(baseDir, target)
+			}
+			cur = filepath.Clean(target)
+			continue
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return filepath.Clean(p), nil
+			resolved := cur
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
@@ -398,7 +424,11 @@ func (s *stateStore) relative(raw string) (string, error) {
 	if !filepath.IsLocal(cleanInput) {
 		return "", fmt.Errorf("path outside workspace: %q", raw)
 	}
-	if resolved, err := evalDeepestAncestor(filepath.Join(s.root, cleanInput)); err == nil && hasPrivateHarnessPath(resolved) {
+	resolved, err := evalDeepestAncestor(filepath.Join(s.root, cleanInput))
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace path %q: %w", raw, err)
+	}
+	if hasPrivateHarnessPath(resolved) {
 		return "", fmt.Errorf("access denied to private harness path: %q", raw)
 	}
 	return cleanInput, nil
