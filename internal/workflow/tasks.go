@@ -286,10 +286,24 @@ func (ts taskService) schedule(ctx context.Context, t *Task, act string, args ma
 	}
 	status := string(SessionQueued)
 	if act == "handoff" {
-		s.Kind, s.Handoff = "external_chat", strings.TrimSpace(argutil.Str(args, "handoff", ""))
-		if s.Handoff == "" {
+		brief, err := parseHandoffBrief(args, t, stream)
+		if err != nil {
+			return SessionScheduleResult{}, err
+		}
+		handoffText := strings.TrimSpace(argutil.Str(args, "handoff", ""))
+		if handoffText == "" && brief != nil {
+			if brief.Goal == "" {
+				return SessionScheduleResult{}, errors.New("handoff brief requires goal")
+			}
+			handoffText = renderHandoffBrief(brief)
+		}
+		if handoffText == "" {
 			return SessionScheduleResult{}, errors.New("explicit external chat handoff required")
 		}
+		if len(handoffText) > MaxTextBytes {
+			return SessionScheduleResult{}, errors.New("handoff text exceeds maximum length")
+		}
+		s.Kind, s.Handoff, s.Brief = "external_chat", handoffText, brief
 		s.Depends, err = ps.dependencies(ctx, t, stream)
 		if err != nil {
 			return SessionScheduleResult{}, err
@@ -587,4 +601,72 @@ func (ts taskService) validateSessionEnd(ctx context.Context, s *Session, advanc
 		}
 	}
 	return c, LinearOwnership(ctx, c, base, s.Writes, false)
+}
+
+func parseHandoffBrief(args map[string]any, t *Task, stream *Stream) (*HandoffBrief, error) {
+	goal := strings.TrimSpace(argutil.Str(args, "goal", ""))
+	if len(goal) > MaxTextBytes || strings.ContainsRune(goal, 0) {
+		return nil, errors.New("invalid or oversized handoff goal")
+	}
+	scope, err := ParseListArg(args, "scope")
+	if err != nil {
+		return nil, err
+	}
+	forbidden, err := ParseListArg(args, "forbidden")
+	if err != nil {
+		return nil, err
+	}
+	acceptance, err := ParseListArg(args, "acceptance_commands")
+	if err != nil {
+		return nil, err
+	}
+	if len(acceptance) > 12 {
+		return nil, errors.New("acceptance_commands allows at most 12 entries")
+	}
+	if goal == "" && len(scope) == 0 && len(forbidden) == 0 && len(acceptance) == 0 {
+		return nil, nil
+	}
+	if goal == "" && t != nil {
+		goal = strings.TrimSpace(t.Goal)
+	}
+	if len(scope) == 0 && stream != nil && len(stream.Writes) > 0 {
+		scope = slices.Clone(stream.Writes)
+	}
+	return &HandoffBrief{
+		Goal:               goal,
+		Scope:              scope,
+		Forbidden:          forbidden,
+		AcceptanceCommands: acceptance,
+	}, nil
+}
+
+func renderHandoffBrief(b *HandoffBrief) string {
+	var sb strings.Builder
+	sb.WriteString("Goal: ")
+	sb.WriteString(b.Goal)
+	if len(b.Scope) > 0 {
+		sb.WriteString("\nScope:\n")
+		for _, item := range b.Scope {
+			sb.WriteString("- ")
+			sb.WriteString(item)
+			sb.WriteByte('\n')
+		}
+	}
+	if len(b.Forbidden) > 0 {
+		sb.WriteString("\nForbidden:\n")
+		for _, item := range b.Forbidden {
+			sb.WriteString("- ")
+			sb.WriteString(item)
+			sb.WriteByte('\n')
+		}
+	}
+	if len(b.AcceptanceCommands) > 0 {
+		sb.WriteString("\nAcceptance Commands:\n")
+		for _, cmd := range b.AcceptanceCommands {
+			sb.WriteString("- ")
+			sb.WriteString(cmd)
+			sb.WriteByte('\n')
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }

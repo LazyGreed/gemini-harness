@@ -381,8 +381,22 @@ func (app *Application) handoffWorkflowAndJobs(ctx context.Context, projectID st
 	if projectID != "" {
 		taskArgs["project_id"] = projectID
 	}
+	var taskRows []map[string]any
 	if tasks, err := app.workflow.Call(ctx, "task_manage", taskArgs); err == nil {
-		handoff["tasks"] = routing.FirstRows(tasks, "tasks", 30)
+		taskRows = routing.FirstRows(tasks, "tasks", 30)
+		handoff["tasks"] = taskRows
+	}
+	var ledgerFilter map[string]bool
+	if projectID != "" {
+		ledgerFilter = make(map[string]bool, len(taskRows))
+		for _, row := range taskRows {
+			if tid := strings.TrimSpace(argutil.Str(row, "task_id", "")); tid != "" {
+				ledgerFilter[tid] = true
+			}
+		}
+	}
+	if ledgers := app.workflow.RecoverySnapshots(ledgerFilter, full); ledgers != nil {
+		handoff["recovery_ledgers"] = ledgers
 	}
 	jobArgs := map[string]any{"tail_lines": 0}
 	if projectID != "" {

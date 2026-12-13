@@ -171,6 +171,14 @@ type Stream struct {
 	Verdict     *Verdict `json:"verdict,omitempty"`
 }
 
+// HandoffBrief captures a structured worker/chat handoff brief.
+type HandoffBrief struct {
+	Goal               string   `json:"goal,omitempty"`
+	Scope              []string `json:"scope,omitempty"`
+	Forbidden          []string `json:"forbidden,omitempty"`
+	AcceptanceCommands []string `json:"acceptance_commands,omitempty"`
+}
+
 // Session represents a scheduled worker command or external chat handoff session.
 type Session struct {
 	ID          string            `json:"session_id"`
@@ -185,6 +193,7 @@ type Session struct {
 	Depends     map[string]string `json:"verified_against,omitempty"`
 	Command     string            `json:"command,omitempty"`
 	Handoff     string            `json:"handoff,omitempty"`
+	Brief       *HandoffBrief     `json:"brief,omitempty"`
 	Timeout     int               `json:"timeout_sec,omitempty"`
 	Kind        string            `json:"kind"`
 	Status      string            `json:"status"`

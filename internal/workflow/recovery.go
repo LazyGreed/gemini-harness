@@ -331,3 +331,94 @@ func finishAttempt(e RecoveryEvent, args map[string]any, history []RecoveryEvent
 	}
 	return e, nil
 }
+
+// RecoverySummaryScope is a compact per-scope recovery snapshot for session_handoff.
+type RecoverySummaryScope struct {
+	State            string   `json:"state"`
+	Reason           string   `json:"reason"`
+	Used             int      `json:"used"`
+	Remaining        int      `json:"remaining"`
+	Stagnation       int      `json:"stagnation"`
+	ReplanPending    bool     `json:"replan_pending,omitempty"`
+	NextAttempt      *int     `json:"next_attempt,omitempty"`
+	PendingAttempt   *int     `json:"pending_attempt,omitempty"`
+	BlockSequence    *int     `json:"block_sequence,omitempty"`
+	ProgressKey      string   `json:"progress_key,omitempty"`
+	ProgressEvidence string   `json:"progress_evidence,omitempty"`
+	Failures         []string `json:"failures,omitempty"`
+}
+
+// RecoveryLedgerSummary is a compact per-task recovery ledger snapshot for session_handoff.
+type RecoveryLedgerSummary struct {
+	TaskID          string                          `json:"task_id"`
+	Limit           int                             `json:"limit"`
+	StagnationLimit int                             `json:"stagnation_limit"`
+	Scopes          map[string]RecoverySummaryScope `json:"scopes"`
+}
+
+// RecoverySnapshots returns active recovery ledger state for session_handoff.
+// When filterTaskIDs is non-nil, only ledgers for those task IDs are included.
+// When full is false, each scope is returned in compact form without full event history.
+func (m *Manager) RecoverySnapshots(filterTaskIDs map[string]bool, full bool) any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.store == nil || len(m.store.state.Ledgers) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(m.store.state.Ledgers))
+	for tid, l := range m.store.state.Ledgers {
+		if l == nil || len(l.Scopes) == 0 {
+			continue
+		}
+		if filterTaskIDs != nil && !filterTaskIDs[tid] {
+			continue
+		}
+		ids = append(ids, tid)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	if full {
+		out := make(map[string]RecoveryView, len(ids))
+		for _, tid := range ids {
+			out[tid] = buildLedgerView(m.store.state.Ledgers[tid], "")
+		}
+		return out
+	}
+	summaries := make([]RecoveryLedgerSummary, 0, len(ids))
+	for _, tid := range ids {
+		l := m.store.state.Ledgers[tid]
+		view := buildLedgerView(l, "")
+		scopes := make(map[string]RecoverySummaryScope, len(view.Scopes))
+		for scope, row := range view.Scopes {
+			item := RecoverySummaryScope{
+				State:          row.State,
+				Reason:         row.Reason,
+				Used:           row.Used,
+				Remaining:      row.Remaining,
+				Stagnation:     row.Stagnation,
+				ReplanPending:  row.ReplanPending,
+				NextAttempt:    row.NextAttempt,
+				PendingAttempt: row.PendingAttempt,
+				BlockSequence:  row.BlockSequence,
+			}
+			if len(row.History) > 0 {
+				last := row.History[len(row.History)-1]
+				item.ProgressKey = last.ProgressKey
+				item.ProgressEvidence = last.ProgressEvidence
+				if len(last.Failures) > 0 {
+					item.Failures = slices.Clone(last.Failures)
+				}
+			}
+			scopes[scope] = item
+		}
+		summaries = append(summaries, RecoveryLedgerSummary{
+			TaskID:          tid,
+			Limit:           l.Limit,
+			StagnationLimit: StagnationLimit,
+			Scopes:          scopes,
+		})
+	}
+	return summaries
+}

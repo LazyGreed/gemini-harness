@@ -39,7 +39,7 @@ Replace `PROJECT_ID` with the exact ID from the list. The operation removes the 
 
 ## External chat handoffs
 
-Use `task_manage/handoff` with the task and stream IDs, `expected_ref`, and explicit `handoff` text to reserve an external chat session. The operator initiates the chat and returns through `complete_handoff` with `session_id`, a `summary` of up to 1,024 bytes, and `result` set to `reported_complete` or `reported_failed`. A completion also requires `expected_ref` matching the clean, inspected, committed worktree. Chat handoffs are operator reports. Native Gemini child-session automation is unavailable.
+Use `task_manage/handoff` with the task and stream IDs, `expected_ref`, and either explicit `handoff` text or structured brief fields (`goal`, optional `scope` defaulting to the stream's `write_globs`, `forbidden`, and up to 12 `acceptance_commands`) to reserve an external chat session. When structured brief fields are supplied without `handoff`, the harness renders a canonical brief into `handoff` and stores the structured `brief` on the session. The operator initiates the chat and returns through `complete_handoff` with `session_id`, a `summary` of up to 1,024 bytes, and `result` set to `reported_complete` or `reported_failed`. A completion also requires `expected_ref` matching the clean, inspected, committed worktree. Chat handoffs are operator reports. Native Gemini child-session automation is unavailable.
 
 ## Sandbox and verification
 

@@ -362,7 +362,7 @@ func taskActionSchemas(op Operation) []SchemaFields {
 		"list_checkpoints": {"task_id", ""},
 		"checkpoint":       {"task_id label", "git_ref state"},
 		"schedule":         {"task_id stream_id expected_ref command", "timeout_sec"},
-		"handoff":          {"task_id stream_id expected_ref handoff", ""},
+		"handoff":          {"task_id stream_id expected_ref", "handoff goal scope forbidden acceptance_commands"},
 		"poll":             {"", "task_id session_id cursor limit"},
 		"session":          {"session_id", "task_id"},
 		"cancel":           {"session_id", "task_id"},
