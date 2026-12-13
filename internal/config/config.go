@@ -56,6 +56,7 @@ type Config struct {
 	TunnelName         string   `toml:"tunnel_name"`
 	DashboardPort      int      `toml:"dashboard_port"`
 	ToolMode           string   `toml:"tool_mode"`
+	ToolProfile        string   `toml:"tool_profile,omitempty"`
 	StructuredOutput   bool     `toml:"structured_output"`
 	DefaultTimeoutSec  int      `toml:"default_timeout_sec"`
 	MaxTimeoutSec      int      `toml:"max_timeout_sec"`
@@ -64,6 +65,8 @@ type Config struct {
 	AllowGPU           bool     `toml:"allow_gpu"`
 	AllowNetwork       bool     `toml:"allow_network"`
 	AllowGit           bool     `toml:"allow_git"`
+	AllowMachineRoute  bool     `toml:"allow_machine_route"`
+	AllowBrowserCDP    bool     `toml:"allow_browser_cdp"`
 	DisableDesktop     bool     `toml:"disable_desktop,omitempty"`
 	EnableWorkflowV2   *bool    `toml:"enable_workflow_v2,omitempty"`
 	EnablePiExtensions  bool     `toml:"enable_pi_extensions,omitempty"`
@@ -90,9 +93,9 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Host: "127.0.0.1", Port: 8765, PublicURL: "https://sub.domain.com", TrustCloudflare: true,
-		DashboardPort: 8766, ToolMode: "compact", DisableDesktop: true, EnablePiExtensions: true,
+		DashboardPort: 8766, ToolMode: "compact", ToolProfile: "standard", DisableDesktop: true, EnablePiExtensions: true,
 		DefaultTimeoutSec: 60, MaxTimeoutSec: 14400, MaxOutputChars: 12000,
-		AllowGPU: true, AllowNetwork: true, AllowGit: true, EnableSecretMasking: true,
+		AllowGPU: true, AllowNetwork: true, AllowGit: true, AllowMachineRoute: false, AllowBrowserCDP: false, EnableSecretMasking: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
 		MaxRunningJobs: 16, MaxQueuedJobs: 64,
@@ -260,6 +263,9 @@ func (cfg Config) Validate() error {
 	if cfg.ToolMode != "compact" && cfg.ToolMode != "legacy" && cfg.ToolMode != "antigravity" {
 		return errors.New("tool_mode must be compact, legacy or antigravity")
 	}
+	if cfg.ToolProfile != "" && cfg.ToolProfile != "lean" && cfg.ToolProfile != "standard" && cfg.ToolProfile != "full" {
+		return errors.New("tool_profile must be lean, standard, or full")
+	}
 	if cfg.DefaultTimeoutSec < 1 || cfg.MaxTimeoutSec < cfg.DefaultTimeoutSec || cfg.MaxOutputChars < 1 || cfg.AuditMaxBytes < 1 {
 		return errors.New("timeouts and runtime limits must be positive, and max_timeout_sec must cover default_timeout_sec")
 	}
@@ -304,6 +310,18 @@ func (cfg Config) SocketPath() string {
 		return cfg.CuaSocketPath
 	}
 	return filepath.Join(cfg.WorkspaceRoot, cfg.CuaSocketPath)
+}
+
+// EffectiveToolProfile returns the normalized catalog profile ("lean", "standard", or "full").
+func (cfg Config) EffectiveToolProfile() string {
+	switch strings.ToLower(strings.TrimSpace(cfg.ToolProfile)) {
+	case "lean":
+		return "lean"
+	case "full":
+		return "full"
+	default:
+		return "standard"
+	}
 }
 
 // WorkflowV2Enabled reports whether Quintet Workflow v2 operations are enabled.

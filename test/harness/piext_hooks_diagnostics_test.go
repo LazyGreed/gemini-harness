@@ -134,6 +134,7 @@ func TestPiExtHooksAndDiagnostics(t *testing.T) {
 		cfg := config.Default()
 		cfg.WorkspaceRoot = root
 		cfg.DisableDesktop = true
+		cfg.AllowBrowserCDP = true
 		app := runtimeFixture(t, cfg)
 
 		_ = v020Call(t, app, "act", "git_ops", map[string]any{"action": "tag", "tag_action": "create", "name": "v0.2.2-rc1", "message": "rc1"})

@@ -435,6 +435,9 @@ func (app *Application) callMachineRoute(ctx context.Context, name string, args 
 	if name != "machine_route" {
 		return nil, fmt.Errorf("unknown machine_route tool %q", name)
 	}
+	if !app.Config().AllowMachineRoute {
+		return nil, errors.New("machine_route is disabled by allow_machine_route=false policy (set allow_machine_route = true in config.toml to enable)")
+	}
 	if app.machines == nil || app.machineExec == nil {
 		return nil, errors.New("machine routing is unavailable")
 	}

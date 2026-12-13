@@ -196,6 +196,7 @@ func TestCapabilitiesMachineRouteEnforcesAllowNetworkAndWorkDir(t *testing.T) {
 	cfg.WorkspaceRoot = ws
 	cfg.DisableDesktop = true
 	cfg.AllowNetwork = false
+	cfg.AllowMachineRoute = true
 
 	app, err := New(cfg, true)
 	if err != nil {

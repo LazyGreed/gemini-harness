@@ -276,27 +276,59 @@ func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) 
 	}
 }
 
+func (d *Dispatcher) resolveDescribeOperation(name, actionFilter string) (Operation, error) {
+	if described, known := d.catalog[name]; known {
+		if actionFilter != "" {
+			return described.ActionSummary(actionFilter)
+		}
+		return described.DescriptionSummary(true), nil
+	}
+	if described, known := d.published[name]; known {
+		if actionFilter != "" {
+			return described.ActionSummary(actionFilter)
+		}
+		return described.DescriptionSummary(true), nil
+	}
+	if strings.HasPrefix(name, "pi:") && d.piextLookup != nil {
+		if piOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
+			if actionFilter != "" {
+				return piOp.ActionSummary(actionFilter)
+			}
+			return piOp.DescriptionSummary(true), nil
+		}
+	}
+	return Operation{}, d.UnknownOperationError(name)
+}
+
 func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 	actionFilter := strings.TrimSpace(argutil.Str(args, "action", ""))
+	if rawNames, hasNames := args["names"]; hasNames && rawNames != nil {
+		var requested []string
+		switch v := rawNames.(type) {
+		case []any:
+			for _, item := range v {
+				s, _ := item.(string)
+				requested = append(requested, strings.TrimSpace(s))
+			}
+		case []string:
+			for _, s := range v {
+				requested = append(requested, strings.TrimSpace(s))
+			}
+		}
+		if len(requested) > 0 {
+			items := make([]Operation, 0, len(requested))
+			for _, reqName := range requested {
+				resolved, err := d.resolveDescribeOperation(reqName, actionFilter)
+				if err != nil {
+					return nil, err
+				}
+				items = append(items, resolved)
+			}
+			return map[string]any{"ok": true, "operations": items}, nil
+		}
+	}
 	if name, _ := args["name"].(string); name != "" {
-		if described, known := d.catalog[name]; known {
-			if actionFilter != "" {
-				return described.ActionSummary(actionFilter)
-			}
-			return described.DescriptionSummary(true), nil
-		}
-		if described, known := d.published[name]; known {
-			if actionFilter != "" {
-				return described.ActionSummary(actionFilter)
-			}
-			return described.DescriptionSummary(true), nil
-		}
-		if strings.HasPrefix(name, "pi:") && d.piextLookup != nil {
-			if piOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
-				return piOp.DescriptionSummary(true), nil
-			}
-		}
-		return nil, d.UnknownOperationError(name)
+		return d.resolveDescribeOperation(name, actionFilter)
 	}
 	includeSchemas := args["include_schemas"] == true
 	compact := args["compact"] == true
@@ -372,8 +404,9 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 		if compact {
 			entry := Operation{
 				Name:        item.Name,
-				Description: truncatePiDescriptionLimit(desc, 80),
+				Description: truncatePiDescriptionLimit(desc, 40),
 				ReadOnly:    item.ReadOnly,
+				ArgsHint:    item.buildArgsHint(36),
 			}
 			if len(item.Actions) > 0 {
 				for _, act := range slices.Sorted(maps.Keys(item.Actions)) {
@@ -387,11 +420,12 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 			items = append(items, entry)
 			continue
 		}
-		// Concise default discovery entry: name, description, read_only, and action map (schemas load on demand via name=...).
+		// Concise default discovery entry: name, description, read_only, args_hint, and action map (schemas load on demand via name=...).
 		concise := Operation{
 			Name:        item.Name,
 			Description: desc,
 			ReadOnly:    item.ReadOnly,
+			ArgsHint:    item.BuildArgsHint(),
 		}
 		if len(item.Actions) > 0 {
 			concise.Actions = item.Actions
@@ -1196,7 +1230,7 @@ func decodeArgumentJSON(input string) (any, error) {
 func truncatePiExtraEntries(raw any, compact bool) any {
 	maxChars := MaxPiSummaryChars
 	if compact {
-		maxChars = 48
+		maxChars = 36
 	}
 	switch entries := raw.(type) {
 	case []map[string]string:

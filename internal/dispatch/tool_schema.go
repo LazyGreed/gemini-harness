@@ -404,6 +404,7 @@ func (op Operation) OutputSchema() json.RawMessage {
 			"actions_read_only": SchemaFields{"type": "object", "additionalProperties": SchemaFields{"type": "boolean"}},
 			"read_actions":      SchemaFields{"type": "array", "items": SchemaFields{"type": "string"}},
 			"write_actions":     SchemaFields{"type": "array", "items": SchemaFields{"type": "string"}},
+			"args_hint":         SchemaFields{"type": "string"},
 		}
 		operationSchema := func(field, absent string) SchemaFields {
 			return SchemaFields{
@@ -436,6 +437,7 @@ func (op Operation) OutputSchema() json.RawMessage {
 				"actions_read_only": SchemaFields{"type": "object", "additionalProperties": SchemaFields{"type": "boolean"}},
 				"read_actions":      SchemaFields{"type": "array", "items": SchemaFields{"type": "string"}},
 				"write_actions":     SchemaFields{"type": "array", "items": SchemaFields{"type": "string"}},
+				"args_hint":         SchemaFields{"type": "string"},
 			},
 		}
 		variants = []SchemaFields{listed(operationSchema("arguments", "input_schema")), listed(full), full, listed(compact)}

@@ -26,18 +26,23 @@ const (
 	// MaxMCPBody is the maximum accepted JSON-RPC request body size in bytes.
 	MaxMCPBody = 1 << 20
 	// initializeInstructions is the compact operational cheat sheet returned in MCP initialize.
-	initializeInstructions = "Native Linux workspace gateway. Use inspect/act for registered ops, batch_read for parallel reads (partial-OK on per-item errors), describe(name=...) for full schemas, and code_run(code, language?, background?) for scripts or background jobs.\n" +
-		"Top ops:\n" +
-		"- file_read(path, start_line?, end_line?, max_lines=400)\n" +
-		"- file_edit(path, old_text, new_text | edits[])\n" +
-		"- file_search(pattern|query, path?, mode?)\n" +
-		"- file_tree(path?, max_depth=3, include_ignored=false)\n" +
-		"- git_ops(action, repo_path|path?)\n" +
-		"- shell_exec(command, cwd|path?, timeout_sec?)\n" +
-		"- test_run(repo_path|path?, command?)\n" +
-		"- workspace_bootstrap(path?)\n" +
-		"- team_board(action=join|leave|status|read|post|claim|release, board?, url?, credential_profile?)\n" +
-		"Execution: code_run=standalone scripts/background, shell_exec=shell commands, codemode=multi-tool JS/Py/JSON orchestration."
+	initializeInstructions = "Native Linux gateway. inspect/act=ops, batch_read=parallel reads (partial-OK), code_run(code, language?, background?)=scripts/bg.\n" +
+		"Ops:\n" +
+		"file_read(path, start_line?, end_line?, max_lines=400)\n" +
+		"file_edit(path, old_text, new_text | edits[])\n" +
+		"file_write(path, content, expected_sha256?)\n" +
+		"file_search(pattern|query, path?, regex=false)\n" +
+		"file_tree(path?, max_depth=3), repo_map(path?, max_depth=3)\n" +
+		"git_ops(action=status|diff|log|show|blame|branch|commit|push|pull, repo_path?)\n" +
+		"shell_exec(command, cwd?, timeout_sec?)\n" +
+		"test_run(repo_path?, command?, target?, filter?)\n" +
+		"job_start(command, cwd?, dedupe_key?), job_inspect(job_id?, mode=full|progress), job_control(action=stop|kill|wait, job_id)\n" +
+		"context_mode(action=query|read_range|list|get, entry_id?, query?)\n" +
+		"lsp_query(action=definition|references|hover|symbols|diagnostics|format|rename, path)\n" +
+		"workspace_bootstrap(path?), session_handoff(repo_path?)\n" +
+		"Execution: code_run=scripts/bg, shell_exec=short shell, job_start=managed bg.\n" +
+		"Code intel: file_search=text/regex, repo_map=tree+sigs, lsp_query=type-checked symbols/diagnostics.\n" +
+		"Discovery: describe(compact=true) includes args_hint; describe(names=[...]) fetches multiple schemas in 1 call."
 )
 
 // Tool describes the arguments and side effects of a callable MCP tool.

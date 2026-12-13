@@ -307,6 +307,7 @@ func TestSemanticNavAndBrowserCDPCatalog(t *testing.T) {
 func TestMachineRouteAdaptivePiCompatAndReceipts(t *testing.T) {
 	cfg := config.Default()
 	cfg.DisableDesktop = true
+	cfg.AllowMachineRoute = true
 	app := runtimeFixture(t, cfg)
 	root := app.Config().WorkspaceRoot
 

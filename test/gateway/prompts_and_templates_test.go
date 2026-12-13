@@ -89,7 +89,7 @@ func TestMCPPromptsAndResourceTemplates(t *testing.T) {
 	if len(initResp.Result.Instructions) > 1200 {
 		t.Fatalf("initialize instructions exceeded 1200 bytes: %d", len(initResp.Result.Instructions))
 	}
-	for _, want := range []string{"code_run", "shell_exec", "codemode"} {
+	for _, want := range []string{"code_run", "shell_exec", "job_start"} {
 		if !strings.Contains(initResp.Result.Instructions, want) {
 			t.Fatalf("initialize instructions missing %q: %s", want, initResp.Result.Instructions)
 		}

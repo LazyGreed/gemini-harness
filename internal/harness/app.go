@@ -317,7 +317,7 @@ func (app *Application) buildDispatcher(ops, published []dispatch.Operation, aud
 	d := dispatch.New(ops, published, map[string]dispatch.CallBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "locks": app.locks.Call, "teamboard": app.callTeamBoard, "workflow": app.CallWorkflow, "desktop": app.callDesktop,
-		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.cdp.Call,
+		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.callCDP,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.CallPiExt,
 		"piext_direct": app.callPiExtDirect, "pi_compat": app.callPiCompat,
@@ -668,10 +668,10 @@ func (app *Application) Stop() {
 
 // UpdatePolicy validates and applies live execution policy changes without restarting.
 func (app *Application) UpdatePolicy(allowNetwork, allowGPU, allowGit bool, cdpURL string, persist bool) error {
-	return app.updatePolicy(allowNetwork, allowGPU, allowGit, nil, cdpURL, persist)
+	return app.updatePolicy(allowNetwork, allowGPU, allowGit, nil, nil, nil, cdpURL, persist)
 }
 
-func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, enableSecretMasking *bool, cdpURL string, persist bool) error {
+func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, allowMachineRoute, allowBrowserCDP, enableSecretMasking *bool, cdpURL string, persist bool) error {
 	trimmedCDPURL := strings.TrimSpace(cdpURL)
 	if trimmedCDPURL != "" {
 		if err := cdp.ValidateLoopbackURL(trimmedCDPURL); err != nil {
@@ -690,6 +690,12 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, enab
 	app.cfg.AllowNetwork = allowNetwork
 	app.cfg.AllowGPU = allowGPU
 	app.cfg.AllowGit = allowGit
+	if allowMachineRoute != nil {
+		app.cfg.AllowMachineRoute = *allowMachineRoute
+	}
+	if allowBrowserCDP != nil {
+		app.cfg.AllowBrowserCDP = *allowBrowserCDP
+	}
 	if enableSecretMasking != nil {
 		app.cfg.EnableSecretMasking = *enableSecretMasking
 		app.secretMasking.Store(*enableSecretMasking)
@@ -783,7 +789,7 @@ func (app *Application) SaveSettings(expectedRevision string, patch map[string]a
 	}
 	if len(res.LiveChanged) > 0 {
 		eff := res.Effective
-		if applyErr := app.updatePolicy(eff.AllowNetwork, eff.AllowGPU, eff.AllowGit, &eff.EnableSecretMasking, eff.CDPURL, false); applyErr != nil {
+		if applyErr := app.updatePolicy(eff.AllowNetwork, eff.AllowGPU, eff.AllowGit, &eff.AllowMachineRoute, &eff.AllowBrowserCDP, &eff.EnableSecretMasking, eff.CDPURL, false); applyErr != nil {
 			if prevExisted {
 				_ = os.WriteFile(cfgPath, prevBytes, prevMode)
 			} else {
@@ -827,7 +833,7 @@ func (app *Application) ReloadConfig() error {
 		}
 		return err
 	}
-	if err := app.updatePolicy(next.AllowNetwork, next.AllowGPU, next.AllowGit, &next.EnableSecretMasking, next.CDPURL, false); err != nil {
+	if err := app.updatePolicy(next.AllowNetwork, next.AllowGPU, next.AllowGit, &next.AllowMachineRoute, &next.AllowBrowserCDP, &next.EnableSecretMasking, next.CDPURL, false); err != nil {
 		return err
 	}
 	if d := app.Dispatch(); d != nil {
@@ -858,6 +864,7 @@ func (app *Application) Health(context.Context) (any, error) {
 	return map[string]any{
 		"ok": true, "status": "ok", "runtime": "native",
 		"allow_git": cfg.AllowGit, "allow_network": cfg.AllowNetwork, "allow_gpu": cfg.AllowGPU,
+		"allow_machine_route": cfg.AllowMachineRoute, "allow_browser_cdp": cfg.AllowBrowserCDP,
 		"pty_active":      ptyActive,
 		"lsp_running":     lspRunning,
 		"desktop_enabled": app.desktop != nil, "pi_extensions_enabled": app.piext != nil,

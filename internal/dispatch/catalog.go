@@ -57,6 +57,7 @@ type Operation struct {
 	Actions          map[string]bool     `json:"actions_read_only,omitempty"`
 	ReadActions      []string            `json:"read_actions,omitempty"`
 	WriteActions     []string            `json:"write_actions,omitempty"`
+	ArgsHint         string              `json:"args_hint,omitempty"`
 	InputSchema      json.RawMessage     `json:"input_schema,omitempty"`
 	runStepsSchema   cua.SchemaFields
 	piSchema         cua.SchemaFields
@@ -189,6 +190,12 @@ func optional(name, kind string) arg {
 
 func array(name, items string, minItems, maxItems int) arg {
 	return arg{name, Argument{Type: "array", Required: minItems > 0, items: items, minItems: minItems, maxItems: maxItems}}
+}
+
+func optionalArray(name, items string, minItems, maxItems int) arg {
+	a := array(name, items, minItems, maxItems)
+	a.Required = false
+	return a
 }
 
 func (a arg) withAlias(name string, packed bool) arg {
@@ -428,8 +435,26 @@ func isWorkflowV2Operation(name string) bool {
 	}
 }
 
+func shouldHideForProfile(name, profile string) bool {
+	switch profile {
+	case "full":
+		return false
+	case "lean":
+		switch name {
+		case "adaptive_plan", "artifact_manage", "resource_lock", "semantic_nav",
+			"pty_session", "codemode", "monitor", "task_manage", "config_reload",
+			"pi_extensions", "team_board", "machine_route", "browser_cdp":
+			return true
+		}
+		return false
+	default: // "standard"
+		return name == "adaptive_plan"
+	}
+}
+
 // PruneDisabledOperations filters out operations disabled by cfg.
 func PruneDisabledOperations(ops []Operation, cfg config.Config) []Operation {
+	profile := cfg.EffectiveToolProfile()
 	filtered := make([]Operation, 0, len(ops))
 	for _, op := range ops {
 		if cfg.DisableDesktop && op.backend == "desktop" {
@@ -446,6 +471,9 @@ func PruneDisabledOperations(ops []Operation, cfg config.Config) []Operation {
 					actArg.Enum = []string{"compat", "status"}
 					pruned.Arguments["action"] = actArg
 				}
+				if shouldHideForProfile(pruned.Name, profile) {
+					pruned.hideFromDescribe = true
+				}
 				filtered = append(filtered, pruned)
 			}
 			continue
@@ -453,13 +481,21 @@ func PruneDisabledOperations(ops []Operation, cfg config.Config) []Operation {
 		if !cfg.WorkflowV2Enabled() && isWorkflowV2Operation(op.Name) {
 			continue
 		}
-		if !cfg.EnableTeamBoard && op.Name == "team_board" {
-			pruned := op
+		pruned := op
+		if !cfg.EnableTeamBoard && pruned.Name == "team_board" {
 			pruned.Description = "Collaborate via a remote Team Board (pass url and credential_profile; local embedded board disabled unless enable_team_board=true)."
-			filtered = append(filtered, pruned)
-			continue
+			pruned.hideFromDescribe = true
 		}
-		filtered = append(filtered, op)
+		if !cfg.AllowMachineRoute && pruned.Name == "machine_route" {
+			pruned.hideFromDescribe = true
+		}
+		if !cfg.AllowBrowserCDP && pruned.Name == "browser_cdp" {
+			pruned.hideFromDescribe = true
+		}
+		if shouldHideForProfile(pruned.Name, profile) {
+			pruned.hideFromDescribe = true
+		}
+		filtered = append(filtered, pruned)
 	}
 	return filtered
 }
@@ -469,7 +505,7 @@ func ToolSignatures(mode string, catalog map[string]Operation) []Operation {
 	compact := []Operation{
 		signature("gateway", "inspect", "Call a read-only operation. Use describe to find the name and arguments.", true, required("name", "string"), optional("args", "object").withAlias("args_json", true)),
 		signature("gateway", "act", "Call a mutating operation. Use describe to find the name and arguments. Pass idempotency_key to safely deduplicate retries. To register a public GitHub repository, call project_manage with action upsert and repo_url.", false, required("name", "string"), optional("args", "object").withAlias("args_json", true), optional("idempotency_key", "string")),
-		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification. Use query for ranked intent discovery, name (and optional action) for focused schemas, or include_schemas=true for all schemas.", true, optional("name", "string"), optional("action", "string"), optional("query", "string"), defaulted("compact", false), defaulted("include_schemas", false)),
+		signature("gateway", "describe", "List operations or give one operation's argument schema and read-only classification. Use query for ranked intent discovery, name (and optional action) for focused schemas, names for batch schemas, or include_schemas=true for all schemas.", true, optional("name", "string"), optionalArray("names", "string", 1, MaxBatchCalls), optional("action", "string"), optional("query", "string"), defaulted("compact", false), defaulted("include_schemas", false)),
 		signature("gateway", "batch_read", "Run up to 16 independent reads in parallel. Results retain input order.", true, array("calls", "object", 1, MaxBatchCalls).withAlias("calls_json", true)),
 		signature("gateway", "batch", "Run up to 16 calls in order, stopping on error by default. With parallel=true, every call must be an independent read.", false,
 			array("calls", "object", 1, MaxBatchCalls).withAlias("calls_json", true), defaulted("parallel", false), optional("stop_on_error", "boolean")),
@@ -537,6 +573,86 @@ func GatewayTools(ops []Operation, structuredOutput ...bool) []gateway.Tool {
 	return tools
 }
 
+// BuildArgsHint formats non-hidden arguments into a compact, deterministic hint string
+// (required args with '*', defaulted args as 'k=v', optional args with '?'), capped cleanly at ~120 chars.
+func (op Operation) BuildArgsHint() string {
+	return op.buildArgsHint(120)
+}
+
+func (op Operation) buildArgsHint(maxArgsHintLen int) string {
+	if len(op.Arguments) == 0 || maxArgsHintLen <= 0 {
+		return ""
+	}
+	var reqArgs, defArgs, optArgs []string
+	skipAction := len(op.Actions) > 0
+	for name, spec := range op.Arguments {
+		if spec.hidden {
+			continue
+		}
+		if skipAction && name == "action" {
+			continue
+		}
+		switch {
+		case spec.Required:
+			reqArgs = append(reqArgs, name)
+		case spec.Default != nil:
+			defArgs = append(defArgs, name)
+		default:
+			optArgs = append(optArgs, name)
+		}
+	}
+	sort.Strings(reqArgs)
+	sort.Strings(defArgs)
+	sort.Strings(optArgs)
+
+	parts := make([]string, 0, len(reqArgs)+len(defArgs)+len(optArgs))
+	for _, name := range reqArgs {
+		parts = append(parts, name+"*")
+	}
+	for _, name := range defArgs {
+		def := op.Arguments[name].Default
+		if s, ok := def.(string); ok && s == "" {
+			parts = append(parts, name+`=""`)
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%v", name, def))
+		}
+	}
+	for _, name := range optArgs {
+		parts = append(parts, name+"?")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	for i, part := range parts {
+		sep := ""
+		if i > 0 {
+			sep = ", "
+		}
+		reserve := 0
+		if i < len(parts)-1 {
+			reserve = 5 // ", ..."
+		}
+		if b.Len()+len(sep)+len(part)+reserve > maxArgsHintLen {
+			if b.Len() == 0 {
+				if maxArgsHintLen <= 3 {
+					return part[:min(len(part), maxArgsHintLen)]
+				}
+				if len(part) <= maxArgsHintLen {
+					return part
+				}
+				return part[:maxArgsHintLen-3] + "..."
+			}
+			b.WriteString(", ...")
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(part)
+	}
+	return b.String()
+}
+
 func (op Operation) validArguments() []string {
 	valid := make([]string, 0, len(op.Arguments))
 	for k, spec := range op.Arguments {
@@ -588,7 +704,7 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 			}
 		} else if spec, ok := op.Arguments["action"]; ok {
 			if spec.Required {
-				return nil, false, fmt.Errorf("%s: missing argument %q", op.Name, "action")
+				return nil, false, fmt.Errorf("%s: missing argument %q (valid actions: %s)", op.Name, "action", strings.Join(slices.Sorted(maps.Keys(op.Actions)), ", "))
 			}
 			if spec.Default != nil {
 				args["action"] = spec.Default
@@ -614,6 +730,16 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 			continue
 		}
 		if spec.Required {
+			if name == "action" && len(op.Actions) > 0 {
+				return nil, false, fmt.Errorf("%s: missing argument %q (valid actions: %s)", op.Name, "action", strings.Join(slices.Sorted(maps.Keys(op.Actions)), ", "))
+			}
+			valid := validActionArgs
+			if len(valid) == 0 {
+				valid = op.validArguments()
+			}
+			if len(valid) > 0 {
+				return nil, false, fmt.Errorf("%s: missing argument %q (valid: %s)", op.Name, name, strings.Join(valid, ", "))
+			}
 			return nil, false, fmt.Errorf("%s: missing argument %q", op.Name, name)
 		}
 		if spec.Default != nil {

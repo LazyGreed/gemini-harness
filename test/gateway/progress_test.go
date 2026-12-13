@@ -58,14 +58,14 @@ func TestMCPInitializeInstructions(t *testing.T) {
 	for _, want := range []string{
 		"file_read(path, start_line?, end_line?, max_lines=400)",
 		"file_edit(path, old_text, new_text | edits[])",
-		"file_search(pattern|query, path?, mode?)",
-		"file_tree(path?, max_depth=3, include_ignored=false)",
-		"git_ops(action, repo_path|path?)",
-		"shell_exec(command, cwd|path?, timeout_sec?)",
-		"test_run(repo_path|path?, command?)",
+		"file_search(pattern|query, path?, regex=false)",
+		"file_tree(path?, max_depth=3)",
+		"git_ops(action=status|diff|log|show|blame|branch|commit|push|pull, repo_path?)",
+		"shell_exec(command, cwd?, timeout_sec?)",
+		"test_run(repo_path?, command?, target?, filter?)",
 		"workspace_bootstrap(path?)",
 		"batch_read",
-		"describe(name=...)",
+		"describe(names=[...])",
 		"code_run(code, language?, background?)",
 	} {
 		if !strings.Contains(instr, want) {

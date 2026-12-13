@@ -92,14 +92,14 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 		}
 	}
 
-	// 3. Settings exposes all 35 keys (29 active in host mode), previews, saves live & restart-required, rejects invalid & stale revision.
+	// 3. Settings exposes all 38 keys (32 active in host mode), previews, saves live & restart-required, rejects invalid & stale revision.
 	setResp := doJSON(http.MethodGet, "/api/settings", nil, "", "", "")
 	var snap map[string]any
 	if err := json.Unmarshal(setResp.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if int(snap["key_count"].(float64)) != 29 {
-		t.Fatalf("expected 29 active host-mode keys in /api/settings, got %v", snap["key_count"])
+	if int(snap["key_count"].(float64)) != 32 {
+		t.Fatalf("expected 32 active host-mode keys in /api/settings, got %v", snap["key_count"])
 	}
 	rev := snap["revision"].(string)
 

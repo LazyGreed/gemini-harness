@@ -123,6 +123,18 @@ var canonicalFieldMeta = map[string]fieldMeta{
 		Type:           "bool",
 		LiveReloadable: true,
 	},
+	"allow_machine_route": {
+		Group: "execution", Label: "Allow remote machine routing",
+		Description:    "Permit machine_route SSH/local target registration and remote execution (fail-closed by default).",
+		Type:           "bool",
+		LiveReloadable: true,
+	},
+	"allow_browser_cdp": {
+		Group: "execution", Label: "Allow browser automation (CDP/BiDi)",
+		Description:    "Permit browser_cdp live-tab inspection, navigation, and JavaScript evaluation (fail-closed by default).",
+		Type:           "bool",
+		LiveReloadable: true,
+	},
 	"cdp_url": {
 		Group: "execution", Label: "Chrome DevTools URL",
 		Description:    "Loopback HTTP/WS origin for browser_cdp automation. Nonempty loopback updates apply live.",
@@ -177,6 +189,11 @@ var canonicalFieldMeta = map[string]fieldMeta{
 		Group: "tools_extensions", Label: "MCP tool mode",
 		Description: "Published gateway tool layout: compact (6 tools), legacy, or antigravity.",
 		Type:        "enum", Options: []string{"compact", "legacy", "antigravity"},
+	},
+	"tool_profile": {
+		Group: "tools_extensions", Label: "Operation catalog profile",
+		Description: "Catalog surface exposed in describe: lean (essential coding ops), standard (prunes disabled/niche ops), or full (all ops).",
+		Type:        "enum", Options: []string{"lean", "standard", "full"},
 	},
 	"structured_output": {
 		Group: "tools_extensions", Label: "Structured output",

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/compute"
+	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/devtools"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
@@ -831,18 +833,30 @@ func (app *Application) callPiExtDirect(ctx context.Context, name string, args m
 	return map[string]any{"ok": true, "tool": toolName, "result": val}, nil
 }
 
+func (app *Application) callCDP(ctx context.Context, name string, args map[string]any) (any, error) {
+	if !app.Config().AllowBrowserCDP {
+		return nil, errors.New("browser_cdp is disabled by allow_browser_cdp=false policy (set allow_browser_cdp = true in config.toml to enable)")
+	}
+	if app.cdp == nil {
+		return nil, errors.New("browser_cdp is unavailable")
+	}
+	return app.cdp.Call(ctx, name, args)
+}
+
 func (app *Application) callConfigReload(_ context.Context, _ string, _ map[string]any) (any, error) {
 	if err := app.ReloadConfig(); err != nil {
 		return nil, err
 	}
 	cfg := app.Config()
 	return map[string]any{
-		"ok":            true,
-		"runtime":       "native",
-		"allow_git":     cfg.AllowGit,
-		"allow_network": cfg.AllowNetwork,
-		"allow_gpu":     cfg.AllowGPU,
-		"cdp_url":       cfg.CDPURL,
+		"ok":                  true,
+		"runtime":             "native",
+		"allow_git":           cfg.AllowGit,
+		"allow_network":       cfg.AllowNetwork,
+		"allow_gpu":           cfg.AllowGPU,
+		"allow_machine_route": cfg.AllowMachineRoute,
+		"allow_browser_cdp":   cfg.AllowBrowserCDP,
+		"cdp_url":             cfg.CDPURL,
 	}, nil
 }
 
@@ -882,8 +896,15 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 		}
 		return app.wrapTestRunWithReceipt(res), nil
 	case "web_fetch":
+		rawURL := strings.TrimSpace(argutil.Str(args, "url", ""))
+		if !cfg.AllowNetwork {
+			parsed, err := url.Parse(rawURL)
+			if err != nil || parsed.Hostname() == "" || !config.IsLoopback(strings.ToLower(parsed.Hostname())) {
+				return nil, errors.New("web_fetch: outbound network fetch is disabled by allow_network=false policy")
+			}
+		}
 		return devtools.FetchURL(ctx, devtools.WebFetchOptions{
-			URL:        argutil.Str(args, "url", ""),
+			URL:        rawURL,
 			MaxChars:   argutil.Int(args, "max_chars", 0, 0, math.MaxInt),
 			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
 		})
