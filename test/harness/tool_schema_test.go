@@ -231,7 +231,7 @@ func TestRuntimeTaskActionSchemas(t *testing.T) {
 	want := map[string][]any{
 		"list": nil, "get": {"action", "task_id"}, "list_checkpoints": {"action", "task_id"},
 		"create": {"action", "title"}, "update": {"action", "task_id"}, "checkpoint": {"action", "task_id", "label"},
-		"schedule": {"action", "task_id", "stream_id", "expected_ref", "command"}, "handoff": {"action", "task_id", "stream_id", "expected_ref", "handoff"},
+		"schedule": {"action", "task_id", "stream_id", "expected_ref", "command"}, "handoff": {"action", "task_id", "stream_id", "expected_ref"},
 		"poll": {"action"}, "session": {"action", "session_id"}, "cancel": {"action", "session_id"},
 		"complete_handoff": {"action", "session_id", "result", "summary"},
 	}

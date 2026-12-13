@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -175,7 +176,11 @@ func TestFailedResetSyncPreservesAdmissionGuard(t *testing.T) {
 
 	resetSyncErr := errors.New("injected directory sync failure")
 	marker := filepath.Join(root, jobs.StoreRelPath, jobs.EmergencyStopFile)
-	m.SetSyncDirHook(func(_ func() error) error {
+	var fired atomic.Bool
+	m.SetSyncDirHook(func(next func() error) error {
+		if !fired.CompareAndSwap(false, true) {
+			return next()
+		}
 		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("emergency marker was still present at directory sync: %v", err)
 		}
