@@ -51,6 +51,9 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
 
+      - name: Check JavaScript syntax
+        run: git ls-files -z '*.js' | xargs -0 -r -n1 node --check
+
       - name: Build CLI commands
         run: go build ./cmd/...
 

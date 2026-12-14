@@ -78,13 +78,10 @@ Gemini Web and reverse proxies enforce ~60-second per-HTTP-request timeouts. For
 
 ### How do I resume background jobs after clicking Emergency Stop?
 
-Emergency Stop terminates active process groups (`Kill(-pgid)`) and persists a job-admission stop latch. Clear it either from chat:
+Emergency Stop terminates active process groups (`Kill(-pgid)`), latches mutating tools off, and persists a job-admission stop latch. Remote MCP callers cannot clear it (`resume_admission` is reserved for local operators). Recover locally either by:
 
-```json
-{"name": "job_control", "args": {"action": "resume_admission"}}
-```
-
-or by restarting `serve` with `--reset-job-stop`.
+1. Inspecting active state and clicking **Clear emergency stop** in the local Control Center (`http://127.0.0.1:8766/`), which calls `POST /api/emergency/clear` (loopback, same-origin `Origin`, and CSRF-protected) to clear both the mutating-tool kill switch and durable job-admission stop.
+2. Restarting `serve` with `--reset-job-stop` after inspecting stopped or interrupted jobs.
 
 ---
 
