@@ -10,9 +10,9 @@ Report security issues privately via [GitHub Security Advisories](https://github
 
 ## Native Linux trust model
 
-### Direct native Linux execution (v0.3.1 Neon)
+### Direct native Linux execution
 
-Gemini Harness v0.3.1 runs a single unified **native Linux runtime** with no container or sandbox isolation layer. Commands (`shell_exec`, `code_run`, `test_run`, `job_start`, and `.harness/hooks.toml` hooks) execute directly as the host OS user, inheriting host toolchains, network, GPU, and user credentials.
+Gemini Harness runs a single unified **native Linux runtime** with no container or sandbox isolation layer. Commands (`shell_exec`, `code_run`, `test_run`, `job_start`, and `.harness/hooks.toml` hooks) execute directly as the host OS user, inheriting host toolchains, network, GPU, and user credentials.
 
 - **Single-operator trust boundary:** Intended for trusted single-operator workstations, or multi-user deployments where each user runs an isolated daemon under their own Linux UID (see `docs/multi-user-hub.md`). Do **not** share one Linux user account across untrusted tenants.
 - **Process-group lifecycle & cancellation:** Every foreground and background command runs in its own process group (`Setpgid: true`). Timeouts, MCP cancellation (`notifications/cancelled`), HTTP disconnects, and Control Center **Emergency Stop** terminate the entire process tree (`Kill(-pgid)`).
@@ -45,6 +45,6 @@ Gemini Harness v0.3.1 runs a single unified **native Linux runtime** with no con
 
 ## Stop access and active work
 
-1. Click **Engage emergency stop** on `http://127.0.0.1:8766/` to immediately cancel active compute, PTY terminals, subagents, jobs, and desktop actions and latch all mutating tools off until restart.
-2. Press **Ctrl+C** in the server terminal to stop the gateway and supervisor-managed tunnel.
-3. After inspecting stopped or interrupted jobs, restart with `gemini-harness serve --reset-job-stop` to resume background job admission.
+1. Click **Engage emergency stop** on `http://127.0.0.1:8766/` to immediately cancel active compute, PTY terminals, subagents, jobs, and desktop actions and latch all mutating tools and new job admission off until cleared.
+2. To recover locally without restarting, inspect active state and click **Clear emergency stop** on `http://127.0.0.1:8766/` (`POST /api/emergency/clear`, restricted to loopback with same-origin `Origin` and CSRF validation; remote MCP principals are rejected). This clears both the in-process mutating-tool kill switch and durable job-admission stop.
+3. Alternatively, press **Ctrl+C** in the server terminal to stop the gateway and supervisor-managed tunnel, then restart with `gemini-harness serve --reset-job-stop` after inspecting stopped or interrupted jobs to resume background job admission.
