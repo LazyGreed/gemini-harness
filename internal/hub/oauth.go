@@ -188,7 +188,15 @@ func (s *Server) allowedCORSOrigin(origin string) bool {
 			return true
 		}
 	}
-	return oauth.IsGoogleOrigin(u.String())
+	return oauth.IsTrustedOrigin(u.String())
+}
+
+func (s *Server) requestedResource(raw string) bool {
+	res := strings.TrimSpace(raw)
+	if res == "" {
+		return true
+	}
+	return res == strings.TrimRight(strings.TrimSpace(s.cfg.PublicURL), "/")+"/mcp"
 }
 
 func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
@@ -470,6 +478,10 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		oauth.WriteProblem(w, oauth.BadRequest("invalid_scope", "Only the mcp scope is supported"))
 		return
 	}
+	if !s.requestedResource(q.Get("resource")) {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_target", "Requested resource is not this MCP endpoint"))
+		return
+	}
 	s.renderConsentForm(w, clientID, redirectURI, codeChallenge, state, "")
 }
 
@@ -479,7 +491,12 @@ func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI,
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'")
+	policy := "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"
+	if callback, ok := oauth.TrustedRedirect(redirectURI); ok {
+		// Chromium applies form-action to the callback reached after the form POST redirects.
+		policy += " " + callback.Scheme + "://" + strings.ToLower(callback.Host)
+	}
+	w.Header().Set("Content-Security-Policy", policy)
 	var options strings.Builder
 	s.mu.Lock()
 	allowUsers := append([]string(nil), s.cfg.AllowUsers...)
@@ -647,6 +664,10 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	params, err := oauth.ReadForm(w, r, oauth.MaxOAuthBody)
 	if err != nil {
 		oauth.WriteProblem(w, err)
+		return
+	}
+	if !s.requestedResource(params.Get("resource")) {
+		oauth.WriteProblem(w, oauth.BadRequest("invalid_target", "Requested resource is not this MCP endpoint"))
 		return
 	}
 	grantType := strings.TrimSpace(params.Get("grant_type"))

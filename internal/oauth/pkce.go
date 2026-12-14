@@ -103,6 +103,50 @@ func GoogleRedirect(raw string) (*url.URL, bool) {
 	return u, err == nil
 }
 
+// IsChatGPTRedirectHost reports whether host is the exact ChatGPT OAuth callback host.
+func IsChatGPTRedirectHost(host string) bool {
+	return strings.EqualFold(host, "chatgpt.com")
+}
+
+// ChatGPTRedirect validates an exact ChatGPT connector OAuth callback URL:
+//   - https://chatgpt.com/connector_platform_oauth_redirect
+//   - https://chatgpt.com/connector/oauth/<callback_id>
+func ChatGPTRedirect(raw string) (*url.URL, bool) {
+	if raw == "" || len(raw) > 2048 || strings.ContainsAny(raw, "#\\ \t\r\n") {
+		return nil, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || !IsChatGPTRedirectHost(u.Host) {
+		return nil, false
+	}
+	path := u.EscapedPath()
+	switch {
+	case path == "/connector_platform_oauth_redirect":
+	case strings.HasPrefix(path, "/connector/oauth/") && len(path) > len("/connector/oauth/"):
+		segment := path[len("/connector/oauth/"):]
+		if strings.Contains(segment, "/") {
+			return nil, false
+		}
+		part, err := url.PathUnescape(segment)
+		if err != nil || part == "" || part == "." || part == ".." || strings.ContainsAny(part, "/\\") {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	_, err = url.ParseQuery(u.RawQuery)
+	return u, err == nil
+}
+
+// TrustedRedirect validates an exact trusted OAuth callback URL
+// (Google Connected Apps or ChatGPT connector callbacks).
+func TrustedRedirect(raw string) (*url.URL, bool) {
+	if u, ok := GoogleRedirect(raw); ok {
+		return u, true
+	}
+	return ChatGPTRedirect(raw)
+}
+
 // IsGoogleOrigin reports whether origin is an allowed Google web origin for OAuth/MCP CORS.
 func IsGoogleOrigin(origin string) bool {
 	u, ok := ParseOrigin(origin)
@@ -113,14 +157,26 @@ func IsGoogleOrigin(origin string) bool {
 	return host == "gemini.google.com" || host == "aistudio.google.com" || IsGoogleRedirectHost(host)
 }
 
+// IsTrustedOrigin reports whether origin is an allowed web client origin for OAuth/MCP CORS.
+func IsTrustedOrigin(origin string) bool {
+	if IsGoogleOrigin(origin) {
+		return true
+	}
+	u, ok := ParseOrigin(origin)
+	if !ok || u.Scheme != "https" || u.Port() != "" {
+		return false
+	}
+	return IsChatGPTRedirectHost(u.Hostname())
+}
+
 // IsTrustedRedirectURI validates redirect URIs for dynamic client registration.
-// Google callbacks must satisfy GoogleRedirect; if allowGeminiHost is true, https://gemini.google.com/... is allowed;
+// Trusted callbacks must satisfy TrustedRedirect; if allowGeminiHost is true, https://gemini.google.com/... is allowed;
 // if allowLoopback is true, http/https loopback URLs (127.0.0.1 or localhost) are allowed.
 func IsTrustedRedirectURI(rawURI string, allowLoopback, allowGeminiHost bool) bool {
 	if rawURI == "" || len(rawURI) > 2048 || strings.ContainsAny(rawURI, "#\\ \t\r\n") {
 		return false
 	}
-	if _, ok := GoogleRedirect(rawURI); ok {
+	if _, ok := TrustedRedirect(rawURI); ok {
 		return true
 	}
 	u, err := url.Parse(rawURI)

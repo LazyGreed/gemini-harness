@@ -167,11 +167,11 @@ func (data *OAuthState) markApproved(id string, now int64) {
 
 func (r *Registration) validate() error {
 	if len(r.Redirects) == 0 || len(r.Redirects) > 8 {
-		return oauth.BadRequest("invalid_redirect_uri", "One to eight Google callback URLs are required")
+		return oauth.BadRequest("invalid_redirect_uri", "One to eight trusted callback URLs are required")
 	}
 	for _, redirect := range r.Redirects {
-		if _, ok := oauth.GoogleRedirect(redirect); !ok {
-			return oauth.BadRequest("invalid_redirect_uri", "Callback URL is outside the Google allowlist")
+		if _, ok := oauth.TrustedRedirect(redirect); !ok {
+			return oauth.BadRequest("invalid_redirect_uri", "Callback URL is outside the trusted allowlist")
 		}
 	}
 	if r.AuthMethod == "" {
@@ -203,13 +203,13 @@ func (r *Registration) validate() error {
 }
 
 func (c ClientRecord) allowsRedirect(uri string) bool {
-	_, ok := oauth.GoogleRedirect(uri)
+	_, ok := oauth.TrustedRedirect(uri)
 	return ok && slices.Contains(c.Redirects, uri)
 }
 
 func (s *Server) lookupClient(data OAuthState, id string) (ClientRecord, bool) {
 	if id == s.creds.Static.ID {
-		return ClientRecord{Name: "Gemini Pre-Registered Client", Grants: oauth.SupportedGrants, Redirects: s.cfg.StaticRedirectURIs,
+		return ClientRecord{Name: "Pre-Registered OAuth Client", Grants: oauth.SupportedGrants, Redirects: s.cfg.StaticRedirectURIs,
 			AuthMethod: AuthPost, SecretHash: oauth.SHA256Hex(s.creds.Static.Secret)}, true
 	}
 	result, ok := data.Clients[id]
@@ -259,7 +259,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 			redirect = c.Redirects[0]
 		}
 		if !c.allowsRedirect(redirect) {
-			return oauth.BadRequest("invalid_request", "Invalid or unregistered Google callback URL")
+			return oauth.BadRequest("invalid_request", "Invalid or unregistered callback URL")
 		}
 		if err := data.admitConsent(id, s.creds.Static.ID, peer); err != nil {
 			return err

@@ -17,7 +17,7 @@ import (
 
 // Config binds the gateway to a workspace and an OAuth issuer origin.
 // Hosts permits additional HTTP Host authorities, with optional :* ports.
-// StaticRedirectURIs lists exact Google OAuth callbacks for the pre-registered client.
+// StaticRedirectURIs lists exact trusted OAuth callbacks for the pre-registered client.
 // Health can supply the application's /healthz payload. An error yields 503.
 // TrustCloudflare uses the visitor IP for OAuth admission and consent limits.
 // Enable it only for a private loopback listener reserved for a trusted Cloudflare tunnel.
@@ -96,11 +96,12 @@ func New(cfg Config) (*Server, error) {
 		s.cfg.StaticRedirectURIs = []string{
 			"https://oauth-redirect.googleusercontent.com/r/gemini-harness",
 			"https://oauth-redirect.googleusercontent.com/a/gemini-harness",
+			"https://chatgpt.com/connector_platform_oauth_redirect",
 		}
 	}
 	for _, uri := range s.cfg.StaticRedirectURIs {
-		if _, ok := oauth.GoogleRedirect(uri); !ok {
-			return nil, errors.New("invalid static Google callback URL")
+		if _, ok := oauth.TrustedRedirect(uri); !ok {
+			return nil, errors.New("invalid static OAuth callback URL")
 		}
 	}
 	if err := s.configureCatalog(cfg.Tools, cfg.Resources); err != nil {
@@ -241,7 +242,7 @@ func (s *Server) allowedOrigin(raw, path string) bool {
 		return false
 	}
 	switch u.String() {
-	case "https://gemini.google.com", "https://aistudio.google.com":
+	case "https://gemini.google.com", "https://aistudio.google.com", "https://chatgpt.com":
 		return true
 	}
 	return u.Scheme == "http" && oauth.IsPrimaryLoopbackHost(u.Hostname())

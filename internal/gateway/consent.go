@@ -343,7 +343,7 @@ func (s *Server) reserveConsentAttempt(r *http.Request, key, ip string) (Consent
 // RenderConsent renders the OAuth operator consent HTML page with validated form-action CSP.
 func RenderConsent(w http.ResponseWriter, status int, request, csrf string, p ConsentGrantRecord, c ClientRecord, message string) {
 	policy := consentPolicy
-	if callback, ok := oauth.GoogleRedirect(p.Redirect); ok {
+	if callback, ok := oauth.TrustedRedirect(p.Redirect); ok {
 		// Chromium applies form-action to the callback reached after the form POST redirects.
 		policy += " " + callback.Scheme + "://" + strings.ToLower(callback.Host)
 	}

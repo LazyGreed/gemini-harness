@@ -534,6 +534,7 @@ func TestHubOAuthCORSOriginAllowlist(t *testing.T) {
 		"https://gemini.google.com",
 		"https://aistudio.google.com",
 		"https://oauth-redirect.googleusercontent.com",
+		"https://chatgpt.com",
 	}
 	for _, orig := range allowed {
 		req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
@@ -562,6 +563,8 @@ func TestHubOAuthCORSOriginAllowlist(t *testing.T) {
 		"https://arbitrary.googleusercontent.com",
 		"https://googleusercontent.com",
 		"http://gemini.google.com",
+		"http://chatgpt.com",
+		"https://evil-chatgpt.com",
 		"https://hub.example.ts.net.evil.com",
 	}
 	for _, orig := range blocked {
@@ -601,6 +604,10 @@ func TestHubOAuthRegisterAndRedirectAllowlist(t *testing.T) {
 		"http://oauth-redirect.googleusercontent.com/r/test",
 		"https://user:pass@gemini.google.com/callback",
 		"https://gemini.google.com/callback#frag",
+		"https://chatgpt.com/other",
+		"https://chatgpt.com/connector/oauth/",
+		"https://chatgpt.com/connector/oauth/a/b",
+		"http://chatgpt.com/connector_platform_oauth_redirect",
 		"javascript:alert(1)",
 	}
 	for _, uri := range rejected {
@@ -619,6 +626,8 @@ func TestHubOAuthRegisterAndRedirectAllowlist(t *testing.T) {
 
 	accepted := []string{
 		"https://oauth-redirect.googleusercontent.com/r/test",
+		"https://chatgpt.com/connector_platform_oauth_redirect",
+		"https://chatgpt.com/connector/oauth/cb_test_123",
 		"https://gemini.google.com/oauth/callback",
 		"http://127.0.0.1:9999/cb",
 		"https://127.0.0.1:9999/cb",
@@ -683,9 +692,30 @@ func TestHubOAuthConsentHeadersAndMetadata(t *testing.T) {
 	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
 		t.Fatalf("expected X-Frame-Options=DENY, got %q", got)
 	}
-	wantCSP := "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"
+	wantCSP := "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self' https://oauth-redirect.googleusercontent.com"
 	if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
 		t.Fatalf("expected CSP=%q, got %q", wantCSP, got)
+	}
+
+	// Verify ChatGPT redirect URI gets https://chatgpt.com in form-action CSP and enforces resource audience.
+	cgRedir := "https://chatgpt.com/connector/oauth/cb_hub_1"
+	cgClientID, _ := registerHubClient(t, srv, "ChatGPT", "", []string{cgRedir})
+	cgAuthURL := "/authorize?response_type=code&client_id=" + url.QueryEscape(cgClientID) +
+		"&redirect_uri=" + url.QueryEscape(cgRedir) +
+		"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
+	cgRec := httptest.NewRecorder()
+	srv.ServeHTTP(cgRec, httptest.NewRequest(http.MethodGet, cgAuthURL, nil))
+	if cgRec.Code != http.StatusOK {
+		t.Fatalf("ChatGPT authorize returned %d: %s", cgRec.Code, cgRec.Body.String())
+	}
+	wantCGCSP := "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self' https://chatgpt.com"
+	if got := cgRec.Header().Get("Content-Security-Policy"); got != wantCGCSP {
+		t.Fatalf("expected ChatGPT CSP=%q, got %q", wantCGCSP, got)
+	}
+	badResRec := httptest.NewRecorder()
+	srv.ServeHTTP(badResRec, httptest.NewRequest(http.MethodGet, cgAuthURL+"&resource="+url.QueryEscape("https://wrong.example/mcp"), nil))
+	if badResRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched resource on hub /authorize, got %d", badResRec.Code)
 	}
 	body := rec.Body.String()
 	for _, want := range []string{"Gemini &lt;Test&gt;", clientID, "oauth-redirect.googleusercontent.com"} {

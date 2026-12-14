@@ -211,6 +211,9 @@ func TestConsentPolicyUsesValidatedCallbackOrigin(t *testing.T) {
 	}{
 		{"sandbox", "https://OAUTH-REDIRECT-SANDBOX.googleusercontent.com/r/app?existing=1", "https://oauth-redirect-sandbox.googleusercontent.com"},
 		{"test", "https://oauth-redirect-test.googleusercontent.com/a/app", "https://oauth-redirect-test.googleusercontent.com"},
+		{"chatgpt platform", "https://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com"},
+		{"chatgpt callback id", "https://CHATGPT.COM/connector/oauth/cb_123?foo=1", "https://chatgpt.com"},
+		{"chatgpt disallowed path", "https://chatgpt.com/other/callback", ""},
 		{"arbitrary host", "https://oauth-redirect.googleusercontent.com.example.net/r/app", ""},
 		{"CSP delimiter", "https://oauth-redirect.googleusercontent.com;script-src https://example.net/r/app", ""},
 	} {
@@ -532,4 +535,108 @@ func TestLegacyCredentialReuse(t *testing.T) {
 	if freshCreds["operator_bearer_token"] != actual["operator_bearer_token"] {
 		t.Fatal("Go loopback bearer changed on restart")
 	}
+}
+
+func TestChatGPTOAuthCompatibilityAndSecurity(t *testing.T) {
+	const (
+		chatgptPlatform = "https://chatgpt.com/connector_platform_oauth_redirect"
+		chatgptCallback = "https://chatgpt.com/connector/oauth/cb_abc-123"
+	)
+
+	// 1. Validate TrustedRedirect / ChatGPTRedirect allowlist and rejections.
+	for _, valid := range []string{
+		chatgptPlatform,
+		chatgptCallback,
+		chatgptPlatform + "?x=1",
+		"https://CHATGPT.COM/connector/oauth/id-99",
+	} {
+		if _, ok := oauth.TrustedRedirect(valid); !ok {
+			t.Fatalf("TrustedRedirect rejected valid ChatGPT URI %q", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"http://chatgpt.com/connector_platform_oauth_redirect",
+		"https://chatgpt.com:443/connector_platform_oauth_redirect",
+		"https://chatgpt.com/connector/oauth/",
+		"https://chatgpt.com/connector/oauth/%2e%2e",
+		"https://chatgpt.com/connector/oauth/.",
+		"https://chatgpt.com/connector/oauth/a/b",
+		"https://chatgpt.com/connector/oauth/a%2fb",
+		"https://chatgpt.com/other",
+		"https://evil-chatgpt.com/connector_platform_oauth_redirect",
+		"https://chatgpt.com@evil.example/connector_platform_oauth_redirect",
+		"https://chatgpt.com/connector_platform_oauth_redirect#frag",
+	} {
+		if _, ok := oauth.TrustedRedirect(invalid); ok {
+			t.Fatalf("TrustedRedirect accepted invalid URI %q", invalid)
+		}
+	}
+
+	// 2. Server accepts ChatGPT static redirect URIs (both default and custom callback_id) and allows ChatGPT CORS.
+	s := testServer(t, gateway.Config{
+		StaticRedirectURIs: []string{chatgptPlatform, chatgptCallback},
+	})
+	preflight := request(s, http.MethodOptions, "/.well-known/oauth-authorization-server", "", map[string]string{
+		"Origin":                        "https://chatgpt.com",
+		"Access-Control-Request-Method": "GET",
+	})
+	expectStatus(t, preflight, http.StatusNoContent)
+	if got := preflight.Header().Get("Access-Control-Allow-Origin"); got != "https://chatgpt.com" {
+		t.Fatalf("CORS ACAO for chatgpt.com = %q, want https://chatgpt.com", got)
+	}
+
+	// 3. Full DCR + Authorize + Consent + PKCE + Resource audience + Token flow for both ChatGPT callback forms.
+	for _, cb := range []string{chatgptPlatform, chatgptCallback} {
+		c := registerTestClient(t, s, cb, gateway.AuthPost)
+		verifier := oauth.RandomToken(48)
+		p := authorizationParams(c.ID, verifier, cb)
+		p.Set("resource", s.Resource())
+
+		// Exact URI matching: unregistered sibling callback must be rejected.
+		wrongURI := authorizationParams(c.ID, verifier, "https://chatgpt.com/connector/oauth/other_id")
+		oauthError(t, request(s, http.MethodGet, "/authorize?"+wrongURI.Encode(), "", nil), http.StatusBadRequest, "invalid_request")
+
+		// Consent page must set form-action CSP including https://chatgpt.com and block cross-origin POST from chatgpt.com.
+		fields, cookie := startConsent(t, s, p)
+		cookie["Origin"] = "https://chatgpt.com"
+		expectStatus(t, form(s, "/oauth/consent", fields, cookie), http.StatusForbidden)
+		cookie["Origin"] = testIssuer
+
+		creds, _ := s.Credentials()
+		fields.Set("passphrase", creds["operator_passphrase"])
+		fields.Set("decision", "approve")
+		w := form(s, "/oauth/consent", fields, cookie)
+		expectStatus(t, w, http.StatusFound)
+		loc, err := url.Parse(w.Header().Get("Location"))
+		if err != nil || loc.Scheme != "https" || loc.Host != "chatgpt.com" || loc.Query().Get("state") != p.Get("state") {
+			t.Fatalf("unexpected consent redirect location: %q", w.Header().Get("Location"))
+		}
+		code := loc.Query().Get("code")
+		if code == "" {
+			t.Fatal("missing authorization code on ChatGPT redirect")
+		}
+
+		// Token exchange enforces audience, exact redirect_uri, and PKCE.
+		grant := url.Values{
+			"client_id":     {c.ID},
+			"client_secret": {c.Secret},
+			"grant_type":    {gateway.GrantCode},
+			"code":          {code},
+			"code_verifier": {verifier},
+			"redirect_uri":  {cb},
+			"resource":      {"https://wrong.example/mcp"},
+		}
+		oauthError(t, form(s, "/token", grant, nil), http.StatusBadRequest, "invalid_target")
+		grant.Set("resource", s.Resource())
+		tok := response[gateway.TokenResponse](t, form(s, "/token", grant, nil), http.StatusOK)
+		if tok.Access == "" || tok.Refresh == "" {
+			t.Fatalf("expected access and refresh tokens, got %+v", tok)
+		}
+	}
+
+	// 4. Default StaticRedirectURIs includes ChatGPT platform callback out of the box.
+	defaultSrv := testServer(t, gateway.Config{})
+	defaultCreds, _ := defaultSrv.Credentials()
+	defaultAuth := authorizationParams(defaultCreds["client_id"], oauth.RandomToken(48), chatgptPlatform)
+	expectStatus(t, request(defaultSrv, http.MethodGet, "/authorize?"+defaultAuth.Encode(), "", nil), http.StatusFound)
 }
