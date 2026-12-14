@@ -194,9 +194,6 @@ func (r *Registration) validate() error {
 		if item != GrantCode && item != GrantRefresh {
 			return oauth.BadRequest("invalid_client_metadata", "Dynamic clients require operator consent and cannot use client credentials")
 		}
-		if item == GrantRefresh && r.AuthMethod == AuthNone {
-			return oauth.BadRequest("invalid_client_metadata", "Persistent linking requires confidential client authentication")
-		}
 	}
 	r.Scope = mcpScope
 	return nil

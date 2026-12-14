@@ -410,8 +410,11 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 	header := map[string]string{"Content-Type": "application/json"}
 	register := `{"redirect_uris":["` + testCallback + `"],"grant_types":["client_credentials"]}`
 	oauthError(t, request(s, http.MethodPost, "/register", register, header), http.StatusBadRequest, "invalid_client_metadata")
-	register = `{"redirect_uris":["` + testCallback + `"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`
-	oauthError(t, request(s, http.MethodPost, "/register", register, header), http.StatusBadRequest, "invalid_client_metadata")
+	register = `{"redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`
+	publicRefresh := response[gateway.RegisteredClient](t, request(s, http.MethodPost, "/register", register, header), http.StatusCreated)
+	if publicRefresh.Secret != "" || len(publicRefresh.Grants) != 2 {
+		t.Fatal("public PKCE DCR with refresh_token failed or unexpectedly received a client secret")
+	}
 	c := registerTestClient(t, s, testCallback, gateway.AuthNone)
 	if c.Secret != "" || len(c.Grants) != 1 || c.Grants[0] != gateway.GrantCode {
 		t.Fatal("public DCR unexpectedly received credentials or refresh access")
