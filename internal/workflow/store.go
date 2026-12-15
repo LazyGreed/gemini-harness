@@ -226,51 +226,101 @@ func hasPrivateHarnessPath(p string) bool {
 
 const maxSymlinkHops = 40
 
-func evalDeepestAncestor(p string) (string, error) {
-	cur := filepath.Clean(p)
-	var tail []string
-	hops := 0
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return filepath.Clean(resolved), nil
+func joinRaw(base, rel string) string {
+	if base == "" {
+		return rel
+	}
+	if rel == "" {
+		return base
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(base, sep) {
+		return base + rel
+	}
+	return base + sep + rel
+}
+
+func splitRawComponents(p string) []string {
+	sep := string(filepath.Separator)
+	raw := strings.Split(p, sep)
+	parts := make([]string, 0, len(raw))
+	for _, part := range raw {
+		if part == "" || part == "." {
+			continue
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		parts = append(parts, part)
+	}
+	return parts
+}
+
+func evalDeepestAncestor(p string) (string, error) {
+	if p == "" {
+		return ".", nil
+	}
+	sep := string(filepath.Separator)
+	var cur string
+	var queue []string
+	if filepath.IsAbs(p) {
+		vol := filepath.VolumeName(p)
+		cur = vol + sep
+		queue = splitRawComponents(strings.TrimPrefix(p[len(vol):], sep))
+	} else {
+		wd, err := os.Getwd()
+		if err != nil {
 			return "", err
 		}
-		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if resolvedWD, err := filepath.EvalSymlinks(wd); err == nil {
+			wd = resolvedWD
+		}
+		cur = filepath.Clean(wd)
+		queue = splitRawComponents(p)
+	}
+
+	hops := 0
+	for len(queue) > 0 {
+		part := queue[0]
+		queue = queue[1:]
+
+		if part == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+
+		next := joinRaw(cur, part)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				cur = next
+				continue
+			}
+			return "", err
+		}
+
+		if fi.Mode()&os.ModeSymlink != 0 {
 			hops++
 			if hops > maxSymlinkHops {
 				return "", errors.New("too many levels of symbolic links")
 			}
-			target, rerr := os.Readlink(cur)
-			if rerr != nil {
-				return "", rerr
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
 			}
-			if !filepath.IsAbs(target) {
-				baseDir := filepath.Dir(cur)
-				if resolvedDir, derr := filepath.EvalSymlinks(baseDir); derr == nil {
-					baseDir = resolvedDir
-				}
-				target = filepath.Join(baseDir, target)
+			if filepath.IsAbs(target) {
+				vol := filepath.VolumeName(target)
+				cur = vol + sep
+				targetParts := splitRawComponents(strings.TrimPrefix(target[len(vol):], sep))
+				queue = append(targetParts, queue...)
+			} else {
+				targetParts := splitRawComponents(target)
+				queue = append(targetParts, queue...)
 			}
-			cur = filepath.Clean(target)
 			continue
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			resolved := cur
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return filepath.Clean(resolved), nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+
+		cur = next
 	}
+
+	return filepath.Clean(cur), nil
 }
 
 func noSymlinksAbs(cleaned string) error {
@@ -408,7 +458,7 @@ func (s *stateStore) relative(raw string) (string, error) {
 		return "", fmt.Errorf("access denied to private harness path: %q", raw)
 	}
 	if filepath.IsAbs(raw) {
-		resolved, err := evalDeepestAncestor(cleanInput)
+		resolved, err := evalDeepestAncestor(raw)
 		if err != nil {
 			return "", fmt.Errorf("resolve workspace path %q: %w", raw, err)
 		}
@@ -424,7 +474,7 @@ func (s *stateStore) relative(raw string) (string, error) {
 	if !filepath.IsLocal(cleanInput) {
 		return "", fmt.Errorf("path outside workspace: %q", raw)
 	}
-	resolved, err := evalDeepestAncestor(filepath.Join(s.root, cleanInput))
+	resolved, err := evalDeepestAncestor(joinRaw(s.root, raw))
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace path %q: %w", raw, err)
 	}
@@ -440,7 +490,11 @@ func (s *stateStore) noSymlinks(name string) error {
 		if hasPrivateHarnessPath(cleaned) {
 			return fmt.Errorf("access denied to private harness path: %q", name)
 		}
-		if resolved, err := evalDeepestAncestor(cleaned); err == nil && hasPrivateHarnessPath(resolved) {
+		resolved, err := evalDeepestAncestor(name)
+		if err != nil {
+			return fmt.Errorf("resolve workspace path %q: %w", name, err)
+		}
+		if hasPrivateHarnessPath(resolved) {
 			return fmt.Errorf("access denied to private harness path: %q", name)
 		}
 		return noSymlinksAbs(cleaned)
@@ -487,9 +541,9 @@ func (s *stateStore) userDir(raw string, allowWorktree bool) (string, error) {
 	if _, restricted := safefs.HasProtectedSegment(rel, extra...); restricted {
 		return "", fmt.Errorf("restricted workspace path: %q", raw)
 	}
-	fullPath := rel
-	if !filepath.IsAbs(rel) {
-		fullPath = filepath.Join(s.root, rel)
+	fullPath := raw
+	if !filepath.IsAbs(raw) {
+		fullPath = joinRaw(s.root, raw)
 	}
 	resolved, err := evalDeepestAncestor(fullPath)
 	if err != nil {
