@@ -122,3 +122,42 @@ func TestReservedWorktreeRejectsSymlinkAndReplacement(t *testing.T) {
 	}
 	failCall(t, e, "shell_exec", map[string]any{"command": ":"})
 }
+
+func TestExternalHardlinksAllowedInMetadataScanButRejectedInFileRead(t *testing.T) {
+	parent := t.TempDir()
+	external := filepath.Join(parent, "store-file")
+	writeFixture(t, external, "shared store content\n")
+
+	root := filepath.Join(parent, "workspace")
+	if err := os.MkdirAll(filepath.Join(root, "node_modules/pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(root, "node_modules/pkg/index.js")
+	if err := os.Link(external, linked); err != nil {
+		t.Fatal(err)
+	}
+
+	e, err := compute.New(compute.Config{Root: root})
+	if err != nil {
+		t.Fatalf("compute.New rejected workspace with external hardlink: %v", err)
+	}
+	defer e.Close()
+
+	if _, err := e.MetadataMaskPaths(context.Background()); err != nil {
+		t.Fatalf("MetadataMaskPaths rejected workspace with external hardlink: %v", err)
+	}
+
+	stagedRel := ".harness/state/workflow-go-v1/clone-0123456789abcdef0123456789abcdef/checkout"
+	stagedDir := filepath.Join(root, stagedRel)
+	if err := os.MkdirAll(filepath.Join(stagedDir, ".venv/lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(external, filepath.Join(stagedDir, ".venv/lib/mod.py")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.EnrollProjectMetadata(context.Background(), "demo-app", stagedRel); err != nil {
+		t.Fatalf("EnrollProjectMetadata rejected staged checkout with external hardlink: %v", err)
+	}
+
+	failCall(t, e, "file_read", map[string]any{"path": "node_modules/pkg/index.js"})
+}

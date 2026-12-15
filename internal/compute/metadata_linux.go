@@ -20,16 +20,6 @@ type metadataMask struct {
 	dir  bool
 }
 
-type inode struct {
-	device uint64
-	number uint64
-}
-
-type hardLinks struct {
-	visible uint64
-	total   uint64
-}
-
 const (
 	metadataInventory           = ".harness/compute-metadata.json"
 	defaultStagedCheckoutPrefix = ".harness/state/workflow-go-v1/clone-"
@@ -181,7 +171,7 @@ func (e *Engine) metadataMasks(ctx context.Context) ([]metadataMask, error) {
 }
 
 // scanMetadataMasks runs with metadataMu held. A staged checkout contributes
-// the same entries, depth and visible links as a published top-level project.
+// the same entries and depth as a published top-level project.
 func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug string) ([]metadataMask, error) {
 	root, err := e.openDir(".", false)
 	if err != nil {
@@ -189,7 +179,6 @@ func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug str
 	}
 	defer root.Close()
 	var masks []metadataMask
-	visibleLinks := make(map[inode]hardLinks)
 	visited := 0
 	var pendingMask string
 	if stagedCheckout != "" {
@@ -230,6 +219,9 @@ func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug str
 					// is masked at its physical path.
 					continue
 				}
+				if !isMask && !mode.IsDir() {
+					continue
+				}
 				flags := oPath
 				if mode.IsDir() {
 					flags = syscall.O_RDONLY | syscall.O_DIRECTORY
@@ -246,16 +238,6 @@ func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug str
 					masks = append(masks, metadataMask{path: rel, dir: mode.IsDir()})
 				case mode.IsDir():
 					err = walk(next, rel, depth+1)
-				default:
-					var st syscall.Stat_t
-					err = syscall.Fstat(int(next.Fd()), &st)
-					if err == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Nlink > 1 {
-						key := inode{uint64(st.Dev), st.Ino}
-						links := visibleLinks[key]
-						links.visible++
-						links.total = max(links.total, uint64(st.Nlink))
-						visibleLinks[key] = links
-					}
 				}
 				next.Close()
 				if err != nil {
@@ -275,11 +257,6 @@ func (e *Engine) scanMetadataMasks(ctx context.Context, stagedCheckout, slug str
 		defer checkout.Close()
 		if err := walk(checkout, slug, 1); err != nil {
 			return nil, err
-		}
-	}
-	for _, links := range visibleLinks {
-		if links.total != links.visible {
-			return nil, errors.New("workspace contains a visible file linked to a hidden or external path")
 		}
 	}
 	return masks, nil
