@@ -21,11 +21,12 @@ const (
 	AuthBasic    = oauth.AuthBasic
 	AuthNone     = oauth.AuthNone
 
-	accessTTL          = 3600
-	RefreshTTL         = 90 * 24 * 3600
-	ConsentTTL         = 600
-	codeTTL            = 300
-	RevocationRetryTTL = 60
+	accessTTL                = 3600
+	RefreshTTL               = 90 * 24 * 3600
+	PublicRefreshMaxLifetime = 30 * 24 * 3600
+	ConsentTTL               = 600
+	codeTTL                  = 300
+	RevocationRetryTTL       = 60
 
 	maxDCRRecord            = 4 << 10
 	maxDynamicClients       = 512
@@ -43,11 +44,13 @@ const (
 	MaxActiveLinks          = 256
 	maxAccessPerLink        = 16
 	maxUnlinkedAccess       = 256
+	maxRotatedRefresh       = 4096
 )
 
 var (
 	registrationRateLimited = oauth.Problem{Status: http.StatusTooManyRequests, Code: "temporarily_unavailable", Description: "Registration rate limit reached"}
 	pendingRateLimited      = oauth.Problem{Status: http.StatusTooManyRequests, Code: "temporarily_unavailable", Description: "Pending consent limit reached for this peer"}
+	errRefreshReuse         = errors.New("refresh token reuse detected")
 )
 
 func (s *Server) authorityMetadata(w http.ResponseWriter) {
@@ -346,6 +349,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var result TokenResponse
+	var reuseErr error
 	err = s.store.update(r.Context(), func(data *OAuthState) error {
 		id, c, err := s.authenticateClient(r, params, *data, "")
 		if err != nil {
@@ -365,23 +369,38 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			return oauth.BadRequest("invalid_target", "Requested resource is not this MCP endpoint")
 		}
 		g, err := s.consumeGrant(data, params, id, c, kind)
+		if errors.Is(err, errRefreshReuse) {
+			reuseErr = oauth.BadRequest("invalid_grant", "Grant is invalid, expired, or already used")
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		refresh := params.Get("refresh_token")
-		if kind != GrantRefresh {
-			refresh = ""
-			if kind == GrantCode && slices.Contains(c.Grants, GrantRefresh) {
+		rotate := c.AuthMethod == AuthNone
+		refresh := ""
+		switch kind {
+		case GrantRefresh:
+			if rotate {
+				refresh = oauth.RandomToken(48)
+			} else {
+				refresh = params.Get("refresh_token")
+			}
+		case GrantCode:
+			if slices.Contains(c.Grants, GrantRefresh) {
 				refresh = oauth.RandomToken(48)
 			}
 		}
-		result, err = data.issue(g, refresh)
+		result, err = data.issue(g, refresh, rotate)
 		return err
 	})
 	// After rename the grant is visible and the code consumed. Return the
 	// issued tokens even if their survival across a crash is unconfirmed.
 	if err != nil && !oauth.IsUncertainDurability(err) {
 		oauth.WriteProblem(w, err)
+		return
+	}
+	if reuseErr != nil {
+		oauth.WriteProblem(w, reuseErr)
 		return
 	}
 	oauth.WriteJSON(w, http.StatusOK, result)
@@ -402,9 +421,32 @@ func (s *Server) consumeGrant(data *OAuthState, params url.Values, id string, c 
 		return code.GrantRecord, nil
 	case GrantRefresh:
 		key := oauth.SHA256Hex(params.Get("refresh_token"))
-		refresh := data.Refresh[key]
+		refresh, ok := data.Refresh[key]
+		if !ok {
+			if rotated, wasRotated := data.RotatedRefresh[key]; wasRotated && rotated.ClientID == id && rotated.Expires > time.Now().Unix() {
+				data.revokeFamily(rotated.Family)
+				return GrantRecord{}, errRefreshReuse
+			}
+			return GrantRecord{}, invalid
+		}
 		if !s.validGrant(refresh, id) || !c.allowsRedirect(refresh.Redirect) {
 			return GrantRecord{}, invalid
+		}
+		if c.AuthMethod == AuthNone {
+			family := refresh.Family
+			if family == "" {
+				family = key
+			}
+			refresh.Family = family
+			if refresh.MaxExpires == 0 {
+				refresh.MaxExpires = refresh.Expires
+			}
+			delete(data.Refresh, key)
+			data.recordRotatedRefresh(key, RotatedRefreshRecord{
+				ClientID: id,
+				Family:   family,
+				Expires:  refresh.MaxExpires,
+			})
 		}
 		return refresh, nil
 	case GrantClient:
@@ -418,15 +460,44 @@ func (s *Server) consumeGrant(data *OAuthState, params url.Values, id string, c 
 }
 
 func (s *Server) validGrant(g GrantRecord, id string) bool {
+	now := time.Now().Unix()
+	if g.MaxExpires > 0 && g.MaxExpires <= now {
+		return false
+	}
 	return g.ClientID == id && g.Resource == s.resource && g.Scope == mcpScope &&
-		g.Principal != "" && g.Expires > time.Now().Unix()
+		g.Principal != "" && g.Expires > now
 }
 
-func (data *OAuthState) issue(g GrantRecord, refresh string) (TokenResponse, error) {
+func (data *OAuthState) recordRotatedRefresh(key string, rec RotatedRefreshRecord) {
+	if data.RotatedRefresh == nil {
+		data.RotatedRefresh = make(map[string]RotatedRefreshRecord)
+	}
+	for len(data.RotatedRefresh) >= maxRotatedRefresh {
+		var victim string
+		var victimExp int64
+		for k, v := range data.RotatedRefresh {
+			if victim == "" || v.Expires < victimExp || (v.Expires == victimExp && k < victim) {
+				victim = k
+				victimExp = v.Expires
+			}
+		}
+		if victim == "" {
+			break
+		}
+		delete(data.RotatedRefresh, victim)
+	}
+	data.RotatedRefresh[key] = rec
+}
+
+func (data *OAuthState) issue(g GrantRecord, refresh string, rotate bool) (TokenResponse, error) {
 	limit := maxUnlinkedAccess
+	var refreshKey string
 	if refresh != "" {
-		g.Family = oauth.SHA256Hex(refresh)
-		if _, exists := data.Refresh[g.Family]; !exists && len(data.Refresh) >= MaxActiveLinks {
+		refreshKey = oauth.SHA256Hex(refresh)
+		if g.Family == "" {
+			g.Family = refreshKey
+		}
+		if _, exists := data.Refresh[refreshKey]; !exists && len(data.Refresh) >= MaxActiveLinks {
 			return TokenResponse{}, oauth.Capacity("OAuth link capacity reached")
 		}
 		limit = maxAccessPerLink
@@ -444,24 +515,44 @@ func (data *OAuthState) issue(g GrantRecord, refresh string) (TokenResponse, err
 	now := time.Now().Unix()
 	result := TokenResponse{Access: oauth.RandomToken(32), Refresh: refresh, Type: "Bearer", Expires: accessTTL, Scope: g.Scope}
 	if refresh != "" {
-		// Google Persistent Linking keeps one refresh token for the lifetime of the grant.
-		g.Expires = max(data.Refresh[g.Family].Expires, now+RefreshTTL)
-		data.Refresh[g.Family] = g
+		refreshGrant := g
+		if rotate {
+			if refreshGrant.MaxExpires == 0 {
+				refreshGrant.MaxExpires = now + PublicRefreshMaxLifetime
+			}
+			refreshGrant.Expires = min(now+RefreshTTL, refreshGrant.MaxExpires)
+			g.MaxExpires = refreshGrant.MaxExpires
+		} else {
+			// Google Persistent Linking keeps one refresh token for the lifetime of the grant.
+			refreshGrant.Expires = max(data.Refresh[refreshKey].Expires, now+RefreshTTL)
+		}
+		data.Refresh[refreshKey] = refreshGrant
 	}
-	g.Expires = now + accessTTL
-	data.Access[oauth.SHA256Hex(result.Access)] = g
+	accessGrant := g
+	accessGrant.Expires = now + accessTTL
+	data.Access[oauth.SHA256Hex(result.Access)] = accessGrant
 	data.markApproved(g.ClientID, now)
 	return result, nil
 }
 
-func (data *OAuthState) revokeFamily(key string) {
-	if key == "" {
+func (data *OAuthState) revokeFamily(family string) {
+	if family == "" {
 		return
 	}
-	delete(data.Refresh, key)
+	delete(data.Refresh, family)
+	for k, g := range data.Refresh {
+		if g.Family == family {
+			delete(data.Refresh, k)
+		}
+	}
 	for access, g := range data.Access {
-		if g.Family == key {
+		if g.Family == family {
 			delete(data.Access, access)
+		}
+	}
+	for k, rotated := range data.RotatedRefresh {
+		if rotated.Family == family {
+			delete(data.RotatedRefresh, k)
 		}
 	}
 }
@@ -484,11 +575,17 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if access := data.Access[key]; access.ClientID == id {
+		if access, ok := data.Access[key]; ok && access.ClientID == id {
 			delete(data.Access, key)
 			data.revokeFamily(access.Family)
-		} else if data.Refresh[key].ClientID == id {
-			data.revokeFamily(key)
+		} else if refresh, ok := data.Refresh[key]; ok && refresh.ClientID == id {
+			family := refresh.Family
+			if family == "" {
+				family = key
+			}
+			data.revokeFamily(family)
+		} else if rotated, ok := data.RotatedRefresh[key]; ok && rotated.ClientID == id {
+			data.revokeFamily(rotated.Family)
 		} else {
 			return confirmState
 		}

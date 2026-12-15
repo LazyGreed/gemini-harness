@@ -492,9 +492,13 @@ func (s *Server) renderConsentForm(w http.ResponseWriter, clientID, redirectURI,
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	policy := "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"
-	if callback, ok := oauth.TrustedRedirect(redirectURI); ok {
-		// Chromium applies form-action to the callback reached after the form POST redirects.
-		policy += " " + callback.Scheme + "://" + strings.ToLower(callback.Host)
+	if oauth.IsTrustedRedirectURI(redirectURI, true, true) {
+		if callback, err := url.Parse(redirectURI); err == nil && callback.Scheme != "" && callback.Host != "" {
+			if origin, ok := oauth.ParseOrigin(strings.ToLower(callback.Scheme) + "://" + strings.ToLower(callback.Host)); ok {
+				// Chromium applies form-action to the callback reached after the form POST redirects.
+				policy += " " + origin.String()
+			}
+		}
 	}
 	w.Header().Set("Content-Security-Policy", policy)
 	var options strings.Builder

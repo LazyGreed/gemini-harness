@@ -81,13 +81,21 @@ type RevocationRetry struct {
 
 // GrantRecord stores an issued access or refresh grant.
 type GrantRecord struct {
-	ClientID  string `json:"client_id"`
-	Principal string `json:"principal"`
-	Scope     string `json:"scope"`
-	Resource  string `json:"resource"`
-	Redirect  string `json:"redirect_uri,omitempty"`
-	Family    string `json:"refresh_family,omitempty"`
-	Expires   int64  `json:"expires_at"`
+	ClientID   string `json:"client_id"`
+	Principal  string `json:"principal"`
+	Scope      string `json:"scope"`
+	Resource   string `json:"resource"`
+	Redirect   string `json:"redirect_uri,omitempty"`
+	Family     string `json:"refresh_family,omitempty"`
+	Expires    int64  `json:"expires_at"`
+	MaxExpires int64  `json:"max_expires_at,omitempty"`
+}
+
+// RotatedRefreshRecord tracks a consumed public refresh token for reuse detection.
+type RotatedRefreshRecord struct {
+	ClientID string `json:"client_id"`
+	Family   string `json:"refresh_family"`
+	Expires  int64  `json:"expires_at"`
 }
 
 // CodeGrantRecord stores a pending authorization code grant with its PKCE challenge.
@@ -113,9 +121,10 @@ type OAuthState struct {
 	Clients           map[string]ClientRecord    `json:"clients"`
 	Pending           map[string]ConsentGrantRecord `json:"pending_consent"`
 	Codes             map[string]CodeGrantRecord `json:"authorization_codes"`
-	Access            map[string]GrantRecord     `json:"access_tokens"`
-	Refresh           map[string]GrantRecord     `json:"refresh_tokens"`
-	Limits            map[string]AttemptWindow   `json:"consent_rate_limits"`
+	Access            map[string]GrantRecord          `json:"access_tokens"`
+	Refresh           map[string]GrantRecord          `json:"refresh_tokens"`
+	RotatedRefresh    map[string]RotatedRefreshRecord `json:"rotated_refresh_tokens,omitempty"`
+	Limits            map[string]AttemptWindow        `json:"consent_rate_limits"`
 	DCR               AttemptWindow              `json:"registration_rate_limit"`
 	DCRPeer           map[string]AttemptWindow   `json:"registration_peer_limits,omitempty"`
 	RevocationRetries map[string]RevocationRetry `json:"revocation_retries,omitempty"`
@@ -150,11 +159,16 @@ func (s *OAuthState) prune(now int64) {
 	}
 	for _, tokens := range []map[string]GrantRecord{s.Access, s.Refresh} {
 		for key, value := range tokens {
-			if value.Expires <= now {
+			if value.Expires <= now || (value.MaxExpires > 0 && value.MaxExpires <= now) {
 				delete(tokens, key)
 			} else {
 				live[value.ClientID] = true
 			}
+		}
+	}
+	for key, rotated := range s.RotatedRefresh {
+		if rotated.Expires <= now {
+			delete(s.RotatedRefresh, key)
 		}
 	}
 	for id, client := range s.Clients {

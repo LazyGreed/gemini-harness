@@ -643,3 +643,193 @@ func TestChatGPTOAuthCompatibilityAndSecurity(t *testing.T) {
 	defaultAuth := authorizationParams(defaultCreds["client_id"], oauth.RandomToken(48), chatgptPlatform)
 	expectStatus(t, request(defaultSrv, http.MethodGet, "/authorize?"+defaultAuth.Encode(), "", nil), http.StatusFound)
 }
+
+func TestPublicPKCERefreshRotationReuseAndLifetimeCap(t *testing.T) {
+	s := testServer(t, gateway.Config{})
+	cb := "https://chatgpt.com/connector_platform_oauth_redirect"
+	header := map[string]string{"Content-Type": "application/json"}
+	regBody := `{"redirect_uris":["` + cb + `"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`
+	c := response[gateway.RegisteredClient](t, request(s, http.MethodPost, "/register", regBody, header), http.StatusCreated)
+	if c.Secret != "" {
+		t.Fatal("public client should not receive a client secret")
+	}
+
+	creds, _ := s.Credentials()
+	issuePublicGrant := func() gateway.TokenResponse {
+		verifier := oauth.RandomToken(48)
+		fields, cookie := startConsent(t, s, authorizationParams(c.ID, verifier, cb))
+		fields.Set("passphrase", creds["operator_passphrase"])
+		fields.Set("decision", "approve")
+		cookie["Origin"] = testIssuer
+		w := form(s, "/oauth/consent", fields, cookie)
+		expectStatus(t, w, http.StatusFound)
+		loc, err := url.Parse(w.Header().Get("Location"))
+		if err != nil || loc.Scheme != "https" || loc.Host != "chatgpt.com" {
+			t.Fatalf("unexpected consent redirect location: %q", w.Header().Get("Location"))
+		}
+		code := loc.Query().Get("code")
+		if code == "" {
+			t.Fatal("missing authorization code on public client redirect")
+		}
+		grant := url.Values{
+			"client_id":     {c.ID},
+			"grant_type":    {gateway.GrantCode},
+			"code":          {code},
+			"code_verifier": {verifier},
+			"redirect_uri":  {cb},
+		}
+		tok := response[gateway.TokenResponse](t, form(s, "/token", grant, nil), http.StatusOK)
+		if !oauth.ValidRandomToken(tok.Access, 32) || !oauth.ValidRandomToken(tok.Refresh, 48) {
+			t.Fatalf("invalid initial public tokens: %+v", tok)
+		}
+		return tok
+	}
+
+	// 1. Refresh rotation: each GrantRefresh rotates the refresh token and keeps the grant family.
+	t1 := issuePublicGrant()
+	expectStatus(t, mcpTestRequest(s, t1.Access, `{"jsonrpc":"2.0","method":"ping","id":1}`, nil), http.StatusOK)
+
+	state1, err := s.LoadOAuthState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1 := oauth.SHA256Hex(t1.Refresh)
+	r1, ok := state1.Refresh[k1]
+	if !ok {
+		t.Fatal("initial public refresh token missing from store")
+	}
+	now := time.Now().Unix()
+	if r1.MaxExpires <= now || r1.MaxExpires > now+gateway.PublicRefreshMaxLifetime+5 {
+		t.Fatalf("unexpected initial MaxExpires=%d (now=%d)", r1.MaxExpires, now)
+	}
+	if r1.Expires > r1.MaxExpires {
+		t.Fatalf("initial refresh Expires=%d exceeds MaxExpires=%d", r1.Expires, r1.MaxExpires)
+	}
+
+	t2 := response[gateway.TokenResponse](t, form(s, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {t1.Refresh},
+	}, nil), http.StatusOK)
+	if t2.Refresh == "" || t2.Refresh == t1.Refresh || !oauth.ValidRandomToken(t2.Refresh, 48) {
+		t.Fatalf("public refresh token did not rotate: t1=%q t2=%q", t1.Refresh, t2.Refresh)
+	}
+	if t2.Access == "" || t2.Access == t1.Access {
+		t.Fatal("public refresh did not issue a fresh access token")
+	}
+	expectStatus(t, mcpTestRequest(s, t2.Access, `{"jsonrpc":"2.0","method":"ping","id":2}`, nil), http.StatusOK)
+
+	state2, err := s.LoadOAuthState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2 := oauth.SHA256Hex(t2.Refresh)
+	if _, stillLive := state2.Refresh[k1]; stillLive {
+		t.Fatal("consumed public refresh token remained active")
+	}
+	if rotated, tracked := state2.RotatedRefresh[k1]; !tracked || rotated.Family != r1.Family {
+		t.Fatalf("consumed refresh token not tracked for reuse detection: tracked=%v rec=%+v", tracked, rotated)
+	}
+	r2, ok := state2.Refresh[k2]
+	if !ok || r2.Family != r1.Family || r2.MaxExpires != r1.MaxExpires {
+		t.Fatalf("rotated refresh record mismatch: got %+v, want family=%q maxExp=%d", r2, r1.Family, r1.MaxExpires)
+	}
+
+	// Second rotation produces a third distinct token.
+	t3 := response[gateway.TokenResponse](t, form(s, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {t2.Refresh},
+	}, nil), http.StatusOK)
+	if t3.Refresh == "" || t3.Refresh == t2.Refresh || t3.Refresh == t1.Refresh {
+		t.Fatalf("second public refresh did not rotate cleanly")
+	}
+
+	// Ensure plaintext rotated tokens are never written to grants.json.
+	stored, err := os.ReadFile(creds["oauth_state_path"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{t1.Refresh, t2.Refresh, t3.Refresh, t1.Access, t2.Access, t3.Access} {
+		if strings.Contains(string(stored), raw) {
+			t.Fatal("plaintext public token found in grant store")
+		}
+	}
+
+	// 2. Reuse detection: replaying consumed t1.Refresh revokes the entire grant family (t3 + all access tokens) durably.
+	oauthError(t, form(s, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {t1.Refresh},
+	}, nil), http.StatusBadRequest, "invalid_grant")
+
+	restarted := testServer(t, gateway.Config{Root: s.Root()})
+	oauthError(t, form(restarted, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {t3.Refresh},
+	}, nil), http.StatusBadRequest, "invalid_grant")
+	for _, tok := range []string{t1.Access, t2.Access, t3.Access} {
+		expectStatus(t, mcpTestRequest(restarted, tok, `{"jsonrpc":"2.0","method":"ping","id":3}`, nil), http.StatusUnauthorized)
+	}
+
+	// 3. Absolute lifetime cap: Expires cannot slide past MaxExpires, and past MaxExpires fails with invalid_grant.
+	u1 := issuePublicGrant()
+	uk1 := oauth.SHA256Hex(u1.Refresh)
+	shortMax := time.Now().Unix() + 120
+	if err := s.UpdateOAuthState(context.Background(), func(data *gateway.OAuthState) error {
+		g := data.Refresh[uk1]
+		g.MaxExpires = shortMax
+		g.Expires = shortMax - 60
+		data.Refresh[uk1] = g
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	u2 := response[gateway.TokenResponse](t, form(s, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {u1.Refresh},
+	}, nil), http.StatusOK)
+	uk2 := oauth.SHA256Hex(u2.Refresh)
+	uState, err := s.LoadOAuthState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := uState.Refresh[uk2]; got.MaxExpires != shortMax || got.Expires > shortMax {
+		t.Fatalf("public refresh exceeded absolute lifetime cap: expires=%d maxExpires=%d want<=%d", got.Expires, got.MaxExpires, shortMax)
+	}
+	if err := s.UpdateOAuthState(context.Background(), func(data *gateway.OAuthState) error {
+		g := data.Refresh[uk2]
+		g.MaxExpires = time.Now().Unix() - 1
+		g.Expires = time.Now().Unix() + 3600
+		data.Refresh[uk2] = g
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oauthError(t, form(s, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {u2.Refresh},
+	}, nil), http.StatusBadRequest, "invalid_grant")
+
+	// 4. Revoking a rotated refresh token revokes the entire grant family (including prior access tokens).
+	v1 := issuePublicGrant()
+	v2 := response[gateway.TokenResponse](t, form(s, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {v1.Refresh},
+	}, nil), http.StatusOK)
+	expectStatus(t, form(s, "/revoke", url.Values{
+		"client_id": {c.ID},
+		"token":     {v2.Refresh},
+	}, nil), http.StatusOK)
+	oauthError(t, form(s, "/token", url.Values{
+		"client_id":     {c.ID},
+		"grant_type":    {gateway.GrantRefresh},
+		"refresh_token": {v2.Refresh},
+	}, nil), http.StatusBadRequest, "invalid_grant")
+	expectStatus(t, mcpTestRequest(s, v1.Access, `{"jsonrpc":"2.0","method":"ping","id":4}`, nil), http.StatusUnauthorized)
+	expectStatus(t, mcpTestRequest(s, v2.Access, `{"jsonrpc":"2.0","method":"ping","id":5}`, nil), http.StatusUnauthorized)
+}

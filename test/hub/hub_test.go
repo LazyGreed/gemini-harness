@@ -725,6 +725,97 @@ func TestHubOAuthConsentHeadersAndMetadata(t *testing.T) {
 	}
 }
 
+func TestHubOAuthConsentCSPFormActionOrigins(t *testing.T) {
+	cfg := hub.DefaultConfig()
+	cfg.StatePath = filepath.Join(t.TempDir(), "hub-oauth.json")
+	cfg.AllowUsers = []string{"alice"}
+	srv, err := hub.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	challenge := oauth.RandomToken(32)
+	cases := []struct {
+		name       string
+		redirect   string
+		wantOrigin string
+	}{
+		{
+			name:       "gemini.google.com",
+			redirect:   "https://gemini.google.com/oauth/callback",
+			wantOrigin: "https://gemini.google.com",
+		},
+		{
+			name:       "http 127.0.0.1 loopback",
+			redirect:   "http://127.0.0.1:9999/cb",
+			wantOrigin: "http://127.0.0.1:9999",
+		},
+		{
+			name:       "https 127.0.0.1 loopback",
+			redirect:   "https://127.0.0.1:9999/cb",
+			wantOrigin: "https://127.0.0.1:9999",
+		},
+		{
+			name:       "http localhost loopback",
+			redirect:   "http://localhost:8080/callback",
+			wantOrigin: "http://localhost:8080",
+		},
+		{
+			name:       "https localhost loopback",
+			redirect:   "https://localhost:8443/callback",
+			wantOrigin: "https://localhost:8443",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cid, _ := registerHubClient(t, srv, tc.name, "none", []string{tc.redirect})
+			authURL := "/authorize?response_type=code&client_id=" + url.QueryEscape(cid) +
+				"&redirect_uri=" + url.QueryEscape(tc.redirect) +
+				"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("authorize for %s returned %d: %s", tc.redirect, rec.Code, rec.Body.String())
+			}
+			wantCSP := "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self' " + tc.wantOrigin
+			if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+				t.Fatalf("CSP = %q, want %q", got, wantCSP)
+			}
+		})
+	}
+
+	// Untrusted redirect origins must be rejected and never reflected into CSP.
+	validID, _ := registerHubClient(t, srv, "valid", "none", []string{"https://gemini.google.com/oauth/callback"})
+	untrusted := []string{
+		"https://evil.example/callback",
+		"http://gemini.google.com/oauth/callback",
+		"https://127.0.0.1.evil.example/cb",
+	}
+	for _, bad := range untrusted {
+		regBody := `{"client_name":"bad","redirect_uris":["` + bad + `"]}`
+		regReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regBody))
+		regReq.Header.Set("Content-Type", "application/json")
+		regRec := httptest.NewRecorder()
+		srv.ServeHTTP(regRec, regReq)
+		if regRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 registering untrusted %s, got %d", bad, regRec.Code)
+		}
+
+		authURL := "/authorize?response_type=code&client_id=" + url.QueryEscape(validID) +
+			"&redirect_uri=" + url.QueryEscape(bad) +
+			"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
+		authRec := httptest.NewRecorder()
+		srv.ServeHTTP(authRec, httptest.NewRequest(http.MethodGet, authURL, nil))
+		if authRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 authorizing untrusted %s, got %d", bad, authRec.Code)
+		}
+		if csp := authRec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "evil.example") || strings.Contains(csp, "http://gemini.google.com") {
+			t.Fatalf("untrusted origin leaked into CSP: %q", csp)
+		}
+	}
+}
+
 func TestHubOAuthTokenClientAuth(t *testing.T) {
 	cfg := hub.DefaultConfig()
 	cfg.StatePath = filepath.Join(t.TempDir(), "hub-oauth.json")
