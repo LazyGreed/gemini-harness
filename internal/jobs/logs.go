@@ -831,8 +831,6 @@ func (m *Manager) list(owner, project string, limit int, includeCommand bool) (a
 	if project != "" {
 		view["project_id"] = project
 	}
-	if owner == "" {
-		view["admission"] = m.admission()
-	}
+	view["admission"] = m.admissionView(owner)
 	return view, nil
 }

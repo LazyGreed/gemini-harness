@@ -135,8 +135,17 @@ func (m *Manager) CheckIdle() error {
 		return errors.New("workspace job tracking is busy; retry shortly")
 	}
 	defer m.mu.Unlock()
-	if m.closed || m.unclean || m.stopErr != nil || m.saveErr != nil {
-		return errors.New("workspace job tracking cannot confirm that jobs are idle")
+	if m.closed {
+		return errors.New("workspace job tracking is closed; restart the harness before retrying")
+	}
+	if m.stopErr != nil {
+		return errors.New("workspace job tracking has an unresolved emergency stop error; a local operator must inspect jobs and recover via the local Control Center dashboard")
+	}
+	if m.saveErr != nil {
+		return errors.New("workspace job tracking has a persistence error; a local operator must inspect job state and recover via the local Control Center dashboard")
+	}
+	if m.unclean {
+		return errors.New("workspace job tracking is paused after an unclean shutdown; a local operator must inspect jobs and recover via the local Control Center dashboard")
 	}
 	for _, j := range m.order {
 		if j.active() {
@@ -158,5 +167,20 @@ func (m *Manager) admission() map[string]any {
 		"accepting": !m.stopped && !m.unclean, "emergency_stop": m.stopped,
 		"emergency_stop_durable": m.stopDurable, "unclean_shutdown": m.unclean,
 		"error": stopError, "persistence_error": persistenceError,
+	}
+}
+
+func (m *Manager) admissionView(owner string) map[string]any {
+	if owner == "" {
+		return m.admission()
+	}
+	return map[string]any{
+		"accepting":               !m.stopped && !m.unclean,
+		"emergency_stop":          m.stopped,
+		"emergency_stop_durable":  m.stopDurable,
+		"unclean_shutdown":        m.unclean,
+		"has_stop_error":          m.stopErr != nil,
+		"has_persistence_error":   m.saveErr != nil,
+		"local_recovery_required": m.stopped || m.unclean || m.stopErr != nil || m.saveErr != nil,
 	}
 }
