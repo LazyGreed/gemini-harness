@@ -87,12 +87,6 @@ func (app *Application) lspDiagnosticsFunc() hooks.DiagnosticsFunc {
 }
 
 func (app *Application) callCompute(ctx context.Context, name string, args map[string]any) (any, error) {
-	if name == "shell_exec" || name == "code_run" {
-		if !app.projectImport.TryRLock() {
-			return nil, errProjectImportBusy
-		}
-		defer app.projectImport.RUnlock()
-	}
 	if name == "code_run" {
 		if argutil.Bool(args, "background", false) {
 			return app.callCodeRunBackground(ctx, args)
@@ -436,10 +430,6 @@ func (app *Application) callJobs(ctx context.Context, name string, args map[stri
 		if timeout, present := args["timeout_sec"].(int); present && (timeout < 0 || timeout > cfg.MaxTimeoutSec) {
 			return nil, fmt.Errorf("job timeout_sec must be between 0 and %d", cfg.MaxTimeoutSec)
 		}
-		if !app.projectImport.TryRLock() {
-			return nil, errProjectImportBusy
-		}
-		defer app.projectImport.RUnlock()
 	}
 	return app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
 }

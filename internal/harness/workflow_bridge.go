@@ -103,11 +103,7 @@ func (app *Application) guardProjectImport(name string, args map[string]any) (fu
 		return nil, nil
 	}
 	if !app.projectImport.TryLock() {
-		return nil, errors.New("workspace shell, code or job admission is active, or another GitHub project import is in progress; retry when it finishes")
-	}
-	if err := app.jobs.CheckIdle(); err != nil {
-		app.projectImport.Unlock()
-		return nil, err
+		return nil, errors.New("another GitHub project import is in progress; retry when it finishes")
 	}
 	return app.projectImport.Unlock, nil
 }

@@ -213,14 +213,23 @@ exec %q "$@"`, source, git))
 	})
 }
 
-func TestRuntimeProjectImportRejectsLiveCompute(t *testing.T) {
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Skip("Bubblewrap is unavailable")
+func TestRuntimeProjectImportAllowsLiveCompute(t *testing.T) {
+	source := t.TempDir()
+	initRuntimeRepo(t, source)
+	gitRuntimeFixture(t, source, "remote", "add", "origin", "https://github.com/LazyGreed/gemini-harness.git")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if out, err := exec.Command("bwrap", "--unshare-user", "--uid", "0", "--gid", "0", "--ro-bind", "/", "/", "--", "true").CombinedOutput(); err != nil {
-		t.Skipf("Bubblewrap namespace unavailable: %v %s", err, out)
-	}
-	projectCloneFixture(t, "exit 99")
+	projectCloneFixture(t, fmt.Sprintf(`for arg do
+    if [ "$arg" = clone ]; then
+        exec cp -R %q checkout
+    fi
+    if [ "$arg" = -C ]; then
+        break
+    fi
+done
+exec %q "$@"`, source, git))
 	for _, name := range []string{"shell_exec", "code_run"} {
 		t.Run(name, func(t *testing.T) {
 			app := runtimeFixture(t, config.Default())
@@ -244,11 +253,11 @@ func TestRuntimeProjectImportRejectsLiveCompute(t *testing.T) {
 				done <- err
 			}()
 			waitRuntimeMarker(t, filepath.Join(app.Config().WorkspaceRoot, "started"), done)
-			if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "shell, code or job admission is active") {
-				t.Fatalf("import during live %s: %v", name, err)
+			if _, err := compactProjectImport(ctx, app); err != nil {
+				t.Fatalf("import during live %s failed: %v", name, err)
 			}
-			if _, err := os.Stat(filepath.Join(app.Config().WorkspaceRoot, "gemini-harness")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("blocked import changed destination: %v", err)
+			if _, err := os.Stat(filepath.Join(app.Config().WorkspaceRoot, "gemini-harness")); err != nil {
+				t.Fatalf("import during live %s did not publish checkout: %v", name, err)
 			}
 			if err := os.WriteFile(filepath.Join(app.Config().WorkspaceRoot, "release"), nil, 0o600); err != nil {
 				t.Fatal(err)
@@ -262,14 +271,14 @@ func TestRuntimeProjectImportRejectsLiveCompute(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			if !app.TryLockProjectImport() {
-				t.Fatal("completed compute call retained its admission lock")
+				t.Fatal("completed project import retained its lock")
 			}
 			app.UnlockProjectImport()
 		})
 	}
 }
 
-func TestRuntimeProjectImportBlocksComputeAndJobAdmission(t *testing.T) {
+func TestRuntimeProjectImportAllowsComputeAndJobAdmission(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "cloning")
 	projectCloneFixture(t, fmt.Sprintf(": > %q\nexec sleep 15", marker))
 	app := runtimeFixture(t, config.Default())
@@ -284,12 +293,25 @@ func TestRuntimeProjectImportBlocksComputeAndJobAdmission(t *testing.T) {
 	for _, tc := range []struct{ tool, args string }{
 		{"shell_exec", `{"command":"true"}`},
 		{"code_run", `{"code":"true","language":"shell"}`},
-		{"job_start", `{"command":"true"}`},
 	} {
-		_, err := app.Dispatch().Call(ctx, "act", map[string]any{"name": tc.tool, "args_json": tc.args})
-		if err == nil || !strings.Contains(err.Error(), "importing a GitHub project") {
-			t.Errorf("%s during clone: %v", tc.tool, err)
+		value, err := app.Dispatch().Call(ctx, "act", map[string]any{"name": tc.tool, "args_json": tc.args})
+		if !dispatch.CallSucceeded(value, err) {
+			t.Errorf("%s during clone failed: %v, %v", tc.tool, value, err)
 		}
+	}
+	var jobReply struct {
+		Content []struct{ Text string }
+		IsError bool
+	}
+	appRPC(t, app, "tools/call", map[string]any{
+		"name":      "act",
+		"arguments": map[string]any{"name": "job_start", "args_json": `{"command":"true"}`},
+	}, &jobReply)
+	if jobReply.IsError || len(jobReply.Content) == 0 {
+		t.Errorf("job_start during clone failed: %+v", jobReply)
+	}
+	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "another GitHub project import is in progress; retry when it finishes") {
+		t.Errorf("concurrent project import during clone: %v", err)
 	}
 	for _, name := range []string{"file_tree", "project_manage"} {
 		if _, err := app.Dispatch().Call(ctx, "inspect", map[string]any{"name": name}); err != nil {
@@ -305,14 +327,29 @@ func TestRuntimeProjectImportBlocksComputeAndJobAdmission(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("clone and emergency stop waited for each other")
 	}
-	if !app.TryRLockProjectImport() {
-		t.Fatal("canceled clone retained its admission lock")
+	if !app.TryLockProjectImport() {
+		t.Fatal("canceled clone retained its project import lock")
 	}
-	app.RUnlockProjectImport()
+	app.UnlockProjectImport()
 }
 
-func TestRuntimeProjectImportRejectsDetachedJobs(t *testing.T) {
-	projectCloneFixture(t, "exit 99")
+func TestRuntimeProjectImportAllowsDetachedJobs(t *testing.T) {
+	source := t.TempDir()
+	initRuntimeRepo(t, source)
+	gitRuntimeFixture(t, source, "remote", "add", "origin", "https://github.com/LazyGreed/gemini-harness.git")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectCloneFixture(t, fmt.Sprintf(`for arg do
+    if [ "$arg" = clone ]; then
+        exec cp -R %q checkout
+    fi
+    if [ "$arg" = -C ]; then
+        break
+    fi
+done
+exec %q "$@"`, source, git))
 	cfg := config.Default()
 	cfg.WorkspaceRoot = t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
@@ -330,7 +367,7 @@ func TestRuntimeProjectImportRejectsDetachedJobs(t *testing.T) {
 	start := func() map[string]any {
 		t.Helper()
 		value, err := manager.Call(owner, "job_start", map[string]any{
-			"command": `: > job-started; exec sleep 10`, "timeout_sec": 10,
+			"command": `: > job-started; exec sleep 60`, "timeout_sec": 60,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -352,14 +389,16 @@ func TestRuntimeProjectImportRejectsDetachedJobs(t *testing.T) {
 	}
 	app := runtimeFixture(t, cfg)
 	t.Cleanup(app.Dispatch().EmergencyStop)
-	if _, err := compactProjectImport(ctx, app); err == nil || !strings.Contains(err.Error(), "workspace has queued or active jobs") || strings.Contains(err.Error(), active["id"].(string)) {
-		t.Fatalf("import did not reject restored cross-principal job safely: %v", err)
+	importCtx, importCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer importCancel()
+	if _, err := compactProjectImport(importCtx, app); err != nil {
+		t.Fatalf("import failed with active detached job: %v", err)
 	}
-	if _, err := app.Jobs().Call(owner, "job_control", map[string]any{"job_id": active["id"], "action": "kill"}); err != nil {
+	if _, err := os.Stat(filepath.Join(cfg.WorkspaceRoot, "gemini-harness")); err != nil {
+		t.Fatalf("import with active detached job did not publish checkout: %v", err)
+	}
+	if _, err := app.Jobs().Call(jobs.WithOwner(importCtx, "fixture:another-principal"), "job_control", map[string]any{"job_id": active["id"], "action": "kill"}); err != nil {
 		t.Fatal(err)
-	}
-	if err := app.Jobs().CheckIdle(); err != nil {
-		t.Fatalf("stopped job still blocks registration: %v", err)
 	}
 }
 

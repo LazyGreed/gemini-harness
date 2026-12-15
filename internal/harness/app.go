@@ -43,8 +43,6 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
-var errProjectImportBusy = errors.New("workspace is importing a GitHub project; retry when it finishes")
-
 // Application owns the initialized runtime subsystems and MCP dispatch/gateway pipeline.
 type Application struct {
 	cfgMu          sync.RWMutex
@@ -92,7 +90,7 @@ type Application struct {
 	started           time.Time
 	jobsStopFailed    atomic.Bool
 
-	projectImport sync.RWMutex
+	projectImport sync.Mutex
 }
 
 func computeConfig(cfg config.Config, root string) compute.Config {
@@ -534,12 +532,6 @@ func (app *Application) TryLockProjectImport() bool { return app.projectImport.T
 
 // UnlockProjectImport releases the exclusive project-import admission lock.
 func (app *Application) UnlockProjectImport() { app.projectImport.Unlock() }
-
-// TryRLockProjectImport acquires a shared compute/job admission lock if no import is running.
-func (app *Application) TryRLockProjectImport() bool { return app.projectImport.TryRLock() }
-
-// RUnlockProjectImport releases a shared compute/job admission lock.
-func (app *Application) RUnlockProjectImport() { app.projectImport.RUnlock() }
 
 type appEmergencyController struct {
 	app *Application
