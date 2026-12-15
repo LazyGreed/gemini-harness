@@ -280,12 +280,12 @@ func (app *Application) wireWorkflowValidators() {
 	}
 }
 
-func (app *Application) initDispatchAndGateway(cfg config.Config) error {
+func (app *Application) buildCatalog(cfg config.Config) ([]dispatch.Operation, []dispatch.Operation, map[string]dispatch.Operation, error) {
 	ops := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(cfg.DefaultTimeoutSec), cfg)
 	if !cfg.DisableDesktop {
 		cuaOps, err := dispatch.DesktopCatalog(desktop.Names())
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 		ops = append(ops, cuaOps...)
 	}
@@ -295,17 +295,24 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	catalog := make(map[string]dispatch.Operation, len(ops))
 	for _, op := range ops {
 		if _, exists := catalog[op.Name]; exists {
-			return fmt.Errorf("duplicate operation %s", op.Name)
+			return nil, nil, nil, fmt.Errorf("duplicate operation %s", op.Name)
 		}
 		catalog[op.Name] = op
 	}
 	published := dispatch.ToolSignatures(cfg.ToolMode, catalog)
-	app.initCodeMode(cfg, catalog)
+	return ops, published, catalog, nil
+}
+
+func (app *Application) initDispatchAndGateway(cfg config.Config) error {
+	ops, published, _, err := app.buildCatalog(cfg)
+	if err != nil {
+		return err
+	}
 	app.dispatchOps = ops
 	app.dispatchPublished = published
 	app.dispatchAudit = audit.NewForConfig(cfg)
+	app.initCodeMode(cfg)
 	app.dispatch.Store(app.buildDispatcher(ops, published, app.dispatchAudit))
-	var err error
 	app.gateway, err = gateway.New(gateway.Config{
 		Root: cfg.WorkspaceRoot, PublicURL: cfg.PublicURL, Hosts: GatewayHosts(cfg), Tools: dispatch.GatewayTools(published, cfg.StructuredOutput),
 		Call: func(ctx context.Context, tool string, args map[string]any) (any, error) {
@@ -347,7 +354,7 @@ func (app *Application) buildDispatcher(ops, published []dispatch.Operation, aud
 	return d
 }
 
-func (app *Application) initCodeMode(cfg config.Config, catalog map[string]dispatch.Operation) {
+func (app *Application) initCodeMode(cfg config.Config) {
 	app.codemode = codemode.New(
 		cfg.WorkspaceRoot,
 		func(ctx context.Context, name string, args map[string]any) (any, error) {
@@ -365,6 +372,13 @@ func (app *Application) initCodeMode(cfg config.Config, catalog map[string]dispa
 			return val, callErr
 		},
 		func() []codemode.ToolSpec {
+			app.estopMu.Lock()
+			ops := app.dispatchOps
+			app.estopMu.Unlock()
+			catalog := make(map[string]dispatch.Operation, len(ops))
+			for _, op := range ops {
+				catalog[op.Name] = op
+			}
 			specs := make([]codemode.ToolSpec, 0, len(catalog))
 			for _, op := range dispatch.SortedOperations(catalog) {
 				if op.HideFromDescribe() || op.Name == "codemode" {
@@ -379,6 +393,27 @@ func (app *Application) initCodeMode(cfg config.Config, catalog map[string]dispa
 		},
 	)
 	app.codemode.SetHostMode(app.hostModeFunc())
+}
+
+func (app *Application) refreshCatalogVisibility(cfg config.Config) error {
+	ops, published, _, err := app.buildCatalog(cfg)
+	if err != nil {
+		return err
+	}
+	app.estopMu.Lock()
+	defer app.estopMu.Unlock()
+	app.dispatchOps = ops
+	app.dispatchPublished = published
+	if app.closed {
+		return nil
+	}
+	cur := app.dispatch.Load()
+	if cur != nil && cur.IsStopped() {
+		return nil
+	}
+	fresh := app.buildDispatcher(ops, published, app.dispatchAudit)
+	app.dispatch.CompareAndSwap(cur, fresh)
+	return nil
 }
 
 func (app *Application) wirePiExtHooks(d *dispatch.Dispatcher) {
@@ -544,11 +579,22 @@ func (app *Application) ClearEmergencyStop(ctx context.Context) (any, error) {
 	}
 	app.estopMu.Lock()
 	locked := true
-	defer func() {
+	unlock := func() {
 		if locked {
+			locked = false
 			app.estopMu.Unlock()
 		}
-	}()
+	}
+	defer unlock()
+
+	relatchJobsStop := func(closed bool) {
+		unlock()
+		if app.jobs != nil {
+			if err := app.jobs.Stop(); err != nil && !closed {
+				app.jobsStopFailed.Store(true)
+			}
+		}
+	}
 
 	for {
 		if app.closed {
@@ -560,8 +606,7 @@ func (app *Application) ClearEmergencyStop(ctx context.Context) (any, error) {
 			select {
 			case <-stoppedCh:
 			default:
-				locked = false
-				app.estopMu.Unlock()
+				unlock()
 				select {
 				case <-stoppedCh:
 				case <-ctx.Done():
@@ -574,8 +619,7 @@ func (app *Application) ClearEmergencyStop(ctx context.Context) (any, error) {
 		}
 		if app.estopStopping > 0 && app.estopStopDone != nil {
 			stopDone := app.estopStopDone
-			locked = false
-			app.estopMu.Unlock()
+			unlock()
 			select {
 			case <-stopDone:
 			case <-ctx.Done():
@@ -589,25 +633,46 @@ func (app *Application) ClearEmergencyStop(ctx context.Context) (any, error) {
 		wasStopped := cur != nil && cur.IsStopped()
 		epoch := app.estopEpoch
 
+		// Release estopMu across app.jobs.Call so concurrent EmergencyStop/Close
+		// never block on job-manager lock or disk I/O.
+		unlock()
 		res, err := app.jobs.Call(ctx, "job_control", map[string]any{"action": "resume_admission"})
 		if err != nil {
 			return nil, err
 		}
-		app.jobsStopFailed.Store(false)
 
+		app.estopMu.Lock()
+		locked = true
+
+		curNow := app.dispatch.Load()
 		if app.closed {
+			if wasStopped || app.estopEpoch != epoch || app.estopStopping > 0 || (curNow != nil && curNow.IsStopped()) {
+				relatchJobsStop(true)
+			}
 			return nil, errors.New("application is closed")
 		}
-		if app.estopEpoch != epoch || (!wasStopped && cur != nil && cur.IsStopped()) {
+		if app.estopEpoch != epoch || app.estopStopping > 0 || (!wasStopped && curNow != nil && curNow.IsStopped()) {
+			relatchJobsStop(false)
 			return nil, dispatch.ErrEmergencyStop
 		}
 		if wasStopped {
-			fresh := app.buildDispatcher(app.dispatchOps, app.dispatchPublished, app.dispatchAudit)
-			if !app.dispatch.CompareAndSwap(cur, fresh) {
+			if curNow == cur {
+				fresh := app.buildDispatcher(app.dispatchOps, app.dispatchPublished, app.dispatchAudit)
+				if !app.dispatch.CompareAndSwap(cur, fresh) {
+					latest := app.dispatch.Load()
+					if latest != nil && latest.IsStopped() {
+						relatchJobsStop(false)
+						return nil, dispatch.ErrEmergencyStop
+					}
+				} else {
+					fresh.Record("emergency_stop_cleared", "", true, time.Now())
+				}
+			} else if curNow != nil && curNow.IsStopped() {
+				relatchJobsStop(false)
 				return nil, dispatch.ErrEmergencyStop
 			}
-			fresh.Record("emergency_stop_cleared", "", true, time.Now())
 		}
+		app.jobsStopFailed.Store(false)
 		if m, ok := res.(map[string]any); ok {
 			out := make(map[string]any, len(m)+2)
 			for k, v := range m {
@@ -770,6 +835,8 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, allo
 		}
 	}
 	app.cfgMu.Lock()
+	prevAllowMachineRoute := app.cfg.AllowMachineRoute
+	prevAllowBrowserCDP := app.cfg.AllowBrowserCDP
 	app.cfg.AllowNetwork = allowNetwork
 	app.cfg.AllowGPU = allowGPU
 	app.cfg.AllowGit = allowGit
@@ -789,7 +856,13 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, allo
 	cfgSnapshot := app.cfg
 	cfgPath := app.configPath
 	cliOv := app.cliOverrides
+	visibilityChanged := prevAllowMachineRoute != cfgSnapshot.AllowMachineRoute || prevAllowBrowserCDP != cfgSnapshot.AllowBrowserCDP
 	app.cfgMu.Unlock()
+	if visibilityChanged {
+		if err := app.refreshCatalogVisibility(cfgSnapshot); err != nil {
+			return err
+		}
+	}
 	if persist && cfgPath != "" {
 		patch := map[string]any{
 			"allow_network": allowNetwork,
