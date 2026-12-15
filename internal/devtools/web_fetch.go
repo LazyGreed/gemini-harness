@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -26,9 +29,10 @@ const (
 
 // WebFetchOptions configures bounded HTTP GET fetching.
 type WebFetchOptions struct {
-	URL        string
-	MaxChars   int
-	TimeoutSec int
+	URL          string
+	MaxChars     int
+	TimeoutSec   int
+	LoopbackOnly bool
 }
 
 // WebFetchResult contains the fetched content in readable text or pretty JSON.
@@ -51,7 +55,7 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return WebFetchResult{}, errors.New("web_fetch: url must be valid http(s)")
 	}
-	if err := netguard.ValidateFetchURL(ctx, u); err != nil {
+	if err := validateFetchTarget(ctx, u, opts.LoopbackOnly); err != nil {
 		return WebFetchResult{}, err
 	}
 
@@ -67,7 +71,7 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 		maxChars = defaultMaxChars
 	}
 
-	transport := netguard.NewSafeHTTPTransport(time.Duration(timeoutSec) * time.Second)
+	transport := newFetchTransport(time.Duration(timeoutSec)*time.Second, opts.LoopbackOnly)
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
@@ -80,7 +84,7 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("web_fetch: disallowed redirect scheme %q", req.URL.Scheme)
 			}
-			return netguard.ValidateFetchURL(req.Context(), req.URL)
+			return validateFetchTarget(req.Context(), req.URL, opts.LoopbackOnly)
 		},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -117,6 +121,87 @@ func FetchURL(ctx context.Context, opts WebFetchOptions) (WebFetchResult, error)
 		Truncated:   truncated,
 		Body:        text,
 	}, nil
+}
+
+func validateFetchTarget(ctx context.Context, u *url.URL, loopbackOnly bool) error {
+	if err := netguard.ValidateFetchURL(ctx, u); err != nil {
+		return err
+	}
+	if !loopbackOnly {
+		return nil
+	}
+	if u == nil || u.Host == "" || !netguard.IsLoopbackHost(u.Host) {
+		host := ""
+		if u != nil {
+			host = u.Hostname()
+		}
+		return fmt.Errorf("web_fetch: target %q is not loopback: %w", host, netguard.ErrNonLoopback)
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
+	if _, err := netip.ParseAddr(host); err != nil {
+		if ips, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host); lookupErr == nil {
+			for _, addr := range ips {
+				if !netguard.IsLoopbackIP(addr) {
+					return fmt.Errorf("web_fetch: host %q resolved to non-loopback address %q: %w", host, addr.String(), netguard.ErrNonLoopback)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func newFetchTransport(timeout time.Duration, loopbackOnly bool) *http.Transport {
+	if !loopbackOnly {
+		return netguard.NewSafeHTTPTransport(timeout)
+	}
+	dialer := &net.Dialer{
+		Timeout: timeout,
+		Control: func(network, address string, c syscall.RawConn) error {
+			if err := netguard.SafeDialControl(network, address, c); err != nil {
+				return err
+			}
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			addr, err := netip.ParseAddr(host)
+			if err != nil || !netguard.IsLoopbackIP(addr) {
+				return fmt.Errorf("web_fetch: dialed address %q is not loopback: %w", host, netguard.ErrNonLoopback)
+			}
+			return nil
+		},
+	}
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if !netguard.IsLoopbackIP(addr) {
+				return nil, fmt.Errorf("web_fetch: dialed address %q is not loopback: %w", addr.String(), netguard.ErrNonLoopback)
+			}
+		} else {
+			if !netguard.IsLoopbackHost(host) {
+				return nil, fmt.Errorf("web_fetch: dialed host %q is not loopback: %w", host, netguard.ErrNonLoopback)
+			}
+			ips, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", strings.TrimSuffix(strings.TrimSpace(host), "."))
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("web_fetch: host %q resolved to no addresses: %w", host, netguard.ErrNonLoopback)
+			}
+			for _, addr := range ips {
+				if !netguard.IsLoopbackIP(addr) {
+					return nil, fmt.Errorf("web_fetch: host %q resolved to non-loopback address %q: %w", host, addr.String(), netguard.ErrNonLoopback)
+				}
+			}
+		}
+		return dialer.DialContext(ctx, network, address)
+	}
+	return base
 }
 
 func formatFetchedBody(contentType string, raw []byte) string {

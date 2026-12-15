@@ -17,7 +17,6 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/compute"
-	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/devtools"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
@@ -26,6 +25,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/hooks"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 )
@@ -899,15 +899,20 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 		rawURL := strings.TrimSpace(argutil.Str(args, "url", ""))
 		if !cfg.AllowNetwork {
 			parsed, err := url.Parse(rawURL)
-			if err != nil || parsed.Hostname() == "" || !config.IsLoopback(strings.ToLower(parsed.Hostname())) {
+			if err != nil || parsed.Hostname() == "" || !netguard.IsLoopbackHost(parsed.Host) {
 				return nil, errors.New("web_fetch: outbound network fetch is disabled by allow_network=false policy")
 			}
 		}
-		return devtools.FetchURL(ctx, devtools.WebFetchOptions{
-			URL:        rawURL,
-			MaxChars:   argutil.Int(args, "max_chars", 0, 0, math.MaxInt),
-			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
+		res, err := devtools.FetchURL(ctx, devtools.WebFetchOptions{
+			URL:          rawURL,
+			MaxChars:     argutil.Int(args, "max_chars", 0, 0, math.MaxInt),
+			TimeoutSec:   argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
+			LoopbackOnly: !cfg.AllowNetwork,
 		})
+		if err != nil && !cfg.AllowNetwork && errors.Is(err, netguard.ErrNonLoopback) {
+			return nil, fmt.Errorf("web_fetch: outbound network fetch is disabled by allow_network=false policy: %w", err)
+		}
+		return res, err
 	case "monitor":
 		var readJobLog func(context.Context, string) (string, error)
 		if app.jobs != nil {
