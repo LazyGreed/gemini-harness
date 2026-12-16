@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -285,12 +286,11 @@ func procHasEnvMarker(pid int, marker []byte) bool {
 		return false
 	}
 	defer f.Close()
-	buf := make([]byte, maxProcEnvironBytes)
-	n, _ := f.Read(buf)
-	if n <= 0 {
+	data, _ := io.ReadAll(io.LimitReader(f, maxProcEnvironBytes))
+	if len(data) == 0 {
 		return false
 	}
-	for _, entry := range bytes.Split(buf[:n], []byte{0}) {
+	for _, entry := range bytes.Split(data, []byte{0}) {
 		if bytes.Equal(entry, marker) {
 			return true
 		}

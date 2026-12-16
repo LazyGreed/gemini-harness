@@ -495,12 +495,11 @@ func jobProcHasEnvMarker(pid int, marker []byte) bool {
 		return false
 	}
 	defer f.Close()
-	buf := make([]byte, maxJobEnvironBytes)
-	n, _ := f.Read(buf)
-	if n <= 0 {
+	data, _ := io.ReadAll(io.LimitReader(f, maxJobEnvironBytes))
+	if len(data) == 0 {
 		return false
 	}
-	for _, entry := range bytes.Split(buf[:n], []byte{0}) {
+	for _, entry := range bytes.Split(data, []byte{0}) {
 		if bytes.Equal(entry, marker) {
 			return true
 		}

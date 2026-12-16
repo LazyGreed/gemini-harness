@@ -58,6 +58,8 @@ Pick the deployment topology that matches how you run Gemini:
 
 ## Quick Start
 
+> **Breaking change in v0.4.3+ (`RFC-0008`):** `execution_mode` now defaults to `"sandbox"` (Bubblewrap + seccomp), which requires `bwrap` with unprivileged user namespaces and disables `desktop_manage`, `cua_*`, and `codemode`. Upgrading from v0.4.2 or earlier on hosts without `bwrap` or needing host/desktop/codemode? Set `execution_mode = "host"` and restart — see the **[v0.4.x Migration Guide](docs/migration-v0.4.md)**.
+
 Requires **Linux (`amd64` or `arm64`)**, `git`, `curl`, and `bwrap` (Bubblewrap) for the default `execution_mode = "sandbox"` (or set `execution_mode = "host"` for explicit opt-in unconfined host execution). No Docker or container daemon is needed.
 
 ```sh
@@ -149,6 +151,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |
 | **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0008`). |
 | **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and compatibility verifier for `.pi` packages. |
+| **[v0.4.x Migration Guide](docs/migration-v0.4.md)** | Breaking change: default `execution_mode = "sandbox"` (Bubblewrap + seccomp), disabled host/desktop/codemode ops, and `execution_mode = "host"` opt-in. |
 | **[v0.3.1 Migration Guide](docs/migration-v0.3.1.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |
 | **[Local Benchmarks](docs/bench.md)** | Local MCP latency, payload-size, and throughput benchmark driver (`gemini-harness bench`). |
 | **[Roadmap](docs/roadmap.md)** | Completed milestones and planned engineering priorities. |

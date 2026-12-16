@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,7 +21,11 @@ const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 // handleUIWebSocket upgrades a loopback, same-origin Control Center connection
 // to a zero-dependency RFC 6455 WebSocket multiplexing lightweight status snapshots
 // and pure-link ping/pong RTT heartbeats.
-func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request) {
+func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request, sameOrigin bool) {
+	if !sameOrigin {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
 		!strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
 		http.Error(w, "WebSocket upgrade required", http.StatusUpgradeRequired)
@@ -65,6 +70,8 @@ func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	var writeMu sync.Mutex
+
 	// Reader goroutine handles client ping/pong and close frames.
 	incoming := make(chan string, 4)
 	go func() {
@@ -80,7 +87,7 @@ func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request) {
 				cancel()
 				return
 			case 0x9: // ping -> pong
-				_ = writeWSFrame(conn, 0xA, payload)
+				_ = writeWSFrame(&writeMu, conn, 0xA, payload)
 			case 0x1: // text (e.g. {"type":"ping"})
 				select {
 				case incoming <- string(payload):
@@ -101,7 +108,7 @@ func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		return writeWSFrame(conn, 0x1, b)
+		return writeWSFrame(&writeMu, conn, 0x1, b)
 	}
 
 	if err := pushState(); err != nil {
@@ -121,7 +128,7 @@ func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			if strings.Contains(msg, `"ping"`) {
 				pong, _ := json.Marshal(map[string]any{"type": "pong", "ts_ms": time.Now().UnixMilli()})
-				if err := writeWSFrame(conn, 0x1, pong); err != nil {
+				if err := writeWSFrame(&writeMu, conn, 0x1, pong); err != nil {
 					return
 				}
 			}
@@ -176,33 +183,37 @@ func readWSFrame(r *bufio.Reader) (byte, []byte, error) {
 	return opcode, payload, nil
 }
 
-func writeWSFrame(conn net.Conn, opcode byte, payload []byte) error {
+func writeWSFrame(mu *sync.Mutex, conn net.Conn, opcode byte, payload []byte) error {
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	var header [10]byte
-	header[0] = 0x80 | (opcode & 0x0F)
 	n := len(payload)
 	var hlen int
 	switch {
 	case n < 126:
-		header[1] = byte(n)
 		hlen = 2
 	case n <= 65535:
-		header[1] = 126
-		binary.BigEndian.PutUint16(header[2:4], uint16(n))
 		hlen = 4
 	default:
-		header[1] = 127
-		binary.BigEndian.PutUint64(header[2:10], uint64(n))
 		hlen = 10
 	}
-	if _, err := conn.Write(header[:hlen]); err != nil {
-		return err
+	frame := make([]byte, hlen+n)
+	frame[0] = 0x80 | (opcode & 0x0F)
+	switch {
+	case n < 126:
+		frame[1] = byte(n)
+	case n <= 65535:
+		frame[1] = 126
+		binary.BigEndian.PutUint16(frame[2:4], uint16(n))
+	default:
+		frame[1] = 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(n))
 	}
-	if n > 0 {
-		_, err := conn.Write(payload)
-		return err
-	}
-	return nil
+	copy(frame[hlen:], payload)
+	_, err := conn.Write(frame)
+	return err
 }
 
 // ServeRangePreview streams an io.ReadSeeker with HTTP 206 Range support for

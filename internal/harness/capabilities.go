@@ -260,20 +260,27 @@ func (app *Application) resolveExternalSemanticRoot(absPath string) string {
 func (app *Application) semanticIndexForPath(ctx context.Context, rawPath string, forceRefresh bool) (*semantic.Index, string, string, *semantic.IndexStats, error) {
 	wsRoot := filepath.Clean(app.Config().WorkspaceRoot)
 	trimmed := strings.TrimSpace(rawPath)
-	if trimmed != "" && !filepath.IsAbs(trimmed) && !app.ExecutionMode().IsHost() {
-		cleaned := filepath.Clean(trimmed)
-		if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-			return nil, "", "", nil, errors.New("semantic_nav path escapes workspace root in sandbox mode")
+	if !app.ExecutionMode().IsHost() {
+		if trimmed != "" {
+			resolved, err := hostpath.Resolve(wsRoot, trimmed, false)
+			if err != nil {
+				return nil, "", "", nil, fmt.Errorf("semantic_nav path escapes workspace root in sandbox mode: %w", err)
+			}
+			canonicalRoot := wsRoot
+			if evalRoot, err := filepath.EvalSymlinks(wsRoot); err == nil {
+				canonicalRoot = evalRoot
+			}
+			if rel, relErr := filepath.Rel(canonicalRoot, resolved); relErr == nil {
+				trimmed = filepath.ToSlash(filepath.Clean(rel))
+			} else {
+				trimmed = resolved
+			}
 		}
-	}
-	if trimmed != "" && filepath.IsAbs(trimmed) {
+	} else if trimmed != "" && filepath.IsAbs(trimmed) {
 		clean := filepath.Clean(trimmed)
 		rel, relErr := filepath.Rel(wsRoot, clean)
 		outsideWS := relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 		if outsideWS {
-			if !app.ExecutionMode().IsHost() {
-				return nil, "", "", nil, errors.New("semantic_nav path escapes workspace root in sandbox mode")
-			}
 			extRoot := app.resolveExternalSemanticRoot(clean)
 			app.semanticMu.Lock()
 			if app.externalSemantic == nil {

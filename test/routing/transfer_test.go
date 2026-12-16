@@ -263,3 +263,127 @@ exec /bin/sh -c "$1"
 		t.Fatalf("pull SHA-256 mismatch: push=%s pull=%s", resPush.SHA256, resPull.SHA256)
 	}
 }
+
+func TestTransferFileSSHRejectsSymlinkAndDirectoryTargets(t *testing.T) {
+	localWS := t.TempDir()
+	remoteWS := t.TempDir()
+	outsideDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(localWS, "src.txt"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("original-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Symlinked ancestor pointing outside remoteWS.
+	if err := os.Symlink(outsideDir, filepath.Join(remoteWS, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Dangling symlink at destination pointing outside remoteWS.
+	danglingTarget := filepath.Join(outsideDir, "dangling_created.txt")
+	if err := os.Symlink(danglingTarget, filepath.Join(remoteWS, "dangling_link")); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Symlink to existing outside file.
+	if err := os.Symlink(outsideFile, filepath.Join(remoteWS, "file_link")); err != nil {
+		t.Fatal(err)
+	}
+	// 4. Existing directory at destination.
+	if err := os.MkdirAll(filepath.Join(remoteWS, "existing_dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := routing.NewMachineRegistry(filepath.Join(t.TempDir(), "machines.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reg.Register(routing.MachineSpec{ID: "local-node", Transport: routing.TransportLocal, WorkspaceRoot: localWS, Enabled: true})
+	_ = reg.Register(routing.MachineSpec{
+		ID:            "remote-node",
+		Transport:     routing.TransportSSH,
+		Host:          "node.internal",
+		User:          "dev",
+		WorkspaceRoot: remoteWS,
+		Enabled:       true,
+	})
+
+	mockSSH := filepath.Join(t.TempDir(), "mock-ssh")
+	mockScript := `#!/bin/sh
+set -eu
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+shift # target
+exec /bin/sh -c "$1"
+`
+	if err := os.WriteFile(mockSSH, []byte(mockScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ancestor symlink must be rejected BEFORE mkdir -p creates subdirs outside workspace.
+	_, err = routing.TransferFile(context.Background(), reg, routing.TransferRequest{
+		SourceMachine:     "local-node",
+		DestMachine:       "remote-node",
+		SourcePath:        "src.txt",
+		DestPath:          "escape_dir/newsub/pwn.txt",
+		Overwrite:         true,
+		AllowMachineRoute: true,
+	}, routing.WithTransferSSHBinary(mockSSH))
+	if err == nil {
+		t.Fatal("expected ancestor symlink escape to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "newsub")); !os.IsNotExist(statErr) {
+		t.Fatalf("mkdir -p created directory outside workspace via ancestor symlink")
+	}
+
+	// Dangling symlink must be rejected for both overwrite=false and overwrite=true.
+	for _, overwrite := range []bool{false, true} {
+		_, err = routing.TransferFile(context.Background(), reg, routing.TransferRequest{
+			SourceMachine:     "local-node",
+			DestMachine:       "remote-node",
+			SourcePath:        "src.txt",
+			DestPath:          "dangling_link",
+			Overwrite:         overwrite,
+			AllowMachineRoute: true,
+		}, routing.WithTransferSSHBinary(mockSSH))
+		if err == nil {
+			t.Fatalf("expected dangling symlink dest (overwrite=%v) to fail", overwrite)
+		}
+		if _, statErr := os.Stat(danglingTarget); !os.IsNotExist(statErr) {
+			t.Fatalf("dangling symlink target was created outside workspace")
+		}
+	}
+
+	// Symlink to existing outside file must be rejected even with overwrite=true.
+	_, err = routing.TransferFile(context.Background(), reg, routing.TransferRequest{
+		SourceMachine:     "local-node",
+		DestMachine:       "remote-node",
+		SourcePath:        "src.txt",
+		DestPath:          "file_link",
+		Overwrite:         true,
+		AllowMachineRoute: true,
+	}, routing.WithTransferSSHBinary(mockSSH))
+	if err == nil {
+		t.Fatal("expected symlink destination to fail with overwrite=true")
+	}
+	gotOutside, err := os.ReadFile(outsideFile)
+	if err != nil || string(gotOutside) != "original-secret" {
+		t.Fatalf("outside file was modified: got=%q err=%v", string(gotOutside), err)
+	}
+
+	// Directory destination must be rejected even with overwrite=true.
+	_, err = routing.TransferFile(context.Background(), reg, routing.TransferRequest{
+		SourceMachine:     "local-node",
+		DestMachine:       "remote-node",
+		SourcePath:        "src.txt",
+		DestPath:          "existing_dir",
+		Overwrite:         true,
+		AllowMachineRoute: true,
+	}, routing.WithTransferSSHBinary(mockSSH))
+	if err == nil {
+		t.Fatal("expected directory destination to fail with overwrite=true")
+	}
+}

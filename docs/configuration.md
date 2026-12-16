@@ -48,6 +48,8 @@ All 39 canonical keys accepted by `config.Config` (`internal/config/config.go`, 
 
 ### Execution Mode, Runtime Capabilities, and Job Queue
 
+> **Breaking change (v0.4.3+):** `execution_mode` defaults to `"sandbox"` (Bubblewrap + seccomp), breaking hosts without `bwrap`/user namespaces and disabling `desktop_manage`, `cua_*`, and `codemode` unless `execution_mode = "host"` is explicitly configured and the daemon is restarted. See [v0.4.x Migration Guide](migration-v0.4.md).
+
 | TOML Key | Env Override | Type | Default | Validation / Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `execution_mode` | `GEMINI_HARNESS_EXECUTION_MODE` | string | `"sandbox"` | Must be `sandbox` (Bubblewrap `bwrap` + seccomp BPF blocking `AF_UNIX`/`io_uring`, workspace-root confinement) or `host` (explicit opt-in unconfined host execution). **Restart-required** (`RFC-0008`). |

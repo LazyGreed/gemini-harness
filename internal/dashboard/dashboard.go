@@ -233,7 +233,7 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/api/ui/ws":
 		if requireMethod(w, r, http.MethodGet) {
-			d.handleUIWebSocket(w, r)
+			d.handleUIWebSocket(w, r, sameOrigin)
 		}
 	case "/api/browser-bridge":
 		d.handleGET(w, r, func(_ context.Context) (any, error) {

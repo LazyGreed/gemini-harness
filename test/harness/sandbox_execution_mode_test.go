@@ -224,6 +224,17 @@ func TestSandboxWorkspaceConfinementVsHostMode(t *testing.T) {
 		t.Fatal("expected sandbox semantic_nav to reject outside-workspace relative traversal")
 	}
 
+	escapeLink := filepath.Join(sandboxCfg.WorkspaceRoot, "escape_link")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatalf("symlink escape_link: %v", err)
+	}
+	if _, err := sandboxApp.Dispatch().Call(ctx, "inspect", map[string]any{
+		"name": "semantic_nav",
+		"args": map[string]any{"action": "symbols", "path": "escape_link", "query": "OutsideToken"},
+	}); err == nil {
+		t.Fatal("expected sandbox semantic_nav to reject workspace symlink escaping workspace root")
+	}
+
 	if _, err := sandboxApp.CallPiExt(ctx, "pi_extensions", map[string]any{
 		"action": "compat",
 		"path":   outsideDir,
