@@ -14,15 +14,18 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
-	pidfdSendSignal = 424
-	pidfdOpen       = 434
-	pidfdGroup      = 1 << 2
-	maxStatusBytes  = 16 << 10
+	pidfdSendSignal    = 424
+	pidfdOpen          = 434
+	pidfdGroup         = 1 << 2
+	maxStatusBytes     = 16 << 10
+	jobTreeEnvKey      = "GEMINI_JOB_TREE_ID"
+	maxJobEnvironBytes = 256 << 10
 )
 
 // ProcessIdentity records the kernel-verified identity of a job leader or sandbox child.
@@ -287,7 +290,22 @@ func (m *Manager) jobProcess(rec *Record, sandboxOnly bool) (int, proc, error) {
 	return verifiedProcess(rec.Leader)
 }
 
-func signalProcess(fd int, info proc, sandbox bool, sig syscall.Signal) (bool, error) {
+func signalProcess(fd int, info proc, sandbox bool, jobID string, sig syscall.Signal) (bool, error) {
+	// Snapshot /proc descendants before signaling the leader so parent-child chains
+	// remain intact, then signal the leader FIRST so its exit status/signal delivery
+	// is observed authoritatively before descendants are reaped.
+	var preSnapshot map[int]proc
+	var preTargets map[int]struct{}
+	if !sandbox {
+		selfPID := os.Getpid()
+		preSnapshot = snapshotOwnJobProcesses(uint32(os.Getuid()), selfPID)
+		var marker []byte
+		if jobID != "" {
+			marker = []byte(jobTreeEnvKey + "=" + jobID)
+		}
+		preTargets = collectJobTargets(preSnapshot, info.PID, info.Group, info.Session, marker)
+		delete(preTargets, info.PID)
+	}
 	var err error
 	if (sig != syscall.SIGKILL || !sandbox) && info.Group == info.PID {
 		err = signalPidfd(fd, sig, pidfdGroup)
@@ -297,8 +315,195 @@ func signalProcess(fd int, info proc, sandbox bool, sig syscall.Signal) (bool, e
 	} else {
 		err = signalPidfd(fd, sig, 0)
 	}
+	if !sandbox {
+		signalTargetSet(preSnapshot, preTargets, sig)
+		_ = reapJobDescendants(info.PID, info.Group, info.Session, jobID, sig)
+	}
 	if errors.Is(err, syscall.ESRCH) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+func signalTargetSet(procs map[int]proc, targets map[int]struct{}, sig syscall.Signal) int {
+	if len(targets) == 0 {
+		return 0
+	}
+	selfPID := os.Getpid()
+	selfPGID, _ := syscall.Getpgid(selfPID)
+	signaledGroups := make(map[int]struct{})
+	count := 0
+	for pid := range targets {
+		if pid <= 1 || pid == selfPID {
+			continue
+		}
+		if info, ok := procs[pid]; ok && info.Group > 1 && info.Group == pid && info.Group != selfPGID {
+			if _, done := signaledGroups[info.Group]; !done {
+				signaledGroups[info.Group] = struct{}{}
+				_ = syscall.Kill(-info.Group, sig)
+			}
+		}
+		err := syscall.Kill(pid, sig)
+		if err == nil || !errors.Is(err, syscall.ESRCH) {
+			count++
+		}
+	}
+	return count
+}
+
+// reapJobDescendants signals every live same-UID descendant of a non-sandbox job
+// (including children that called setsid() or double-forked while inheriting
+// GEMINI_JOB_TREE_ID=<jobID>). Returns the count of distinct PIDs signaled.
+func reapJobDescendants(rootPID, group, session int, jobID string, sig syscall.Signal) int {
+	selfPID := os.Getpid()
+	selfPGID, _ := syscall.Getpgid(selfPID)
+	uid := uint32(os.Getuid())
+	var marker []byte
+	if jobID != "" {
+		marker = []byte(jobTreeEnvKey + "=" + jobID)
+	}
+
+	rounds := 1
+	if sig == syscall.SIGKILL {
+		rounds = 3
+	}
+	signaled := make(map[int]struct{})
+	for round := 0; round < rounds; round++ {
+		procs := snapshotOwnJobProcesses(uid, selfPID)
+		if len(procs) == 0 {
+			break
+		}
+		targets := collectJobTargets(procs, rootPID, group, session, marker)
+		delete(targets, rootPID)
+		if len(targets) == 0 {
+			break
+		}
+
+		roundCount := 0
+		signaledGroups := make(map[int]struct{})
+		for pid := range targets {
+			if pid <= 1 || pid == selfPID {
+				continue
+			}
+			info, ok := procs[pid]
+			if !ok {
+				continue
+			}
+			if info.Group > 1 && info.Group == pid && info.Group != selfPGID {
+				if _, done := signaledGroups[info.Group]; !done {
+					signaledGroups[info.Group] = struct{}{}
+					_ = syscall.Kill(-info.Group, sig)
+				}
+			}
+			err := syscall.Kill(pid, sig)
+			if err == nil || !errors.Is(err, syscall.ESRCH) {
+				if _, seen := signaled[pid]; !seen {
+					signaled[pid] = struct{}{}
+					roundCount++
+				}
+			}
+		}
+		if roundCount == 0 || round+1 >= rounds {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return len(signaled)
+}
+
+func snapshotOwnJobProcesses(uid uint32, selfPID int) map[int]proc {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	out := make(map[int]proc, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join("/proc", entry.Name()))
+		if err != nil {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != uid {
+			continue
+		}
+		info, err := processInfo(pid)
+		if err != nil || !info.alive() {
+			continue
+		}
+		out[pid] = info
+	}
+	return out
+}
+
+func collectJobTargets(procs map[int]proc, rootPID, group, session int, marker []byte) map[int]struct{} {
+	children := make(map[int][]int, len(procs))
+	for pid, info := range procs {
+		children[info.parent] = append(children[info.parent], pid)
+	}
+
+	targets := make(map[int]struct{})
+	queue := make([]int, 0, 16)
+	enqueue := func(pid int) {
+		if pid <= 1 {
+			return
+		}
+		if _, seen := targets[pid]; seen {
+			return
+		}
+		targets[pid] = struct{}{}
+		queue = append(queue, pid)
+	}
+
+	if rootPID > 1 {
+		for _, child := range children[rootPID] {
+			enqueue(child)
+		}
+	}
+	for pid, info := range procs {
+		if (group > 1 && info.Group == group) || (session > 1 && info.Session == session) {
+			enqueue(pid)
+		}
+	}
+	if len(marker) > 0 {
+		for pid := range procs {
+			if jobProcHasEnvMarker(pid, marker) {
+				enqueue(pid)
+			}
+		}
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, child := range children[cur] {
+			enqueue(child)
+		}
+	}
+	return targets
+}
+
+func jobProcHasEnvMarker(pid int, marker []byte) bool {
+	f, err := os.Open(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, maxJobEnvironBytes)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return false
+	}
+	for _, entry := range bytes.Split(buf[:n], []byte{0}) {
+		if bytes.Equal(entry, marker) {
+			return true
+		}
+	}
+	return false
 }

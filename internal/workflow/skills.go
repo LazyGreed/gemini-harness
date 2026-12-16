@@ -60,10 +60,11 @@ func (ws workspaceService) userHome() string {
 }
 
 // skillRoots returns all skill discovery roots ordered from highest to lowest precedence:
-// project/skills > project/.pi/skills > workspace/skills > workspace/.pi/skills >
-// ~/.pi/agent/skills > ~/.agents/skills > ~/.claude/skills.
+// project/skills > project/.pi/skills > project/.agents/skills > project/.claude/skills >
+// project/.codex/skills > project/.cursor/skills > workspace/* > ~/.pi/agent/skills >
+// ~/.agents/skills > ~/.claude/skills > ~/.codex/skills > ~/.cursor/skills.
 func (ws workspaceService) skillRoots(root string) []skillRoot {
-	roots := make([]skillRoot, 0, 7)
+	roots := make([]skillRoot, 0, 15)
 	if root != "." {
 		ext := filepath.IsAbs(root) || !filepath.IsLocal(root)
 		roots = append(roots,
@@ -71,6 +72,8 @@ func (ws workspaceService) skillRoots(root string) []skillRoot {
 			skillRoot{dir: filepath.Join(root, ".pi", "skills"), scope: "project", source: "project_pi_skills", external: ext},
 			skillRoot{dir: filepath.Join(root, ".agents", "skills"), scope: "project", source: "project_agents_skills", external: ext},
 			skillRoot{dir: filepath.Join(root, ".claude", "skills"), scope: "project", source: "project_claude_skills", external: ext},
+			skillRoot{dir: filepath.Join(root, ".codex", "skills"), scope: "project", source: "project_codex_skills", external: ext},
+			skillRoot{dir: filepath.Join(root, ".cursor", "skills"), scope: "project", source: "project_cursor_skills", external: ext},
 		)
 	}
 	roots = append(roots,
@@ -78,12 +81,16 @@ func (ws workspaceService) skillRoots(root string) []skillRoot {
 		skillRoot{dir: filepath.Join(".pi", "skills"), scope: "workspace", source: "workspace_pi_skills"},
 		skillRoot{dir: filepath.Join(".agents", "skills"), scope: "workspace", source: "workspace_agents_skills"},
 		skillRoot{dir: filepath.Join(".claude", "skills"), scope: "workspace", source: "workspace_claude_skills"},
+		skillRoot{dir: filepath.Join(".codex", "skills"), scope: "workspace", source: "workspace_codex_skills"},
+		skillRoot{dir: filepath.Join(".cursor", "skills"), scope: "workspace", source: "workspace_cursor_skills"},
 	)
 	if home := ws.userHome(); home != "" {
 		roots = append(roots,
 			skillRoot{dir: filepath.Join(home, ".pi", "agent", "skills"), scope: "user", source: "user_pi_skills", external: true},
 			skillRoot{dir: filepath.Join(home, ".agents", "skills"), scope: "user", source: "user_agents_skills", external: true},
 			skillRoot{dir: filepath.Join(home, ".claude", "skills"), scope: "user", source: "user_claude_skills", external: true},
+			skillRoot{dir: filepath.Join(home, ".codex", "skills"), scope: "user", source: "user_codex_skills", external: true},
+			skillRoot{dir: filepath.Join(home, ".cursor", "skills"), scope: "user", source: "user_cursor_skills", external: true},
 		)
 	}
 	return roots

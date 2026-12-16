@@ -22,7 +22,7 @@ func TestTeamBoardCLIProfileAndMemberLifecycle(t *testing.T) {
 	code, err := cli.Run(context.Background(), []string{
 		"--workspace-root", root,
 		"teamboard", "profile", "set", "research-team",
-		"--url", "https://board.kosal.dev",
+		"--url", "https://board.example.com",
 		"--token", "super-secret-token-value",
 	}, info, &out, &errBuf)
 	if err != nil || code != 0 {
@@ -132,7 +132,7 @@ func TestTeamBoardCLIHelpAndValidation(t *testing.T) {
 	code, err = cli.Run(context.Background(), []string{
 		"--workspace-root", root,
 		"teamboard", "profile", "set", "with-board",
-		"--url", "https://board.kosal.dev",
+		"--url", "https://board.example.com",
 		"--token", "tok-secret-123",
 		"--board", "ops",
 	}, info, &out, &errBuf)
@@ -153,7 +153,7 @@ func TestTeamBoardCLIHelpAndValidation(t *testing.T) {
 	code, err = cli.Run(context.Background(), []string{
 		"--workspace-root", root,
 		"teamboard", "profile", "set", "human-ops",
-		"--url", "https://board.kosal.dev",
+		"--url", "https://board.example.com",
 		"--token", "tb_human_isolated_secret_999",
 		"--board", "ops",
 		"--role", "human",
@@ -201,7 +201,7 @@ func TestTeamBoardCLIHelpAndValidation(t *testing.T) {
 	code, _ = cli.Run(context.Background(), []string{
 		"--workspace-root", root,
 		"teamboard", "profile", "set", "bad-role",
-		"--url", "https://board.kosal.dev",
+		"--url", "https://board.example.com",
 		"--token", "tok",
 		"--role", "superadmin",
 	}, info, &out, &errBuf)

@@ -23,7 +23,7 @@ Support arbitrary combinations of accounts, conversations, MCP instances, machin
 - **Embedded authority**: Single-MCP deployments MAY host an embedded local board authority inside the harness process.
 - **Standalone host subcommand**: Multi-MCP and cross-account deployments run `gemini-harness teamboard serve [--listen 127.0.0.1:8767] [--data-dir DIR] [--max-messages 500] [--default-lease-sec 600]` hosting the authoritative HTTPS/HTTP board server (`/healthz` and `/v1/teamboard/call`) with zero external database or message broker. Membership is managed with `gemini-harness teamboard member add <board> <principal> [--label LABEL] [--data-dir DIR]` and `member revoke <board> <target> [--data-dir DIR]`.
 - **Named credential profiles**: Remote board credentials live locally at `.harness/private/teamboard-profiles.json` (`0600`), managed via `gemini-harness teamboard profile set <name> --url URL --token TOKEN | list | delete <name>`, and referenced by profile name. Raw tokens MUST NEVER be passed in chat prompts.
-  - Example usage: *"Join Team Board at https://board.kosal.dev, board fintech-ocr, credential profile research-team. Identify yourself as Denia."*
+  - Example usage: *"Join Team Board at https://board.example.com, board fintech-ocr, credential profile research-team. Identify yourself as Denia."*
 
 ## Non-Negotiable Invariants
 

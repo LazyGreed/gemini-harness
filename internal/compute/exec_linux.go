@@ -406,13 +406,15 @@ func (e *Engine) hostCommand(ctx context.Context, request Request, program []str
 			env = append(env, key+"="+value)
 		}
 	}
+	treeMarker := computeTreeEnvKey + "=" + newTreeToken()
+	env = append(env, treeMarker)
 	cmd.Env = env
 	attr := &syscall.SysProcAttr{Setpgid: true}
 	if !request.Detached {
 		attr.Pdeathsig = syscall.SIGKILL
 	}
 	cmd.SysProcAttr = attr
-	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.Cancel = func() error { return killProcessTreeWithMarker(cmd, treeMarker) }
 	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd, nil
 }
@@ -432,12 +434,19 @@ func killProcessGroup(pgid int) error {
 
 // killProcessTree terminates a command and, when it leads its own process
 // group (host mode Setpgid or Bubblewrap --new-session), every descendant in
-// that group.
+// that group as well as any setsid()-detached descendants.
 func killProcessTree(cmd *exec.Cmd) error {
+	return killProcessTreeWithMarker(cmd, "")
+}
+
+func killProcessTreeWithMarker(cmd *exec.Cmd, treeMarker string) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
 	pid := cmd.Process.Pid
+	// Reap /proc descendants and env-tagged setsid() orphans before killing the leader
+	// so parent-child chains are still intact, then follow with group + leader kill.
+	_ = reapProcessTree(pid, treeMarker)
 	var pgErr error
 	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
 		pgErr = killProcessGroup(pid)
@@ -447,6 +456,8 @@ func killProcessTree(cmd *exec.Cmd) error {
 	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
+	// Final sweep to catch any child forked between the first sweep and leader SIGKILL.
+	_ = reapProcessTree(pid, treeMarker)
 	if pgErr != nil {
 		return pgErr
 	}
@@ -661,10 +672,12 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		return nil, fmt.Errorf("start Bubblewrap execution: %w", startErr)
 	}
 	pgid := cmd.Process.Pid
+	treeMarker := extractTreeMarker(cmd.Env)
 	err = cmd.Wait()
 	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	canceled := errors.Is(runCtx.Err(), context.Canceled)
 	if hostMode && (timedOut || canceled || ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)) {
+		_ = reapProcessTree(pgid, treeMarker)
 		_ = killProcessGroup(pgid)
 	}
 	exitCode := 0

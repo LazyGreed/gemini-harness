@@ -458,11 +458,11 @@ func TestImmediateRevocationAndOperatorControls(t *testing.T) {
 	}
 
 	// Operator post wakes subscribers and appears on read.
-	opMsg, err := mgr.OperatorPost("default", "Kosal", "Pausing deployment")
+	opMsg, err := mgr.OperatorPost("default", "Operator", "Pausing deployment")
 	if err != nil {
 		t.Fatalf("OperatorPost: %v", err)
 	}
-	if opMsg.SenderPrincipal != "operator" || opMsg.SenderHandle != "Kosal" {
+	if opMsg.SenderPrincipal != "operator" || opMsg.SenderHandle != "Operator" {
 		t.Fatalf("unexpected operator message: %#v", opMsg)
 	}
 

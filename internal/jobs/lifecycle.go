@@ -177,7 +177,10 @@ func (m *Manager) prepareLaunch(r Record) (*launchResources, error) {
 		if cmd.Env == nil {
 			cmd.Env = os.Environ()
 		}
-		cmd.Env = append(cmd.Env, "GEMINI_JOB_EXIT_FD="+strconv.Itoa(exitFD))
+		cmd.Env = append(cmd.Env,
+			"GEMINI_JOB_EXIT_FD="+strconv.Itoa(exitFD),
+			jobTreeEnvKey+"="+r.ID,
+		)
 	}
 	attr := syscall.SysProcAttr{}
 	if cmd.SysProcAttr != nil {
@@ -391,6 +394,9 @@ func (m *Manager) refresh(j *entry, now time.Time) (*proc, error) {
 	if err := m.persist(j, next); err != nil {
 		return nil, err
 	}
+	if !next.Sandbox && (next.StopReason != "" || next.Signal != 0) {
+		_ = reapJobDescendants(next.Leader.PID, next.Leader.Group, next.Leader.Session, next.ID, syscall.SIGKILL)
+	}
 	return nil, m.captureIndex(j)
 }
 
@@ -409,6 +415,9 @@ func (m *Manager) requestStop(j *entry, sig syscall.Signal, reason string, grace
 	}
 	fd, info, err := m.jobProcess(&next, true)
 	if fd < 0 {
+		if !next.Sandbox && sig == syscall.SIGKILL {
+			_ = reapJobDescendants(next.Leader.PID, next.Leader.Group, next.Leader.Session, next.ID, syscall.SIGKILL)
+		}
 		return err
 	}
 	defer syscall.Close(fd)
@@ -427,7 +436,7 @@ func (m *Manager) requestStop(j *entry, sig syscall.Signal, reason string, grace
 	if err := m.persist(j, next); err != nil {
 		return fmt.Errorf("persist signal intent: %w", err)
 	}
-	delivered, err := signalProcess(fd, info, next.Sandbox, sig)
+	delivered, err := signalProcess(fd, info, next.Sandbox, next.ID, sig)
 	if err != nil {
 		return err
 	}

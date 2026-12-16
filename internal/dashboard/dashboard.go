@@ -231,6 +231,10 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if requireMethod(w, r, http.MethodGet) {
 			d.streamEvents(w, r)
 		}
+	case "/api/ui/ws":
+		if requireMethod(w, r, http.MethodGet) {
+			d.handleUIWebSocket(w, r)
+		}
 	case "/api/browser-bridge":
 		d.handleGET(w, r, func(_ context.Context) (any, error) {
 			if d.actions != nil && d.actions.BrowserBridgeStatus != nil {

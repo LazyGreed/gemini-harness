@@ -197,6 +197,22 @@ func resolveStartMode(localOnly, tunnel, tailscaleServe, tailscaleFunnel bool) (
 }
 
 func runStart(ws Workspace, self string, mode startMode, signals <-chan os.Signal, stderr io.Writer) (int, error) {
+	lockMode := "local"
+	switch mode {
+	case modeCloudflare:
+		lockMode = "cloudflare"
+	case modeTailscaleServe:
+		lockMode = "tailscale-serve"
+	case modeTailscaleFunnel:
+		lockMode = "tailscale-funnel"
+	}
+	port, _ := ws.mcpPort()
+	instLock, err := AcquireInstanceLock(ws.private, lockMode, port)
+	if err != nil {
+		return 1, err
+	}
+	defer instLock.Release()
+
 	binary, err := ws.application(self)
 	if err != nil {
 		return 1, err

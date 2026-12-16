@@ -1,0 +1,30 @@
+# Gemini Harness — Machine-Readable Index
+
+> Single-binary Go MCP server turning any Linux host into a sandboxed or native coding workspace for Streamable HTTP MCP clients over OAuth 2.1 + PKCE.
+
+## Core Invariants
+- **6 Compact MCP Entrypoints:** `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run` -> 35+ core operations.
+- **Deterministic Actionable Output:** Rule-based masking (`internal/masking`), local chunk indexing (`internal/contextmode`), SHA-256 verifiable receipts (`internal/receipts`), zero extra LLM inference.
+- **Sandbox by Default (RFC-0008):** `execution_mode = "sandbox"` uses Linux Bubblewrap (`bwrap`) + seccomp BPF blocking `AF_UNIX`/`io_uring`, workspace-root path confinement, and hard-disabled desktop/CUA. Explicit restart-only opt-in for `execution_mode = "host"`.
+- **Auth & Loopback Hardening:** OAuth 2.1 + PKCE on `/mcp`; loopback-only Control Center (`127.0.0.1:8766`) with strict CSP, CSRF, Host validation, and proxy-header rejection.
+
+## CLI Entrypoints
+- `gemini-harness init` — initialize `0700` workspace and `.harness/config.toml`
+- `gemini-harness serve [--no-desktop]` — start MCP gateway (`:8765`) + Control Center (`:8766`)
+- `gemini-harness start [--local-only | --tunnel | --tailscale | --tailscale-funnel]` — supervise gateway + tunnel
+- `gemini-harness doctor [--public] [--no-desktop] [--pi]` — verify health and dependencies
+- `gemini-harness teamboard <serve|profile|member>` — standalone peer-to-peer Team Board (`:8767`/`:8768`)
+- `gemini-harness hub` / `install-system` — single-port multi-user Linux hub (`User=%i`)
+- `gemini-harness update` — SHA-256 verified binary self-update
+
+## Documentation Map
+- `README.md` — overview, quick start, deployment modes
+- `docs/agent-setup.md` — deterministic autonomous installation and verification steps
+- `docs/cli-reference.md` — full CLI flags, exit codes, workspace resolution
+- `docs/configuration.md` — canonical `.harness/config.toml` schema and precedence
+- `docs/operations-catalog.md` — all 6 top-level tools and 35+ operations
+- `docs/hosting-and-networking.md` — port map, Cloudflare Tunnel, Tailscale Serve/Funnel
+- `docs/teamboard-guide.md` — peer-to-peer Team Board, leases, and profiles
+- `docs/multi-user-hub.md` — multi-user systemd isolation
+- `docs/rfcs/README.md` — accepted architectural RFCs (`RFC-0001`..`RFC-0008`)
+- `SECURITY.md` — trust boundary, SSRF protection, Emergency Stop
