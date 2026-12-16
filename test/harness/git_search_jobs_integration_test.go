@@ -179,12 +179,12 @@ func TestGitSearchJobsAndPiExtIntegration(t *testing.T) {
 
 		result := v020Call(t, app, "inspect", "pi_extensions", map[string]any{"action": "status"})
 		status, _ := result["status"].(map[string]any)
-		if result["ok"] != true || status["execution_mode"] != "host" || status["runtime"] == "" {
+		if result["ok"] != true || status["execution_mode"] != "sandbox" || status["sandboxed"] != false || status["runtime"] == "" {
 			t.Fatalf("unexpected pi_extensions status: %+v", result)
 		}
 
 		data := app.DashboardData(context.Background())
-		if !data.PiExtensionsEnabled || data.PiExt.ExecutionMode != "host" {
+		if !data.PiExtensionsEnabled || data.PiExt.ExecutionMode != "sandbox" {
 			t.Fatalf("dashboard data did not surface Pi extensions: %+v", data.PiExt)
 		}
 

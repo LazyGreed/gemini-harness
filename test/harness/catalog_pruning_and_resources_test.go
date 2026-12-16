@@ -12,8 +12,9 @@ import (
 )
 
 func TestCatalogPruningAndResourceRemoval(t *testing.T) {
-	// 1. Full catalog (desktop enabled) vs pruned default host/no-desktop catalog.
+	// 1. Full catalog (host mode + desktop enabled) vs pruned default sandbox/no-desktop catalog.
 	fullCfg := config.Default()
+	fullCfg.ExecutionMode = config.ModeHost
 	fullCfg.DisableDesktop = false
 	fullApp := runtimeFixture(t, fullCfg)
 

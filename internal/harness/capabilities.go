@@ -260,11 +260,20 @@ func (app *Application) resolveExternalSemanticRoot(absPath string) string {
 func (app *Application) semanticIndexForPath(ctx context.Context, rawPath string, forceRefresh bool) (*semantic.Index, string, string, *semantic.IndexStats, error) {
 	wsRoot := filepath.Clean(app.Config().WorkspaceRoot)
 	trimmed := strings.TrimSpace(rawPath)
+	if trimmed != "" && !filepath.IsAbs(trimmed) && !app.ExecutionMode().IsHost() {
+		cleaned := filepath.Clean(trimmed)
+		if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return nil, "", "", nil, errors.New("semantic_nav path escapes workspace root in sandbox mode")
+		}
+	}
 	if trimmed != "" && filepath.IsAbs(trimmed) {
 		clean := filepath.Clean(trimmed)
 		rel, relErr := filepath.Rel(wsRoot, clean)
 		outsideWS := relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 		if outsideWS {
+			if !app.ExecutionMode().IsHost() {
+				return nil, "", "", nil, errors.New("semantic_nav path escapes workspace root in sandbox mode")
+			}
 			extRoot := app.resolveExternalSemanticRoot(clean)
 			app.semanticMu.Lock()
 			if app.externalSemantic == nil {
@@ -557,7 +566,7 @@ func (app *Application) callPiCompat(ctx context.Context, name string, args map[
 	if rawPath == "" {
 		return nil, errors.New("pi_compat: path is required")
 	}
-	resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, true)
+	resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, app.ExecutionMode().IsHost())
 	if err != nil {
 		return nil, fmt.Errorf("pi_compat path: %w", err)
 	}

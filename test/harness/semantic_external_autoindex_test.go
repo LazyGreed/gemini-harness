@@ -11,6 +11,7 @@ import (
 
 func TestSemanticNavAutoIndexesExternalProjectOnFirstQuery(t *testing.T) {
 	cfg := config.Default()
+	cfg.ExecutionMode = config.ModeHost
 	cfg.WorkspaceRoot = t.TempDir()
 	app := runtimeFixture(t, cfg)
 	extDir := filepath.Join(t.TempDir(), "ext-go-repo")

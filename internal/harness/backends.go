@@ -701,7 +701,7 @@ func (app *Application) CallPiExt(ctx context.Context, name string, args map[str
 		if rawPath == "" {
 			return nil, errors.New("pi_extensions: path or source is required for compat")
 		}
-		resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, true)
+		resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, app.ExecutionMode().IsHost())
 		if err != nil {
 			return nil, fmt.Errorf("pi_extensions compat path: %w", err)
 		}
@@ -767,7 +767,7 @@ func (app *Application) CallPiExt(ctx context.Context, name string, args map[str
 		if rawPath == "" {
 			return nil, errors.New("pi_extensions: path or source is required for compat")
 		}
-		resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, true)
+		resolved, err := hostpath.Resolve(app.Config().WorkspaceRoot, rawPath, app.ExecutionMode().IsHost())
 		if err != nil {
 			return nil, fmt.Errorf("pi_extensions compat path: %w", err)
 		}
@@ -841,6 +841,7 @@ func (app *Application) callConfigReload(_ context.Context, _ string, _ map[stri
 	return map[string]any{
 		"ok":                  true,
 		"runtime":             "native",
+		"execution_mode":      string(cfg.ExecutionMode.Normalize()),
 		"allow_git":           cfg.AllowGit,
 		"allow_network":       cfg.AllowNetwork,
 		"allow_gpu":           cfg.AllowGPU,
@@ -1099,6 +1100,9 @@ func (r DesktopResult) MCPToolResponse() gateway.ToolResponse {
 }
 
 func (app *Application) callDesktop(ctx context.Context, name string, args map[string]any) (any, error) {
+	if !app.ExecutionMode().IsHost() {
+		return nil, errors.New(`desktop/CUA is unavailable in sandbox mode; use browser_cdp or switch to execution_mode = "host"`)
+	}
 	if app.desktop == nil {
 		if name == "desktop_manage" && args["action"] == "status" {
 			return map[string]any{"ok": true, "running": false, "enabled": false}, nil

@@ -175,23 +175,29 @@ func TestSessionHandoffCompactAndFallbacks(t *testing.T) {
 	}
 }
 
-func TestNativeCatalogDescriptionsExcludeSandbox(t *testing.T) {
-	ops := map[string]dispatch.Operation{}
+func TestCatalogDescriptionsReflectExecutionMode(t *testing.T) {
+	sandboxOps := map[string]dispatch.Operation{}
 	for _, op := range dispatch.HarnessCatalog(60) {
-		ops[op.Name] = op
+		sandboxOps[op.Name] = op
+	}
+	for _, name := range []string{"shell_exec", "job_start"} {
+		desc := strings.ToLower(sandboxOps[name].Description)
+		if !strings.Contains(desc, "bubblewrap") && !strings.Contains(desc, "sandbox") {
+			t.Fatalf("sandbox %s description should mention bubblewrap/sandbox: %q", name, sandboxOps[name].Description)
+		}
+	}
+	hostOps := map[string]dispatch.Operation{}
+	for _, op := range dispatch.HarnessCatalog(60, config.ModeHost) {
+		hostOps[op.Name] = op
 	}
 	for _, name := range []string{"shell_exec", "job_start", "v2_verify_stream", "v2_verify_integration"} {
-		desc := strings.ToLower(ops[name].Description)
+		desc := strings.ToLower(hostOps[name].Description)
 		if strings.Contains(desc, "bubblewrap") || strings.Contains(desc, "sandbox") {
-			t.Fatalf("%s description must not mention bubblewrap/sandbox: %q", name, ops[name].Description)
+			t.Fatalf("host %s description must not mention bubblewrap/sandbox: %q", name, hostOps[name].Description)
 		}
 		if !strings.Contains(desc, "native") {
-			t.Fatalf("%s description should mention native Linux runtime: %q", name, ops[name].Description)
+			t.Fatalf("host %s description should mention native Linux runtime: %q", name, hostOps[name].Description)
 		}
-	}
-	codeDesc := dispatch.CodeSignature().Description
-	if strings.Contains(strings.ToLower(codeDesc), "bubblewrap") || strings.Contains(strings.ToLower(codeDesc), "sandbox") {
-		t.Fatalf("code_run description must not mention bubblewrap/sandbox: %q", codeDesc)
 	}
 }
 

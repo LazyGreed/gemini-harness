@@ -38,6 +38,7 @@ func (app *Application) RunWorkflow(ctx context.Context, worktree, command strin
 		}
 	}
 	cfg := computeConfig(appCfg, path)
+	cfg.ExecutionMode = string(config.ModeSandbox)
 	cfg.AllowGPU = false
 	cfg.AllowGit = false
 	engine, err := compute.NewScoped(cfg)
@@ -123,6 +124,7 @@ func (app *Application) translateSessionLookup(ctx context.Context, name string,
 func (app *Application) enrichWorkspaceBootstrap(ctx context.Context, result map[string]any, full bool) {
 	cfg := app.Config()
 	result["runtime"] = "native"
+	result["execution_mode"] = string(cfg.ExecutionMode.Normalize())
 	if full {
 		app.bootstrapFullRuntimeSnapshot(ctx, cfg, result)
 	} else {
@@ -360,6 +362,7 @@ func (app *Application) CallSessionHandoff(ctx context.Context, _ string, args m
 		"generated_at":   time.Now().UTC().Format(time.RFC3339),
 		"workspace_root": cfg.WorkspaceRoot,
 		"runtime":        "native",
+		"execution_mode": string(cfg.ExecutionMode.Normalize()),
 	}
 	full := argutil.Bool(args, "full", false)
 	projectRows := app.handoffWorkflowAndJobs(ctx, projectID, full, handoff)

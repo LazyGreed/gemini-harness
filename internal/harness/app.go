@@ -95,7 +95,8 @@ type Application struct {
 
 func computeConfig(cfg config.Config, root string) compute.Config {
 	return compute.Config{
-		Root: root, AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, AllowGit: cfg.AllowGit,
+		Root: root, ExecutionMode: string(cfg.ExecutionMode.Normalize()),
+		AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, AllowGit: cfg.AllowGit,
 		DefaultTimeoutSec: cfg.DefaultTimeoutSec, MaxTimeoutSec: cfg.MaxTimeoutSec, MaxOutputChars: cfg.MaxOutputChars,
 	}
 }
@@ -148,7 +149,7 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 	if cfg.TrustCloudflare && !config.IsLoopback(cfg.Host) {
 		return errors.New("trust_cloudflare requires a loopback MCP listener")
 	}
-	if !noDesktop && !cfg.DisableDesktop {
+	if !noDesktop && !cfg.DisableDesktop && cfg.IsHostMode() {
 		if app.desktop, err = NewDesktop(cfg); err != nil {
 			return err
 		}
@@ -156,6 +157,7 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 	app.jobs, err = jobs.NewWithOptions(cfg.WorkspaceRoot, app.jobCommand, jobs.Options{
 		AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, ManageNetwork: true,
 		MaxRunning: cfg.MaxRunningJobs, MaxQueued: cfg.MaxQueuedJobs,
+		ReleaseCommandFiles: compute.ReleaseCommandFiles,
 	})
 	if err != nil {
 		return err
@@ -229,7 +231,7 @@ func (app *Application) initPiExtensions(cfg config.Config) error {
 	app.piext, err = piext.New(piext.Config{
 		WorkspaceRoot:  cfg.WorkspaceRoot,
 		ExtensionPaths: cfg.PiExtensionPaths,
-		ExecutionMode:  piext.ExecutionHost,
+		ExecutionMode:  string(cfg.ExecutionMode.Normalize()),
 	})
 	if err != nil {
 		return err
@@ -242,17 +244,20 @@ func (app *Application) initPiExtensions(cfg config.Config) error {
 	return nil
 }
 
-// ExecutionMode returns the native Linux execution mode.
+// ExecutionMode returns the active execution mode for this process.
 func (app *Application) ExecutionMode() config.ExecutionMode {
-	return config.ModeHost
+	app.cfgMu.RLock()
+	defer app.cfgMu.RUnlock()
+	return app.cfg.ExecutionMode.Normalize()
 }
 
 func (app *Application) hostModeFunc() func() bool {
-	return func() bool { return true }
+	return func() bool { return app.ExecutionMode().IsHost() }
 }
 
 func (app *Application) wireSubsystemExecutionMode() {
 	hostMode := app.hostModeFunc()
+	app.jobs.SetHostMode(hostMode)
 	app.pty.SetHostMode(hostMode)
 	app.lsp.SetHostMode(hostMode)
 	app.cdp.SetHostMode(hostMode)
@@ -279,8 +284,8 @@ func (app *Application) wireWorkflowValidators() {
 }
 
 func (app *Application) buildCatalog(cfg config.Config) ([]dispatch.Operation, []dispatch.Operation, map[string]dispatch.Operation, error) {
-	ops := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(cfg.DefaultTimeoutSec), cfg)
-	if !cfg.DisableDesktop {
+	ops := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(cfg.DefaultTimeoutSec, cfg.ExecutionMode.Normalize()), cfg)
+	if !cfg.DisableDesktop && cfg.IsHostMode() {
 		cuaOps, err := dispatch.DesktopCatalog(desktop.Names())
 		if err != nil {
 			return nil, nil, nil, err
@@ -818,7 +823,7 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, allo
 			return err
 		}
 	}
-	if err := app.compute.SetPolicy(string(config.ModeHost), allowNetwork, allowGPU, allowGit); err != nil {
+	if err := app.compute.SetPolicy(string(app.ExecutionMode()), allowNetwork, allowGPU, allowGit); err != nil {
 		return err
 	}
 	if app.cdp != nil && trimmedCDPURL != "" {
@@ -1011,7 +1016,8 @@ func (app *Application) Health(context.Context) (any, error) {
 	}
 	return map[string]any{
 		"ok": true, "status": "ok", "runtime": "native",
-		"allow_git": cfg.AllowGit, "allow_network": cfg.AllowNetwork, "allow_gpu": cfg.AllowGPU,
+		"execution_mode": string(cfg.ExecutionMode.Normalize()),
+		"allow_git":      cfg.AllowGit, "allow_network": cfg.AllowNetwork, "allow_gpu": cfg.AllowGPU,
 		"allow_machine_route": cfg.AllowMachineRoute, "allow_browser_cdp": cfg.AllowBrowserCDP,
 		"pty_active":      ptyActive,
 		"lsp_running":     lspRunning,

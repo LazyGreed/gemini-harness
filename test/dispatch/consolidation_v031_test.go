@@ -116,7 +116,7 @@ func TestPiCompatAvailableWhenPiExtensionsDisabled(t *testing.T) {
 	// Canonical pi_extensions(action="compat") must succeed via inspect even when disabled.
 	res, err := app.Dispatch().Call(context.Background(), "inspect", map[string]any{
 		"name": "pi_extensions",
-		"args": map[string]any{"action": "compat", "path": root},
+		"args": map[string]any{"action": "compat", "path": "."},
 	})
 	if err != nil {
 		t.Fatalf("pi_extensions(compat) failed when disabled: %v", err)
@@ -128,7 +128,7 @@ func TestPiCompatAvailableWhenPiExtensionsDisabled(t *testing.T) {
 	// Legacy alias pi_compat must also remain callable.
 	if _, err := app.Dispatch().Call(context.Background(), "inspect", map[string]any{
 		"name": "pi_compat",
-		"args": map[string]any{"path": root},
+		"args": map[string]any{"path": "."},
 	}); err != nil {
 		t.Fatalf("deprecated pi_compat alias failed when disabled: %v", err)
 	}

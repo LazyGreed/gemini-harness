@@ -85,7 +85,7 @@ func TestDashboardLivePolicyReloadAndSecurity(t *testing.T) {
 		t.Fatalf("expected 303 on valid policy update, got %d: %s", okResp.Code, okResp.Body.String())
 	}
 	mode, allowNet, allowGPU, allowGit := app.Compute().Policy()
-	if mode != "host" || !allowNet || !allowGPU || !allowGit || app.CDP().URL() != "http://127.0.0.1:9333" {
+	if mode != "sandbox" || !allowNet || !allowGPU || !allowGit || app.CDP().URL() != "http://127.0.0.1:9333" {
 		t.Fatalf("live policy update did not apply: mode=%s net=%v gpu=%v git=%v cdp=%s", mode, allowNet, allowGPU, allowGit, app.CDP().URL())
 	}
 
@@ -98,7 +98,7 @@ func TestDashboardLivePolicyReloadAndSecurity(t *testing.T) {
 		t.Fatalf("expected 303 on reload, got %d: %s", reloadResp.Code, reloadResp.Body.String())
 	}
 	mode, allowNet, allowGPU, allowGit = app.Compute().Policy()
-	if mode != "host" || allowNet || !allowGPU || allowGit || app.CDP().URL() != "http://127.0.0.1:9222" {
+	if mode != "sandbox" || allowNet || !allowGPU || allowGit || app.CDP().URL() != "http://127.0.0.1:9222" {
 		t.Fatalf("config reload did not restore policy: mode=%s net=%v gpu=%v git=%v cdp=%s", mode, allowNet, allowGPU, allowGit, app.CDP().URL())
 	}
 

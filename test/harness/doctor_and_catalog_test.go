@@ -56,7 +56,7 @@ func TestContextModeQueryAcceptsSingleEntryID(t *testing.T) {
 	}
 }
 
-func TestHealthzExcludesLegacySandboxAndBwrapFields(t *testing.T) {
+func TestHealthzReportsExecutionMode(t *testing.T) {
 	cfg := config.Default()
 	cfg.DisableDesktop = true
 	app := runtimeFixture(t, cfg)
@@ -72,17 +72,8 @@ func TestHealthzExcludesLegacySandboxAndBwrapFields(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("unmarshal /healthz: %v", err)
 	}
-	if payload["ok"] != true || payload["runtime"] != "native" {
+	if payload["ok"] != true || payload["runtime"] != "native" || payload["execution_mode"] != "sandbox" {
 		t.Fatalf("unexpected /healthz payload: %+v", payload)
-	}
-	for _, legacyKey := range []string{"sandbox", "bwrap", "execution_mode"} {
-		if _, present := payload[legacyKey]; present {
-			t.Fatalf("/healthz must not expose legacy key %q: %+v", legacyKey, payload)
-		}
-	}
-	lowerBody := strings.ToLower(rec.Body.String())
-	if strings.Contains(lowerBody, "bwrap") || strings.Contains(lowerBody, "sandbox") {
-		t.Fatalf("/healthz body must not contain legacy bwrap/sandbox fields: %s", rec.Body.String())
 	}
 }
 

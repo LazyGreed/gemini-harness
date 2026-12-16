@@ -124,6 +124,7 @@ func TestLargeOutputFailure(t *testing.T) {
 
 func TestOutputMiddlewareTailMaskingCodemodeSpillAndContextMetadata(t *testing.T) {
 	cfg := config.Default()
+	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = false
 	cfg.EnableSecretMasking = true

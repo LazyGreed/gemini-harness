@@ -146,7 +146,7 @@ func Doctor(ctx context.Context, cfg config.Config, public, noDesktop bool, out 
 		checks, publicOK = probeHTTP(ctx, cfg.PublicURL, "")
 		publicHTTP = map[string]any{"base_url": cfg.PublicURL, "checks": checks}
 	}
-	skipDesktop := noDesktop || cfg.DisableDesktop
+	skipDesktop := noDesktop || cfg.DisableDesktop || !cfg.IsHostMode()
 	desktopOK := skipDesktop
 	driver := map[string]any{"ok": false, "path": "", "skipped": true}
 	var desk any = map[string]any{"skipped": true}
@@ -183,7 +183,7 @@ func Doctor(ctx context.Context, cfg config.Config, public, noDesktop bool, out 
 	}
 	ok := desktopOK && localOK && publicOK
 	err := PrintJSON(out, map[string]any{
-		"ok": ok, "runtime": "native", "workspace_root": cfg.WorkspaceRoot,
+		"ok": ok, "runtime": "native", "execution_mode": string(cfg.ExecutionMode.Normalize()), "workspace_root": cfg.WorkspaceRoot,
 		"cua_driver": driver, "desktop": desk,
 		"local_http": map[string]any{"base_url": local, "checks": localChecks}, "public_http": publicHTTP,
 	})
@@ -258,7 +258,7 @@ func RunPiDoctor(ctx context.Context, cfg config.Config) (PiDoctorReport, error)
 	mgr, err := piext.New(piext.Config{
 		WorkspaceRoot:  cfg.WorkspaceRoot,
 		ExtensionPaths: cfg.PiExtensionPaths,
-		ExecutionMode:  piext.ExecutionHost,
+		ExecutionMode:  string(cfg.ExecutionMode.Normalize()),
 	})
 	if err != nil {
 		return report, fmt.Errorf("init piext manager: %w", err)
@@ -529,6 +529,9 @@ func DisplayAction(action string) (string, error) {
 
 // DesktopCommand runs a CLI desktop lifecycle command and writes JSON to out.
 func DesktopCommand(ctx context.Context, cfg config.Config, action, target string, out io.Writer) (int, error) {
+	if !cfg.IsHostMode() {
+		return 1, errors.New(`desktop/CUA is unavailable in sandbox mode; use browser_cdp or switch to execution_mode = "host"`)
+	}
 	action, err := DisplayAction(action)
 	if err != nil {
 		return 2, err
@@ -561,6 +564,7 @@ func (app *Application) DashboardData(ctx context.Context) dashboard.Data {
 		JobsStopFailed:      app.jobsStopFailed.Load(),
 		Version:             strings.TrimPrefix(ver, "v"),
 		WorkspaceRoot:       cfg.WorkspaceRoot,
+		ExecutionMode:       string(cfg.ExecutionMode.Normalize()),
 		AllowGit:            cfg.AllowGit,
 		AllowNetwork:        cfg.AllowNetwork,
 		AllowGPU:            cfg.AllowGPU,
@@ -689,7 +693,7 @@ func (app *Application) DashboardActions() *dashboard.Actions {
 		},
 		PiExtCompat: func(ctx context.Context, targetPath string) (any, error) {
 			if strings.TrimSpace(targetPath) == "" {
-				targetPath = app.Config().WorkspaceRoot
+				targetPath = "."
 			}
 			args := map[string]any{"action": "compat", "path": targetPath}
 			return app.CallPiExt(ctx, "pi_extensions", args)
@@ -749,6 +753,7 @@ func (app *Application) dashboardLightState() map[string]any {
 	}
 	return map[string]any{
 		"runtime":             "native",
+		"execution_mode":      string(cfg.ExecutionMode.Normalize()),
 		"version":             strings.TrimPrefix(ver, "v"),
 		"uptime_sec":          int(time.Since(app.started).Seconds()),
 		"jobs_running":        jobsRunning,
@@ -881,6 +886,7 @@ func (app *Application) dashboardOverview(ctx context.Context) (any, error) {
 		"ok":             true,
 		"version":        strings.TrimPrefix(ver, "v"),
 		"runtime":        "native",
+		"execution_mode": string(cfg.ExecutionMode.Normalize()),
 		"workspace_root": cfg.WorkspaceRoot,
 		"uptime_sec":     int(time.Since(app.started).Seconds()),
 		"health":         health,
@@ -1010,11 +1016,13 @@ func (app *Application) dashboardConnections(ctx context.Context) (any, error) {
 		}
 	}
 	desktopStatus := map[string]any{
-		"enabled": !cfg.DisableDesktop && app.desktop != nil,
+		"enabled": !cfg.DisableDesktop && cfg.IsHostMode() && app.desktop != nil,
 		"display": cfg.DesktopDisplay,
 		"status":  "disabled",
 	}
-	if app.desktop != nil {
+	if !cfg.IsHostMode() {
+		desktopStatus["status"] = "disabled_in_sandbox"
+	} else if app.desktop != nil {
 		if st, err := app.desktop.Call(ctx, "desktop_manage", map[string]any{"action": "status"}); err == nil {
 			desktopStatus["status"] = "ready"
 			desktopStatus["details"] = st
@@ -1205,13 +1213,19 @@ func (app *Application) permissionSection() dashboard.Section {
 	if cfg.AllowGPU {
 		gpuDesc = "GPU enabled."
 	}
+	modeDesc := "Bubblewrap sandbox (workspace-confined)."
+	if cfg.IsHostMode() {
+		modeDesc = "Native Linux host CLI."
+	}
 	desk := "Disabled."
-	if app.desktop != nil {
+	if !cfg.IsHostMode() {
+		desk = "Disabled in sandbox mode (use browser_cdp)."
+	} else if app.desktop != nil {
 		desk = "Allowlisted operations on the native desktop."
 	}
 	return dashboard.Section{Title: "Permissions", Rows: []dashboard.Row{
 		{Title: "Gateway", Detail: "OAuth authorization required. Chats using the same OAuth connection share its identity."},
-		{Title: "Compute", Detail: "Native Linux runtime. " + netDesc + " " + gitDesc + " " + gpuDesc},
+		{Title: "Compute", Detail: modeDesc + " " + netDesc + " " + gitDesc + " " + gpuDesc},
 		{Title: "PTY / LSP", Detail: "Workspace-confined interactive terminals and local language servers."},
 		{Title: "CDP", Detail: "Loopback Chrome DevTools bridge (" + cfg.CDPURL + ")."},
 		{Title: "Desktop", Detail: desk},

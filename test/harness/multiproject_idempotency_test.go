@@ -167,10 +167,13 @@ func TestMultiProjectIdempotencyAndCompactReceipts(t *testing.T) {
 		t.Fatalf("shell_exec: %v", err)
 	}
 	if sm, ok := shRes.(map[string]any); ok {
-		for _, noisy := range []string{"spill_path", "canceled", "timed_out", "truncated", "used_systemd_scope", "stderr"} {
+		for _, noisy := range []string{"spill_path", "canceled", "timed_out", "truncated", "stderr"} {
 			if _, exists := sm[noisy]; exists {
 				t.Fatalf("compact shell_exec receipt leaked noisy default key %q: %v", noisy, sm)
 			}
+		}
+		if v, exists := sm["used_systemd_scope"]; exists && v == false {
+			t.Fatalf("compact shell_exec receipt leaked default false key \"used_systemd_scope\": %v", sm)
 		}
 	}
 }
