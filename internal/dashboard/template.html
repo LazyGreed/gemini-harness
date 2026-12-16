@@ -19,7 +19,7 @@
         <span id="sse-dot" class="status-dot {{if .Stopped}}danger{{end}}" aria-hidden="true"></span>
         <span id="sse-label">{{if .Stopping}}Stopping runtime…{{else if .Stopped}}Emergency stopped{{else}}Runtime online{{end}}</span>
       </span>
-      <span class="pill pill-muted">Native Linux</span>
+      <span id="mode-pill" class="pill {{if eq .ExecutionMode "host"}}pill-warn{{else}}pill-ok{{end}}" title="Execution mode (restart required to change)">{{if eq .ExecutionMode "host"}}Host CLI{{else}}Sandbox (bwrap){{end}}</span>
     </div>
     <div class="topbar-right">
       <div id="theme-switch" class="theme-switch" role="group" aria-label="Color theme">
@@ -54,6 +54,7 @@
       <section class="sidebar-policy" aria-label="Live Execution Policy">
         <h2>Live Execution Policy</h2>
         <div class="policy-summary-list">
+          <div class="policy-row"><span>Mode</span><span id="side-mode" class="pill {{if eq .ExecutionMode "host"}}pill-warn{{else}}pill-ok{{end}}">{{if eq .ExecutionMode "host"}}Host CLI{{else}}Sandbox{{end}}</span></div>
           <div class="policy-row"><span>Git</span><span id="side-git" class="pill {{if .AllowGit}}pill-ok{{else}}pill-muted{{end}}">{{if .AllowGit}}On{{else}}Off{{end}}</span></div>
           <div class="policy-row"><span>Network</span><span id="side-net" class="pill {{if .AllowNetwork}}pill-ok{{else}}pill-muted{{end}}">{{if .AllowNetwork}}On{{else}}Off{{end}}</span></div>
           <div class="policy-row"><span>GPU</span><span id="side-gpu" class="pill {{if .AllowGPU}}pill-ok{{else}}pill-muted{{end}}">{{if .AllowGPU}}On{{else}}Off{{end}}</span></div>
@@ -87,7 +88,7 @@
         </div>
 
         <div id="overview-kpis" class="grid-4">
-          <div class="panel"><div class="kpi-label">Runtime</div><div class="kpi-value">{{if .Stopped}}Stopped{{else}}Online{{end}}</div><div class="kpi-sub">Native Linux · v{{.Version}}</div></div>
+          <div class="panel"><div class="kpi-label">Runtime</div><div class="kpi-value">{{if .Stopped}}Stopped{{else}}Online{{end}}</div><div class="kpi-sub">{{if eq .ExecutionMode "host"}}Host CLI{{else}}Sandbox (bwrap){{end}} · v{{.Version}}</div></div>
           <div class="panel"><div class="kpi-label">Active Jobs</div><div class="kpi-value">{{len .Jobs}}</div><div class="kpi-sub">Tracked background jobs</div></div>
           <div class="panel"><div class="kpi-label">Projects</div><div class="kpi-value">{{len .Projects}}</div><div class="kpi-sub">Registered workspaces</div></div>
           <div class="panel"><div class="kpi-label">Telemetry</div><div class="kpi-value">Loading…</div><div class="kpi-sub">Host &amp; GPU collectors</div></div>

@@ -14,6 +14,9 @@ const (
 	// ExecutionHost runs extension sidecars directly on the native Linux host
 	// with the workspace as their working directory.
 	ExecutionHost = "host"
+	// ExecutionSandbox records that the harness runs in sandbox execution_mode
+	// while Pi extension sidecars remain unsandboxed native host processes.
+	ExecutionSandbox = "sandbox"
 
 	// StatusLoaded indicates an extension sidecar is running and healthy.
 	StatusLoaded = "loaded"

@@ -19,30 +19,32 @@ import (
 // EnvPrefix is the environment variable prefix for configuration overrides.
 const EnvPrefix = "GEMINI_HARNESS_"
 
-// ExecutionMode represents the native Linux runtime execution mode.
+// ExecutionMode controls whether tools run inside the Bubblewrap sandbox or directly on the host.
 type ExecutionMode string
 
 const (
-	// ModeHost runs commands directly on the native Linux host.
+	// ModeSandbox isolates execution inside Bubblewrap + seccomp and confines file paths to the workspace.
+	ModeSandbox ExecutionMode = "sandbox"
+	// ModeHost runs commands directly on the native Linux host and allows paths outside the workspace.
 	ModeHost ExecutionMode = "host"
 )
 
-// Normalize returns ModeHost for the native Linux runtime.
+// Normalize returns ModeSandbox when m is empty, otherwise m.
 func (m ExecutionMode) Normalize() ExecutionMode {
 	if m == "" {
-		return ModeHost
+		return ModeSandbox
 	}
 	return m
 }
 
 // IsHost reports whether m selects native host execution.
 func (m ExecutionMode) IsHost() bool {
-	return m == "" || m == ModeHost
+	return m.Normalize() == ModeHost
 }
 
-// Valid reports whether m is empty or ModeHost.
+// Valid reports whether m is empty, ModeSandbox, or ModeHost.
 func (m ExecutionMode) Valid() bool {
-	return m == "" || m == ModeHost
+	return m == "" || m == ModeSandbox || m == ModeHost
 }
 
 // Config holds the runtime, gateway, and subsystem configuration.
@@ -55,9 +57,10 @@ type Config struct {
 	TrustCloudflare    bool     `toml:"trust_cloudflare"`
 	TunnelName         string   `toml:"tunnel_name"`
 	DashboardPort      int      `toml:"dashboard_port"`
-	ToolMode           string   `toml:"tool_mode"`
-	ToolProfile        string   `toml:"tool_profile,omitempty"`
-	StructuredOutput   bool     `toml:"structured_output"`
+	ToolMode           string        `toml:"tool_mode"`
+	ToolProfile        string        `toml:"tool_profile,omitempty"`
+	StructuredOutput   bool          `toml:"structured_output"`
+	ExecutionMode      ExecutionMode `toml:"execution_mode"`
 	DefaultTimeoutSec  int      `toml:"default_timeout_sec"`
 	MaxTimeoutSec      int      `toml:"max_timeout_sec"`
 	RepositoryRoots    []string `toml:"repository_roots,omitempty"`
@@ -93,7 +96,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Host: "127.0.0.1", Port: 8765, PublicURL: "https://sub.domain.com", TrustCloudflare: true,
-		DashboardPort: 8766, ToolMode: "compact", ToolProfile: "standard", DisableDesktop: true, EnablePiExtensions: true,
+		DashboardPort: 8766, ToolMode: "compact", ToolProfile: "standard", ExecutionMode: ModeSandbox, DisableDesktop: true, EnablePiExtensions: true,
 		DefaultTimeoutSec: 60, MaxTimeoutSec: 14400, MaxOutputChars: 12000,
 		AllowGPU: true, AllowNetwork: true, AllowGit: true, AllowMachineRoute: false, AllowBrowserCDP: false, EnableSecretMasking: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
@@ -266,6 +269,9 @@ func (cfg Config) Validate() error {
 	if cfg.ToolProfile != "" && cfg.ToolProfile != "lean" && cfg.ToolProfile != "standard" && cfg.ToolProfile != "full" {
 		return errors.New("tool_profile must be lean, standard, or full")
 	}
+	if !cfg.ExecutionMode.Valid() {
+		return errors.New("execution_mode must be sandbox or host")
+	}
 	if cfg.DefaultTimeoutSec < 1 || cfg.MaxTimeoutSec < cfg.DefaultTimeoutSec || cfg.MaxOutputChars < 1 || cfg.AuditMaxBytes < 1 {
 		return errors.New("timeouts and runtime limits must be positive, and max_timeout_sec must cover default_timeout_sec")
 	}
@@ -299,9 +305,9 @@ func IsLoopback(host string) bool {
 	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }
 
-// IsHostMode reports whether cfg runs on the native Linux host (always true).
+// IsHostMode reports whether cfg runs directly on the native Linux host.
 func (cfg Config) IsHostMode() bool {
-	return true
+	return cfg.ExecutionMode.Normalize() == ModeHost
 }
 
 // SocketPath returns the resolved Unix socket path for the CUA desktop driver.
@@ -397,6 +403,7 @@ trust_cloudflare = %t
 dashboard_port = %d
 
 tool_mode = %q
+execution_mode = %q
 disable_desktop = %t
 enable_pi_extensions = %t
 cdp_url = %q
@@ -417,6 +424,7 @@ audit_max_bytes = %d
 		cfg.TrustCloudflare,
 		cfg.DashboardPort,
 		cfg.ToolMode,
+		cfg.ExecutionMode.Normalize(),
 		cfg.DisableDesktop,
 		cfg.EnablePiExtensions,
 		cfg.CDPURL,

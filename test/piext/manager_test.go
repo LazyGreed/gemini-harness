@@ -468,18 +468,37 @@ func TestSidecarEnvAllowlist(t *testing.T) {
 	}
 }
 
-func TestNativeExecutionRejectsRemovedSandboxMode(t *testing.T) {
+func TestExecutionModeAcceptsSandboxAndRejectsInvalid(t *testing.T) {
 	workspace := t.TempDir()
 	home := t.TempDir()
 	perms := piext.Permissions{FS: true}
 	if _, err := piext.New(piext.Config{
 		WorkspaceRoot:      workspace,
 		HomeDir:            home,
-		ExecutionMode:      "sandbox",
+		ExecutionMode:      "invalid-mode",
 		DefaultPermissions: &perms,
 		StartTimeout:       20 * time.Second,
 	}); err == nil {
-		t.Fatal("expected piext.New to reject removed sandbox execution_mode")
+		t.Fatal("expected piext.New to reject unknown execution_mode")
+	}
+
+	sandboxMgr, err := piext.New(piext.Config{
+		WorkspaceRoot:      workspace,
+		HomeDir:            home,
+		ExecutionMode:      piext.ExecutionSandbox,
+		DefaultPermissions: &perms,
+		StartTimeout:       20 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("expected piext.New to accept sandbox execution_mode, got: %v", err)
+	}
+	t.Cleanup(func() { _ = sandboxMgr.Close() })
+	sandboxStatus := sandboxMgr.Status()
+	if sandboxStatus.ExecutionMode != piext.ExecutionSandbox {
+		t.Fatalf("expected ExecutionMode=%q, got %q", piext.ExecutionSandbox, sandboxStatus.ExecutionMode)
+	}
+	if sandboxStatus.Sandboxed {
+		t.Fatalf("expected piext in sandbox execution_mode to honestly report Sandboxed=false")
 	}
 
 	requireRuntime(t)

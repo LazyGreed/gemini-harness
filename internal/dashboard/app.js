@@ -203,6 +203,10 @@
     lbl.textContent = label;
   }
 
+  function formatExecutionMode(mode) {
+    return mode === "host" ? "Host CLI" : "Sandbox (bwrap)";
+  }
+
   function updateSidebarPolicy(s) {
     const setBadge = (id, on) => {
       const el = $(id);
@@ -210,6 +214,19 @@
       el.textContent = on ? "On" : "Off";
       el.className = "pill " + (on ? "pill-ok" : "pill-muted");
     };
+    if (typeof s.execution_mode === "string" && s.execution_mode) {
+      const isHost = s.execution_mode === "host";
+      const modePill = $("mode-pill");
+      if (modePill) {
+        modePill.textContent = formatExecutionMode(s.execution_mode);
+        modePill.className = "pill " + (isHost ? "pill-warn" : "pill-ok");
+      }
+      const sideMode = $("side-mode");
+      if (sideMode) {
+        sideMode.textContent = isHost ? "Host CLI" : "Sandbox";
+        sideMode.className = "pill " + (isHost ? "pill-warn" : "pill-ok");
+      }
+    }
     if (typeof s.allow_git === "boolean") setBadge("side-git", s.allow_git);
     if (typeof s.allow_network === "boolean") setBadge("side-net", s.allow_network);
     if (typeof s.allow_gpu === "boolean") setBadge("side-gpu", s.allow_gpu);
@@ -308,10 +325,11 @@
       const memUsed = Math.max(0, memTotal - memAvail);
       const loadStr = host.load_1m != null ? Number(host.load_1m).toFixed(2) + " / " + Number(host.load_5m).toFixed(2) : "—";
 
+      const execMode = d.execution_mode || (d.health && d.health.execution_mode) || "sandbox";
       const kpis = $("overview-kpis");
       if (kpis) {
         kpis.innerHTML =
-          '<div class="panel"><div class="kpi-label">Runtime</div><div class="kpi-value">' + (d.health && d.health.emergency_stop ? "Stopped" : "Online") + '</div><div class="kpi-sub">Native Linux · Up ' + esc(fmtUptime(d.uptime_sec)) + '</div></div>' +
+          '<div class="panel"><div class="kpi-label">Runtime</div><div class="kpi-value">' + (d.health && d.health.emergency_stop ? "Stopped" : "Online") + '</div><div class="kpi-sub">' + esc(formatExecutionMode(execMode)) + ' · Up ' + esc(fmtUptime(d.uptime_sec)) + '</div></div>' +
           '<div class="panel"><div class="kpi-label">Jobs</div><div class="kpi-value">' + running + ' running</div><div class="kpi-sub">' + queued + ' queued · ' + jobs.length + ' recent</div></div>' +
           '<div class="panel"><div class="kpi-label">Host CPU / RAM</div><div class="kpi-value">' + esc(host.cpu_count || "?") + ' cores</div><div class="kpi-sub">Load ' + esc(loadStr) + (memTotal ? ' · ' + Math.round(memUsed / 1024 * 10) / 10 + '/' + Math.round(memTotal / 1024 * 10) / 10 + ' GiB' : '') + '</div></div>' +
           '<div class="panel"><div class="kpi-label">Projects</div><div class="kpi-value">' + projects.length + '</div><div class="kpi-sub truncate" title="' + esc(d.workspace_root) + '">' + esc(d.workspace_root) + '</div></div>';

@@ -68,7 +68,7 @@ type GroupSpec struct {
 
 // SettingsGroups lists the canonical Settings sections in display order.
 var SettingsGroups = []GroupSpec{
-	{ID: "execution", Title: "Execution policy", Description: "Live runtime capability switches and loopback CDP endpoint.", Live: true},
+	{ID: "execution", Title: "Execution policy", Description: "Execution mode (restart-required), live runtime capability switches, and loopback CDP endpoint.", Live: true},
 	{ID: "workspace", Title: "Workspace", Description: "Root directory and workspace-relative repository boundaries."},
 	{ID: "compute_jobs", Title: "Compute & jobs", Description: "Command timeouts, output truncation limits, and background job queues."},
 	{ID: "tools_extensions", Title: "Tools & extensions", Description: "MCP tool mode, structured output, workflow v2, and Pi extensions."},
@@ -97,7 +97,15 @@ type fieldMeta struct {
 func intPtr(v int) *int { return &v }
 
 var canonicalFieldMeta = map[string]fieldMeta{
-	// Execution policy (Live)
+	// Execution policy
+	"execution_mode": {
+		Group:          "execution",
+		Label:          "Execution mode",
+		Description:    "Runtime isolation mode: sandbox (Bubblewrap + seccomp, workspace-confined, no desktop/CUA) or host (native Linux host, unconfined). Requires daemon restart.",
+		Type:           "enum",
+		Options:        []string{"sandbox", "host"},
+		LiveReloadable: false,
+	},
 	"allow_git": {
 		Group: "execution", Label: "Allow Git operations",
 		Description:    "Permit git_ops and workspace git commands during tool execution.",
@@ -429,7 +437,7 @@ func extractFieldValue(v reflect.Value) any {
 	return nil
 }
 
-// ConfigMap returns a map of TOML key -> value for all 35 TOML-backed fields of cfg.
+// ConfigMap returns a map of TOML key -> value for all 39 TOML-backed fields of cfg.
 func ConfigMap(cfg Config) map[string]any {
 	rt := reflect.TypeOf(cfg)
 	rv := reflect.ValueOf(cfg)
@@ -656,7 +664,7 @@ func BuildSnapshot(prov Provenance, liveEffective Config, launchScope map[string
 	specs := Schema()
 	fields := make([]FieldView, 0, len(specs))
 	var pendingRestart []string
-	desktopUnused := liveEffective.DisableDesktop && prov.Persisted.DisableDesktop
+	desktopUnused := !liveEffective.IsHostMode() || (liveEffective.DisableDesktop && prov.Persisted.DisableDesktop)
 	visibleGroups := make(map[string]bool, len(SettingsGroups))
 
 	for _, spec := range specs {
@@ -792,6 +800,9 @@ func (cfg Config) ValidateDetailed() ValidationResult {
 	}
 	if cfg.ToolMode != "compact" && cfg.ToolMode != "legacy" && cfg.ToolMode != "antigravity" {
 		addField("tool_mode", "must be compact, legacy, or antigravity")
+	}
+	if !cfg.ExecutionMode.Valid() {
+		addField("execution_mode", "must be sandbox or host")
 	}
 	if cfg.DefaultTimeoutSec < 1 {
 		addField("default_timeout_sec", "must be at least 1 second")

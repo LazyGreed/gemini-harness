@@ -77,7 +77,7 @@ type JobLogRequest struct {
 
 // Data holds the initial SSR snapshot state for the Control Center shell.
 type Data struct {
-	Version, WorkspaceRoot, CDPURL, GPUState, Token        string
+	Version, WorkspaceRoot, ExecutionMode, CDPURL, GPUState, Token string
 	AllowGit, AllowNetwork, AllowGPU, HasActions           bool
 	PiExtensionsEnabled, Stopped, Stopping, JobsStopFailed bool
 	UptimeSec                                              int
@@ -736,9 +736,11 @@ func (d *Dashboard) dispatchAction(ctx context.Context, r *http.Request) (any, e
 
 func (d *Dashboard) fallbackOverview(ctx context.Context) map[string]any {
 	snap := d.snapshot(ctx)
+	mode := string(config.ExecutionMode(snap.ExecutionMode).Normalize())
 	return map[string]any{
 		"version":               snap.Version,
 		"runtime":               "native",
+		"execution_mode":        mode,
 		"workspace_root":        snap.WorkspaceRoot,
 		"uptime_sec":            snap.UptimeSec,
 		"stopped":               d.controller != nil && d.controller.IsStopped(),
@@ -784,11 +786,12 @@ func (d *Dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			state = map[string]any{
-				"runtime":      "native",
-				"version":      snap.Version,
-				"uptime_sec":   snap.UptimeSec,
-				"jobs_running": runningJobs,
-				"stopped":      d.controller != nil && d.controller.IsStopped(),
+				"runtime":        "native",
+				"execution_mode": string(config.ExecutionMode(snap.ExecutionMode).Normalize()),
+				"version":        snap.Version,
+				"uptime_sec":     snap.UptimeSec,
+				"jobs_running":   runningJobs,
+				"stopped":        d.controller != nil && d.controller.IsStopped(),
 			}
 		}
 		state["ts"] = time.Now().UTC().Format(time.RFC3339)

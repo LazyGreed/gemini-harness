@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 )
 
@@ -87,7 +88,7 @@ func TestDescribeAdvertisesContextMode(t *testing.T) {
 	}
 }
 
-func TestDescribeHasNoLegacySandboxOrExecutionModeDrift(t *testing.T) {
+func TestDescribeReflectsExecutionModeAndRestartOnlyConfigReload(t *testing.T) {
 	d := testDispatcher(t, func(_ context.Context, _ string, args map[string]any) (any, error) {
 		return args, nil
 	})
@@ -96,22 +97,18 @@ func TestDescribeHasNoLegacySandboxOrExecutionModeDrift(t *testing.T) {
 		t.Fatalf("describe() failed: %v", err)
 	}
 	ops := rawList.(map[string]any)["operations"].([]dispatch.Operation)
-	forbidden := []string{"execution_mode", "bwrap", "bubblewrap", "sandbox"}
 
 	var bootstrapDesc string
 	var configReloadDesc string
+	var shellDesc string
 	for _, op := range ops {
-		lowerDesc := strings.ToLower(op.Description)
-		for _, bad := range forbidden {
-			if strings.Contains(lowerDesc, bad) {
-				t.Fatalf("operation %q description contains legacy drift %q: %q", op.Name, bad, op.Description)
-			}
-		}
-		if op.Name == "workspace_bootstrap" {
+		switch op.Name {
+		case "workspace_bootstrap":
 			bootstrapDesc = op.Description
-		}
-		if op.Name == "config_reload" {
+		case "config_reload":
 			configReloadDesc = op.Description
+		case "shell_exec":
+			shellDesc = op.Description
 		}
 	}
 
@@ -119,7 +116,10 @@ func TestDescribeHasNoLegacySandboxOrExecutionModeDrift(t *testing.T) {
 		t.Fatal("config_reload missing from describe()")
 	}
 	if strings.Contains(strings.ToLower(configReloadDesc), "execution_mode") {
-		t.Fatalf("config_reload must not advertise execution_mode: %q", configReloadDesc)
+		t.Fatalf("config_reload must not advertise restart-only execution_mode: %q", configReloadDesc)
+	}
+	if !strings.Contains(strings.ToLower(shellDesc), "bubblewrap") {
+		t.Fatalf("default sandbox catalog shell_exec should describe Bubblewrap sandbox, got %q", shellDesc)
 	}
 	if bootstrapDesc == "" {
 		t.Fatal("workspace_bootstrap missing from describe()")
@@ -132,6 +132,43 @@ func TestDescribeHasNoLegacySandboxOrExecutionModeDrift(t *testing.T) {
 		if !strings.Contains(bootstrapDesc, want) {
 			t.Fatalf("workspace_bootstrap description should mention %q: %q", want, bootstrapDesc)
 		}
+	}
+
+	// Host-mode catalog must use native Linux host descriptions without Bubblewrap/sandbox wording.
+	hostOps := dispatch.HarnessCatalog(60, config.ModeHost)
+	for _, op := range hostOps {
+		lowerDesc := strings.ToLower(op.Description)
+		for _, bad := range []string{"execution_mode", "bwrap", "bubblewrap", "sandbox"} {
+			if strings.Contains(lowerDesc, bad) {
+				t.Fatalf("host-mode operation %q description must not contain %q: %q", op.Name, bad, op.Description)
+			}
+		}
+	}
+
+	// PruneDisabledOperations must prune desktop ops in sandbox mode even when DisableDesktop=false.
+	sandboxCfg := config.Default()
+	sandboxCfg.DisableDesktop = false
+	sandboxCfg.ExecutionMode = config.ModeSandbox
+	prunedSandbox := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(60, config.ModeSandbox), sandboxCfg)
+	for _, op := range prunedSandbox {
+		if op.Name == "desktop_manage" {
+			t.Fatalf("desktop_manage must be pruned in sandbox mode even when disable_desktop=false")
+		}
+	}
+
+	hostCfg := config.Default()
+	hostCfg.DisableDesktop = false
+	hostCfg.ExecutionMode = config.ModeHost
+	prunedHost := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(60, config.ModeHost), hostCfg)
+	foundDesktop := false
+	for _, op := range prunedHost {
+		if op.Name == "desktop_manage" {
+			foundDesktop = true
+			break
+		}
+	}
+	if !foundDesktop {
+		t.Fatalf("desktop_manage must remain available in host mode when disable_desktop=false")
 	}
 	rawBoot, err := d.Call(context.Background(), "describe", map[string]any{"name": "workspace_bootstrap"})
 	if err != nil {

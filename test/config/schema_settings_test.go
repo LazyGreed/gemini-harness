@@ -21,8 +21,8 @@ func TestCanonicalSchemaCoversAll35TOMLKeys(t *testing.T) {
 		}
 		tomlKeys[key] = true
 	}
-	if len(tomlKeys) != 38 {
-		t.Fatalf("expected 38 TOML keys on config.Config, got %d", len(tomlKeys))
+	if len(tomlKeys) != 39 {
+		t.Fatalf("expected 39 TOML keys on config.Config, got %d", len(tomlKeys))
 	}
 
 	schema := config.Schema()
@@ -52,6 +52,12 @@ func TestCanonicalSchemaCoversAll35TOMLKeys(t *testing.T) {
 	}
 
 	byKey := config.SchemaByKey()
+	execMode := byKey["execution_mode"]
+	if execMode.Group != "execution" || execMode.Type != "enum" || execMode.LiveReloadable ||
+		execMode.Default != "sandbox" || execMode.EnvVar != "GEMINI_HARNESS_EXECUTION_MODE" ||
+		len(execMode.Options) != 2 || execMode.Options[0] != "sandbox" || execMode.Options[1] != "host" {
+		t.Errorf("unexpected execution_mode spec: %+v", execMode)
+	}
 	tbEnable := byKey["enable_team_board"]
 	if tbEnable.Group != "teamboard" || tbEnable.EnvVar != "GEMINI_HARNESS_ENABLE_TEAM_BOARD" || tbEnable.Default != false {
 		t.Errorf("unexpected enable_team_board spec: %+v", tbEnable)
@@ -93,16 +99,26 @@ func TestSettingsProvenanceEnvCLINeverPersistedAndTriState(t *testing.T) {
 		t.Fatalf("LoadWithProvenance: %v", err)
 	}
 	snap := config.BuildSnapshot(prov, prov.Effective, nil)
-	if snap.KeyCount != 32 {
-		t.Fatalf("expected 32 active host-mode fields in snapshot (6 legacy desktop keys hidden), got %d", snap.KeyCount)
+	if snap.KeyCount != 33 {
+		t.Fatalf("expected 33 active fields in snapshot (6 legacy desktop keys hidden), got %d", snap.KeyCount)
 	}
-	// Enabling desktop mode should reveal all 38 keys.
+	// In sandbox mode, legacy desktop keys remain hidden even if disable_desktop=false.
+	provSandboxDesktop := prov
+	provSandboxDesktop.Persisted.DisableDesktop = false
+	provSandboxDesktop.Effective.DisableDesktop = false
+	sandboxDesktopSnap := config.BuildSnapshot(provSandboxDesktop, provSandboxDesktop.Effective, nil)
+	if sandboxDesktopSnap.KeyCount != 33 {
+		t.Fatalf("expected 33 fields in sandbox mode even with disable_desktop=false, got %d", sandboxDesktopSnap.KeyCount)
+	}
+	// Enabling desktop mode in host mode should reveal all 39 keys.
 	provDesktop := prov
+	provDesktop.Persisted.ExecutionMode = config.ModeHost
+	provDesktop.Effective.ExecutionMode = config.ModeHost
 	provDesktop.Persisted.DisableDesktop = false
 	provDesktop.Effective.DisableDesktop = false
 	desktopSnap := config.BuildSnapshot(provDesktop, provDesktop.Effective, nil)
-	if desktopSnap.KeyCount != 38 {
-		t.Fatalf("expected 38 fields when desktop mode is enabled, got %d", desktopSnap.KeyCount)
+	if desktopSnap.KeyCount != 39 {
+		t.Fatalf("expected 39 fields when desktop mode is enabled in host mode, got %d", desktopSnap.KeyCount)
 	}
 
 	byKey := map[string]config.FieldView{}
@@ -122,13 +138,28 @@ func TestSettingsProvenanceEnvCLINeverPersistedAndTriState(t *testing.T) {
 		t.Fatalf("expected unset tri-state enable_workflow_v2=nil, got %v", byKey["enable_workflow_v2"].PersistedValue)
 	}
 
-	// Patch allow_git (live) and enable_workflow_v2=true (tri-state), and save.
+	// Patch allow_git (live), execution_mode (restart-required), and enable_workflow_v2=true (tri-state), and save.
 	res, err := config.ApplyPatch(root, cfgPath, prov.Revision, map[string]any{
 		"allow_git":          true,
+		"execution_mode":     "host",
 		"enable_workflow_v2": true,
 	}, envFn, cliOv, false)
 	if err != nil || !res.Valid {
 		t.Fatalf("ApplyPatch failed: err=%v val=%+v", err, res.Validation)
+	}
+	foundExecRestart := false
+	for _, k := range res.RestartRequired {
+		if k == "execution_mode" {
+			foundExecRestart = true
+		}
+	}
+	if !foundExecRestart {
+		t.Fatalf("expected execution_mode in RestartRequired, got live=%v restart=%v", res.LiveChanged, res.RestartRequired)
+	}
+	for _, k := range res.LiveChanged {
+		if k == "execution_mode" {
+			t.Fatalf("execution_mode must not be in LiveChanged")
+		}
 	}
 
 	// Verify file permissions preserved (0640).
@@ -179,9 +210,10 @@ func TestInvalidPatchRejectedWithoutPartialWrites(t *testing.T) {
 	}
 	rev, _, _ := config.FileRevision(cfgPath)
 
-	// Invalid cross-field (max_timeout_sec < default_timeout_sec) + read-only tunnel_name + bad cdp_url + out-of-range teamboard bounds.
+	// Invalid cross-field (max_timeout_sec < default_timeout_sec) + read-only tunnel_name + bad cdp_url + bad execution_mode + out-of-range teamboard bounds.
 	res, err := config.ApplyPatch(root, cfgPath, rev, map[string]any{
 		"allow_git":                    true,
+		"execution_mode":               "container",
 		"default_timeout_sec":          500,
 		"max_timeout_sec":              100,
 		"cdp_url":                      "https://example.com:9222",
@@ -196,8 +228,9 @@ func TestInvalidPatchRejectedWithoutPartialWrites(t *testing.T) {
 		t.Fatalf("expected invalid patch to be rejected")
 	}
 	if res.Validation.FieldErrors["cdp_url"] == "" || res.Validation.FieldErrors["tunnel_name"] == "" ||
+		res.Validation.FieldErrors["execution_mode"] == "" ||
 		res.Validation.FieldErrors["team_board_max_messages"] == "" || res.Validation.FieldErrors["team_board_default_lease_sec"] == "" {
-		t.Fatalf("expected field errors for cdp_url, tunnel_name, and teamboard bounds, got %+v", res.Validation.FieldErrors)
+		t.Fatalf("expected field errors for cdp_url, tunnel_name, execution_mode, and teamboard bounds, got %+v", res.Validation.FieldErrors)
 	}
 	afterBytes, _ := os.ReadFile(cfgPath)
 	if string(beforeBytes) != string(afterBytes) {

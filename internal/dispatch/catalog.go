@@ -308,8 +308,39 @@ func DesktopCatalog(names map[string]bool) ([]Operation, error) {
 	return ops, nil
 }
 
-// HarnessCatalog returns the core harness operation definitions for the native Linux runtime.
-func HarnessCatalog(defaultTimeout int) []Operation {
+// HarnessCatalog returns the core harness operation definitions for the active execution mode.
+func HarnessCatalog(defaultTimeout int, executionMode ...config.ExecutionMode) []Operation {
+	mode := config.ModeSandbox
+	if len(executionMode) > 0 {
+		mode = executionMode[0].Normalize()
+	}
+	hostMode := mode.IsHost()
+	shellExecDesc := "Run a foreground shell command in the Bubblewrap sandbox."
+	jobStartDesc := "Start a sandboxed background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate."
+	testRunDesc := "Run project tests in the Bubblewrap sandbox (auto-detect go/pytest/unittest/cargo/npm/vitest/jest/bun or pass custom command) with structured pass/fail counts, execution receipt, and failure tail."
+	verifyStreamDesc := "Verify Git stream ownership and run bounded Bubblewrap checks (supports Quintet v2 single-stream fast-path landing gate)."
+	verifyIntegrationDesc := "Verify a bound integration checkout using read-only Bubblewrap checks."
+	fileReadDesc := "Read numbered lines from a workspace file or list a directory."
+	fileWriteDesc := "Write a workspace file atomically with an optional expected SHA-256, execution receipt, and optional inline LSP diagnostics."
+	fileEditDesc := "Apply single or multi-file exact-text workspace edits atomically with optional expected SHA-256, dry_run preview, rollback reporting, execution receipt, and inline LSP diagnostics."
+	multiEditDesc := "Apply multiple exact-text workspace file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics."
+	fileSearchDesc := "Search workspace files and symbols (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds)."
+	fileTreeDesc := "List files and directories in a bounded workspace tree."
+	applyPatchDesc := "Apply a multi-file, multi-hunk unified diff patch atomically inside the workspace with execution receipt and optional inline LSP diagnostics."
+	if hostMode {
+		shellExecDesc = "Run a foreground shell command directly on the native Linux host."
+		jobStartDesc = "Start a native Linux background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate."
+		testRunDesc = "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm/vitest/jest/bun or pass custom command) with structured pass/fail counts, execution receipt, and failure tail."
+		verifyStreamDesc = "Verify Git stream ownership and run bounded native checks (supports Quintet v2 single-stream fast-path landing gate)."
+		verifyIntegrationDesc = "Verify a bound integration checkout using bounded native checks."
+		fileReadDesc = "Read numbered lines from a file or list a directory (host mode allows paths outside workspace root)."
+		fileWriteDesc = "Write a file atomically with an optional expected SHA-256, execution receipt, and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
+		fileEditDesc = "Apply single or multi-file exact-text edits atomically with optional expected SHA-256, dry_run preview, rollback reporting, execution receipt, and inline LSP diagnostics (host mode allows paths outside workspace root)."
+		multiEditDesc = "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
+		fileSearchDesc = "Search files and symbols relative to workspace (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds; host mode allows paths outside workspace root)."
+		fileTreeDesc = "List files and directories in a bounded tree relative to the workspace (host mode allows paths outside workspace root)."
+		applyPatchDesc = "Apply a multi-file, multi-hunk unified diff patch atomically with execution receipt and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
+	}
 	s := func(name string) arg { return optional(name, "string") }
 	i := func(name string) arg { return optional(name, "integer") }
 	r := func(name string) arg { return required(name, "string") }
@@ -319,13 +350,13 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		signature("handoff", "session_handoff", "Build a compact one-shot session handoff snapshot (projects, tasks, recovery ledgers, git status/diff stat, running jobs, active PTYs, checkpoints, Pi extensions, LSP, CDP) for fresh-chat continuity.", true, s("repo_path").withAlias("path", false), s("project_id").withAlias("project", false), d("full", false)),
 		signature("config_reload", "config_reload", "Hot-reload workspace .harness/config.toml policy flags (allow_git, allow_network, allow_gpu, cdp_url) without restarting.", false),
 		signature("devtools", "repo_map", "Generate a compressed Aider-style repository map (file tree + top-level signatures across common languages or custom regex) in one bounded call.", true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 5), d("max_files", 200), d("max_chars", 12000), s("pattern")),
-		deprecatedAlias(signature("devtools", "multi_edit", "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics.", false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)), "file_edit(edits=...)"),
-		signature("devtools", "test_run", "Run project tests on the native Linux runtime (auto-detect go/pytest/unittest/cargo/npm/vitest/jest/bun or pass custom command) with structured pass/fail counts, execution receipt, and failure tail.", false, d("repo_path", ".").withAlias("path", false), s("project_id").withAlias("project", false), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "vitest", "jest", "bun", "custom"), s("command"), s("target"), s("package"), s("filter"), d("verbose", false), d("timeout_sec", 120)),
+		deprecatedAlias(signature("devtools", "multi_edit", multiEditDesc, false, array("edits", "object", 1, 64), s("project_id"), d("dry_run", false), d("diagnostics", false)), "file_edit(edits=...)"),
+		signature("devtools", "test_run", testRunDesc, false, d("repo_path", ".").withAlias("path", false), s("project_id").withAlias("project", false), d("runner", "auto").choices("", "auto", "go", "pytest", "unittest", "cargo", "npm", "vitest", "jest", "bun", "custom"), s("command"), s("target"), s("package"), s("filter"), d("verbose", false), d("timeout_sec", 120)),
 		signature("devtools", "web_fetch", "Fetch an HTTP(S) URL (including local loopback dev servers) and return readable stripped text or pretty JSON.", true, r("url"), d("max_chars", 12000), d("timeout_sec", 15)),
 		signature("devtools", "monitor", "Wait until a condition is met (http, tcp, file, log regex, or pid exit) with bounded polling and early return on match.", true, r("kind").choices("", "http", "tcp", "file", "log", "pid"), s("target"), s("job_id"), s("session_id"), s("project_id"), s("pattern"), d("status_code", 0), d("invert", false), d("from_start", false), d("on_change", false), d("timeout_sec", 20), d("interval_ms", 250)),
-		signature("compute", "file_read", "Read numbered lines from a file or list a directory.", true, r("path"), s("project_id").withAlias("project", false), d("start_line", 1), i("end_line"), d("max_lines", 400), i("max_entries")),
-		signature("compute", "file_search", "Search workspace files and symbols (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds).", true, s("pattern"), s("query"), d("path", "."), s("project_id").withAlias("project", false), d("mode", "text").choices("", "text", "auto", "go"), d("regex", false), optional("case_sensitive", "boolean"), s("glob"), csvArray("kinds", 0), csvArray("extensions", 0), d("context_lines", 0), d("output_mode", "matches").choices("", "matches", "files", "count"), d("max_results", 50)),
-		signature("compute", "file_tree", "List files and directories in a bounded tree relative to the workspace.", true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 3), d("max_entries", 200), d("include_ignored", false), d("format", "tree").choices("", "both", "tree", "json")),
+		signature("compute", "file_read", fileReadDesc, true, r("path"), s("project_id").withAlias("project", false), d("start_line", 1), i("end_line"), d("max_lines", 400), i("max_entries")),
+		signature("compute", "file_search", fileSearchDesc, true, s("pattern"), s("query"), d("path", "."), s("project_id").withAlias("project", false), d("mode", "text").choices("", "text", "auto", "go"), d("regex", false), optional("case_sensitive", "boolean"), s("glob"), csvArray("kinds", 0), csvArray("extensions", 0), d("context_lines", 0), d("output_mode", "matches").choices("", "matches", "files", "count"), d("max_results", 50)),
+		signature("compute", "file_tree", fileTreeDesc, true, d("path", "."), s("project_id").withAlias("project", false), d("max_depth", 3), d("max_entries", 200), d("include_ignored", false), d("format", "tree").choices("", "both", "tree", "json")),
 		signature("jobs", "gpu_status", "Read GPU, CPU, memory and disk telemetry.", true),
 		signature("jobs", "job_inspect", "List recent jobs or inspect one job (status, cursor logs, metrics; use mode=progress for compact RSS/GPU/tail polling; set wait_for_exit=true with wait_sec to block until exit or timeout).", true, s("job_id"), d("mode", "full").choices("", "full", "progress"), i("tail_lines"), i("tail_chars"), i("cursor"), i("limit"), d("strip_ansi", true), s("pattern"), optional("wait_sec", "number"), d("wait_for_exit", false), optional("include_command", "boolean"), d("include_gpu", true), s("project_id").withAlias("project", false)),
 		deprecatedAlias(signature("jobs", "job_progress", "Read a compact, low-token progress snapshot for one job (status, elapsed_sec, process-group RSS, cached GPU VRAM/util, latest metrics, and last N log lines).", true, r("job_id"), d("tail_lines", 15), d("include_gpu", true), s("project_id")), "job_inspect(mode=progress)"),
@@ -343,13 +374,13 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		deprecatedAlias(signature("workflow", "skill_list", "List workspace skills and project overrides.", true, s("project_id")), "skill_manage(action=list)"),
 		actions(signature("workflow", "skill_manage", "List workspace skills and project overrides, read a skill or reference file, install a local skill, or remove a workspace skill. Remote installation is unavailable.", false,
 			d("action", "read"), s("name"), s("source"), s("project_id"), s("path"), s("query"), s("scope"), d("compact", false)), "list read read_file", "install_local remove"),
-		signature("compute", "file_write", "Write a file atomically with an optional expected SHA-256, execution receipt, and optional inline LSP diagnostics.", false,
+		signature("compute", "file_write", fileWriteDesc, false,
 			r("path"), r("content"), s("project_id"), s("expected_sha256"), d("create_parents", true), d("diagnostics", false)),
-		signature("compute", "file_edit", "Apply single or multi-file exact-text edits atomically with optional expected SHA-256, dry_run preview, rollback reporting, execution receipt, and inline LSP diagnostics.", false,
+		signature("compute", "file_edit", fileEditDesc, false,
 			s("path"), s("old_text"), s("new_text"), array("edits", "object", 0, 64), s("project_id").withAlias("project", false), d("replace_all", false), s("expected_sha256"), d("dry_run", false), d("diagnostics", false)),
-		signature("compute", "shell_exec", "Run a foreground shell command directly on the native Linux host.", false,
+		signature("compute", "shell_exec", shellExecDesc, false,
 			r("command"), d("cwd", ".").withAlias("path", false), s("project_id").withAlias("project", false), d("timeout_sec", defaultTimeout), d("read_only", false), d("allow_gpu", true), d("login_shell", false), s("stdin"), i("max_output_chars"), d("merge_stderr", false), s("credential_profile").described(profileDescription)),
-		signature("jobs", "job_start", "Start a native Linux background job and capture its logs. Scope is the authenticated connection. Pass dedupe_key to reuse an active matching job instead of spawning a duplicate.", false,
+		signature("jobs", "job_start", jobStartDesc, false,
 			r("command"), d("cwd", ".").withAlias("path", false), s("name"), s("dedupe_key"), d("allow_gpu", false), i("timeout_sec"), s("metric_regex"), s("task_id"), s("credential_profile").described(profileDescription+" Alias for env_profile."), s("env_profile").described(profileDescription), array("artifact_paths", "string", 0, 0), array("checkpoint_paths", "string", 0, 0), s("checkpoint_path"), optional("cancel_active", "boolean"), i("priority"), s("project_id").withAlias("project", false)),
 		actions(signature("jobs", "job_control", "Stop, kill, wait for a background job, or resume job admission.", false,
 			s("job_id"), d("action", "stop"), d("wait_sec", 5.0)), "wait", "stop kill resume_admission"),
@@ -369,9 +400,9 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		actions(signature("workflow", "v2_stream_plan", "List, define or gate a V2 stream plan.", false,
 			d("action", "list"), d("task_id", ""), s("stream_id"), s("worktree_path"), s("base_ref"), csvArray("write_globs", 0), csvArray("read_globs", 0), csvArray("depends", 0), csvArray("read_depends", 0), d("status", "planned").choices("define_stream", "planned").withBlankDefault(), s("repo_path"), s("integration_worktree"), s("integration_ref")),
 			"list", "define_stream preflight ready invalidate join_check"),
-		signature("workflow", "v2_verify_stream", "Verify Git stream ownership and run bounded native checks (supports Quintet v2 single-stream fast-path landing gate).", false,
+		signature("workflow", "v2_verify_stream", verifyStreamDesc, false,
 			r("stream_id"), s("worktree_path"), s("base_ref"), csvArray("write_globs", 0), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), r("task_id"), s("expected_ref"), d("landing", false), d("allow_gpu", false), d("require_changes", true), i("timeout_sec")),
-		signature("workflow", "v2_verify_integration", "Verify a bound integration checkout using bounded native checks.", false,
+		signature("workflow", "v2_verify_integration", verifyIntegrationDesc, false,
 			r("task_id"), r("integration_ref"), array("check_commands", "string", 1, 12).withAlias("check_commands_json", true), s("integration_worktree"), s("base_ref"), i("timeout_sec")),
 		signature("workflow", "v2_record_verdict", "Record a V2 verdict bound to revisions and evidence.", false,
 			r("stream_id"), r("verdict").choices("", "PASS", "FAIL", "NOT RUN", "BLOCKED"), r("task_id"), s("ref"), s("base_ref"), s("mechanical_evidence_id"), csvArray("gui_evidence_ids", 0), d("reviewer_kind", "self_review").choices("", "self_review", "mechanical_only").withBlankDefault(), s("verified_against"), s("summary")),
@@ -397,7 +428,7 @@ func HarnessCatalog(defaultTimeout int) []Operation {
 		actions(signature("cdp", "browser_cdp", "Inspect and control local Chromium (CDP), LibreWolf/Firefox (WebDriver BiDi), or live open tabs via the browser-bridge WebExtension, with per-project isolation, accessibility snapshots, DOM diffing, console/network capture, screenshots, and responsive verification.", false,
 			d("action", "targets"), s("project_id"), s("target_id"), d("backend", "auto"), s("browser"), d("headless", true), d("new_tab", false), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("inline_image", false), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false), s("request_id"), i("max_bytes"), i("max_depth"), i("max_nodes"), d("interactive_only", false), d("include_warnings", true), optional("before", "object"), optional("after", "object"), array("viewports", "", 0, 16)),
 			"targets dom_snapshot capture_dom_snapshot dom_diff accessibility_snapshot console console_errors network network_body bridge_status", "launch close close_project close_tab resize navigate eval click type screenshot responsive_verify"),
-		signature("compute", "apply_patch", "Apply a multi-file, multi-hunk unified diff patch atomically inside the workspace with execution receipt and optional inline LSP diagnostics.", false,
+		signature("compute", "apply_patch", applyPatchDesc, false,
 			r("patch"), s("project_id").withAlias("project", false), d("dry_run", false), d("diagnostics", false)),
 		actions(signature("checkpoint", "checkpoint_manage", "Create, list, restore, or delete lightweight workspace file checkpoints for safe rollback.", false,
 			d("action", "list"), s("project_id"), s("checkpoint_id"), s("label"), csvArray("paths", 0)),
@@ -457,7 +488,7 @@ func PruneDisabledOperations(ops []Operation, cfg config.Config) []Operation {
 	profile := cfg.EffectiveToolProfile()
 	filtered := make([]Operation, 0, len(ops))
 	for _, op := range ops {
-		if cfg.DisableDesktop && op.backend == "desktop" {
+		if (cfg.DisableDesktop || !cfg.IsHostMode()) && op.backend == "desktop" {
 			continue
 		}
 		if !cfg.EnablePiExtensions && op.backend == "piext" {

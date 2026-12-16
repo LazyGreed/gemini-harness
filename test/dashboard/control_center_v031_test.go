@@ -74,9 +74,9 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 	if htmlResp.Code != 200 || strings.Contains(htmlResp.Body.String(), "<script>") {
 		t.Fatalf("unexpected / response %d", htmlResp.Code)
 	}
-	for _, id := range []string{"page-overview", "page-projects", "page-jobs", "page-extensions", "page-connections", "page-settings", "page-teamboard"} {
+	for _, id := range []string{"page-overview", "page-projects", "page-jobs", "page-extensions", "page-connections", "page-settings", "page-teamboard", "mode-pill", "Sandbox (bwrap)"} {
 		if !strings.Contains(htmlResp.Body.String(), id) {
-			t.Errorf("missing page panel %q in Control Center HTML", id)
+			t.Errorf("missing %q in Control Center HTML", id)
 		}
 	}
 	cssResp := doJSON(http.MethodGet, "/styles.css", nil, "", "", "")
@@ -92,14 +92,14 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 		}
 	}
 
-	// 3. Settings exposes all 38 keys (32 active in host mode), previews, saves live & restart-required, rejects invalid & stale revision.
+	// 3. Settings exposes all 39 keys (33 active when desktop is hidden), previews, saves live & restart-required, rejects invalid & stale revision.
 	setResp := doJSON(http.MethodGet, "/api/settings", nil, "", "", "")
 	var snap map[string]any
 	if err := json.Unmarshal(setResp.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if int(snap["key_count"].(float64)) != 32 {
-		t.Fatalf("expected 32 active host-mode keys in /api/settings, got %v", snap["key_count"])
+	if int(snap["key_count"].(float64)) != 33 {
+		t.Fatalf("expected 33 active keys in /api/settings, got %v", snap["key_count"])
 	}
 	rev := snap["revision"].(string)
 
@@ -112,13 +112,16 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 		t.Fatalf("expected 422 for invalid settings patch, got %d: %s", badSave.Code, badSave.Body.String())
 	}
 
-	// Valid patch: allow_git (live) + max_output_chars (restart-required).
+	// Valid patch: allow_git (live) + execution_mode & max_output_chars (restart-required).
 	goodSave := doJSON(http.MethodPost, "/api/settings/save", map[string]any{
 		"revision": rev,
-		"patch":    map[string]any{"allow_git": true, "max_output_chars": 24000},
+		"patch":    map[string]any{"allow_git": true, "execution_mode": "host", "max_output_chars": 24000},
 	}, token, "http://"+host, "")
 	if goodSave.Code != http.StatusOK {
 		t.Fatalf("expected 200 on valid settings save, got %d: %s", goodSave.Code, goodSave.Body.String())
+	}
+	if !strings.Contains(goodSave.Body.String(), `"execution_mode"`) {
+		t.Fatalf("expected restart_required to include execution_mode, got: %s", goodSave.Body.String())
 	}
 	_, _, _, allowGit := app.Compute().Policy()
 	if !allowGit {

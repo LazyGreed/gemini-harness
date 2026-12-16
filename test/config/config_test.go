@@ -62,16 +62,41 @@ func TestConfigRejectsUndecodedKeysAndNonLoopbackCDP(t *testing.T) {
 }
 
 func TestExecutionModeHelpers(t *testing.T) {
-	if config.ExecutionMode("").Normalize() != config.ModeHost {
-		t.Fatal("empty mode must normalize to native host mode")
+	if config.ExecutionMode("").Normalize() != config.ModeSandbox {
+		t.Fatal("empty mode must normalize to sandbox mode")
 	}
-	if !config.ModeHost.IsHost() || !config.ExecutionMode("").IsHost() {
+	if config.ModeSandbox.IsHost() || config.ExecutionMode("").IsHost() || !config.ModeHost.IsHost() {
 		t.Fatal("unexpected IsHost result")
 	}
-	if config.ExecutionMode("sandbox").Valid() {
-		t.Fatal("removed sandbox execution mode must not be valid")
+	if !config.ModeSandbox.Valid() || !config.ModeHost.Valid() || !config.ExecutionMode("").Valid() {
+		t.Fatal("sandbox, host, and empty execution modes must be valid")
 	}
-	if !config.Default().IsHostMode() {
-		t.Fatal("Default config must run in native host mode")
+	if config.ExecutionMode("container").Valid() {
+		t.Fatal("unknown execution mode must not be valid")
+	}
+	def := config.Default()
+	if def.ExecutionMode != config.ModeSandbox || def.IsHostMode() {
+		t.Fatalf("Default config must run in sandbox mode, got %q", def.ExecutionMode)
+	}
+	bad := def
+	bad.ExecutionMode = "container"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected Validate to reject unknown execution_mode")
+	}
+	rendered := config.RenderDefaultTOML(def)
+	if !strings.Contains(rendered, `execution_mode = "sandbox"`) {
+		t.Fatalf("expected RenderDefaultTOML to include execution_mode = \"sandbox\", got:\n%s", rendered)
+	}
+	loaded, _, err := config.Load(t.TempDir(), "", func(k string) string {
+		if k == "GEMINI_HARNESS_EXECUTION_MODE" {
+			return "host"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load with GEMINI_HARNESS_EXECUTION_MODE=host failed: %v", err)
+	}
+	if !loaded.IsHostMode() || loaded.ExecutionMode != config.ModeHost {
+		t.Fatalf("expected env override to select host mode, got %q", loaded.ExecutionMode)
 	}
 }
