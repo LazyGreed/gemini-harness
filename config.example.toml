@@ -5,9 +5,14 @@ public_url = "https://sub.domain.com"
 trust_cloudflare = true
 dashboard_port = 8766
 
+# Execution mode (RFC-0008, restart-required): "sandbox" (default: Bubblewrap + seccomp, workspace-confined) or "host" (unconfined)
+execution_mode = "sandbox"
+
 tool_mode = "compact"
 disable_desktop = true
 enable_pi_extensions = true
+allow_browser_cdp = false
+allow_machine_route = false
 cdp_url = "http://127.0.0.1:9222"
 
 allow_gpu = true

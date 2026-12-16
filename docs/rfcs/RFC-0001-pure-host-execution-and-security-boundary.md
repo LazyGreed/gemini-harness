@@ -1,16 +1,16 @@
 # RFC-0001: Pure Host Execution & Security Boundary
 
-- **Status**: Accepted
+- **Status**: Partially Superseded by [RFC-0008](./RFC-0008-sandbox-execution-mode.md) (Invariant #1 and Forbidden Regression #1 superseded; Invariants #2–#5 remain active)
 - **Applies to**: `internal/hostpath`, `internal/safefs`, `internal/masking`, `internal/harness`, `internal/cli`, `internal/netguard`
 
 ## Summary
 
-`gemini-harness` operates in **pure host execution mode** by default. It trusts the local developer workstation for filesystem and process execution while strictly enforcing credential isolation, loopback network boundaries, and automatic in-memory secret redaction.
+Originally established pure host execution as the default. As amended by [RFC-0008](./RFC-0008-sandbox-execution-mode.md), `gemini-harness` now defaults to `execution_mode = "sandbox"` (Bubblewrap + seccomp with workspace-root path confinement), while `execution_mode = "host"` remains an explicit opt-in for unconfined host execution. Credential isolation, read-only CLI behavior, loopback network boundaries, and automatic in-memory secret redaction (Invariants #2–#5) remain non-negotiable in both modes.
 
 ## Non-Negotiable Invariants
 
-1. **Pure host execution (no workspace confinement)**:
-   - File, search, git, and shell tools MUST NOT enforce artificial `..` workspace-root path confinement or OS sandboxing. Developers routinely operate across multiple repos, dotfiles, and host paths.
+1. **Pure host execution (no workspace confinement) *(Superseded by [RFC-0008](./RFC-0008-sandbox-execution-mode.md))***:
+   - ~~File, search, git, and shell tools MUST NOT enforce artificial `..` workspace-root path confinement or OS sandboxing.~~ Under `RFC-0008`, `execution_mode = "sandbox"` is the default (Bubblewrap + seccomp + workspace-root confinement), and unconfined host execution is opt-in via `execution_mode = "host"`.
 2. **Private credential protection**:
    - `.harness/private/` files (OAuth tokens, bridge tokens, signing keys) MUST remain mode `0600`/`0700` and blocked from casual workspace reads/exports.
 3. **Read-only CLI commands MUST stay side-effect free**:
@@ -26,7 +26,7 @@
 
 ## Forbidden Regressions
 
-- Reintroducing sandbox execution modes or `..` path-confinement rejections.
+- ~~Reintroducing sandbox execution modes or `..` path-confinement rejections.~~ *(Superseded by [RFC-0008](./RFC-0008-sandbox-execution-mode.md).)*
 - Persisting unmasked secrets or the `SecretVault` map to disk.
 - Auto-initializing `.harness/` on read-only CLI commands.
 

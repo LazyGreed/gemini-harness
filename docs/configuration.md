@@ -17,13 +17,13 @@ Boolean environment variables accept `1`, `true`, `yes`, `on` (true) and `0`, `f
 
 ## Complete Configuration Key Table
 
-All 35 canonical keys accepted by `config.Config` (`internal/config/config.go`):
+All 39 canonical keys accepted by `config.Config` (`internal/config/config.go`, `internal/config/schema.go`). **33 keys** are active in Control Center Settings by default; the 6 legacy desktop keys (`desktop_display`, `desktop_resolution`, `cua_image_mode`, `cua_jpeg_quality`, `cua_max_image_width`, `cua_socket_path`) are hidden whenever `disable_desktop = true` or `execution_mode = "sandbox"` (unless customized/overridden).
 
 ### Gateway, Network, and OAuth
 
 | TOML Key | Env Override | Type | Default | Validation / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `workspace_root` | `GEMINI_HARNESS_WORKSPACE_ROOT` | string | Auto-detected | Confined root directory; symlinks resolved on load. |
+| `workspace_root` | `GEMINI_HARNESS_WORKSPACE_ROOT` | string | Auto-detected | Primary workspace root; symlinks resolved on load. File/patch/semantic/job tools are confined to this root in `sandbox` mode and unconfined in `host` mode. |
 | `host` | `GEMINI_HARNESS_HOST` | string | `"127.0.0.1"` | Hostname or IP address for MCP listener. |
 | `port` | `GEMINI_HARNESS_PORT` | int | `8765` | `1` to `65535`. |
 | `public_url` | `GEMINI_HARNESS_PUBLIC_URL` | string | `"https://sub.domain.com"` | Must be an `https://` origin or a loopback `http://` origin (`127.0.0.1`/`localhost`) with no path, query, fragment, or userinfo. |
@@ -37,6 +37,7 @@ All 35 canonical keys accepted by `config.Config` (`internal/config/config.go`):
 | TOML Key | Env Override | Type | Default | Validation / Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `tool_mode` | `GEMINI_HARNESS_TOOL_MODE` | string | `"compact"` | Must be `compact` (6 tools, recommended), `legacy`, or `antigravity`. |
+| `tool_profile` | `GEMINI_HARNESS_TOOL_PROFILE` | string | `"standard"` | Catalog surface exposed in `describe`: `lean`, `standard`, or `full`. |
 | `structured_output` | `GEMINI_HARNESS_STRUCTURED_OUTPUT` | bool | `false` | Opt into structured JSON output schemas alongside text content. |
 | `default_timeout_sec` | `GEMINI_HARNESS_DEFAULT_TIMEOUT_SEC` | int | `60` | Positive integer; default foreground command timeout. |
 | `max_timeout_sec` | `GEMINI_HARNESS_MAX_TIMEOUT_SEC` | int | `14400` | Must be `>= default_timeout_sec` (default 4 hours). |
@@ -45,13 +46,15 @@ All 35 canonical keys accepted by `config.Config` (`internal/config/config.go`):
 | `audit_max_bytes` | `GEMINI_HARNESS_AUDIT_MAX_BYTES` | int | `10485760` (10 MiB) | Positive integer; rotation size for `.harness/go-app/tool-audit.jsonl`. |
 | `enable_secret_masking` | `GEMINI_HARNESS_ENABLE_SECRET_MASKING` | bool | `true` | Redact detected secret patterns before returning tool output (see [Secret Masking](#secret-masking)). **Hot-reloadable**. |
 
-### Runtime Capabilities and Job Queue
+### Execution Mode, Runtime Capabilities, and Job Queue
 
 | TOML Key | Env Override | Type | Default | Validation / Notes |
 | :--- | :--- | :--- | :--- | :--- |
+| `execution_mode` | `GEMINI_HARNESS_EXECUTION_MODE` | string | `"sandbox"` | Must be `sandbox` (Bubblewrap `bwrap` + seccomp BPF blocking `AF_UNIX`/`io_uring`, workspace-root confinement) or `host` (explicit opt-in unconfined host execution). **Restart-required** (`RFC-0008`). |
 | `allow_gpu` | `GEMINI_HARNESS_ALLOW_GPU` | bool | `true` | Allow GPU access in commands and jobs. **Hot-reloadable** via `config_reload` / `SIGHUP`. |
-| `allow_network` | `GEMINI_HARNESS_ALLOW_NETWORK` | bool | `true` | Allow outbound network access in commands and jobs. **Hot-reloadable**. |
-| `allow_git` | `GEMINI_HARNESS_ALLOW_GIT` | bool | `true` | Enable `git_ops` mutations and repository operations. **Hot-reloadable**. |
+| `allow_network` | `GEMINI_HARNESS_ALLOW_NETWORK` | bool | `true` | Allow outbound network access in commands and jobs (`--share-net` in sandbox mode). **Hot-reloadable**. |
+| `allow_git` | `GEMINI_HARNESS_ALLOW_GIT` | bool | `true` | Enable `git_ops` mutations and repository operations (masks `.git` in sandbox when `false`). **Hot-reloadable**. |
+| `allow_machine_route` | `GEMINI_HARNESS_ALLOW_MACHINE_ROUTE` | bool | `false` | Fail-closed opt-in for `machine_route` local/SSH execution. Explicit host-trust opt-in because transports execute outside the sandbox. **Hot-reloadable**. |
 | `max_running_jobs` | `GEMINI_HARNESS_MAX_RUNNING_JOBS` | int | `16` | Maximum concurrently executing background jobs. |
 | `max_queued_jobs` | `GEMINI_HARNESS_MAX_QUEUED_JOBS` | int | `64` | Maximum queued background jobs waiting for a slot. |
 | `enable_workflow_v2` | `GEMINI_HARNESS_ENABLE_WORKFLOW_V2` | *bool | `nil` (`false`) | Exposes the 6 Quintet Workflow v2 operations (`v2_stream_plan`, `v2_verify_stream`, `v2_verify_integration`, `v2_record_verdict`, `recovery_ledger`, `worktree_manage`). |
@@ -68,10 +71,11 @@ All 35 canonical keys accepted by `config.Config` (`internal/config/config.go`):
 
 | TOML Key | Env Override | Type | Default | Validation / Notes |
 | :--- | :--- | :--- | :--- | :--- |
+| `allow_browser_cdp` | `GEMINI_HARNESS_ALLOW_BROWSER_CDP` | bool | `false` | Fail-closed opt-in for `browser_cdp` automation (Chromium CDP, Firefox/LibreWolf BiDi, WebExtension Bridge). Sole browser automation path in `sandbox` mode (`RFC-0005`, `RFC-0008`). **Hot-reloadable**. |
 | `cdp_url` | `GEMINI_HARNESS_CDP_URL` | string | `"http://127.0.0.1:9222"` | Loopback HTTP URL for Chromium CDP / Firefox BiDi. **Hot-reloadable**. |
-| `enable_pi_extensions` | `GEMINI_HARNESS_ENABLE_PI_EXTENSIONS` | bool | `true` | Enable native Node/Bun Pi extension sidecars and package install/invocation. When `false`, `pi_extensions` retains read-only `status` and `compat`. |
+| `enable_pi_extensions` | `GEMINI_HARNESS_ENABLE_PI_EXTENSIONS` | bool | `true` | Enable native Node/Bun Pi extension sidecars and package install/invocation. Allowed in `sandbox` mode as an unsandboxed host sidecar reporting `sandboxed: false` telemetry. When `false`, `pi_extensions` retains read-only `status` and `compat`. |
 | `pi_extension_paths` | `GEMINI_HARNESS_PI_EXTENSION_PATHS` | []string | `[]` | Additional directories to scan for Pi extensions/skills beyond default `.pi/` paths. |
-| `disable_desktop` | `GEMINI_HARNESS_DISABLE_DESKTOP` | bool | `true` | Prunes `desktop_manage` from the catalog and skips Xvfb/CUA startup. |
+| `disable_desktop` | `GEMINI_HARNESS_DISABLE_DESKTOP` | bool | `true` | Prunes `desktop_manage` from the catalog and skips Xvfb/CUA startup. In `sandbox` mode, desktop/CUA is **hard-disabled** even if `disable_desktop = false` (`RFC-0008`). |
 | `desktop_display` | `GEMINI_HARNESS_DESKTOP_DISPLAY` | string | `":99"` | X11 display identifier when desktop mode is enabled. |
 | `desktop_resolution` | `GEMINI_HARNESS_DESKTOP_RESOLUTION` | string | `"1280x800"` | Virtual framebuffer resolution (`WxH`). |
 | `cua_image_mode` | `GEMINI_HARNESS_CUA_IMAGE_MODE` | string | `"multimodal"` | Must be `multimodal` or `text_only`. |
@@ -83,13 +87,16 @@ All 35 canonical keys accepted by `config.Config` (`internal/config/config.go`):
 
 ## Hot Reloading vs. Restart
 
-Calling `act(name="config_reload")` from chat or sending `SIGHUP` to `gemini-harness serve` reloads only the four runtime policy fields:
+Calling `act(name="config_reload")`, sending `SIGHUP` to `gemini-harness serve`, or saving live-reloadable fields via Control Center Settings applies only live-reloadable policy fields without restart:
 - `allow_git`
 - `allow_network`
 - `allow_gpu`
 - `cdp_url`
+- `enable_secret_masking`
+- `allow_machine_route`
+- `allow_browser_cdp`
 
-All other keys (including `enable_team_board`, `port`, `public_url`, `tool_mode`, `enable_workflow_v2`, and `enable_pi_extensions`) require restarting `gemini-harness serve` (or `systemctl --user restart gemini-harness.service`).
+All other keys — including **`execution_mode`**, `enable_team_board`, `port`, `public_url`, `tool_mode`, `tool_profile`, `enable_workflow_v2`, and `enable_pi_extensions` — require restarting `gemini-harness serve` (or `systemctl --user restart gemini-harness.service`). `execution_mode` is never hot-swapped on a running process.
 
 ---
 

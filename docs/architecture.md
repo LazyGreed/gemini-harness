@@ -9,11 +9,11 @@ flowchart TD
     A[Local MCP Client] --> G[Go MCP Gateway :8765]
     B[Gemini Web] --> T[Cloudflare Tunnel / Tailscale] --> G
     G --> OUT["Deterministic Output Pipeline<br/>masking · contextmode · artifacts · receipts"]
-    G --> C["Native Compute & Files<br/>Process Groups · safefs/hostpath · apply_patch"]
-    G --> CM["Adaptive & Advanced Codemode<br/>Planner · Plans/Vars/Parallel · JS/Python"]
-    G --> SEM["Semantic Nav & Dev Tools<br/>semantic · PTY · LSP · Chrome CDP · monitor · Jobs"]
-    G --> RT["Multi-Machine & Collaboration<br/>local/SSH routing · team_board"]
-    G --> PI["Native Pi Sidecar & Desktop<br/>piext + Compat Verifier · Optional Xvfb/CUA"]
+    G --> C["Compute & Files (RFC-0008)<br/>Default Sandbox (bwrap + seccomp) · Opt-In Host · safefs/hostpath"]
+    G --> CM["Adaptive & Advanced Codemode<br/>Planner · Plans/Vars/Parallel · JS/Python (Host-Only)"]
+    G --> SEM["Semantic Nav & Dev Tools<br/>semantic · PTY · LSP · browser_cdp · monitor · Jobs"]
+    G --> RT["Multi-Machine & Collaboration<br/>local/SSH routing (opt-in) · team_board"]
+    G --> PI["Pi Sidecar & Optional Host Desktop<br/>piext (unsandboxed sidecar) · Host-Only Xvfb/CUA"]
     UI["Control Center :8766 (SSE, 6 Core + Team Board)"] -.-> G
 ```
 
@@ -24,7 +24,7 @@ flowchart TD
 - **Control Center (`internal/dashboard`)** binds strictly to `127.0.0.1:8766` (loopback-only, rejecting forwarding headers and non-same-origin requests) and serves 6 core pages (`Overview`, `Projects`, `Jobs`, `Extensions`, `Connections`, `Settings`) plus an optional 7th `Team Board` tab when `enable_team_board = true`. It exposes:
   - `GET /`, `GET /app.js` (under `script-src 'self'`), `GET /api/events` (SSE `state` stream), `GET /api/job/log?id=<job_id>`, and `GET /api/teamboard`.
   - CSRF-protected (`token` + same-origin + `application/x-www-form-urlencoded` or JSON API) `POST` endpoints: `/emergency-stop`, `/action/policy` (live `allow_network`, `allow_gpu`, `allow_git`, `cdp_url`, optional `persist`), `/action/reload` (`config.toml`), `/action/job/control`, `/action/project/refresh`, `/action/piext/reload`, `/api/settings/*`, `/api/teamboard/post`, `/api/teamboard/revoke-claim`, and `/api/teamboard/revoke-member`.
-- **Live Reload (`SIGHUP`):** `serve` traps `SIGHUP` to reload mutable policy (`allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) live via `compute.Engine.SetPolicy` without restarting the daemon.
+- **Live Reload (`SIGHUP`):** `serve` traps `SIGHUP` to reload live-reloadable policy (`allow_git`, `allow_network`, `allow_gpu`, `cdp_url`, `enable_secret_masking`, `allow_machine_route`, `allow_browser_cdp`) without restarting the daemon. `execution_mode` is strictly restart-required and is never hot-swapped (`RFC-0008`).
 
 | Catalog mode | Advertised tools |
 | :--- | :--- |
@@ -58,7 +58,7 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
   - `internal/cli`: CLI argument/flag parsing, build info injection, and subcommand execution.
   - `internal/harness`: application lifecycle, runtime assembly, output post-processing middleware, doctor checks, and subsystem orchestration.
   - `internal/dispatch`: MCP tool catalog, schema binding, and request dispatch.
-  - `internal/config`: 35-key canonical TOML + environment configuration schema (29 active host-mode keys) and strict undecoded-key validation.
+  - `internal/config`: 39-key canonical TOML + environment configuration schema (33 active keys; legacy desktop keys hidden when desktop is disabled or in sandbox mode) and strict undecoded-key validation (`RFC-0003`, `RFC-0007`, `RFC-0008`).
   - `internal/routing`: multi-project `project_id` path routing, compact tool receipts, and typed multi-machine execution routing (`MachineRegistry`, `MachineExecutor` over `local` and non-interactive `ssh`).
   - `internal/hooks` & `internal/audit`: `.harness/hooks.toml` edit/commit middleware (backup, rollback, LSP diagnostics) and `0600` JSONL audit logging with `resp_bytes` telemetry.
   - `internal/dashboard`: loopback Control Center HTTP/SSE UI (`127.0.0.1:8766`).
@@ -78,32 +78,37 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
 
 ## Execution boundaries
 
-### Native Linux Runtime (Neon)
+### Sandbox Mode (Default) vs. Host Mode (`RFC-0008`)
 
-All workspace operations run directly on the Linux host under unified native safety controls:
+`gemini-harness` defaults to `execution_mode = "sandbox"` and supports explicit opt-in `execution_mode = "host"` (restart-required):
 
-- **Process-group lifecycle & cancellation:** Commands (`shell_exec`, `code_run`, `test_run`, `job_start`, declarative hooks) spawn in isolated process groups (`Setpgid: true`). Timeouts, MCP cancellation, HTTP disconnects, and Control Center **Emergency Stop** signal the entire process group (`Kill(-pgid)`).
-- **Path confinement & protection:** `internal/safefs` and `internal/hostpath` protect `.harness` state directories, reject symlink escapes on confined operations, perform atomic temp-file writes, and maintain pre-edit backups (`safefs.BackupSet`) for automatic rollback.
-- **Multi-machine execution (`internal/routing`):** Dispatches commands either locally (`TransportLocal`) or to registered remote Linux hosts over non-interactive SSH (`TransportSSH` with `BatchMode=yes` and bounded `ConnectTimeout`).
+- **Sandbox mode (`execution_mode = "sandbox"`, default):**
+  - **Bubblewrap + seccomp BPF:** `internal/compute` runs commands and background jobs inside Linux Bubblewrap (`bwrap`) with unshared namespaces (`--unshare-all --unshare-user --disable-userns --cap-drop ALL --new-session --clearenv`), a seccomp BPF filter blocking `AF_UNIX` and `io_uring`, workspace-only mounts (masking `.harness`/`.wt`, plus `.git` when `allow_git = false`), and `systemd-run --user --scope` / `prlimit` resource limits. Detached jobs (`internal/jobs`) track startup, child PID namespace, and exit codes via `bwrap --json-status-fd`.
+  - **Workspace-root path confinement:** File, patch, search, semantic, job `cwd`, and `browser_cdp` screenshot operations resolve paths through `hostpath.Resolve(..., allowHost=false)`, rejecting `..` escapes and external paths.
+  - **Desktop/CUA hard-disabled:** `desktop_manage` / `cua_*` and Xvfb/CUA startup are disabled even if `disable_desktop = false`. `browser_cdp` (`RFC-0005`) is the sole browser automation path in sandbox mode.
+- **Host mode (`execution_mode = "host"`, opt-in):**
+  - **Unconfined process groups:** Commands (`shell_exec`, `code_run`, `test_run`, `job_start`, declarative hooks) run directly on the Linux host in isolated process groups (`Setpgid: true`) with `Kill(-pgid)` teardown on timeout, cancellation, HTTP disconnect, or **Emergency Stop**, and host `GEMINI_JOB_EXIT_FD` job exit receipts.
+  - **Unconfined host paths:** `hostpath.Resolve(..., allowHost=true)` allows operations outside `workspace_root` while still protecting `.harness/private/` (`0600`/`0700`), rejecting symlink escapes on confined operations, and performing atomic temp-file writes with pre-edit backups (`safefs.BackupSet`).
+- **Multi-machine execution (`internal/routing`):** Fail-closed (`allow_machine_route = false` by default). Enabling `allow_machine_route = true` is an explicit host-trust opt-in that dispatches commands locally (`TransportLocal`) or to registered remote Linux hosts over non-interactive SSH (`TransportSSH` with `BatchMode=yes` and bounded `ConnectTimeout`) outside the Bubblewrap sandbox.
 
 ### Subsystems & ACLs
 
-- **File tools, `apply_patch`, `git_ops` & `symbol_search`:** Use `internal/hostpath` and `internal/safefs` to protect `.harness`, block force-pushes and amending published commits, and support `project_id` routing.
-- **`internal/semantic`:** Incrementally indexes Go (`go/parser` + `go/ast`), TypeScript/JavaScript, and Python files using `ModTime` + `Size` + SHA-256 skip checks and atomic persistence, serving `symbols`, `references`, `dependencies`, and `affected_files`.
-- **`internal/piext`:** Runs Pi packages and TypeScript/JS extensions in native Node/Bun sidecars communicating over authenticated loopback JSON-RPC (per-extension bearer tokens, allowlisted environment variables, `O_NOFOLLOW` file confinement). Includes `VerifyPackageCompat` (`CompatReport`) to audit extension manifests and runtime APIs against supported Tier 1/2/3 surfaces and report unsupported capabilities explicitly.
+- **File tools, `apply_patch`, `git_ops` & `symbol_search`:** Use `internal/hostpath` and `internal/safefs` to confine paths to `workspace_root` in sandbox mode (unconfined in host mode), protect `.harness`, block force-pushes and amending published commits, and support `project_id` routing.
+- **`internal/semantic`:** Incrementally indexes Go (`go/parser` + `go/ast`), TypeScript/JavaScript, and Python files using `ModTime` + `Size` + SHA-256 skip checks and atomic persistence, serving `symbols`, `references`, `dependencies`, and `affected_files` (confined to `workspace_root` in sandbox mode).
+- **`internal/piext`:** Runs Pi packages and TypeScript/JS extensions in native Node/Bun sidecars communicating over authenticated loopback JSON-RPC (per-extension bearer tokens, allowlisted environment variables, `O_NOFOLLOW` file confinement). Allowed in sandbox mode as an unsandboxed host sidecar that explicitly reports `sandboxed: false` telemetry. Includes `VerifyPackageCompat` (`CompatReport`) to audit extension manifests and runtime APIs against supported Tier 1/2/3 surfaces and report unsupported capabilities explicitly.
 - **`internal/devtools`:** `repo_map` (Go AST + multi-language/custom regex with 3-tier source priority and dynamic per-file signature caps), `multi_edit` (unpredictable temp files + rollback error reporting), `test_run` (auto-detect or custom `command`), read-only `monitor` (`http`/`tcp`/`file`/`log`/`pid`), and SSRF-hardened `web_fetch`.
 - **`internal/teamboard`:** Persistent peer-to-peer boards, principal-bound `participant_id`, atomic scope leases with implicit renewal, bounded `wait_sec <= 15s` cursor polling isolated from `Dispatcher.reads`, `.harness/private/teamboard-profiles.json` (`0600`) credential profiles, and standalone HTTP server (`/healthz`, `/v1/teamboard/call`) with constant-time SHA-256 bearer auth.
 - **`internal/hub`:** Single-port multi-user admin router isolating each Linux user via OS UID (`User=%i`, `ProtectHome=tmpfs`, `0660` Unix sockets) with OAuth 2.1 + PKCE, CSRF/rate limiting, `SIGHUP` live reload, idle worker reaping, `hub` CLI, and loopback Admin Dashboard.
 - **`internal/hooks`:** Declarative `.harness/hooks.toml` (`[[on_edit]]` and `[[on_commit]]`) executed through `compute.Engine` with shared pre-edit backup, rollback on blocking `on_edit` failures, and LSP diagnostics middleware.
 - **`internal/pty`:** Pure-Linux `/dev/ptmx` sessions with bounded 256 KiB output ring buffer, terminated on emergency stop.
 - **`internal/lsp`:** JSON-RPC 2.0 stdio clients (auto-detecting `gopls`, `ruff server`, `rust-analyzer`, `typescript-language-server`, `clangd`, or arbitrary `server_cmd`), confined `rename`/`format` edits.
-- **`internal/cdp`:** Loopback-only (`127.0.0.1` / `localhost`) HTTP + RFC 6455 WebSocket client with per-project `BrowserContext` isolation, auto-launching headless Chromium, pruned accessibility snapshots (`accessibility_snapshot`), deterministic DOM diffs (`capture_dom_snapshot` / `dom_diff`), bounded 200-entry console/exception capture (`console_errors`), and multi-viewport checks (`responsive_verify`).
-- **`internal/codemode`:** Ephemeral loopback HTTP RPC server (`127.0.0.1:0`) with a per-call 256-bit bearer token, supporting both JS/Python scripts and declarative `Plan` graphs (`vars`, `when`, `parallel_read`, `select_fields`) with `max_tool_calls` and timeout caps.
+- **`internal/cdp`:** Sole browser automation path in sandbox mode (`RFC-0005`, `RFC-0008`, gated by `allow_browser_cdp`). Loopback-only (`127.0.0.1` / `localhost`) HTTP + RFC 6455 WebSocket client with per-project `BrowserContext` isolation, auto-launching headless Chromium, workspace-confined screenshot paths in sandbox mode, pruned accessibility snapshots (`accessibility_snapshot`), deterministic DOM diffs (`capture_dom_snapshot` / `dom_diff`), bounded 200-entry console/exception capture (`console_errors`), and multi-viewport checks (`responsive_verify`).
+- **`internal/codemode`:** Host-only (`requires execution_mode = "host"`). Ephemeral loopback HTTP RPC server (`127.0.0.1:0`) with a per-call 256-bit bearer token, supporting both JS/Python scripts and declarative `Plan` graphs (`vars`, `when`, `parallel_read`, `select_fields`) with `max_tool_calls` and timeout caps.
 - **`internal/idempotency`:** Bounded TTL+LRU cache with in-flight request coalescing for mutating `act` retries (`idempotency_key`).
 
-### Optional Native Desktop
+### Optional Native Desktop (Host Mode Only)
 
-When `disable_desktop = false` (and `--no-desktop` is omitted), `internal/desktop` launches Xvfb, a Go EWMH window manager, private D-Bus/AT-SPI2, Cua Driver, and Chromium directly as native Linux processes with `0700` private state directories and process-group lifecycle cleanup. Set `disable_desktop = true` in `config.toml` when using host Chrome CDP (`browser_cdp`) exclusively.
+Desktop/CUA is **hard-disabled in `sandbox` mode** even if `disable_desktop = false`. When `execution_mode = "host"` and `disable_desktop = false` (and `--no-desktop` is omitted), `internal/desktop` launches Xvfb, a Go EWMH window manager, private D-Bus/AT-SPI2, Cua Driver, and Chromium directly as native Linux processes with `0700` private state directories and process-group lifecycle cleanup. Use `browser_cdp` (`RFC-0005`) for browser automation in sandbox mode or when desktop is disabled.
 
 ## Persistent state
 

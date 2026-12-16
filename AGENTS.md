@@ -25,12 +25,13 @@
 
 # Architectural RFC Governance
 
-- All changes MUST comply with the accepted RFCs in `docs/rfcs/README.md` (`RFC-0001` through `RFC-0007`):
-  - **RFC-0001**: Pure host execution (no sandbox / no `..` path confinement), read-only `auth show`, default rule-based in-memory secret masking (`enable_secret_masking`).
+- All changes MUST comply with the accepted RFCs in `docs/rfcs/README.md` (`RFC-0001` through `RFC-0008`):
+  - **RFC-0001** *(partially superseded by RFC-0008)*: `.harness/private` (`0600`/`0700`), read-only `auth show`, default rule-based in-memory secret masking (`enable_secret_masking`), and loopback-only discipline remain active; Invariant #1 (pure host default) is superseded by `RFC-0008`.
   - **RFC-0002**: 6 top-level MCP tools, 35-op core catalog (including `team_board`), strict `project_id` scoping (`file_edit(edits[])`, `codemode`, `semantic_nav`), `MERGE_HEAD` commit handling, no re-adding `account_continuation`.
-  - **RFC-0003**: 35-key canonical Go config schema (29 active host-mode keys, amended by `RFC-0007`) in `internal/config/schema.go` driving the embedded Control Center (6 core pages + optional 7th `Team Board` tab; no UI drift, no env/CLI persistence, no silent restarts).
+  - **RFC-0003** *(amended by RFC-0007, RFC-0008)*: 39-key canonical Go config schema (33 active keys; legacy desktop keys hidden when desktop disabled or in sandbox mode) in `internal/config/schema.go` driving the embedded Control Center (6 core pages + optional 7th `Team Board` tab; no UI drift, no env/CLI persistence, no silent restarts).
   - **RFC-0004**: General Pi SDK shim (no package-specific hacks) and unified skills discovery in `workspace_bootstrap`.
   - **RFC-0005**: Unified `browser_cdp` across Chromium CDP, LibreWolf/Firefox WebDriver BiDi, and loopback WebExtension Bridge (`extensions/browser-bridge/`).
   - **RFC-0006**: Stdlib-first single binary, `Setpgid` job teardown, `--version` LSP probing.
   - **RFC-0007**: Peer-to-peer `team_board` op (preserving the 6-tool MCP surface), standalone `gemini-harness teamboard` host subcommand, `.harness/private/teamboard-profiles.json` (`0600`) credential profiles, atomic claims/leases, bounded `wait_sec <= 15s` outside `Dispatcher.reads`, and optional 7th Control Center tab.
+  - **RFC-0008**: Default `execution_mode = "sandbox"` (Bubblewrap `bwrap` + seccomp BPF blocking `AF_UNIX`/`io_uring`, workspace-root path confinement), explicit opt-in `"host"`, restart-required `execution_mode` (`GEMINI_HARNESS_EXECUTION_MODE`), desktop/CUA hard-disabled in sandbox mode (`browser_cdp` sole browser path), `piext` allowed as unsandboxed host sidecar (`sandboxed: false`), `codemode` host-only, `machine_route` fail-closed (`allow_machine_route = false`).
 - Any change that intentionally reverses an accepted RFC invariant MUST add a superseding RFC in `docs/rfcs/` first.

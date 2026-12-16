@@ -29,7 +29,7 @@ Every request follows a single, auditable path on the host:
 flowchart LR
   G["Gemini Web / MCP Client"] -->|"HTTPS (Cloudflare Tunnel / Tailscale)"| GW["MCP Gateway (:8765)\nOAuth 2.1 · PKCE · Audit"]
   GW --> DISP["6 Compact Tools -> 35 Core Ops\ndescribe · inspect · act · batch_read · batch · code_run"]
-  DISP --> RT["Native Linux Runtime\nSetpgid · safefs · PTY · LSP · Jobs · Git"]
+  DISP --> RT["Linux Runtime (RFC-0008)\nDefault Sandbox (bwrap+seccomp) · Opt-In Host · PTY · LSP · Jobs · Git"]
   DISP --> OUT["Deterministic Output Pipeline\nmasking · context_mode · artifacts · receipts"]
   DISP --> WEB["Browser & Extensions\nCDP / BiDi / Bridge · pi_extensions"]
   DISP -.->|"Optional Remote/Standalone"| TB["Team Board Server (:8767)\n/v1/teamboard/call"]
@@ -40,7 +40,7 @@ flowchart LR
 Three architectural invariants govern every call:
 
 1. **Deterministic actionable output (zero extra inference):** Raw outputs pass through rule-based masking (`internal/masking`: ANSI stripping, carriage-return collapse, duplicate-line folding) and local chunk indexing (`internal/contextmode`). Gemini sees bounded excerpts and SHA-256 verifiable receipts; full ground-truth logs stay on disk and are queried on demand.
-2. **Process-group and path confinement:** Every child process runs in its own Linux process group (`Setpgid: true`). Timeouts, MCP cancellation (`notifications/cancelled`), HTTP disconnects, and Control Center **Emergency Stop** terminate the entire process tree (`Kill(-pgid)`). File operations pass through `internal/safefs` and `internal/hostpath` for symlink-safe confinement and `.harness` protection.
+2. **Sandbox-by-default & path confinement (`RFC-0008`):** By default (`execution_mode = "sandbox"`), commands and jobs run inside Linux Bubblewrap (`bwrap`) with seccomp BPF blocking `AF_UNIX`/`io_uring`, file/patch/semantic tools are confined to `workspace_root`, and desktop/CUA is hard-disabled (`browser_cdp` is the sole browser automation path). Operators who need unconfined host access, desktop/CUA, or host `codemode` can explicitly opt into `execution_mode = "host"` (restart-required), where child processes run in isolated process groups (`Setpgid: true`, `Kill(-pgid)` on cancellation or **Emergency Stop**). In both modes, `internal/safefs` and `internal/hostpath` protect `.harness/private/` (`0600`/`0700`) and default in-memory secret masking stays active.
 3. **Explicit read/write separation:** Read-only operations route through `inspect` or parallel `batch_read` (no confirmation prompts in Gemini Web). State-changing operations route through `act` (with optional `idempotency_key`), `batch`, or `code_run`, and are logged to `.harness/go-app/tool-audit.jsonl` (`0600`).
 
 ## Which Mode Do I Need?
@@ -58,7 +58,7 @@ Pick the deployment topology that matches how you run Gemini:
 
 ## Quick Start
 
-Requires **Linux (`amd64` or `arm64`)**, `git`, and `curl`. No Docker or container runtime is needed.
+Requires **Linux (`amd64` or `arm64`)**, `git`, `curl`, and `bwrap` (Bubblewrap) for the default `execution_mode = "sandbox"` (or set `execution_mode = "host"` for explicit opt-in unconfined host execution). No Docker or container daemon is needed.
 
 ```sh
 # 1. Install the latest release binary to ~/.local/bin
@@ -134,7 +134,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | Guide | Covers |
 | :--- | :--- |
 | **[CLI Reference](docs/cli-reference.md)** | Every command, subcommand, flag, default, workspace-root resolution order, and exit code (`serve`, `start`, `init`, `doctor`, `update`, `teamboard`, `hub`, `install-system`, `bench`, `ops`). |
-| **[Configuration Reference](docs/configuration.md)** | Precedence rules, all 35 canonical `.harness/config.toml` keys (29 active in host mode), `GEMINI_HARNESS_*` env vars, hot-reload vs restart table, `.harness/hooks.toml`, and workspace directory layout. |
+| **[Configuration Reference](docs/configuration.md)** | Precedence rules, all 39 canonical `.harness/config.toml` keys (33 active), `GEMINI_HARNESS_*` env vars, hot-reload vs restart table, `.harness/hooks.toml`, and workspace directory layout. |
 | **[Operations Catalog](docs/operations-catalog.md)** | All 6 top-level MCP tools, all 35 core operations with exact read/write actions and arguments, optional Workflow v2 / desktop ops, and deprecated aliases. |
 | **[Team Board Guide](docs/teamboard-guide.md)** | In-process local, standalone local (`:8767`/`:8768`), and remote cross-account topologies, `--data-dir` ownership rule, Git worktree coordination, 1-account ping caveat, and `v0.3.5` reconnect resilience. |
 | **[Hosting & Networking](docs/hosting-and-networking.md)** | Port map (`8765`/`8766`/`8767`/`8768`/`9222`), Cloudflare Tunnel + systemd, Tailscale Serve/Funnel, standalone Team Board hosting, OAuth `public_url` rules, and `gemini-harness update` internals. |
@@ -147,7 +147,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Step-by-step first-time setup and Gemini Web linking. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port multi-user Linux hub, systemd isolation, `hub` CLI, and uninstall steps. |
 | **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |
-| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0007`). |
+| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0008`). |
 | **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and compatibility verifier for `.pi` packages. |
 | **[v0.3.1 Migration Guide](docs/migration-v0.3.1.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |
 | **[Local Benchmarks](docs/bench.md)** | Local MCP latency, payload-size, and throughput benchmark driver (`gemini-harness bench`). |

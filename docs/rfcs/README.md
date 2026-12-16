@@ -6,13 +6,14 @@ These RFCs define the architectural invariants of `gemini-harness`. Any PR, refa
 
 | RFC | Title | Status | Scope |
 |---|---|---|---|
-| [RFC-0001](./RFC-0001-pure-host-execution-and-security-boundary.md) | Pure Host Execution & Security Boundary | Accepted | Host mode, no path confinement, `.harness/private`, read-only CLI, default rule-based secret masking |
+| [RFC-0001](./RFC-0001-pure-host-execution-and-security-boundary.md) | Pure Host Execution & Security Boundary | Partially Superseded by RFC-0008 | Invariants #2–#5 active (`.harness/private`, read-only CLI, default secret masking, loopback-only); Invariant #1 superseded by RFC-0008 |
 | [RFC-0002](./RFC-0002-compact-mcp-gateway-and-operation-catalog.md) | Compact MCP Gateway & Operation Catalog | Accepted | 6-tool MCP surface, 35-op core catalog, `project_id` scoping, removed subsystems |
-| [RFC-0003](./RFC-0003-canonical-configuration-and-control-center.md) | Canonical Configuration & Embedded Control Center | Accepted | 35-key Go config schema (29 active host-mode keys, amended by RFC-0007), provenance, atomic live/restart updates, 6 core Control Center pages + optional Team Board tab |
+| [RFC-0003](./RFC-0003-canonical-configuration-and-control-center.md) | Canonical Configuration & Embedded Control Center | Accepted (Amended by RFC-0007, RFC-0008) | 39-key Go config schema (33 active keys; legacy desktop keys hidden when desktop disabled or in sandbox mode), provenance, atomic live/restart updates, 6 core Control Center pages + optional Team Board tab |
 | [RFC-0004](./RFC-0004-general-pi-extension-and-skills-compatibility.md) | General Pi Extension & Skills Compatibility | Accepted | Generic Pi SDK shim (no package-specific hacks), unified skills discovery |
 | [RFC-0005](./RFC-0005-multi-backend-browser-automation.md) | Multi-Backend Browser Automation | Accepted | Unified `browser_cdp` across Chromium CDP, LibreWolf/Firefox BiDi, and WebExtension Bridge |
 | [RFC-0006](./RFC-0006-zero-bloat-dependencies-and-reliability.md) | Zero-Bloat Dependencies & Runtime Reliability | Accepted | Stdlib-first Go runtime, process-group jobs, LSP probing, idempotency |
 | [RFC-0007](./RFC-0007-team-board-collaboration.md) | Team Board: Cross-Account & Cross-MCP Collaboration | Accepted | Peer-to-peer `team_board` op, standalone `teamboard` host subcommand, credential profiles, atomic claims, optional 7th Control Center tab |
+| [RFC-0008](./RFC-0008-sandbox-execution-mode.md) | Sandbox Execution Mode by Default | Accepted | Default `execution_mode = "sandbox"` (Bubblewrap + seccomp, workspace confinement), opt-in `"host"`, restart-only mode, desktop hard-disabled in sandbox, sibling policies (`piext`, `codemode`, `machine_route`) |
 
 ## Governance Rules
 
