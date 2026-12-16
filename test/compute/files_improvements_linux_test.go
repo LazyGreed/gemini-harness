@@ -187,13 +187,18 @@ func TestFileReadOOBEndLineClampedAndDirectoryDefaults(t *testing.T) {
 		t.Fatalf("expected max_entries=2 truncation, got %+v", capped)
 	}
 
-	// External directory file_read also skips ignored dirs and respects max_entries.
+	// External directory file_read also skips ignored dirs and respects max_entries (host mode).
+	hostEng, err := compute.New(compute.Config{Root: t.TempDir(), ExecutionMode: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostEng.Close()
 	extDir := t.TempDir()
 	writeFixture(t, filepath.Join(extDir, "node_modules/x.js"), "x\n")
 	writeFixture(t, filepath.Join(extDir, "one.txt"), "1\n")
 	writeFixture(t, filepath.Join(extDir, "two.txt"), "2\n")
 	writeFixture(t, filepath.Join(extDir, "three.txt"), "3\n")
-	extRes := call(t, e, "file_read", map[string]any{"path": extDir, "max_entries": 2})
+	extRes := call(t, hostEng, "file_read", map[string]any{"path": extDir, "max_entries": 2})
 	if extRes["total_entries"] != 2 || extRes["truncated"] != true {
 		t.Fatalf("expected external dir max_entries=2 truncation, got %+v", extRes)
 	}

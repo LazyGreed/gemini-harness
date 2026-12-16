@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,9 +40,25 @@ const (
 	PhaseReleaseSent LaunchPhase = "release_sent"
 )
 
+// sandboxIndex finds Bubblewrap in the command built by compute. Trusted
+// test builders can return a direct mock command.
+func sandboxIndex(cmd *exec.Cmd) int {
+	switch filepath.Base(cmd.Path) {
+	case "bwrap":
+		return 0
+	case "systemd-run", "prlimit":
+		index := slices.Index(cmd.Args, "--") + 1
+		if index > 0 && index < len(cmd.Args) && filepath.Base(cmd.Args[index]) == "bwrap" {
+			return index
+		}
+	}
+	return -1
+}
+
 type launchResources struct {
 	cmd          *exec.Cmd
 	logFile      *os.File
+	statusFile   *os.File
 	exitFile     *os.File
 	gateRead     *os.File
 	gateWrite    *os.File
@@ -58,6 +76,9 @@ func (lr *launchResources) cleanup() {
 	}
 	if lr.exitFile != nil {
 		_ = lr.exitFile.Close()
+	}
+	if lr.statusFile != nil {
+		_ = lr.statusFile.Close()
 	}
 	if lr.logFile != nil {
 		_ = lr.logFile.Close()
@@ -82,12 +103,12 @@ func (m *Manager) launch(j *entry) {
 		return
 	}
 
-	leader, wait, err := m.startProcess(j, res)
+	leader, target, wait, err := m.startAndAwaitSandbox(j, r, res)
 	if err != nil {
 		m.launchError(j, err)
 		return
 	}
-	res.released = m.releaseLaunchGate(j, r, leader, wait, res.gateWrite)
+	res.released = m.releaseLaunchGate(j, r, leader, target, wait, res.gateWrite)
 }
 
 func (m *Manager) claimLaunchRecord(j *entry) (Record, bool) {
@@ -136,8 +157,7 @@ func (m *Manager) prepareLaunch(r Record) (*launchResources, error) {
 	if err != nil {
 		return res, err
 	}
-	res.exitFile, err = m.store.file(r.ID+".exit", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL)
-	if err != nil {
+	if err := m.attachSandboxStatus(&r, res); err != nil {
 		return res, err
 	}
 	res.gateRead, res.gateWrite, err = os.Pipe()
@@ -145,12 +165,20 @@ func (m *Manager) prepareLaunch(r Record) (*launchResources, error) {
 		return res, err
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = res.gateRead, res.logFile, res.logFile
-	exitFD := 3 + len(cmd.ExtraFiles)
-	cmd.ExtraFiles = append(cmd.ExtraFiles, res.exitFile)
-	if cmd.Env == nil {
-		cmd.Env = os.Environ()
+	// Host jobs lack bwrap --json-status-fd; persist their exit code via an
+	// inherited receipt FD so recovered host jobs report an authoritative exit code.
+	if res.statusFile == nil {
+		res.exitFile, err = m.store.file(r.ID+".exit", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL)
+		if err != nil {
+			return res, err
+		}
+		exitFD := 3 + len(cmd.ExtraFiles)
+		cmd.ExtraFiles = append(cmd.ExtraFiles, res.exitFile)
+		if cmd.Env == nil {
+			cmd.Env = os.Environ()
+		}
+		cmd.Env = append(cmd.Env, "GEMINI_JOB_EXIT_FD="+strconv.Itoa(exitFD))
 	}
-	cmd.Env = append(cmd.Env, "GEMINI_JOB_EXIT_FD="+strconv.Itoa(exitFD))
 	attr := syscall.SysProcAttr{}
 	if cmd.SysProcAttr != nil {
 		attr = *cmd.SysProcAttr
@@ -160,11 +188,38 @@ func (m *Manager) prepareLaunch(r Record) (*launchResources, error) {
 	return res, nil
 }
 
-func (m *Manager) startProcess(j *entry, res *launchResources) (ProcessIdentity, *waitState, error) {
+func (m *Manager) attachSandboxStatus(r *Record, res *launchResources) error {
+	index := sandboxIndex(res.cmd)
+	if index < 0 {
+		return nil
+	}
+	options := res.cmd.Args[index+1:]
+	if end := slices.Index(options, "--"); end >= 0 {
+		options = options[:end]
+	}
+	if slices.Contains(options, "--die-with-parent") {
+		return errors.New("detached Bubblewrap command must omit --die-with-parent")
+	}
+	if slices.Contains(options, "--json-status-fd") {
+		return errors.New("the job manager owns the Bubblewrap status descriptor")
+	}
+	statusFile, err := m.store.file(r.ID+".status", syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_APPEND)
+	if err != nil {
+		return err
+	}
+	res.statusFile = statusFile
+	count := len(res.cmd.ExtraFiles)
+	fd := strconv.Itoa(3 + count)
+	res.cmd.ExtraFiles = append(res.cmd.ExtraFiles[:count:count], statusFile)
+	res.cmd.Args = slices.Insert(res.cmd.Args, index+1, "--json-status-fd", fd)
+	return nil
+}
+
+func (m *Manager) startAndAwaitSandbox(j *entry, r Record, res *launchResources) (ProcessIdentity, ProcessIdentity, *waitState, error) {
 	m.mu.Lock()
 	if m.closed || m.stopped || j.Status != StatusStarting {
 		m.mu.Unlock()
-		return ProcessIdentity{}, nil, errors.New("launch aborted before starting the job")
+		return ProcessIdentity{}, ProcessIdentity{}, nil, errors.New("launch aborted before starting the job")
 	}
 	err := res.cmd.Start()
 	m.mu.Unlock()
@@ -172,19 +227,23 @@ func (m *Manager) startProcess(j *entry, res *launchResources) (ProcessIdentity,
 	_ = res.gateRead.Close()
 	res.gateRead = nil
 	if err != nil {
-		return ProcessIdentity{}, nil, err
+		return ProcessIdentity{}, ProcessIdentity{}, nil, err
 	}
 	leader, err := processInfo(res.cmd.Process.Pid)
 	wait := startWait(res.cmd, res.cancel)
+	var target ProcessIdentity
+	if err == nil && res.statusFile != nil {
+		target, err = m.awaitSandbox(r.ID, leader, wait)
+	}
 	if err != nil {
 		_ = res.gateWrite.Close()
 		res.gateWrite = nil
-		return ProcessIdentity{}, nil, err
+		return ProcessIdentity{}, ProcessIdentity{}, nil, err
 	}
-	return leader.ProcessIdentity, wait, nil
+	return leader.ProcessIdentity, target, wait, nil
 }
 
-func (m *Manager) releaseLaunchGate(j *entry, r Record, leader ProcessIdentity, wait *waitState, gateWrite *os.File) bool {
+func (m *Manager) releaseLaunchGate(j *entry, r Record, leader, target ProcessIdentity, wait *waitState, gateWrite *os.File) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if j.Status != StatusStarting {
@@ -195,8 +254,8 @@ func (m *Manager) releaseLaunchGate(j *entry, r Record, leader ProcessIdentity, 
 		return false
 	}
 	now := time.Now().UTC()
-	r.Leader, r.BootID = leader, m.bootID
-	r.Sandbox = false
+	r.Leader, r.Target, r.BootID = leader, target, m.bootID
+	r.Sandbox = target.PID != 0
 	r.LaunchPhase = PhaseReleasePending
 	if r.TimeoutSec > 0 {
 		r.Deadline = now.Add(time.Duration(r.TimeoutSec) * time.Second)
@@ -218,6 +277,31 @@ func (m *Manager) releaseLaunchGate(j *entry, r Record, leader ProcessIdentity, 
 		j.refreshErr = err
 	}
 	return true
+}
+
+func (m *Manager) awaitSandbox(id string, leader proc, wait *waitState) (ProcessIdentity, error) {
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		status, err := m.store.sandboxStatus(id)
+		if err != nil {
+			return ProcessIdentity{}, err
+		}
+		if status.ChildPID != 0 {
+			return sandboxChild(status, leader)
+		}
+		select {
+		case <-m.ctx.Done():
+			return ProcessIdentity{}, m.ctx.Err()
+		case <-wait.done:
+			return ProcessIdentity{}, fmt.Errorf("sandbox exited before startup confirmation: %v", wait.err)
+		case <-deadline.C:
+			return ProcessIdentity{}, errors.New("sandbox startup confirmation timed out")
+		case <-ticker.C:
+		}
+	}
 }
 
 func (m *Manager) launchError(j *entry, err error) {

@@ -21,7 +21,7 @@ func setupComputeWTBypassTest(t *testing.T) (*Engine, string, string) {
 		t.Fatal(err)
 	}
 
-	eng, err := New(Config{Root: root})
+	eng, err := New(Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

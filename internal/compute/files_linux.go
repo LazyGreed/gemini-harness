@@ -84,7 +84,7 @@ func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, 
 	if a.err != nil {
 		return nil, a.err
 	}
-	if e.isOutsideWorkspace(path) {
+	if e.isHostMode() && e.isOutsideWorkspace(path) {
 		abs, err := e.resolveHostPath(path)
 		if err != nil {
 			return nil, err

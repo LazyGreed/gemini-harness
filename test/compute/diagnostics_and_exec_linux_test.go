@@ -166,7 +166,7 @@ func TestDefaultIgnoredDirMatchesDotVenvPrefix(t *testing.T) {
 
 func TestShellExecBashDefaultGracefulTimeoutAndMergeStderr(t *testing.T) {
 	root := t.TempDir()
-	e, err := compute.New(compute.Config{Root: root})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}

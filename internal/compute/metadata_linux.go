@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -389,11 +390,75 @@ func (e *Engine) readMetadata(path string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return "", errors.New("metadata must be a regular file")
 	}
-	file, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", ref.Fd()))
+	file, err := openCommandFile(ref)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
 	data, err := readBounded(file, 4096)
 	return string(data), err
+}
+
+func (e *Engine) appendMetadataMounts(ctx context.Context, args []string, files []*os.File, bind string) ([]string, []*os.File, error) {
+	masks, err := e.metadataMasks(ctx)
+	if err != nil {
+		return nil, files, err
+	}
+	_, _, _, allowGitCfg := e.Policy()
+	allowGit := allowGitCfg && !e.scoped
+	if !allowGit && !slices.ContainsFunc(masks, func(mask metadataMask) bool { return mask.path == ".git" }) {
+		return nil, files, errors.New("root .git is unavailable for masking")
+	}
+	parents := make(map[string]bool)
+	for path := range e.worktreeDirs {
+		if !slices.ContainsFunc(masks, func(mask metadataMask) bool { return mask.path == path && mask.dir }) {
+			return nil, files, errors.New("reserved .wt directory is unavailable for masking")
+		}
+	}
+	for _, mask := range masks {
+		if allowGit && filepath.Base(mask.path) == ".git" {
+			continue
+		}
+		for parent := filepath.Dir(mask.path); parent != "."; parent = filepath.Dir(parent) {
+			parents[parent] = true
+		}
+	}
+	if len(parents) > 512 {
+		return nil, files, errors.New("workspace contains too many metadata mount parents")
+	}
+	paths := make([]string, 0, len(parents))
+	for path := range parents {
+		paths = append(paths, path)
+	}
+	slices.Sort(paths)
+	// Mount each ancestor so even a writable sandbox cannot rename a
+	// directory containing a protected mount out from under another sandbox.
+	for _, path := range paths {
+		dir, err := e.openDir(path, false)
+		if err != nil {
+			return nil, files, err
+		}
+		file, err := openCommandFile(dir)
+		dir.Close()
+		if err != nil {
+			return nil, files, err
+		}
+		args = append(args, bind, strconv.Itoa(3+len(files)), filepath.Join(e.cfg.Root, path))
+		files = append(files, file)
+	}
+	for _, mask := range masks {
+		if !e.scoped && mask.path == ".harness" {
+			continue // This mountpoint is always masked, even if the scan raced.
+		}
+		if allowGit && filepath.Base(mask.path) == ".git" {
+			continue
+		}
+		path := filepath.Join(e.cfg.Root, mask.path)
+		if mask.dir {
+			args = append(args, "--tmpfs", path, "--remount-ro", path)
+		} else {
+			args = append(args, "--ro-bind", "/dev/null", path)
+		}
+	}
+	return args, files, nil
 }

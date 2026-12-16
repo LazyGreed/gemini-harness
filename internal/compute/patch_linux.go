@@ -87,7 +87,8 @@ func (e *Engine) applyPatch(a *arguments) (any, error) {
 
 func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) {
 	var literalAbs string
-	outside := e.isOutsideWorkspace(target)
+	hostMode := e.isHostMode()
+	outside := hostMode && e.isOutsideWorkspace(target)
 	if outside {
 		literalAbs = filepath.Clean(target)
 		if strings.HasPrefix(literalAbs, "~/") {
@@ -108,7 +109,7 @@ func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) 
 			return "", "", fmt.Errorf("patch path %q: %w", target, err)
 		}
 		literalAbs = filepath.Join(e.cfg.Root, rel)
-		resolved, rErr := hostpath.Resolve(e.cfg.Root, rel, false)
+		resolved, rErr := hostpath.Resolve(e.cfg.Root, rel, hostMode)
 		if rErr != nil {
 			return "", "", fmt.Errorf("patch path %q: %w", target, rErr)
 		}

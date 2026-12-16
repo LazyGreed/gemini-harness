@@ -21,6 +21,9 @@ func (e *Engine) relative(path string) (string, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return "", errors.New("invalid workspace path")
 	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		return "", errors.New("home directory paths are forbidden in workspace-confined mode")
+	}
 	for _, part := range strings.Split(path, "/") {
 		if part == ".." {
 			return "", errors.New("parent traversal is forbidden")

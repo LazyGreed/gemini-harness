@@ -150,7 +150,7 @@ func TestExpectedSHAConcurrency(t *testing.T) {
 }
 
 func TestDetachedCommand(t *testing.T) {
-	e := engine(t, nil)
+	e := engine(t, func(cfg *compute.Config) { cfg.ExecutionMode = "host" })
 	foreground, err := e.Command(context.Background(), compute.Request{Command: ":"})
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +174,7 @@ func TestDetachedLauncher(t *testing.T) {
 	if root == "" {
 		return
 	}
-	e, err := compute.New(compute.Config{Root: root})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatal(err)
 	}

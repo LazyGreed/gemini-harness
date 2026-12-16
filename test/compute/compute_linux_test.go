@@ -253,7 +253,7 @@ func TestNativeExecutionMode(t *testing.T) {
 	writeFixture(t, filepath.Join(root, ".harness", "private", "scoped_env.json"), `{"demo":{"DEMO_SECRET":"ok-secret"},"bad":{"LD_PRELOAD":"/tmp/x"}}`)
 
 	t.Setenv("NATIVE_MODE_TEST_VAR", "from-host")
-	e, err := compute.New(compute.Config{Root: root, DefaultTimeoutSec: 5, MaxTimeoutSec: 10})
+	e, err := compute.New(compute.Config{Root: root, ExecutionMode: "host", DefaultTimeoutSec: 5, MaxTimeoutSec: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,14 +263,13 @@ func TestNativeExecutionMode(t *testing.T) {
 		t.Fatalf("expected Policy() mode=host, got %q", mode)
 	}
 
-	// 1. shell_exec inherits host env, runs in workspace root, reports honest flags (omitting unenforced read_only).
+	// 1. shell_exec inherits host env, runs in workspace root, reports honest flags (read_only=false in host mode).
 	r := call(t, e, "shell_exec", map[string]any{
 		"command":   `printf '%s:%s' "$NATIVE_MODE_TEST_VAR" "$PWD"`,
 		"read_only": true,
 	})
-	_, hasReadOnly := r["read_only"]
 	if r["exit_code"] != 0 || r["stdout"] != "from-host:"+e.Root() ||
-		hasReadOnly || r["allow_network"] != true || r["allow_gpu"] != true {
+		r["read_only"] != false || r["allow_network"] != true || r["allow_gpu"] != true {
 		t.Fatalf("unexpected native shell_exec result: %v", r)
 	}
 
@@ -478,7 +477,7 @@ func TestFileReadEndLine(t *testing.T) {
 	})
 
 	t.Run("ExternalPath", func(t *testing.T) {
-		e := engine(t, nil)
+		e := engine(t, func(cfg *compute.Config) { cfg.ExecutionMode = "host" })
 		outsideDir := t.TempDir()
 		outsideFile := filepath.Join(outsideDir, "ten.txt")
 		outsideMany := filepath.Join(outsideDir, "many.txt")
@@ -613,7 +612,7 @@ func TestFileTreeDefaultIgnoreAndIncludeIgnored(t *testing.T) {
 	})
 
 	t.Run("ExternalPath", func(t *testing.T) {
-		e := engine(t, nil)
+		e := engine(t, func(cfg *compute.Config) { cfg.ExecutionMode = "host" })
 		outsideDir := t.TempDir()
 		seedTree(t, outsideDir)
 

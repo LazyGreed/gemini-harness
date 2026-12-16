@@ -97,7 +97,7 @@ func TestCommandContextCancelKillsProcessGroup(t *testing.T) {
 }
 
 func TestShellExecTimeoutKillsGrandchildProcess(t *testing.T) {
-	e := engine(t, nil)
+	e := engine(t, func(cfg *compute.Config) { cfg.ExecutionMode = "host" })
 	pidFile := filepath.Join(e.Root(), "timeout_grandchild.pid")
 	tmpFile := pidFile + ".tmp"
 	script := fmt.Sprintf("sh -c 'sleep 60 & echo $! > \"$1\" && mv \"$1\" \"$2\"; wait' _ %q %q", tmpFile, pidFile)
@@ -114,7 +114,7 @@ func TestShellExecTimeoutKillsGrandchildProcess(t *testing.T) {
 }
 
 func TestShellExecContextCancelKillsTrappedLeaderAndGrandchild(t *testing.T) {
-	e := engine(t, nil)
+	e := engine(t, func(cfg *compute.Config) { cfg.ExecutionMode = "host" })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -159,7 +159,7 @@ func TestShellExecContextCancelKillsTrappedLeaderAndGrandchild(t *testing.T) {
 }
 
 func TestShellExecContextCancelKillsGrandchildAfterLeaderExitsEarly(t *testing.T) {
-	e := engine(t, nil)
+	e := engine(t, func(cfg *compute.Config) { cfg.ExecutionMode = "host" })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -204,7 +204,7 @@ func TestShellExecContextCancelKillsGrandchildAfterLeaderExitsEarly(t *testing.T
 }
 
 func TestCommandTimeoutKillsGrandchildProcess(t *testing.T) {
-	e := engine(t, nil)
+	e := engine(t, func(cfg *compute.Config) { cfg.ExecutionMode = "host" })
 	pidFile := filepath.Join(e.Root(), "cmd_timeout_grandchild.pid")
 	tmpFile := pidFile + ".tmp"
 	script := fmt.Sprintf("sh -c 'sleep 60 & echo $! > \"$1\" && mv \"$1\" \"$2\"; wait' _ %q %q", tmpFile, pidFile)
