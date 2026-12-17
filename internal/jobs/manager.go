@@ -497,6 +497,32 @@ func (m *Manager) persist(j *entry, next Record) error {
 	return nil
 }
 
+// SetPolicy updates the live job admission policy for network and GPU access.
+func (m *Manager) SetPolicy(allowNetwork, allowGPU bool) {
+	m.mu.Lock()
+	m.options.AllowNetwork = allowNetwork
+	m.options.AllowGPU = allowGPU
+	if m.options.ManageNetwork {
+		for _, j := range m.order {
+			if j.Status == StatusQueued && j.AllowNetwork != allowNetwork {
+				next := j.Record
+				next.AllowNetwork = allowNetwork
+				if err := m.persist(j, next); err != nil {
+					j.refreshErr = err
+				}
+			}
+		}
+	}
+	m.mu.Unlock()
+	m.notify()
+}
+
+func (m *Manager) policy() (allowNetwork, allowGPU, manageNetwork bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.options.AllowNetwork, m.options.AllowGPU, m.options.ManageNetwork
+}
+
 func (m *Manager) notify() {
 	select {
 	case m.wake <- struct{}{}:

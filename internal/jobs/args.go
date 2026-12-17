@@ -120,19 +120,20 @@ func (m *Manager) startRequest(args map[string]any) (*Record, error) {
 			return nil, fmt.Errorf("metric_regex: %w", err)
 		}
 	}
+	allowNetwork, allowGPU, manageNetwork := m.policy()
 	if r.AllowGPU, err = boolArg(args, "allow_gpu"); err != nil {
 		return nil, err
 	}
-	if r.AllowGPU && !m.options.AllowGPU {
+	if r.AllowGPU && !allowGPU {
 		return nil, fmt.Errorf("GPU jobs are disabled by configuration")
 	}
-	if m.options.ManageNetwork {
-		r.AllowNetwork = m.options.AllowNetwork
+	if manageNetwork {
+		r.AllowNetwork = allowNetwork
 	} else {
 		if r.AllowNetwork, err = boolArg(args, "allow_network"); err != nil {
 			return nil, err
 		}
-		if r.AllowNetwork && !m.options.AllowNetwork {
+		if r.AllowNetwork && !allowNetwork {
 			return nil, fmt.Errorf("network access for jobs is disabled by configuration")
 		}
 	}

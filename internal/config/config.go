@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
-	"github.com/LazyGreed/gemini-harness/internal/cdp"
 )
 
 // EnvPrefix is the environment variable prefix for configuration overrides.
@@ -252,52 +250,7 @@ func parseEnvBool(raw string) (bool, bool) {
 
 // Validate verifies configuration invariants and network/path constraints.
 func (cfg Config) Validate() error {
-	if cfg.Port < 1 || cfg.Port > 65535 || cfg.DashboardPort < 0 || cfg.DashboardPort > 65535 {
-		return errors.New("invalid gateway or dashboard port")
-	}
-	if cfg.Host == "" || (net.ParseIP(cfg.Host) == nil && strings.ContainsAny(cfg.Host, ":/\\[] \t\r\n")) {
-		return errors.New("host must be a hostname or IP address")
-	}
-	public, err := url.Parse(cfg.PublicURL)
-	if err != nil || public.Hostname() == "" || public.User != nil || public.RawQuery != "" || public.ForceQuery || public.Fragment != "" ||
-		(public.Path != "" && public.Path != "/") || (public.Scheme != "https" && !(public.Scheme == "http" && IsLoopback(public.Hostname()))) {
-		return errors.New("public_url must be an HTTPS origin or a loopback HTTP origin")
-	}
-	if cfg.ToolMode != "compact" && cfg.ToolMode != "legacy" && cfg.ToolMode != "antigravity" {
-		return errors.New("tool_mode must be compact, legacy or antigravity")
-	}
-	if cfg.ToolProfile != "" && cfg.ToolProfile != "lean" && cfg.ToolProfile != "standard" && cfg.ToolProfile != "full" {
-		return errors.New("tool_profile must be lean, standard, or full")
-	}
-	if !cfg.ExecutionMode.Valid() {
-		return errors.New("execution_mode must be sandbox or host")
-	}
-	if cfg.DefaultTimeoutSec < 1 || cfg.MaxTimeoutSec < cfg.DefaultTimeoutSec || cfg.MaxOutputChars < 1 || cfg.AuditMaxBytes < 1 {
-		return errors.New("timeouts and runtime limits must be positive, and max_timeout_sec must cover default_timeout_sec")
-	}
-	for _, root := range cfg.RepositoryRoots {
-		if !filepath.IsLocal(root) {
-			return fmt.Errorf("repository_roots entry %q must be workspace-relative", root)
-		}
-	}
-	if cfg.CuaImageMode != "multimodal" && cfg.CuaImageMode != "text_only" {
-		return errors.New("cua_image_mode must be multimodal or text_only")
-	}
-	if cfg.CuaJPEGQuality < 1 || cfg.CuaJPEGQuality > 100 || cfg.CuaMaxImageWidth < 1 {
-		return errors.New("invalid CUA JPEG quality or maximum width")
-	}
-	if cfg.CDPURL != "" {
-		if err := cdp.ValidateLoopbackURL(cfg.CDPURL); err != nil {
-			return err
-		}
-	}
-	if cfg.TeamBoardMaxMessages < 50 || cfg.TeamBoardMaxMessages > 5000 {
-		return errors.New("team_board_max_messages must be between 50 and 5000")
-	}
-	if cfg.TeamBoardDefaultLeaseSec < 30 || cfg.TeamBoardDefaultLeaseSec > 86400 {
-		return errors.New("team_board_default_lease_sec must be between 30 and 86400")
-	}
-	return nil
+	return cfg.ValidateDetailed().Error()
 }
 
 // IsLoopback reports whether host is localhost or a loopback IP address.

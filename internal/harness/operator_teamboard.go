@@ -3,7 +3,10 @@ package harness
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
 func (app *Application) dashboardTeamBoard(_ context.Context) (any, error) {
@@ -45,9 +48,9 @@ func (app *Application) dashboardTeamBoardPost(_ context.Context, payload map[st
 		kind = "message"
 	}
 	to, _ := payload["to"].(string)
-	var replyTo int64
-	if v, ok := payload["reply_to"].(float64); ok && v > 0 {
-		replyTo = int64(v)
+	replyTo, err := argutil.ParseInt64(payload, "reply_to", 0, 0, 1<<62)
+	if err != nil {
+		return nil, fmt.Errorf("invalid reply_to: %w", err)
 	}
 	msg, err := app.teamboard.OperatorPostEx(board, handle, body, kind, to, replyTo)
 	if err != nil {

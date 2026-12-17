@@ -63,6 +63,7 @@ type stateStore struct {
 	lockPath              string
 	maxIdempotencyEntries int
 	lastStamp             fileStamp
+	lastSaved             []byte
 
 	boards           map[string]*Board
 	idempotencyOrder []idempotencyRecord
@@ -169,6 +170,7 @@ func (s *stateStore) loadUnlocked() error {
 		s.idempotencyOrder = nil
 		s.idempotencyIndex = make(map[string]json.RawMessage)
 		s.lastStamp = stamp
+		s.lastSaved = nil
 		return nil
 	}
 	data, err := os.ReadFile(s.filePath)
@@ -177,6 +179,7 @@ func (s *stateStore) loadUnlocked() error {
 		s.idempotencyOrder = nil
 		s.idempotencyIndex = make(map[string]json.RawMessage)
 		s.lastStamp = fileStamp{exists: false}
+		s.lastSaved = nil
 		return nil
 	}
 	if err != nil {
@@ -190,6 +193,7 @@ func (s *stateStore) loadUnlocked() error {
 	s.idempotencyOrder = order
 	s.idempotencyIndex = idx
 	s.lastStamp = stamp
+	s.lastSaved = append([]byte(nil), data...)
 	return nil
 }
 
@@ -275,8 +279,18 @@ func (s *stateStore) mergeExternalMembersLocked(diskBoards map[string]*Board) {
 	}
 }
 
+func (s *stateStore) rollback() {
+	boards, order, idx, err := parsePersistedState(s.lastSaved, s.maxIdempotencyEntries)
+	if err != nil {
+		return
+	}
+	s.boards = boards
+	s.idempotencyOrder = order
+	s.idempotencyIndex = idx
+}
+
 func (s *stateStore) save() error {
-	return s.withFileLock(true, func() error {
+	err := s.withFileLock(true, func() error {
 		diskStamp, err := statFileStamp(s.filePath)
 		if err != nil {
 			return err
@@ -305,8 +319,14 @@ func (s *stateStore) save() error {
 			return err
 		}
 		s.lastStamp = newStamp
+		s.lastSaved = data
 		return nil
 	})
+	if err != nil {
+		s.rollback()
+		return err
+	}
+	return nil
 }
 
 func idempotencyCompositeKey(principal, key string) string {

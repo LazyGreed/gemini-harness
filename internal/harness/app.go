@@ -46,6 +46,7 @@ import (
 // Application owns the initialized runtime subsystems and MCP dispatch/gateway pipeline.
 type Application struct {
 	cfgMu          sync.RWMutex
+	settingsMu     sync.Mutex
 	cfg            config.Config
 	configPath     string
 	cliOverrides   map[string]config.CLIOverride
@@ -331,7 +332,7 @@ func (app *Application) buildDispatcher(ops, published []dispatch.Operation, aud
 	d := dispatch.New(ops, published, map[string]dispatch.CallBackend{
 		"compute": app.callCompute, "code": app.callCompute, "read_file": app.readFile,
 		"jobs": app.callJobs, "locks": app.locks.Call, "teamboard": app.callTeamBoard, "workflow": app.CallWorkflow, "desktop": app.callDesktop,
-		"pty": app.pty.Call, "lsp": app.lsp.Call, "cdp": app.callCDP,
+		"pty": app.callPTY, "lsp": app.lsp.Call, "cdp": app.callCDP,
 		"checkpoint": app.checkpoint.Call, "codemode": app.codemode.Call,
 		"gitops": app.callGitOps, "search": app.search.Call, "piext": app.CallPiExt,
 		"piext_direct": app.callPiExtDirect, "pi_compat": app.callPiCompat,
@@ -369,10 +370,7 @@ func (app *Application) initCodeMode(cfg config.Config) {
 			if err != nil {
 				return nil, err
 			}
-			started := time.Now()
-			val, callErr := d.Execute(ctx, call, call.Op.ReadOnly)
-			d.RecordValue("operation", name, dispatch.CallSucceeded(val, callErr), started, val)
-			return val, callErr
+			return d.Execute(ctx, call, true)
 		},
 		func() []codemode.ToolSpec {
 			app.estopMu.Lock()
@@ -826,6 +824,9 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, allo
 	if err := app.compute.SetPolicy(string(app.ExecutionMode()), allowNetwork, allowGPU, allowGit); err != nil {
 		return err
 	}
+	if app.jobs != nil {
+		app.jobs.SetPolicy(allowNetwork, allowGPU)
+	}
 	if app.cdp != nil && trimmedCDPURL != "" {
 		if err := app.cdp.SetURL(trimmedCDPURL); err != nil {
 			return err
@@ -861,6 +862,7 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, allo
 		}
 	}
 	if persist && cfgPath != "" {
+		app.settingsMu.Lock()
 		patch := map[string]any{
 			"allow_network": allowNetwork,
 			"allow_gpu":     allowGPU,
@@ -870,6 +872,7 @@ func (app *Application) updatePolicy(allowNetwork, allowGPU, allowGit bool, allo
 			patch["cdp_url"] = strings.TrimRight(trimmedCDPURL, "/")
 		}
 		res, err := config.ApplyPatch(cfgSnapshot.WorkspaceRoot, cfgPath, "", patch, os.Getenv, cliOv, false)
+		app.settingsMu.Unlock()
 		if err != nil {
 			return fmt.Errorf("save config.toml: %w", err)
 		}
@@ -919,6 +922,8 @@ func (app *Application) PreviewSettings(expectedRevision string, patch map[strin
 // SaveSettings validates and atomically persists a partial configuration patch to config.toml.
 // Live-reloadable policy changes are applied immediately; if live apply fails, config.toml is rolled back.
 func (app *Application) SaveSettings(expectedRevision string, patch map[string]any) (config.PatchResult, error) {
+	app.settingsMu.Lock()
+	defer app.settingsMu.Unlock()
 	app.cfgMu.RLock()
 	cur := app.cfg
 	cfgPath := app.configPath
@@ -978,14 +983,22 @@ func (app *Application) ReloadConfig() error {
 	app.cfgMu.RLock()
 	cur := app.cfg
 	cfgPath := app.configPath
+	cliOv := app.cliOverrides
 	app.cfgMu.RUnlock()
-	next, _, err := config.Load(cur.WorkspaceRoot, cfgPath, os.Getenv)
+	prov, err := config.LoadWithProvenance(cur.WorkspaceRoot, cfgPath, os.Getenv, cliOv)
 	if err != nil {
 		if d := app.Dispatch(); d != nil {
 			d.Record("config_reload_error", "", false, time.Now())
 		}
 		return err
 	}
+	if err := prov.Effective.Validate(); err != nil {
+		if d := app.Dispatch(); d != nil {
+			d.Record("config_reload_error", "", false, time.Now())
+		}
+		return err
+	}
+	next := prov.Effective
 	if err := app.updatePolicy(next.AllowNetwork, next.AllowGPU, next.AllowGit, &next.AllowMachineRoute, &next.AllowBrowserCDP, &next.EnableSecretMasking, next.CDPURL, false); err != nil {
 		return err
 	}

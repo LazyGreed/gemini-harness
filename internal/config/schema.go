@@ -801,14 +801,17 @@ func (cfg Config) ValidateDetailed() ValidationResult {
 	if cfg.ToolMode != "compact" && cfg.ToolMode != "legacy" && cfg.ToolMode != "antigravity" {
 		addField("tool_mode", "must be compact, legacy, or antigravity")
 	}
+	if cfg.ToolProfile != "" && cfg.ToolProfile != "lean" && cfg.ToolProfile != "standard" && cfg.ToolProfile != "full" {
+		addField("tool_profile", "must be lean, standard, or full")
+	}
 	if !cfg.ExecutionMode.Valid() {
 		addField("execution_mode", "must be sandbox or host")
 	}
-	if cfg.DefaultTimeoutSec < 1 {
-		addField("default_timeout_sec", "must be at least 1 second")
+	if cfg.DefaultTimeoutSec < 1 || cfg.DefaultTimeoutSec > 86400 {
+		addField("default_timeout_sec", "must be between 1 and 86400 seconds")
 	}
-	if cfg.MaxTimeoutSec < 1 {
-		addField("max_timeout_sec", "must be at least 1 second")
+	if cfg.MaxTimeoutSec < 1 || cfg.MaxTimeoutSec > 604800 {
+		addField("max_timeout_sec", "must be between 1 and 604800 seconds")
 	} else if cfg.DefaultTimeoutSec >= 1 && cfg.MaxTimeoutSec < cfg.DefaultTimeoutSec {
 		addCross("max_timeout_sec must be greater than or equal to default_timeout_sec")
 	}
@@ -818,11 +821,11 @@ func (cfg Config) ValidateDetailed() ValidationResult {
 	if cfg.AuditMaxBytes < 1 {
 		addField("audit_max_bytes", "must be at least 1 byte")
 	}
-	if cfg.MaxRunningJobs < 0 {
-		addField("max_running_jobs", "must be 0 or greater")
+	if cfg.MaxRunningJobs < 0 || cfg.MaxRunningJobs > 256 {
+		addField("max_running_jobs", "must be between 0 and 256")
 	}
-	if cfg.MaxQueuedJobs < 0 {
-		addField("max_queued_jobs", "must be 0 or greater")
+	if cfg.MaxQueuedJobs < 0 || cfg.MaxQueuedJobs > 4096 {
+		addField("max_queued_jobs", "must be between 0 and 4096")
 	}
 	for _, root := range cfg.RepositoryRoots {
 		if !filepath.IsLocal(root) {
@@ -836,8 +839,8 @@ func (cfg Config) ValidateDetailed() ValidationResult {
 	if cfg.CuaJPEGQuality < 1 || cfg.CuaJPEGQuality > 100 {
 		addField("cua_jpeg_quality", "must be between 1 and 100")
 	}
-	if cfg.CuaMaxImageWidth < 1 {
-		addField("cua_max_image_width", "must be at least 1 pixel")
+	if cfg.CuaMaxImageWidth < 1 || cfg.CuaMaxImageWidth > 7680 {
+		addField("cua_max_image_width", "must be between 1 and 7680 pixels")
 	}
 	if cfg.CDPURL != "" {
 		if err := cdp.ValidateLoopbackURL(cfg.CDPURL); err != nil {

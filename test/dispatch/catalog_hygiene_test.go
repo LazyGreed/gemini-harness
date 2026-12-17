@@ -14,6 +14,7 @@ import (
 
 func TestCatalogHygieneAndAliases(t *testing.T) {
 	cfg := config.Default()
+	cfg.ExecutionMode = config.ModeHost
 	cfg.WorkspaceRoot = t.TempDir()
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = false
@@ -147,6 +148,7 @@ func TestCatalogHygieneAndAliases(t *testing.T) {
 
 func TestDescribeCompactTruncationAndActionSchemas(t *testing.T) {
 	cfg := config.Default()
+	cfg.ExecutionMode = config.ModeHost
 	cfg.WorkspaceRoot = t.TempDir()
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = false

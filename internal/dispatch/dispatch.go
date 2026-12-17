@@ -868,11 +868,28 @@ func (d *Dispatcher) sanitizeError(ctx context.Context, opName string, args map[
 	return err
 }
 
+func auditToolLabel(opName string, args map[string]any) string {
+	if opName != "browser_cdp" && !strings.HasPrefix(opName, "cua_") {
+		return opName
+	}
+	rawIntent := strings.TrimSpace(argutil.Str(args, "intent", ""))
+	if rawIntent == "" {
+		return opName
+	}
+	clean := strings.Join(strings.Fields(rawIntent), " ")
+	const maxIntentRunes = 160
+	if runes := []rune(clean); len(runes) > maxIntentRunes {
+		clean = string(runes[:maxIntentRunes])
+	}
+	return opName + " intent=" + clean
+}
+
 // Execute runs a PreparedCall through tool hooks, policy enforcement, project routing, backend dispatch, and receipt compaction.
 func (d *Dispatcher) Execute(ctx context.Context, call PreparedCall, auditCall bool) (value any, err error) {
 	if auditCall {
 		started := time.Now()
-		defer func() { d.RecordValue("operation", call.Op.Name, CallSucceeded(value, err), started, value) }()
+		auditTool := auditToolLabel(call.Op.Name, call.Args)
+		defer func() { d.RecordValue("operation", auditTool, CallSucceeded(value, err), started, value) }()
 	}
 	latchAttached := false
 	if !call.ReadOnly {

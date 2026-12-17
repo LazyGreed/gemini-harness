@@ -281,9 +281,10 @@ func DesktopCatalog(names map[string]bool) ([]Operation, error) {
 	if err != nil {
 		return nil, err
 	}
+	const intentDesc = "Optional human-readable explanation of why this action is being performed (recorded in audit metadata)."
 	ops := make([]Operation, 0, len(specs))
 	for _, spec := range specs {
-		args := make(map[string]Argument, len(spec.Arguments))
+		args := make(map[string]Argument, len(spec.Arguments)+1)
 		for k, def := range spec.Arguments {
 			args[k] = Argument{
 				Type:     def.Type,
@@ -293,12 +294,16 @@ func DesktopCatalog(names map[string]bool) ([]Operation, error) {
 				desktop:  def.Shape,
 			}
 		}
+		if _, hasIntent := args["intent"]; !hasIntent {
+			args["intent"] = Argument{Type: "string", Description: intentDesc}
+		}
+		inputSchema := injectOptionalStringProperty(spec.InputSchema, "intent", intentDesc)
 		ops = append(ops, Operation{
 			Name:             spec.Name,
 			Description:      spec.Description,
 			ReadOnly:         spec.ReadOnly,
 			Arguments:        args,
-			InputSchema:      spec.InputSchema,
+			InputSchema:      inputSchema,
 			runStepsSchema:   spec.RunStepsSchema,
 			backend:          "desktop",
 			hideFromDescribe: spec.HideFromDescribe,
@@ -306,6 +311,32 @@ func DesktopCatalog(names map[string]bool) ([]Operation, error) {
 		})
 	}
 	return ops, nil
+}
+
+func injectOptionalStringProperty(raw json.RawMessage, name, description string) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw
+	}
+	props, ok := doc["properties"].(map[string]any)
+	if !ok {
+		return raw
+	}
+	if _, exists := props[name]; exists {
+		return raw
+	}
+	props[name] = map[string]any{
+		"type":        "string",
+		"description": description,
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
 
 // HarnessCatalog returns the core harness operation definitions for the active execution mode.
@@ -426,8 +457,10 @@ func HarnessCatalog(defaultTimeout int, executionMode ...config.ExecutionMode) [
 			d("stash_action", "list").choices("", "list", "push", "pop", "apply", "drop"), d("include_untracked", false).described("Include untracked files for commit or stash."), s("stash_ref")),
 			"status diff log show blame", "branch commit fetch pull push tag stash"),
 		actions(signature("cdp", "browser_cdp", "Inspect and control local Chromium (CDP), LibreWolf/Firefox (WebDriver BiDi), or live open tabs via the browser-bridge WebExtension, with per-project isolation, accessibility snapshots, DOM diffing, console/network capture, screenshots, and responsive verification.", false,
-			d("action", "targets"), s("project_id"), s("target_id"), d("backend", "auto"), s("browser"), d("headless", true), d("new_tab", false), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("inline_image", false), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false), s("request_id"), i("max_bytes"), i("max_depth"), i("max_nodes"), d("interactive_only", false), d("include_warnings", true), optional("before", "object"), optional("after", "object"), array("viewports", "", 0, 16)),
-			"targets dom_snapshot capture_dom_snapshot dom_diff accessibility_snapshot console console_errors network network_body bridge_status", "launch close close_project close_tab resize navigate eval click type screenshot responsive_verify"),
+			d("action", "targets"), s("project_id"), s("target_id"), d("backend", "auto"), s("browser"), d("headless", true), d("new_tab", false), s("url"), s("expression"), s("selector"), s("text"), s("path"), d("inline_image", false), d("width", 1280), d("height", 720), optional("device_scale_factor", "number"), d("mobile", false), d("max_chars", 8000), d("limit", 50), d("clear", false), d("errors_only", false), s("request_id"), i("max_bytes"), i("max_depth"), i("max_nodes"), d("interactive_only", false), d("include_warnings", true), optional("before", "object"), optional("after", "object"), array("viewports", "", 0, 16),
+			optional("x", "number"), optional("y", "number"), optional("end_x", "number"), optional("end_y", "number"), s("coord_space").choices("normalized", "pixel").withBlankDefault(), optional("delta_x", "number"), optional("delta_y", "number"), s("key"), array("keys", "string", 0, 16), array("steps", "object", 0, 64), d("observe", false), d("include_screenshot", false), i("wait_ms"), s("intent").described("Optional human-readable explanation of why this action is being performed (recorded in audit metadata).")),
+			"targets dom_snapshot capture_dom_snapshot dom_diff accessibility_snapshot console console_errors network network_body bridge_status wait",
+			"launch close close_project close_tab resize navigate eval click double_click right_click hover drag_and_drop type scroll press_key hotkey go_back go_forward run_steps screenshot responsive_verify"),
 		signature("compute", "apply_patch", applyPatchDesc, false,
 			r("patch"), s("project_id").withAlias("project", false), d("dry_run", false), d("diagnostics", false)),
 		actions(signature("checkpoint", "checkpoint_manage", "Create, list, restore, or delete lightweight workspace file checkpoints for safe rollback.", false,
@@ -489,6 +522,9 @@ func PruneDisabledOperations(ops []Operation, cfg config.Config) []Operation {
 	filtered := make([]Operation, 0, len(ops))
 	for _, op := range ops {
 		if (cfg.DisableDesktop || !cfg.IsHostMode()) && op.backend == "desktop" {
+			continue
+		}
+		if !cfg.IsHostMode() && op.backend == "pty" {
 			continue
 		}
 		if !cfg.EnablePiExtensions && op.backend == "piext" {

@@ -279,10 +279,11 @@ func (m *Manager) resolveRemoteTarget(principal, action string, args map[string]
 	}
 	pid := strings.TrimSpace(argutil.Str(args, "participant_id", ""))
 	if pid != "" {
+		cleanPrincipal := strings.TrimSpace(principal)
 		m.mu.Lock()
 		rb, ok := m.remoteParticipants[pid]
 		m.mu.Unlock()
-		if ok {
+		if ok && (cleanPrincipal == "" || rb.Principal == cleanPrincipal) {
 			if rb.ParticipantID == "" {
 				rb.ParticipantID = pid
 			}

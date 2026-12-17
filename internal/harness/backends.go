@@ -823,6 +823,16 @@ func (app *Application) callPiExtDirect(ctx context.Context, name string, args m
 	return map[string]any{"ok": true, "tool": toolName, "result": val}, nil
 }
 
+func (app *Application) callPTY(ctx context.Context, name string, args map[string]any) (any, error) {
+	if !app.ExecutionMode().IsHost() {
+		return nil, errors.New(`pty_session is unavailable in sandbox mode; switch to execution_mode = "host" or use shell_exec`)
+	}
+	if app.pty == nil {
+		return nil, errors.New("pty_session is unavailable")
+	}
+	return app.pty.Call(ctx, name, args)
+}
+
 func (app *Application) callCDP(ctx context.Context, name string, args map[string]any) (any, error) {
 	if !app.Config().AllowBrowserCDP {
 		return nil, errors.New("browser_cdp is disabled by allow_browser_cdp=false policy (set allow_browser_cdp = true in config.toml to enable)")

@@ -333,6 +333,7 @@ func TestGitOpsShowBlameLogFiltersAndBranchRemote(t *testing.T) {
 
 func TestMonitorJobAndPTYStreams(t *testing.T) {
 	cfg := config.Default()
+	cfg.ExecutionMode = config.ModeHost
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = false
 	cfg.TrustedProxy = true
