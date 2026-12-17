@@ -633,6 +633,125 @@
   }
 
   /* ---------------- 5. CONNECTIONS ---------------- */
+  const clientSnippetState = {
+    catalog: [],
+    endpoint: "",
+    currentSnippet: "",
+    currentCLICommand: "",
+  };
+
+  async function loadClientCatalog() {
+    const targetSel = $("client-snippet-target");
+    if (!targetSel) return;
+    if (clientSnippetState.catalog.length > 0) {
+      await loadClientSnippet();
+      return;
+    }
+    try {
+      const d = await apiGet("/api/connections/clients");
+      clientSnippetState.catalog = d.clients || [];
+      targetSel.innerHTML = clientSnippetState.catalog
+        .map((c) => '<option value="' + esc(c.target) + '">' + esc(c.display_name) + '</option>')
+        .join("");
+      syncClientSnippetSelectors();
+      await loadClientSnippet();
+    } catch (err) {
+      const codeEl = $("client-snippet-code");
+      if (codeEl) codeEl.textContent = "Failed to load client list: " + err.message;
+    }
+  }
+
+  function syncClientSnippetSelectors() {
+    const targetSel = $("client-snippet-target");
+    const transportSel = $("client-snippet-transport");
+    const scopeSel = $("client-snippet-scope");
+    if (!targetSel || !transportSel || !scopeSel) return;
+    const info = clientSnippetState.catalog.find((c) => c.target === targetSel.value);
+    if (!info) return;
+
+    const prevTransport = transportSel.value;
+    const transports = info.transports || ["stdio"];
+    transportSel.innerHTML = transports
+      .map((t) => '<option value="' + esc(t) + '">' + esc(t) + '</option>')
+      .join("");
+    transportSel.value = transports.includes(prevTransport) ? prevTransport : (info.default_transport || transports[0]);
+
+    const prevScope = scopeSel.value;
+    const scopes = info.scopes || ["user"];
+    scopeSel.innerHTML = scopes
+      .map((s) => '<option value="' + esc(s) + '">' + esc(s) + '</option>')
+      .join("");
+    scopeSel.value = scopes.includes(prevScope) ? prevScope : (info.default_scope || scopes[0]);
+  }
+
+  async function loadClientSnippet() {
+    const targetSel = $("client-snippet-target");
+    const transportSel = $("client-snippet-transport");
+    const scopeSel = $("client-snippet-scope");
+    const codeEl = $("client-snippet-code");
+    const metaEl = $("client-snippet-meta");
+    const notesEl = $("client-snippet-notes");
+    const cmdBtn = $("btn-client-copy-cmd");
+    if (!targetSel || !codeEl) return;
+
+    const params = new URLSearchParams();
+    if (targetSel.value) params.set("target", targetSel.value);
+    if (transportSel && transportSel.value) params.set("transport", transportSel.value);
+    if (scopeSel && scopeSel.value) params.set("scope", scopeSel.value);
+    if (clientSnippetState.endpoint) params.set("url", clientSnippetState.endpoint);
+
+    try {
+      const d = await apiGet("/api/connections/client-snippet?" + params.toString());
+      const s = d.snippet || {};
+      clientSnippetState.currentSnippet = s.snippet || "";
+      clientSnippetState.currentCLICommand = s.cli_command || "";
+      codeEl.textContent = clientSnippetState.currentSnippet || "(empty snippet)";
+
+      const metaParts = [];
+      if (s.config_path) metaParts.push('<span>Config path: <code class="mono">' + esc(s.config_path) + '</code></span>');
+      if (s.cli_command) metaParts.push('<span>CLI: <code class="mono">' + esc(s.cli_command) + '</code></span>');
+      if (metaEl) metaEl.innerHTML = metaParts.join(" · ");
+      if (cmdBtn) cmdBtn.disabled = !clientSnippetState.currentCLICommand;
+
+      const notes = s.notes || [];
+      if (notesEl) {
+        notesEl.innerHTML = notes.length > 0
+          ? notes.map((n) => '<div>• ' + esc(n) + '</div>').join("")
+          : "";
+      }
+    } catch (err) {
+      clientSnippetState.currentSnippet = "";
+      clientSnippetState.currentCLICommand = "";
+      codeEl.textContent = "Failed to render snippet: " + err.message;
+      if (cmdBtn) cmdBtn.disabled = true;
+    }
+  }
+
+  async function copyClientText(text, label) {
+    const statusEl = $("client-snippet-status");
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      if (statusEl) {
+        statusEl.textContent = label + " copied";
+        setTimeout(() => { if (statusEl.textContent === label + " copied") statusEl.textContent = ""; }, 2000);
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = "Copy failed: " + err.message;
+    }
+  }
+
   async function loadConnections() {
     const grid = $("connections-grid");
     try {
@@ -642,6 +761,9 @@
       const cdp = d.cdp || {};
       const desk = d.desktop || {};
       const sess = d.sessions || {};
+      if (mcp.endpoint && (mcp.endpoint.startsWith("http://") || mcp.endpoint.startsWith("https://"))) {
+        clientSnippetState.endpoint = mcp.endpoint;
+      }
 
       grid.innerHTML =
         '<div class="panel"><div class="panel-header"><h2>MCP Gateway</h2><span class="pill ' + statusPillClass(mcp.status) + '">' + esc(mcp.status || "unknown") + '</span></div>' +
@@ -672,6 +794,7 @@
           '<tr><td class="muted">Active PTY sessions</td><td class="mono">' + esc(sess.pty_active || 0) + '</td></tr>' +
           '<tr><td class="muted">Running LSP servers</td><td class="mono">' + esc(sess.lsp_running || 0) + '</td></tr>' +
           '</tbody></table></div>';
+      await loadClientCatalog();
     } catch (err) {
       grid.innerHTML = '<div class="panel"><div class="diag-item danger"><div><strong>Failed to probe connections</strong><div class="muted">' + esc(err.message) + '</div></div></div></div>';
     }
@@ -1435,6 +1558,24 @@
     });
 
     $("btn-conn-refresh").addEventListener("click", loadConnections);
+    if ($("client-snippet-target")) {
+      $("client-snippet-target").addEventListener("change", () => {
+        syncClientSnippetSelectors();
+        loadClientSnippet();
+      });
+    }
+    if ($("client-snippet-transport")) {
+      $("client-snippet-transport").addEventListener("change", loadClientSnippet);
+    }
+    if ($("client-snippet-scope")) {
+      $("client-snippet-scope").addEventListener("change", loadClientSnippet);
+    }
+    if ($("btn-client-copy")) {
+      $("btn-client-copy").addEventListener("click", () => copyClientText(clientSnippetState.currentSnippet, "Snippet"));
+    }
+    if ($("btn-client-copy-cmd")) {
+      $("btn-client-copy-cmd").addEventListener("click", () => copyClientText(clientSnippetState.currentCLICommand, "CLI command"));
+    }
 
     document.querySelectorAll("#theme-switch [data-theme-opt]").forEach((btn) => {
       btn.addEventListener("click", () => applyTheme(btn.dataset.themeOpt));

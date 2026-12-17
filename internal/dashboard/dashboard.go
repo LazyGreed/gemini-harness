@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/clientcfg"
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 )
@@ -360,6 +361,12 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return map[string]any{"ok": true, "connections": []any{}}, nil
 		})
+	case "/api/connections/clients":
+		d.handleGET(w, r, func(_ context.Context) (any, error) {
+			return map[string]any{"ok": true, "clients": clientcfg.ListTargets()}, nil
+		})
+	case "/api/connections/client-snippet":
+		d.handleClientSnippet(w, r)
 	case "/api/settings":
 		d.handleGET(w, r, func(_ context.Context) (any, error) {
 			if d.actions == nil || d.actions.SettingsSnapshot == nil {
@@ -837,6 +844,55 @@ func writeDashJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
+}
+
+func (d *Dashboard) handleClientSnippet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeDashJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	q := r.URL.Query()
+	targetRaw := strings.TrimSpace(q.Get("target"))
+	if targetRaw == "" {
+		targetRaw = string(clientcfg.TargetAntigravity)
+	}
+	target, err := clientcfg.ParseTarget(targetRaw)
+	if err != nil {
+		writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var transport clientcfg.TransportKind
+	if raw := strings.TrimSpace(q.Get("transport")); raw != "" {
+		transport, err = clientcfg.ParseTransport(raw)
+		if err != nil {
+			writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	var scope clientcfg.Scope
+	if raw := strings.TrimSpace(q.Get("scope")); raw != "" {
+		scope, err = clientcfg.ParseScope(raw)
+		if err != nil {
+			writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	snap := d.snapshot(ctx)
+	res, err := clientcfg.Render(clientcfg.RenderOptions{
+		Target:        target,
+		Transport:     transport,
+		Scope:         scope,
+		EndpointURL:   strings.TrimSpace(q.Get("url")),
+		WorkspaceRoot: snap.WorkspaceRoot,
+	})
+	if err != nil {
+		writeDashJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeDashJSON(w, http.StatusOK, map[string]any{"ok": true, "snippet": res})
 }
 
 func hasForwardingHeaders(headers http.Header) bool {

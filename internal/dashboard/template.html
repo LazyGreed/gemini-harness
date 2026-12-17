@@ -284,6 +284,31 @@
         <div id="connections-grid" class="grid-2">
           <div class="panel"><p class="muted">Probing connections…</p></div>
         </div>
+
+        <div id="client-snippets-panel" class="panel" style="margin-top: 16px;">
+          <div class="panel-header">
+            <div>
+              <h2>Client Setup Snippets</h2>
+              <p class="muted" style="margin: 2px 0 0;">Read-only configuration snippets and CLI commands for local and remote MCP clients.</p>
+            </div>
+            <div class="toolbar">
+              <button id="btn-client-copy" type="button" class="btn btn-primary">Copy snippet</button>
+              <button id="btn-client-copy-cmd" type="button" class="btn" disabled>Copy CLI command</button>
+            </div>
+          </div>
+          <div class="toolbar" style="margin: 12px 0; flex-wrap: wrap; gap: 8px;">
+            <label class="muted" for="client-snippet-target">Client</label>
+            <select id="client-snippet-target" class="select" aria-label="Select MCP client"></select>
+            <label class="muted" for="client-snippet-transport">Transport</label>
+            <select id="client-snippet-transport" class="select" aria-label="Select transport"></select>
+            <label class="muted" for="client-snippet-scope">Scope</label>
+            <select id="client-snippet-scope" class="select" aria-label="Select scope"></select>
+            <span id="client-snippet-status" class="muted" aria-live="polite"></span>
+          </div>
+          <div id="client-snippet-meta" class="muted" style="margin-bottom: 8px;"></div>
+          <pre id="client-snippet-code" class="log-box" style="min-height: 120px; max-height: 360px;">Loading client snippets…</pre>
+          <div id="client-snippet-notes" class="muted" style="margin-top: 8px;"></div>
+        </div>
       </section>
 
       <!-- 6. SETTINGS -->
