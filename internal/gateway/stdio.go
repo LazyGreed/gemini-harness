@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
@@ -44,24 +45,42 @@ func ServeStdio(ctx context.Context, srv *Server, r io.Reader, w io.Writer) erro
 		return nil
 	}
 
-	lines := readStdioLines(r, MaxMCPBody)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	sw := &stdioWriter{w: w}
+	var wg sync.WaitGroup
+	finish := func(retErr error) error {
+		wg.Wait()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if retErr != nil {
+			return retErr
+		}
+		return sw.Err()
+	}
+
+	lines := readStdioLines(runCtx, r, MaxMCPBody)
 	for {
 		select {
-		case <-ctx.Done():
-			return nil
+		case <-runCtx.Done():
+			return finish(nil)
 		case line, ok := <-lines:
 			if !ok {
-				return nil
+				return finish(nil)
 			}
 			if line.err != nil {
 				if errors.Is(line.err, io.EOF) {
-					return nil
+					return finish(nil)
 				}
-				return fmt.Errorf("read stdio input: %w", line.err)
+				cancelRun()
+				return finish(fmt.Errorf("read stdio input: %w", line.err))
 			}
 			if line.tooLarge {
-				if err := writeStdioLine(w, marshalRPCError(nil, -32700, "Request exceeds maximum size")); err != nil {
-					return err
+				if err := sw.writeLine(marshalRPCError(nil, -32700, "Request exceeds maximum size")); err != nil {
+					cancelRun()
+					return finish(err)
 				}
 				continue
 			}
@@ -69,13 +88,21 @@ func ServeStdio(ctx context.Context, srv *Server, r io.Reader, w io.Writer) erro
 			if len(trimmed) == 0 {
 				continue
 			}
-			out, hasOut := handleStdioPayload(ctx, srv, trimmed)
-			if !hasOut {
+			if handleStdioCancellationFastPath(srv, trimmed) {
 				continue
 			}
-			if err := writeStdioLine(w, out); err != nil {
-				return err
-			}
+			payload := trimmed
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				out, hasOut := handleStdioPayload(runCtx, srv, payload)
+				if !hasOut || runCtx.Err() != nil {
+					return
+				}
+				if err := sw.writeLine(out); err != nil {
+					cancelRun()
+				}
+			}()
 		}
 	}
 }
@@ -106,10 +133,14 @@ func StdioProxy(ctx context.Context, endpoint, bearerToken string, r io.Reader, 
 		},
 	}
 
-	lines := readStdioLines(r, MaxMCPBody)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	session := &stdioProxySession{}
+	lines := readStdioLines(runCtx, r, MaxMCPBody)
 	for {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			return nil
 		case line, ok := <-lines:
 			if !ok {
@@ -137,7 +168,7 @@ func StdioProxy(ctx context.Context, endpoint, bearerToken string, r io.Reader, 
 				}
 				continue
 			}
-			if err := proxyStdioPayload(ctx, client, trimmedEndpoint, bearerToken, trimmed, w); err != nil {
+			if err := proxyStdioPayload(runCtx, client, trimmedEndpoint, bearerToken, session, trimmed, w); err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -147,19 +178,30 @@ func StdioProxy(ctx context.Context, endpoint, bearerToken string, r io.Reader, 
 	}
 }
 
-func readStdioLines(r io.Reader, maxBytes int) <-chan stdioLine {
+func readStdioLines(ctx context.Context, r io.Reader, maxBytes int) <-chan stdioLine {
 	ch := make(chan stdioLine)
 	go func() {
 		defer close(ch)
 		br := bufio.NewReaderSize(r, 64*1024)
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			data, tooLarge, err := readBoundedLine(br, maxBytes)
 			if len(data) > 0 || tooLarge {
-				ch <- stdioLine{data: data, tooLarge: tooLarge}
+				select {
+				case ch <- stdioLine{data: data, tooLarge: tooLarge}:
+				case <-ctx.Done():
+					return
+				}
 			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) {
-					ch <- stdioLine{err: err}
+					select {
+					case ch <- stdioLine{err: err}:
+					case <-ctx.Done():
+						return
+					}
 				}
 				return
 			}
@@ -192,6 +234,21 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 		}
 		return buf, tooLarge, nil
 	}
+}
+
+func handleStdioCancellationFastPath(srv *Server, trimmed []byte) bool {
+	if len(trimmed) == 0 || trimmed[0] != '{' || !utf8.Valid(trimmed) || !json.Valid(trimmed) || !hasUniqueRPCKeys(trimmed) {
+		return false
+	}
+	var message RPCMessage
+	if json.Unmarshal(trimmed, &message) != nil || !message.valid() {
+		return false
+	}
+	if message.Method != "notifications/cancelled" {
+		return false
+	}
+	srv.handleCancellation(stdioPrincipal, message.Params)
+	return true
 }
 
 func handleStdioPayload(ctx context.Context, srv *Server, trimmed []byte) ([]byte, bool) {
@@ -251,7 +308,45 @@ func dispatchStdioMessage(ctx context.Context, srv *Server, raw []byte) ([]byte,
 	return compactJSONLine(body), true
 }
 
-func proxyStdioPayload(ctx context.Context, client *http.Client, endpoint, bearerToken string, trimmed []byte, w io.Writer) error {
+type stdioProxySession struct {
+	sessionID       string
+	protocolVersion string
+}
+
+func (s *stdioProxySession) applyHeaders(req *http.Request) {
+	if s == nil {
+		return
+	}
+	if s.sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", s.sessionID)
+	}
+	if s.protocolVersion != "" {
+		req.Header.Set("MCP-Protocol-Version", s.protocolVersion)
+	}
+}
+
+func (s *stdioProxySession) captureResponseHeaders(h http.Header) {
+	if s == nil || h == nil {
+		return
+	}
+	if id := strings.TrimSpace(h.Get("Mcp-Session-Id")); id != "" {
+		s.sessionID = id
+	}
+	if ver := strings.TrimSpace(h.Get("MCP-Protocol-Version")); ver != "" {
+		s.protocolVersion = ver
+	}
+}
+
+func (s *stdioProxySession) captureInitializeFrame(frame []byte) {
+	if s == nil {
+		return
+	}
+	if ver := extractInitializeProtocolVersion(frame); ver != "" {
+		s.protocolVersion = ver
+	}
+}
+
+func proxyStdioPayload(ctx context.Context, client *http.Client, endpoint, bearerToken string, session *stdioProxySession, trimmed []byte, w io.Writer) error {
 	if trimmed[0] == '[' {
 		var rawBatch []json.RawMessage
 		if err := json.Unmarshal(trimmed, &rawBatch); err != nil || len(rawBatch) == 0 {
@@ -259,18 +354,15 @@ func proxyStdioPayload(ctx context.Context, client *http.Client, endpoint, beare
 		}
 		responses := make([]json.RawMessage, 0, len(rawBatch))
 		for _, item := range rawBatch {
-			frames, err := forwardStdioHTTP(ctx, client, endpoint, bearerToken, bytes.TrimSpace(item))
-			if err != nil {
-				return err
-			}
-			for _, frame := range frames {
+			err := forwardStdioHTTP(ctx, client, endpoint, bearerToken, session, bytes.TrimSpace(item), func(frame []byte) error {
 				if isRPCNotification(frame) {
-					if err := writeStdioLine(w, frame); err != nil {
-						return err
-					}
-					continue
+					return writeStdioLine(w, frame)
 				}
 				responses = append(responses, json.RawMessage(frame))
+				return nil
+			})
+			if err != nil {
+				return err
 			}
 		}
 		if len(responses) == 0 {
@@ -283,55 +375,59 @@ func proxyStdioPayload(ctx context.Context, client *http.Client, endpoint, beare
 		return writeStdioLine(w, encoded)
 	}
 
-	frames, err := forwardStdioHTTP(ctx, client, endpoint, bearerToken, trimmed)
-	if err != nil {
-		return err
-	}
-	for _, frame := range frames {
-		if err := writeStdioLine(w, frame); err != nil {
-			return err
-		}
-	}
-	return nil
+	return forwardStdioHTTP(ctx, client, endpoint, bearerToken, session, trimmed, func(frame []byte) error {
+		return writeStdioLine(w, frame)
+	})
 }
 
-func forwardStdioHTTP(ctx context.Context, client *http.Client, endpoint, bearerToken string, payload []byte) ([][]byte, error) {
+func forwardStdioHTTP(ctx context.Context, client *http.Client, endpoint, bearerToken string, session *stdioProxySession, payload []byte, onFrame func([]byte) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("build stdio proxy request: %w", err)
+		return fmt.Errorf("build stdio proxy request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if token := strings.TrimSpace(bearerToken); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	session.applyHeaders(req)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("forward stdio request to %s: %w", endpoint, err)
+		return fmt.Errorf("forward stdio request to %s: %w", endpoint, err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyResponseSize+1))
-	if err != nil {
-		return nil, fmt.Errorf("read stdio proxy response: %w", err)
-	}
-	if len(body) > maxProxyResponseSize {
-		return [][]byte{marshalRPCError(extractRequestID(payload), -32000, "Upstream response exceeds size limit")}, nil
-	}
+	session.captureResponseHeaders(resp.Header)
 
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-		return nil, nil
+		return nil
+	}
+
+	isInit := isInitializeRequest(payload)
+	emit := func(frame []byte) error {
+		if isInit {
+			session.captureInitializeFrame(frame)
+		}
+		return onFrame(frame)
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if mediaType == "text/event-stream" {
-		return extractSSEDataFrames(body), nil
+		return streamSSEDataFrames(resp.Body, payload, emit)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyResponseSize+1))
+	if err != nil {
+		return fmt.Errorf("read stdio proxy response: %w", err)
+	}
+	if len(body) > maxProxyResponseSize {
+		return emit(marshalRPCError(extractRequestID(payload), -32000, "Upstream response exceeds size limit"))
 	}
 
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && json.Valid(trimmed) {
-		return [][]byte{compactJSONLine(trimmed)}, nil
+		return emit(compactJSONLine(trimmed))
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
@@ -339,47 +435,79 @@ func forwardStdioHTTP(ctx context.Context, client *http.Client, endpoint, bearer
 		if msg == "" {
 			msg = http.StatusText(resp.StatusCode)
 		}
-		return [][]byte{marshalRPCError(extractRequestID(payload), -32000, fmt.Sprintf("Upstream HTTP %d: %s", resp.StatusCode, msg))}, nil
+		return emit(marshalRPCError(extractRequestID(payload), -32000, fmt.Sprintf("Upstream HTTP %d: %s", resp.StatusCode, msg)))
 	}
-	return nil, nil
+	return nil
 }
 
-func extractSSEDataFrames(body []byte) [][]byte {
-	var frames [][]byte
+func streamSSEDataFrames(r io.Reader, payload []byte, onFrame func([]byte) error) error {
+	br := bufio.NewReaderSize(r, 64*1024)
 	var dataLines [][]byte
-	flush := func() {
+	eventBytes := 0
+
+	flush := func() error {
 		if len(dataLines) == 0 {
-			return
+			return nil
 		}
 		joined := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
 		dataLines = dataLines[:0]
+		eventBytes = 0
 		if len(joined) == 0 || !json.Valid(joined) {
-			return
+			return nil
 		}
-		frames = append(frames, compactJSONLine(joined))
+		return onFrame(compactJSONLine(joined))
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxProxyResponseSize)
-	for scanner.Scan() {
-		line := bytes.TrimSuffix(scanner.Bytes(), []byte("\r"))
-		if len(line) == 0 {
-			flush()
-			continue
+	for {
+		rawLine, tooLarge, err := readBoundedLine(br, maxProxyResponseSize)
+		if tooLarge {
+			return onFrame(marshalRPCError(extractRequestID(payload), -32000, "Upstream response exceeds size limit"))
 		}
-		if line[0] == ':' {
-			continue
-		}
-		if bytes.HasPrefix(line, []byte("data:")) {
-			val := line[len("data:"):]
-			if len(val) > 0 && val[0] == ' ' {
-				val = val[1:]
+		if len(rawLine) > 0 {
+			line := bytes.TrimSuffix(rawLine, []byte("\n"))
+			line = bytes.TrimSuffix(line, []byte("\r"))
+			if len(line) == 0 {
+				if flushErr := flush(); flushErr != nil {
+					return flushErr
+				}
+			} else if line[0] != ':' && bytes.HasPrefix(line, []byte("data:")) {
+				val := line[len("data:"):]
+				if len(val) > 0 && val[0] == ' ' {
+					val = val[1:]
+				}
+				eventBytes += len(val) + 1
+				if eventBytes > maxProxyResponseSize {
+					return onFrame(marshalRPCError(extractRequestID(payload), -32000, "Upstream response exceeds size limit"))
+				}
+				dataLines = append(dataLines, bytes.Clone(val))
 			}
-			dataLines = append(dataLines, bytes.Clone(val))
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return flush()
+			}
+			return fmt.Errorf("read stdio proxy SSE stream: %w", err)
 		}
 	}
-	flush()
-	return frames
+}
+
+func isInitializeRequest(payload []byte) bool {
+	var msg struct {
+		Method string `json:"method"`
+	}
+	return json.Unmarshal(payload, &msg) == nil && msg.Method == "initialize"
+}
+
+func extractInitializeProtocolVersion(frame []byte) string {
+	var resp struct {
+		Result struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(frame, &resp) != nil {
+		return ""
+	}
+	return strings.TrimSpace(resp.Result.ProtocolVersion)
 }
 
 func isRPCNotification(frame []byte) bool {
@@ -429,6 +557,31 @@ func marshalRPCError(id json.RawMessage, code int, message string) []byte {
 		return []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}`)
 	}
 	return encoded
+}
+
+type stdioWriter struct {
+	mu  sync.Mutex
+	w   io.Writer
+	err error
+}
+
+func (sw *stdioWriter) writeLine(line []byte) error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if sw.err != nil {
+		return sw.err
+	}
+	if err := writeStdioLine(sw.w, line); err != nil {
+		sw.err = err
+		return err
+	}
+	return nil
+}
+
+func (sw *stdioWriter) Err() error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.err
 }
 
 func writeStdioLine(w io.Writer, line []byte) error {
