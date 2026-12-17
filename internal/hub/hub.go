@@ -459,6 +459,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.proxyFor(username, sock).ServeHTTP(w, r)
 }
 
+func defaultPortForScheme(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
 func (s *Server) allowedHost(raw string) bool {
 	u, ok := oauth.ParseAuthority(strings.ToLower(strings.TrimSpace(raw)))
 	if !ok {
@@ -472,10 +483,19 @@ func (s *Server) allowedHost(raw string) bool {
 	s.mu.Unlock()
 	if pubRaw != "" {
 		if pubU, err := url.Parse(pubRaw); err == nil && pubU.Host != "" {
-			if strings.EqualFold(u.Host, pubU.Host) {
-				return true
+			if !strings.EqualFold(u.Hostname(), pubU.Hostname()) {
+				return false
 			}
-			if pubU.Port() == "" && u.Port() == "" && strings.EqualFold(u.Hostname(), pubU.Hostname()) {
+			defPort := defaultPortForScheme(pubU.Scheme)
+			pubPort := pubU.Port()
+			if pubPort == "" {
+				pubPort = defPort
+			}
+			reqPort := u.Port()
+			if reqPort == "" {
+				reqPort = defPort
+			}
+			if reqPort == pubPort {
 				return true
 			}
 		}

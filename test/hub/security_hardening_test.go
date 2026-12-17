@@ -67,6 +67,117 @@ func TestHubHealthzMinimalAndHostValidation(t *testing.T) {
 	}
 }
 
+func TestHubAllowedHostDefaultPorts(t *testing.T) {
+	cases := []struct {
+		name      string
+		publicURL string
+		host      string
+		wantCode  int
+	}{
+		{
+			name:      "https omits port allows bare host",
+			publicURL: "https://hub.example.com",
+			host:      "hub.example.com",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "https omits port allows explicit 443",
+			publicURL: "https://hub.example.com",
+			host:      "hub.example.com:443",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "https omits port allows uppercase host with 443",
+			publicURL: "https://hub.example.com",
+			host:      "HUB.EXAMPLE.COM:443",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "https omits port rejects 80",
+			publicURL: "https://hub.example.com",
+			host:      "hub.example.com:80",
+			wantCode:  http.StatusForbidden,
+		},
+		{
+			name:      "https omits port rejects non-default port",
+			publicURL: "https://hub.example.com",
+			host:      "hub.example.com:8443",
+			wantCode:  http.StatusForbidden,
+		},
+		{
+			name:      "https explicit 443 allows bare host",
+			publicURL: "https://hub.example.com:443",
+			host:      "hub.example.com",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "https explicit 443 allows explicit 443",
+			publicURL: "https://hub.example.com:443",
+			host:      "hub.example.com:443",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "http omits port allows bare host",
+			publicURL: "http://hub.example.com",
+			host:      "hub.example.com",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "http omits port allows explicit 80",
+			publicURL: "http://hub.example.com",
+			host:      "hub.example.com:80",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "http omits port rejects 443",
+			publicURL: "http://hub.example.com",
+			host:      "hub.example.com:443",
+			wantCode:  http.StatusForbidden,
+		},
+		{
+			name:      "https custom port requires matching port",
+			publicURL: "https://hub.example.com:8443",
+			host:      "hub.example.com:8443",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "https custom port rejects bare host",
+			publicURL: "https://hub.example.com:8443",
+			host:      "hub.example.com",
+			wantCode:  http.StatusForbidden,
+		},
+		{
+			name:      "https custom port rejects 443",
+			publicURL: "https://hub.example.com:8443",
+			host:      "hub.example.com:443",
+			wantCode:  http.StatusForbidden,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := hub.New(hub.Config{
+				Listen:     "127.0.0.1:8765",
+				PublicURL:  tc.publicURL,
+				SocketDir:  t.TempDir(),
+				AllowUsers: []string{"alice"},
+				MinUID:     1000,
+				LookupUID:  func(string) (int, error) { return 1001, nil },
+			})
+			if err != nil {
+				t.Fatalf("hub.New: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "http://placeholder/healthz", nil)
+			req.Host = tc.host
+			srv.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("Host=%q PublicURL=%q: got %d, want %d (body=%q)", tc.host, tc.publicURL, rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestHubRefreshTokenReuseRevokesFamilyAndTokenRateLimited(t *testing.T) {
 	dir := t.TempDir()
 	cfg := hub.Config{

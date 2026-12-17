@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 const defaultCheckTimeout = 5 * time.Second
@@ -217,7 +218,29 @@ func hasRawBearerSecret(entry map[string]any) bool {
 	return false
 }
 
+func withNetguardRedirectCheck(client *http.Client) *http.Client {
+	if client == nil {
+		client = &http.Client{Timeout: defaultCheckTimeout}
+	}
+	cloned := *client
+	origCheckRedirect := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("clientcfg: stopped after 10 redirects")
+		}
+		if err := netguard.ValidateFetchURL(req.Context(), req.URL); err != nil {
+			return fmt.Errorf("clientcfg: redirect target blocked: %w", err)
+		}
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+		return nil
+	}
+	return &cloned
+}
+
 func checkEndpointReachability(ctx context.Context, client *http.Client, rawURL string, result *CheckResult) {
+	client = withNetguardRedirectCheck(client)
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		result.Checks = append(result.Checks, CheckItem{
