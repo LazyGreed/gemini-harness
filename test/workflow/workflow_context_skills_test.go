@@ -1,4 +1,4 @@
-package workflow
+package workflow_test
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
 func writeTestFile(t *testing.T, path, content string) {
@@ -20,7 +22,7 @@ func writeTestFile(t *testing.T, path, content string) {
 	}
 }
 
-func callWorkflow(t *testing.T, m *Manager, tool string, args map[string]any) map[string]any {
+func callWorkflow(t *testing.T, m *workflow.Manager, tool string, args map[string]any) map[string]any {
 	t.Helper()
 	res, err := m.Call(context.Background(), tool, args)
 	if err != nil {
@@ -89,7 +91,7 @@ func TestSkillManageFrontmatterValidationWarnings(t *testing.T) {
 	writeTestFile(t, filepath.Join(ws, "skills", "valid-skill", "SKILL.md"),
 		"---\nname: valid-skill\ndescription: properly structured skill\n---\nValid body.\n")
 
-	m, err := New(ws, nil)
+	m, err := workflow.New(ws, nil)
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
@@ -179,7 +181,7 @@ func TestWorkspaceBootstrapEffectiveContextPrecedenceOrder(t *testing.T) {
 	// Empty project with no guidance files of its own.
 	emptyWS := t.TempDir()
 
-	m, err := New(ws, nil)
+	m, err := workflow.New(ws, nil)
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
@@ -219,7 +221,7 @@ func TestWorkspaceBootstrapEffectiveContextPrecedenceOrder(t *testing.T) {
 	}
 
 	// Verify deterministic precedence_order even when no guidance files exist.
-	mEmpty, err := New(emptyWS, nil)
+	mEmpty, err := workflow.New(emptyWS, nil)
 	if err != nil {
 		t.Fatalf("New empty manager: %v", err)
 	}
@@ -235,9 +237,9 @@ func TestWorkspaceBootstrapEffectiveContextPrecedenceOrder(t *testing.T) {
 	}
 
 	// Verify EffectiveContext JSON round-trip preserves PrecedenceOrder, Documents, and MergedContent.
-	ec := EffectiveContext{
+	ec := workflow.EffectiveContext{
 		PrecedenceOrder: wantOrder,
-		Documents: map[string]ContextDocument{
+		Documents: map[string]workflow.ContextDocument{
 			"AGENTS.md": {Source: "project", Content: "A"},
 			"CLAUDE.md": {Source: "root", Content: "C"},
 		},
@@ -247,7 +249,7 @@ func TestWorkspaceBootstrapEffectiveContextPrecedenceOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal EffectiveContext: %v", err)
 	}
-	var decoded EffectiveContext
+	var decoded workflow.EffectiveContext
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("unmarshal EffectiveContext: %v", err)
 	}
@@ -290,7 +292,7 @@ func TestSkillManageStrictYAMLFrontmatterValidation(t *testing.T) {
 	writeTestFile(t, filepath.Join(ws, "skills", "valid-block-skill", "SKILL.md"),
 		"---\nname: valid-block-skill\ndescription: |-\n  first line\n  second line\n---\nBody.\n")
 
-	m, err := New(ws, nil)
+	m, err := workflow.New(ws, nil)
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}

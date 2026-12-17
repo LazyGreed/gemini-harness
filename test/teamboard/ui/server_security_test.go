@@ -1,4 +1,4 @@
-package ui
+package ui_test
 
 import (
 	"bytes"
@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/teamboard"
+	"github.com/LazyGreed/gemini-harness/internal/teamboard/ui"
 )
 
 func TestNewServerRejectsAllowNonLoopbackWithoutAuthToken(t *testing.T) {
@@ -17,7 +18,7 @@ func TestNewServerRejectsAllowNonLoopbackWithoutAuthToken(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = mgr.Close() })
 
-	_, err = NewLocalServer(mgr, ServerOptions{
+	_, err = ui.NewLocalServer(mgr, ui.ServerOptions{
 		Host:             "0.0.0.0:8768",
 		AllowNonLoopback: true,
 	})
@@ -36,7 +37,7 @@ func TestAllowNonLoopbackRequiresAuthOnUIAndAPI(t *testing.T) {
 	const opToken = "operator-secret-token-xyz"
 	const host = "10.0.0.5:8768"
 
-	srv, err := NewLocalServer(mgr, ServerOptions{
+	srv, err := ui.NewLocalServer(mgr, ui.ServerOptions{
 		Host:             host,
 		AllowNonLoopback: true,
 		AuthToken:        opToken,

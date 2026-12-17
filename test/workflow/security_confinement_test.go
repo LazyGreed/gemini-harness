@@ -1,4 +1,4 @@
-package workflow
+package workflow_test
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/LazyGreed/gemini-harness/internal/safefs"
+	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
 func TestUserDirRejectsAbsSymlinkToProtectedPaths(t *testing.T) {
@@ -21,17 +21,17 @@ func TestUserDirRejectsAbsSymlinkToProtectedPaths(t *testing.T) {
 	writeTestFile(t, filepath.Join(ws, ".git", "AGENTS.md"), "SECRET_GIT_SENTINEL\n")
 	writeTestFile(t, filepath.Join(ws, ".wt", "work1", "AGENTS.md"), "SECRET_WT_SENTINEL\n")
 
-	m, err := New(ws, nil)
+	m, err := workflow.New(ws, nil)
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
 
 	cases := []struct {
-		name      string
-		target    string
-		wantSub   string
-		subChild  string
+		name     string
+		target   string
+		wantSub  string
+		subChild string
 	}{
 		{name: "private", target: filepath.Join(ws, ".harness", "private"), wantSub: "private harness"},
 		{name: "harness", target: filepath.Join(ws, ".harness"), wantSub: "restricted"},
@@ -106,20 +106,52 @@ func TestUserDirRejectsRelativeEscapeAndAllowsWorktreeWhenEnabled(t *testing.T) 
 		t.Fatalf("mkdir wt: %v", err)
 	}
 
-	m, err := New(ws, nil)
+	m, err := workflow.New(ws, nil)
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
 
-	if _, err := m.store.userDir("escape-link", false); err == nil {
-		t.Fatalf("expected userDir to reject relative symlink escaping workspace")
+	ctx := context.Background()
+	// Relative symlink escaping workspace must be rejected by project_manage.
+	if _, err := m.Call(ctx, "project_manage", map[string]any{
+		"action":     "upsert",
+		"project_id": "escape-proj",
+		"name":       "Escape",
+		"root_path":  "escape-link",
+	}); err == nil {
+		t.Fatalf("expected project_manage to reject relative symlink escaping workspace")
 	}
-	if _, err := m.store.userDir(filepath.Join(".wt", "wt1"), false); err == nil {
-		t.Fatalf("expected userDir(allowWorktree=false) to reject .wt path")
+
+	// .wt path must be rejected for normal project roots.
+	if _, err := m.Call(ctx, "project_manage", map[string]any{
+		"action":     "upsert",
+		"project_id": "wt-proj",
+		"name":       "WT",
+		"root_path":  filepath.Join(".wt", "wt1"),
+	}); err == nil {
+		t.Fatalf("expected project_manage to reject .wt path")
 	}
-	if got, err := m.store.userDir(filepath.Join(".wt", "wt1"), true); err != nil || got != filepath.Join(".wt", "wt1") {
-		t.Fatalf("expected userDir(allowWorktree=true) to allow .wt path, got %q, err=%v", got, err)
+
+	// Worktree-enabled operations (worktree_manage create + status) operate cleanly under .wt.
+	repo := filepath.Join(ws, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	initTestRepo(t, repo)
+	wtRes, err := m.Call(ctx, "worktree_manage", map[string]any{
+		"action":    "create",
+		"repo_path": "repo",
+		"task_id":   "wt-task",
+		"stream_id": "s1",
+		"kind":      "stream",
+	})
+	if err != nil {
+		t.Fatalf("expected worktree_manage create under .wt to succeed, got %v", err)
+	}
+	wt := decodeAs[workflow.WorktreeResult](t, wtRes)
+	if !strings.Contains(wt.Worktree, ".wt") {
+		t.Fatalf("expected created worktree under .wt, got %q", wt.Worktree)
 	}
 }
 
@@ -146,29 +178,34 @@ func TestGuidanceAndReadBoundRejectParentAndLeafSymlinks(t *testing.T) {
 		t.Fatalf("symlink AGENTS.md: %v", err)
 	}
 
-	m, err := New(ws, nil)
+	m, err := workflow.New(ws, nil)
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	wsSvc := workspaceService{m: m}
 
-	// Direct readDirBounded on symlinked absolute dir must fail.
-	if _, err := wsSvc.readDirBounded(extLink, 32); err == nil {
-		t.Fatalf("expected readDirBounded to reject symlinked absolute directory")
+	ctx := context.Background()
+	// Registering symlinked directory pointing to .harness/private must fail.
+	if _, err := m.Call(ctx, "project_manage", map[string]any{
+		"action":     "upsert",
+		"project_id": "priv-link",
+		"name":       "Priv Link",
+		"root_path":  extLink,
+	}); err == nil {
+		t.Fatalf("expected project_manage to reject symlinked private dir")
 	}
-	// Direct readBound on file under symlinked absolute dir must fail.
-	if _, err := m.store.readBound(filepath.Join(extLink, "AGENTS.md"), maxContextFile); err == nil {
-		t.Fatalf("expected readBound to reject file under symlinked absolute directory")
+
+	// Registering real external project succeeds, and workspace_bootstrap MUST reject symlinked leaf AGENTS.md.
+	if _, err := m.Call(ctx, "project_manage", map[string]any{
+		"action":     "upsert",
+		"project_id": "real-proj",
+		"name":       "Real Proj",
+		"root_path":  extProj,
+	}); err != nil {
+		t.Fatalf("upsert real-proj: %v", err)
 	}
-	// Direct readBound on symlinked leaf file in real external project must fail.
-	if _, err := m.store.readBound(filepath.Join(extProj, "AGENTS.md"), maxContextFile); err == nil {
-		t.Fatalf("expected readBound to reject symlinked leaf file")
-	}
-	// matchProjectForPath must return nil for protected .harness/private paths.
-	ps := projectService{m: m}
-	if got := ps.matchProjectForPath(filepath.Join(extLink, "AGENTS.md")); got != nil {
-		t.Fatalf("expected matchProjectForPath to return nil for private symlink path, got %+v", got)
+	if _, err := m.Call(ctx, "workspace_bootstrap", map[string]any{"project_id": "real-proj"}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("expected workspace_bootstrap to reject symlinked leaf AGENTS.md, got err=%v", err)
 	}
 }
 
@@ -201,9 +238,6 @@ func TestExternalSkillDirRejectsProtectedTargetsAndSymlinkReads(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatalf("symlink %s: %v", name, err)
 		}
-		if _, err := resolveExternalSkillDir(link); err == nil {
-			t.Fatalf("expected resolveExternalSkillDir to reject %s -> %s", name, target)
-		}
 	}
 
 	// Also create a benign external skill with a symlinked file and symlinked subdir inside it.
@@ -218,25 +252,8 @@ func TestExternalSkillDirRejectsProtectedTargetsAndSymlinkReads(t *testing.T) {
 		t.Fatalf("symlink linkeddir: %v", err)
 	}
 
-	// Test readFileInExternalRoot directly with root-anchored O_NOFOLLOW.
-	rootFS, err := safefs.OpenRoot(goodSkill)
-	if err != nil {
-		t.Fatalf("OpenRoot: %v", err)
-	}
-	defer rootFS.Close()
-
-	if data, err := readFileInExternalRoot(rootFS, "references/ok.md"); err != nil || string(data) != "OK_REF\n" {
-		t.Fatalf("expected regular file read to succeed, got %q, err=%v", string(data), err)
-	}
-	if _, err := readFileInExternalRoot(rootFS, "references/leak.md"); err == nil {
-		t.Fatalf("expected readFileInExternalRoot to reject symlinked leaf file")
-	}
-	if _, err := readFileInExternalRoot(rootFS, "linkeddir/secret.md"); err == nil {
-		t.Fatalf("expected readFileInExternalRoot to reject symlinked parent directory")
-	}
-
 	// End-to-end via Manager: protected symlinked user skills must not be readable or listed as valid.
-	m, err := New(ws, nil)
+	m, err := workflow.New(ws, nil)
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
@@ -251,7 +268,7 @@ func TestExternalSkillDirRejectsProtectedTargetsAndSymlinkReads(t *testing.T) {
 		}
 	}
 
-	// Benign external skill remains readable, while its symlinked reference file is rejected.
+	// Benign external skill and its regular reference file remain readable.
 	got := callWorkflow(t, m, "skill_manage", map[string]any{
 		"action": "read",
 		"name":   "good-skill",
@@ -259,11 +276,28 @@ func TestExternalSkillDirRejectsProtectedTargetsAndSymlinkReads(t *testing.T) {
 	if content, _ := got["content"].(string); !strings.Contains(content, "GOOD_BODY") {
 		t.Fatalf("expected good-skill content, got %v", got)
 	}
+	okRef := callWorkflow(t, m, "skill_manage", map[string]any{
+		"action": "read_file",
+		"name":   "good-skill",
+		"path":   "references/ok.md",
+	})
+	if content, _ := okRef["content"].(string); content != "OK_REF\n" {
+		t.Fatalf("expected regular reference file content, got %v", okRef)
+	}
+
+	// Symlinked reference file and symlinked subdirectory inside external skill must be rejected.
 	if _, err := m.Call(context.Background(), "skill_manage", map[string]any{
 		"action": "read_file",
 		"name":   "good-skill",
 		"path":   "references/leak.md",
 	}); err == nil {
 		t.Fatalf("expected skill_manage(read_file) to reject symlinked reference file")
+	}
+	if _, err := m.Call(context.Background(), "skill_manage", map[string]any{
+		"action": "read_file",
+		"name":   "good-skill",
+		"path":   "linkeddir/secret.md",
+	}); err == nil {
+		t.Fatalf("expected skill_manage(read_file) to reject symlinked parent directory")
 	}
 }

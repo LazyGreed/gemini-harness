@@ -5,14 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/teamboard"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestTeamBoardLocalPingPiggybackAndSeenReceipts(t *testing.T) {
@@ -146,7 +149,21 @@ func TestTeamBoardRemotePingPiggybackAndSeenAck(t *testing.T) {
 	if _, err := remoteMgr.AddMemberWithToken("ops", "agent@remote", "Agent", tok); err != nil {
 		t.Fatalf("AddMemberWithToken: %v", err)
 	}
-	remoteAPI := httptest.NewServer(teamboard.NewHTTPServer(remoteMgr, teamboard.ServerConfig{}))
+	baseHandler := teamboard.NewHTTPServer(remoteMgr, teamboard.ServerConfig{})
+	watcherReady := make(chan struct{}, 1)
+	var readyOnce sync.Once
+	remoteAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/teamboard/call" {
+			body, err := io.ReadAll(r.Body)
+			if err == nil {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if bytes.Contains(body, []byte(`"action":"read"`)) {
+					readyOnce.Do(func() { watcherReady <- struct{}{} })
+				}
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
 	defer remoteAPI.Close()
 
 	localRoot := t.TempDir()
@@ -177,8 +194,8 @@ func TestTeamBoardRemotePingPiggybackAndSeenAck(t *testing.T) {
 	}
 	pid := joinRes.(map[string]any)["participant_id"].(string)
 
-	// Give remote watcher a brief moment to seed initial cursor and enter long-poll.
-	time.Sleep(80 * time.Millisecond)
+	// Wait deterministically for the remote watcher to finish initial cursor seeding and enter long-poll.
+	testutil.WaitForChan(t, watcherReady, 3*time.Second, "remote watcher long-poll ready")
 
 	// Human posts a ping to @worker-1 on remote board.
 	msg, err := remoteMgr.OperatorPostEx("ops", "Human", "Please run benchmarks next", "message", "worker-1", 0)
@@ -187,41 +204,28 @@ func TestTeamBoardRemotePingPiggybackAndSeenAck(t *testing.T) {
 	}
 
 	// Remote watcher should buffer the ping promptly; DrainPings delivers it once.
-	deadline := time.Now().Add(3 * time.Second)
-	var notice string
-	for time.Now().Before(deadline) {
-		notice = localMgr.DrainPings("operator")
-		if notice != "" {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
+	notice := testutil.WaitUntilValue(t, 3*time.Second, "remote piggyback notice", func() (string, bool) {
+		got := localMgr.DrainPings("operator")
+		return got, got != ""
+	})
 	if !strings.Contains(notice, "Please run benchmarks next") || !strings.Contains(notice, "@worker-1") {
 		t.Fatalf("expected remote piggyback notice, got %q", notice)
 	}
 
 	// Async remote seen-receipt ack should update participant's LastSeenSeq on remote server.
-	ackDeadline := time.Now().Add(3 * time.Second)
-	var remoteSeen int64
-	for time.Now().Before(ackDeadline) {
+	testutil.WaitUntil(t, 3*time.Second, "remote LastSeenSeq ack", func() bool {
 		snap := remoteMgr.Snapshot()
 		for _, b := range snap.Boards {
 			if b.Name == "ops" {
 				for _, p := range b.Participants {
-					if p.ID == pid {
-						remoteSeen = p.LastSeenSeq
+					if p.ID == pid && p.LastSeenSeq >= msg.Seq {
+						return true
 					}
 				}
 			}
 		}
-		if remoteSeen >= msg.Seq {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if remoteSeen < msg.Seq {
-		t.Fatalf("expected remote LastSeenSeq >= %d after piggyback ack, got %d", msg.Seq, remoteSeen)
-	}
+		return false
+	})
 }
 
 func TestGatewayPiggybackAppendsSecondContentBlock(t *testing.T) {
@@ -419,15 +423,10 @@ func TestTeamBoardBodyMentionAndLazyRemoteReRegistration(t *testing.T) {
 		t.Fatalf("bob post mention: %v", err)
 	}
 
-	var notice string
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		notice = clientMgr2.DrainPings("agent-a@local")
-		if notice != "" {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	notice := testutil.WaitUntilValue(t, 5*time.Second, "piggyback notice for body @Nightcord mention after restart", func() (string, bool) {
+		got := clientMgr2.DrainPings("agent-a@local")
+		return got, got != ""
+	})
 	if !strings.Contains(notice, "hey @Nightcord check wave 8 numbers") {
 		t.Fatalf("expected piggyback notice for body @Nightcord mention after restart, got %q", notice)
 	}

@@ -424,6 +424,7 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 	}
 
 	avgDocLen := float64(totalTokens) / float64(totalChunks)
+	idfs := precomputeIDFs(queryTerms, docFreq, totalChunks)
 
 	type scoredCandidate struct {
 		entry      loadedEntry
@@ -432,7 +433,7 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 		terms      []string
 		matchLines []int
 	}
-	var candidates []scoredCandidate
+	candidates := make([]scoredCandidate, 0, min(totalChunks, normReq.MaxHits*4))
 
 	for _, item := range corpus {
 		if normReq.Regex {
@@ -453,21 +454,21 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 			continue
 		}
 
-		candidateChunks := make(map[int]struct{})
+		candidateChunks := make(map[int]struct{}, len(queryTerms)*4)
 		for _, term := range queryTerms {
 			for _, ci := range item.idx.InvertedIndex[term] {
 				candidateChunks[ci] = struct{}{}
 			}
 		}
-		// Also check all chunks for exact substring match if query has punctuation/short tokens.
+		// Also check chunks for exact substring match if query has punctuation/short tokens.
 		for ci, ch := range item.idx.Chunks {
 			chunkText := item.raw[ch.ByteOffset : ch.ByteOffset+ch.ByteLength]
-			exact := strings.Contains(strings.ToLower(chunkText), lowerQuery)
+			exact := containsFoldLower(chunkText, lowerQuery)
 			_, hasToken := candidateChunks[ci]
 			if !hasToken && !exact {
 				continue
 			}
-			score, matched := bm25Score(ch, queryTerms, docFreq, totalChunks, avgDocLen, exact)
+			score, matched := bm25ScorePrecomputed(ch, queryTerms, idfs, avgDocLen, exact)
 			if score <= 0 {
 				continue
 			}
@@ -697,21 +698,27 @@ func findLiteralMatchingLines(raw string, lineOffsets []int, startLine, endLine 
 	for _, t := range matchedTerms {
 		termSet[t] = struct{}{}
 	}
-	var lines []int
+	lines := make([]int, 0, min(endLine-startLine+1, 16))
 	for ln := startLine; ln <= endLine; ln++ {
 		line := sliceLines(raw, lineOffsets, ln, ln)
-		if lowerQuery != "" && strings.Contains(strings.ToLower(line), lowerQuery) {
+		if lowerQuery != "" && containsFoldLower(line, lowerQuery) {
 			lines = append(lines, ln)
 			continue
 		}
 		if len(termSet) == 0 {
 			continue
 		}
-		for _, tok := range tokenize(line) {
-			if _, ok := termSet[tok]; ok {
-				lines = append(lines, ln)
-				break
+		found := false
+		forEachToken(line, func(tok string) {
+			if found {
+				return
 			}
+			if _, ok := termSet[tok]; ok {
+				found = true
+			}
+		})
+		if found {
+			lines = append(lines, ln)
 		}
 	}
 	return lines

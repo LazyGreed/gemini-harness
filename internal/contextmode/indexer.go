@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -24,16 +25,17 @@ func computeLineSpans(content string) []lineSpan {
 	if len(content) == 0 {
 		return nil
 	}
-	var spans []lineSpan
+	spans := make([]lineSpan, 0, strings.Count(content, "\n")+1)
 	start := 0
-	for i := 0; i < len(content); i++ {
-		if content[i] == '\n' {
-			spans = append(spans, lineSpan{start: start, end: i + 1})
-			start = i + 1
+	for start < len(content) {
+		idx := strings.IndexByte(content[start:], '\n')
+		if idx < 0 {
+			spans = append(spans, lineSpan{start: start, end: len(content)})
+			break
 		}
-	}
-	if start < len(content) {
-		spans = append(spans, lineSpan{start: start, end: len(content)})
+		end := start + idx + 1
+		spans = append(spans, lineSpan{start: start, end: end})
+		start = end
 	}
 	return spans
 }
@@ -75,8 +77,12 @@ func buildChunks(content string, spans []lineSpan, opts IndexOptions) ([]Chunk, 
 		return []Chunk{}, map[string][]int{}
 	}
 
-	var chunks []Chunk
-	inverted := make(map[string][]int)
+	estChunks := 1
+	if opts.MaxChunkLines > 0 {
+		estChunks = len(spans)/opts.MaxChunkLines + 1
+	}
+	chunks := make([]Chunk, 0, estChunks)
+	inverted := make(map[string][]int, estChunks*16)
 	currentHeading := ""
 
 	startIdx := 0
@@ -118,11 +124,7 @@ func buildChunks(content string, spans []lineSpan, opts IndexOptions) ([]Chunk, 
 		byteStart := spans[startIdx].start
 		byteEnd := spans[endIdx-1].end
 		text := content[byteStart:byteEnd]
-		tokens := tokenize(text)
-		tf := make(map[string]int, len(tokens))
-		for _, tok := range tokens {
-			tf[tok]++
-		}
+		tf, tokenCount := countTokens(text)
 
 		chunkIdx := len(chunks)
 		chunks = append(chunks, Chunk{
@@ -132,7 +134,7 @@ func buildChunks(content string, spans []lineSpan, opts IndexOptions) ([]Chunk, 
 			ByteOffset: byteStart,
 			ByteLength: byteEnd - byteStart,
 			Heading:    chunkHeading,
-			TokenCount: len(tokens),
+			TokenCount: tokenCount,
 			TermFreqs:  tf,
 		})
 
@@ -151,38 +153,159 @@ func buildChunks(content string, spans []lineSpan, opts IndexOptions) ([]Chunk, 
 		startIdx = nextStart
 	}
 
-	for tok, list := range inverted {
-		sort.Ints(list)
-		inverted[tok] = list
-	}
+	// chunkIdx increases monotonically and each token is appended at most once per chunk,
+	// so posting lists in inverted are already sorted in strictly ascending order.
 	return chunks, inverted
+}
+
+// isASCIITokenByte reports whether b is an ASCII letter, digit, or underscore.
+func isASCIITokenByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// forEachToken invokes fn for each lowercase alphanumeric/identifier token in text.
+// Uses a zero-allocation ASCII fast path for already-lowercase tokens.
+func forEachToken(text string, fn func(tok string)) {
+	n := len(text)
+	var buf []byte
+	i := 0
+	for i < n {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if !isASCIITokenByte(b) {
+				i++
+				continue
+			}
+			start := i
+			hasUpper := false
+			hasNonASCII := false
+			for i < n {
+				c := text[i]
+				if c < utf8.RuneSelf {
+					if !isASCIITokenByte(c) {
+						break
+					}
+					if c >= 'A' && c <= 'Z' {
+						hasUpper = true
+					}
+					i++
+				} else {
+					hasNonASCII = true
+					break
+				}
+			}
+			if !hasNonASCII {
+				tokLen := i - start
+				if tokLen >= 2 || (tokLen == 1 && text[start] >= '0' && text[start] <= '9') {
+					if !hasUpper {
+						fn(text[start:i])
+					} else {
+						if cap(buf) < tokLen {
+							buf = make([]byte, tokLen)
+						} else {
+							buf = buf[:tokLen]
+						}
+						for j := 0; j < tokLen; j++ {
+							c := text[start+j]
+							if c >= 'A' && c <= 'Z' {
+								c += 'a' - 'A'
+							}
+							buf[j] = c
+						}
+						fn(string(buf))
+					}
+				}
+				continue
+			}
+			// Rewind to start of mixed ASCII+UTF-8 token and handle via rune path.
+			i = start
+		}
+
+		// Unicode fallback path for non-ASCII runes.
+		var sb strings.Builder
+		for i < n {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+				sb.WriteRune(unicode.ToLower(r))
+				i += size
+			} else {
+				if sb.Len() == 0 {
+					i += size
+				}
+				break
+			}
+		}
+		if sb.Len() > 0 {
+			tok := sb.String()
+			if len(tok) >= 2 || isDigitOnly(tok) {
+				fn(tok)
+			}
+		}
+	}
+}
+
+// countTokens builds a term-frequency map and total token count directly without allocating an intermediate token slice.
+func countTokens(text string) (map[string]int, int) {
+	tf := make(map[string]int, min(len(text)/8+1, 256))
+	total := 0
+	forEachToken(text, func(tok string) {
+		tf[tok]++
+		total++
+	})
+	return tf, total
 }
 
 // tokenize splits text into lowercase alphanumeric/identifier tokens deterministically.
 func tokenize(text string) []string {
-	var tokens []string
-	var buf strings.Builder
-
-	flush := func() {
-		if buf.Len() == 0 {
-			return
-		}
-		tok := buf.String()
-		buf.Reset()
-		if len(tok) >= 2 || isDigitOnly(tok) {
-			tokens = append(tokens, tok)
-		}
-	}
-
-	for _, r := range text {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
-			buf.WriteRune(unicode.ToLower(r))
-		} else {
-			flush()
-		}
-	}
-	flush()
+	tokens := make([]string, 0, len(text)/6+1)
+	forEachToken(text, func(tok string) {
+		tokens = append(tokens, tok)
+	})
 	return tokens
+}
+
+// containsFoldLower reports whether text contains lowerNeedle (which must already be lowercase)
+// using a zero-allocation ASCII case-insensitive fast path.
+func containsFoldLower(text, lowerNeedle string) bool {
+	if lowerNeedle == "" {
+		return true
+	}
+	if len(lowerNeedle) > len(text) {
+		return false
+	}
+	// Check if needle is pure ASCII.
+	for i := 0; i < len(lowerNeedle); i++ {
+		if lowerNeedle[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(text), lowerNeedle)
+		}
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	maxStart := len(text) - len(lowerNeedle)
+	for i := 0; i <= maxStart; i++ {
+		c := text[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < len(lowerNeedle); j++ {
+			tc := text[i+j]
+			if tc >= 'A' && tc <= 'Z' {
+				tc += 'a' - 'A'
+			}
+			if tc != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 func isDigitOnly(s string) bool {
@@ -214,9 +337,23 @@ func uniqueTokens(tokens []string) []string {
 	return out
 }
 
-// bm25Score computes Okapi BM25 for a chunk given query terms, corpus stats, and optional exact phrase match.
-func bm25Score(chunk Chunk, queryTerms []string, docFreq map[string]int, totalDocs int, avgDocLen float64, exactMatch bool) (float64, []string) {
+// precomputeIDFs computes Okapi BM25 IDF values once per query term across the corpus.
+func precomputeIDFs(queryTerms []string, docFreq map[string]int, totalDocs int) []float64 {
+	idfs := make([]float64, len(queryTerms))
 	if totalDocs <= 0 {
+		return idfs
+	}
+	n := float64(totalDocs)
+	for i, term := range queryTerms {
+		df := float64(docFreq[term])
+		idfs[i] = math.Log(1.0 + (n-df+0.5)/(df+0.5))
+	}
+	return idfs
+}
+
+// bm25ScorePrecomputed computes Okapi BM25 using precomputed IDFs and sorted queryTerms.
+func bm25ScorePrecomputed(chunk Chunk, queryTerms []string, idfs []float64, avgDocLen float64, exactMatch bool) (float64, []string) {
+	if len(idfs) == 0 && !exactMatch {
 		return 0, nil
 	}
 	if avgDocLen <= 0 {
@@ -227,26 +364,26 @@ func bm25Score(chunk Chunk, queryTerms []string, docFreq map[string]int, totalDo
 	if dl == 0 {
 		dl = 1
 	}
+	lenNorm := bm25K1 * (1.0 - bm25B + bm25B*(dl/avgDocLen))
 
 	var score float64
 	var matched []string
-	for _, term := range queryTerms {
+	for i, term := range queryTerms {
 		tf := chunk.TermFreqs[term]
 		if tf == 0 {
 			continue
 		}
+		if matched == nil {
+			matched = make([]string, 0, len(queryTerms))
+		}
 		matched = append(matched, term)
-		df := float64(docFreq[term])
-		idf := math.Log(1.0 + (float64(totalDocs)-df+0.5)/(df+0.5))
 		tfF := float64(tf)
-		num := tfF * (bm25K1 + 1.0)
-		den := tfF + bm25K1*(1.0-bm25B+bm25B*(dl/avgDocLen))
-		score += idf * (num / den)
+		score += idfs[i] * ((tfF * (bm25K1 + 1.0)) / (tfF + lenNorm))
 	}
 
 	if exactMatch {
 		score += exactPhraseGain
 	}
-	sort.Strings(matched)
+	// queryTerms is already sorted by uniqueTokens, so matched is strictly sorted.
 	return score, matched
 }

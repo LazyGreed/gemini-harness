@@ -801,12 +801,7 @@ func (m *Manager) status(principal string, args map[string]any) (any, error) {
 	sort.Slice(myParticipants, func(i, j int) bool { return myParticipants[i].JoinedAt.Before(myParticipants[j].JoinedAt) })
 
 	claims := sortedClaims(b.Claims)
-	unread := 0
-	for _, msg := range b.Messages {
-		if msg.Seq > cursor {
-			unread++
-		}
-	}
+	unread := len(b.Messages) - firstMessageAfterSeq(b.Messages, cursor)
 
 	return map[string]any{
 		"ok":              true,
@@ -984,14 +979,23 @@ func (m *Manager) recordSeenReceiptLocked(boardName, pid, principal string, seen
 	m.notifySubscribersLocked()
 }
 
+// firstMessageAfterSeq returns the smallest index i in msgs where msgs[i].Seq > seq,
+// or len(msgs) if no such message exists. msgs is strictly ordered by ascending Seq.
+func firstMessageAfterSeq(msgs []Message, seq int64) int {
+	return sort.Search(len(msgs), func(i int) bool {
+		return msgs[i].Seq > seq
+	})
+}
+
 func markMessagesSeenLocked(b *Board, p Participant, prevSeq, newSeq int64, now time.Time) {
-	if b == nil || p.ID == "" || newSeq <= 0 {
+	if b == nil || p.ID == "" || newSeq <= 0 || newSeq <= prevSeq {
 		return
 	}
-	for i := range b.Messages {
+	start := firstMessageAfterSeq(b.Messages, prevSeq)
+	for i := start; i < len(b.Messages); i++ {
 		msg := &b.Messages[i]
-		if msg.Seq <= prevSeq || msg.Seq > newSeq {
-			continue
+		if msg.Seq > newSeq {
+			break
 		}
 		if msg.ParticipantID == p.ID {
 			continue
@@ -1019,22 +1023,24 @@ func (m *Manager) collectMessagesLocked(boardName string, cursor int64, limit in
 	if !ok || len(b.Messages) == 0 {
 		return []Message{}, cursor, false
 	}
-	out := make([]Message, 0, min(limit, len(b.Messages)))
-	nextCursor := cursor
-	hasMore := false
-	for _, msg := range b.Messages {
-		if msg.Seq <= cursor {
-			continue
-		}
-		if len(out) >= limit {
-			hasMore = true
-			break
-		}
-		cp := msg
-		cp.UntrustedCollaborationData = true
-		out = append(out, cp)
-		nextCursor = cp.Seq
+	start := firstMessageAfterSeq(b.Messages, cursor)
+	remaining := len(b.Messages) - start
+	if remaining <= 0 {
+		return []Message{}, cursor, false
 	}
+	hasMore := false
+	take := remaining
+	if take > limit {
+		take = limit
+		hasMore = true
+	}
+	out := make([]Message, take)
+	for i := 0; i < take; i++ {
+		cp := b.Messages[start+i]
+		cp.UntrustedCollaborationData = true
+		out[i] = cp
+	}
+	nextCursor := out[take-1].Seq
 	return out, nextCursor, hasMore
 }
 

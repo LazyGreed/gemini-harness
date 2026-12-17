@@ -61,6 +61,7 @@ type Index struct {
 	modules    map[string]string // repo-relative modRoot -> modulePath
 	files      map[string]*FileNode
 	graph      *graphIndex
+	symIdx     *symbolIndex
 
 	writeMu   sync.Mutex // serializes statePath writes
 	saveMu    sync.Mutex // guards dirty, saveTimer, closed, logf
@@ -132,6 +133,7 @@ func NewIndex(opts IndexOptions) (*Index, error) {
 		logf:         logf,
 	}
 	idx.graph = buildGraphIndex(idx.files, idx.modules)
+	idx.symIdx = buildSymbolIndex(idx.files)
 
 	if idx.statePath != "" {
 		if err := idx.loadState(); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -255,6 +257,7 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 		modules["."] = modPath
 	}
 	graph := buildGraphIndex(nextFiles, modules)
+	symIdx := buildSymbolIndex(nextFiles)
 
 	for _, node := range nextFiles {
 		stats.TotalFiles++
@@ -267,6 +270,7 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 	idx.modules = modules
 	idx.files = nextFiles
 	idx.graph = graph
+	idx.symIdx = symIdx
 	idx.mu.Unlock()
 
 	if idx.statePath != "" {
@@ -399,12 +403,14 @@ func (idx *Index) RefreshPaths(ctx context.Context, paths []string) error {
 		modules["."] = modPath
 	}
 	graph := buildGraphIndex(nextFiles, modules)
+	symIdx := buildSymbolIndex(nextFiles)
 
 	idx.mu.Lock()
 	idx.modulePath = modPath
 	idx.modules = modules
 	idx.files = nextFiles
 	idx.graph = graph
+	idx.symIdx = symIdx
 	idx.mu.Unlock()
 
 	idx.scheduleSave()
@@ -544,6 +550,85 @@ func (idx *Index) hasExcludedSegment(rel string) bool {
 	return false
 }
 
+type indexedSymbol struct {
+	sym       Symbol
+	lowerName string
+	qualified string
+}
+
+type symbolIndex struct {
+	// entries is pre-sorted by (File, Line, Name) for deterministic zero-sort query results.
+	entries      []indexedSymbol
+	refsBySymbol map[string][]Reference
+}
+
+func buildSymbolIndex(files map[string]*FileNode) *symbolIndex {
+	totalSyms := 0
+	totalRefs := 0
+	for _, node := range files {
+		totalSyms += len(node.Symbols)
+		totalRefs += len(node.References)
+	}
+
+	entries := make([]indexedSymbol, 0, totalSyms)
+	refsBySymbol := make(map[string][]Reference, min(totalRefs, 1024))
+
+	for _, node := range files {
+		for _, sym := range node.Symbols {
+			lowerName := strings.ToLower(sym.Name)
+			qualified := lowerName
+			if sym.Receiver != "" {
+				qualified = strings.ToLower(strings.TrimPrefix(sym.Receiver, "*")) + "." + lowerName
+			}
+			entries = append(entries, indexedSymbol{
+				sym:       sym,
+				lowerName: lowerName,
+				qualified: qualified,
+			})
+		}
+		for _, ref := range node.References {
+			refsBySymbol[ref.Symbol] = append(refsBySymbol[ref.Symbol], ref)
+		}
+	}
+
+	slices.SortFunc(entries, func(a, b indexedSymbol) int {
+		if c := strings.Compare(a.sym.File, b.sym.File); c != 0 {
+			return c
+		}
+		if a.sym.Line != b.sym.Line {
+			return a.sym.Line - b.sym.Line
+		}
+		return strings.Compare(a.sym.Name, b.sym.Name)
+	})
+
+	for symName, refs := range refsBySymbol {
+		if len(refs) > 1 {
+			slices.SortFunc(refs, func(a, b Reference) int {
+				if c := strings.Compare(a.File, b.File); c != 0 {
+					return c
+				}
+				if a.Line != b.Line {
+					return a.Line - b.Line
+				}
+				return a.Column - b.Column
+			})
+			refsBySymbol[symName] = refs
+		}
+	}
+
+	return &symbolIndex{
+		entries:      entries,
+		refsBySymbol: refsBySymbol,
+	}
+}
+
+func matchesPathPrefix(filePath, prefix, prefixSlash string) bool {
+	if prefix == "" {
+		return true
+	}
+	return filePath == prefix || strings.HasPrefix(filePath, prefixSlash)
+}
+
 // Symbols returns symbols matching query (case-insensitive substring/prefix/exact)
 // and optional kind filter, ranked deterministically and capped at limit (if limit > 0).
 func (idx *Index) Symbols(query string, kind SymbolKind, limit int) []Symbol {
@@ -557,64 +642,84 @@ func (idx *Index) SymbolsInPath(query, pathPrefix string, kind SymbolKind, limit
 	if prefix == "." {
 		prefix = ""
 	}
+	prefixSlash := ""
+	if prefix != "" {
+		prefixSlash = prefix + "/"
+	}
 
 	idx.mu.RLock()
-	defer idx.mu.RUnlock()
+	symIdx := idx.symIdx
+	idx.mu.RUnlock()
+
+	if symIdx == nil || len(symIdx.entries) == 0 {
+		return []Symbol{}
+	}
 
 	q := strings.ToLower(strings.TrimSpace(query))
-	type scoredSymbol struct {
-		sym   Symbol
-		score int // 0=exact, 1=prefix, 2=substring, 3=all
+	if q == "" {
+		capHint := len(symIdx.entries)
+		if limit > 0 && limit < capHint {
+			capHint = limit
+		}
+		out := make([]Symbol, 0, capHint)
+		for i := range symIdx.entries {
+			e := &symIdx.entries[i]
+			if kind != "" && e.sym.Kind != kind {
+				continue
+			}
+			if !matchesPathPrefix(e.sym.File, prefix, prefixSlash) {
+				continue
+			}
+			out = append(out, e.sym)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+		return out
 	}
 
-	matches := make([]scoredSymbol, 0)
-	for _, node := range idx.files {
-		if prefix != "" && node.Path != prefix && !strings.HasPrefix(node.Path, prefix+"/") {
+	// symIdx.entries is pre-sorted by (File, Line, Name), so each score bucket
+	// preserves exact deterministic order without sorting per query.
+	var exact, pref, substr []Symbol
+	for i := range symIdx.entries {
+		e := &symIdx.entries[i]
+		if kind != "" && e.sym.Kind != kind {
 			continue
 		}
-		for _, sym := range node.Symbols {
-			if kind != "" && sym.Kind != kind {
-				continue
+		if !matchesPathPrefix(e.sym.File, prefix, prefixSlash) {
+			continue
+		}
+		switch {
+		case e.lowerName == q || e.qualified == q:
+			exact = append(exact, e.sym)
+			if limit > 0 && len(exact) >= limit {
+				return exact[:limit]
 			}
-			if q == "" {
-				matches = append(matches, scoredSymbol{sym: sym, score: 3})
-				continue
+		case strings.HasPrefix(e.lowerName, q) || strings.HasPrefix(e.qualified, q):
+			if limit <= 0 || len(exact)+len(pref) < limit {
+				pref = append(pref, e.sym)
 			}
-			lowerName := strings.ToLower(sym.Name)
-			qualified := lowerName
-			if sym.Receiver != "" {
-				qualified = strings.ToLower(strings.TrimPrefix(sym.Receiver, "*")) + "." + lowerName
-			}
-			switch {
-			case lowerName == q || qualified == q:
-				matches = append(matches, scoredSymbol{sym: sym, score: 0})
-			case strings.HasPrefix(lowerName, q) || strings.HasPrefix(qualified, q):
-				matches = append(matches, scoredSymbol{sym: sym, score: 1})
-			case strings.Contains(lowerName, q) || strings.Contains(qualified, q):
-				matches = append(matches, scoredSymbol{sym: sym, score: 2})
+		case strings.Contains(e.lowerName, q) || strings.Contains(e.qualified, q):
+			if limit <= 0 || len(exact)+len(pref)+len(substr) < limit {
+				substr = append(substr, e.sym)
 			}
 		}
 	}
 
-	slices.SortFunc(matches, func(a, b scoredSymbol) int {
-		if a.score != b.score {
-			return a.score - b.score
-		}
-		if c := strings.Compare(a.sym.File, b.sym.File); c != 0 {
-			return c
-		}
-		if a.sym.Line != b.sym.Line {
-			return a.sym.Line - b.sym.Line
-		}
-		return strings.Compare(a.sym.Name, b.sym.Name)
-	})
-
-	if limit > 0 && len(matches) > limit {
-		matches = matches[:limit]
+	total := len(exact) + len(pref) + len(substr)
+	if limit > 0 && total > limit {
+		total = limit
 	}
-	out := make([]Symbol, len(matches))
-	for i, m := range matches {
-		out[i] = m.sym
+	out := make([]Symbol, 0, total)
+	for _, bucket := range [][]Symbol{exact, pref, substr} {
+		if len(out) >= total {
+			break
+		}
+		need := total - len(out)
+		if len(bucket) > need {
+			bucket = bucket[:need]
+		}
+		out = append(out, bucket...)
 	}
 	return out
 }
@@ -635,34 +740,46 @@ func (idx *Index) ReferencesInPath(symbolName, pathPrefix string, limit int) []R
 	if prefix == "." {
 		prefix = ""
 	}
-
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-
-	refs := make([]Reference, 0)
-	for _, node := range idx.files {
-		if prefix != "" && node.Path != prefix && !strings.HasPrefix(node.Path, prefix+"/") {
-			continue
-		}
-		for _, ref := range node.References {
-			if ref.Symbol == target {
-				refs = append(refs, ref)
-			}
-		}
+	prefixSlash := ""
+	if prefix != "" {
+		prefixSlash = prefix + "/"
 	}
 
-	slices.SortFunc(refs, func(a, b Reference) int {
-		if c := strings.Compare(a.File, b.File); c != 0 {
-			return c
-		}
-		if a.Line != b.Line {
-			return a.Line - b.Line
-		}
-		return a.Column - b.Column
-	})
+	idx.mu.RLock()
+	symIdx := idx.symIdx
+	idx.mu.RUnlock()
 
-	if limit > 0 && len(refs) > limit {
-		refs = refs[:limit]
+	if symIdx == nil {
+		return []Reference{}
+	}
+	allRefs := symIdx.refsBySymbol[target]
+	if len(allRefs) == 0 {
+		return []Reference{}
+	}
+
+	if prefix == "" {
+		n := len(allRefs)
+		if limit > 0 && n > limit {
+			n = limit
+		}
+		out := make([]Reference, n)
+		copy(out, allRefs[:n])
+		return out
+	}
+
+	capHint := len(allRefs)
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	refs := make([]Reference, 0, capHint)
+	for _, ref := range allRefs {
+		if !matchesPathPrefix(ref.File, prefix, prefixSlash) {
+			continue
+		}
+		refs = append(refs, ref)
+		if limit > 0 && len(refs) >= limit {
+			break
+		}
 	}
 	return refs
 }
@@ -779,6 +896,7 @@ func (idx *Index) loadState() error {
 	idx.modules = modules
 	idx.files = state.Files
 	idx.graph = buildGraphIndex(idx.files, idx.modules)
+	idx.symIdx = buildSymbolIndex(idx.files)
 	idx.mu.Unlock()
 	return nil
 }

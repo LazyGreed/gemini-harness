@@ -46,16 +46,51 @@ type watchedSession struct {
 }
 
 type pingInbox struct {
-	mu       sync.Mutex
-	sessions map[string]*watchedSession // participant_id -> session
-	closed   bool
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	sessions    map[string]*watchedSession            // participant_id -> session
+	byPrincipal map[string]map[string]*watchedSession // principal -> participant_id -> session
+	closed      bool
+	wg          sync.WaitGroup
 }
 
 func newPingInbox() *pingInbox {
 	return &pingInbox{
-		sessions: make(map[string]*watchedSession),
+		sessions:    make(map[string]*watchedSession),
+		byPrincipal: make(map[string]map[string]*watchedSession),
 	}
+}
+
+func (in *pingInbox) indexSessionLocked(sess *watchedSession) {
+	if prev, ok := in.sessions[sess.participantID]; ok && prev.principal != sess.principal {
+		if m := in.byPrincipal[prev.principal]; m != nil {
+			delete(m, sess.participantID)
+			if len(m) == 0 {
+				delete(in.byPrincipal, prev.principal)
+			}
+		}
+	}
+	in.sessions[sess.participantID] = sess
+	m := in.byPrincipal[sess.principal]
+	if m == nil {
+		m = make(map[string]*watchedSession, 2)
+		in.byPrincipal[sess.principal] = m
+	}
+	m[sess.participantID] = sess
+}
+
+func (in *pingInbox) removeSessionLocked(participantID string) (*watchedSession, bool) {
+	sess, ok := in.sessions[participantID]
+	if !ok {
+		return nil, false
+	}
+	delete(in.sessions, participantID)
+	if m := in.byPrincipal[sess.principal]; m != nil {
+		delete(m, participantID)
+		if len(m) == 0 {
+			delete(in.byPrincipal, sess.principal)
+		}
+	}
+	return sess, true
 }
 
 func (in *pingInbox) registerLocal(principal, board, participantID, handle string, initialSeq int64) {
@@ -76,14 +111,14 @@ func (in *pingInbox) registerLocal(principal, board, participantID, handle strin
 			deliveredSeq = prev.deliveredSeq
 		}
 	}
-	in.sessions[participantID] = &watchedSession{
+	in.indexSessionLocked(&watchedSession{
 		principal:     strings.TrimSpace(principal),
 		board:         board,
 		participantID: participantID,
 		handle:        strings.TrimSpace(handle),
 		isRemote:      false,
 		deliveredSeq:  deliveredSeq,
-	}
+	})
 }
 
 func (in *pingInbox) hasSession(participantID string) bool {
@@ -132,7 +167,7 @@ func (in *pingInbox) registerRemote(principal, board, participantID, handle, rem
 			sess.pending = append([]Message(nil), prev.pending...)
 		}
 	}
-	in.sessions[participantID] = sess
+	in.indexSessionLocked(sess)
 	in.wg.Add(1)
 	in.mu.Unlock()
 
@@ -144,10 +179,7 @@ func (in *pingInbox) unregister(participantID string) {
 		return
 	}
 	in.mu.Lock()
-	sess, ok := in.sessions[participantID]
-	if ok {
-		delete(in.sessions, participantID)
-	}
+	sess, ok := in.removeSessionLocked(participantID)
 	in.mu.Unlock()
 	if ok && sess.cancel != nil {
 		sess.cancel()
@@ -195,6 +227,7 @@ func (in *pingInbox) close() {
 		}
 	}
 	in.sessions = make(map[string]*watchedSession)
+	in.byPrincipal = make(map[string]map[string]*watchedSession)
 	in.mu.Unlock()
 
 	for _, cancel := range cancels {
@@ -360,13 +393,15 @@ func (m *Manager) DrainPings(principal string) string {
 	}
 	var ackJobs []remoteAckJob
 
-	// Snapshot matching sessions for this principal.
+	// Snapshot matching sessions for this principal in O(1) via byPrincipal index.
 	m.inbox.mu.Lock()
+	principalSessions := m.inbox.byPrincipal[cleanPrincipal]
+	if len(principalSessions) == 0 {
+		m.inbox.mu.Unlock()
+		return ""
+	}
 	var localSessions []*watchedSession
-	for _, sess := range m.inbox.sessions {
-		if sess.principal != cleanPrincipal {
-			continue
-		}
+	for _, sess := range principalSessions {
 		if sess.isRemote {
 			if len(sess.pending) > 0 {
 				var maxSeq int64
@@ -423,10 +458,9 @@ func (m *Manager) DrainPings(principal string) string {
 
 			var maxBoardSeq int64
 			var matched []Message
-			for _, msg := range b.Messages {
-				if msg.Seq <= since {
-					continue
-				}
+			start := firstMessageAfterSeq(b.Messages, since)
+			for i := start; i < len(b.Messages); i++ {
+				msg := b.Messages[i]
 				if msg.Seq > maxBoardSeq {
 					maxBoardSeq = msg.Seq
 				}

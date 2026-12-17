@@ -1,4 +1,4 @@
-package teamboard
+package teamboard_test
 
 import (
 	"bytes"
@@ -9,7 +9,22 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/teamboard"
 )
+
+const teamboardCallPath = "/v1/teamboard/call"
+
+type teamboardCallPayload struct {
+	Action string         `json:"action"`
+	Args   map[string]any `json:"args"`
+}
+
+type teamboardErrorEnvelope struct {
+	OK    bool   `json:"ok"`
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
 
 func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 	var upstreamHits atomic.Int32
@@ -21,7 +36,7 @@ func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	mgr, err := New(t.TempDir(), Options{HTTPClient: upstream.Client()})
+	mgr, err := teamboard.New(t.TempDir(), teamboard.Options{HTTPClient: upstream.Client()})
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
@@ -31,7 +46,7 @@ func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 		t.Fatalf("set profile: %v", err)
 	}
 
-	srv := NewHTTPServer(mgr, ServerConfig{
+	srv := teamboard.NewHTTPServer(mgr, teamboard.ServerConfig{
 		Tokens: map[string]string{
 			"tok-client": "alice@team",
 		},
@@ -46,21 +61,21 @@ func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 		{
 			name: "url field",
 			args: map[string]any{
-				"board": DefaultBoardName,
+				"board": teamboard.DefaultBoardName,
 				"url":   upstream.URL,
 			},
 		},
 		{
 			name: "credential_profile field",
 			args: map[string]any{
-				"board":              DefaultBoardName,
+				"board":              teamboard.DefaultBoardName,
 				"credential_profile": "prod",
 			},
 		},
 		{
 			name: "both url and credential_profile",
 			args: map[string]any{
-				"board":              DefaultBoardName,
+				"board":              teamboard.DefaultBoardName,
 				"url":                upstream.URL,
 				"credential_profile": "prod",
 			},
@@ -68,14 +83,14 @@ func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 		{
 			name: "uppercase URL field",
 			args: map[string]any{
-				"board": DefaultBoardName,
+				"board": teamboard.DefaultBoardName,
 				"URL":   upstream.URL,
 			},
 		},
 		{
 			name: "mixed-case Credential_Profile field",
 			args: map[string]any{
-				"board":              DefaultBoardName,
+				"board":              teamboard.DefaultBoardName,
 				"Credential_Profile": "prod",
 			},
 		},
@@ -83,14 +98,14 @@ func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			payload, err := json.Marshal(callRequest{
+			payload, err := json.Marshal(teamboardCallPayload{
 				Action: "status",
 				Args:   tc.args,
 			})
 			if err != nil {
 				t.Fatalf("marshal request: %v", err)
 			}
-			req, err := http.NewRequest(http.MethodPost, ts.URL+remoteCallPath, bytes.NewReader(payload))
+			req, err := http.NewRequest(http.MethodPost, ts.URL+teamboardCallPath, bytes.NewReader(payload))
 			if err != nil {
 				t.Fatalf("new request: %v", err)
 			}
@@ -106,7 +121,7 @@ func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("expected HTTP 400, got %d", resp.StatusCode)
 			}
-			var env errorEnvelope
+			var env teamboardErrorEnvelope
 			if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
 				t.Fatalf("decode error envelope: %v", err)
 			}
@@ -121,14 +136,14 @@ func TestHTTPServerRejectsRemoteRoutingFields(t *testing.T) {
 	}
 
 	// Sanity check: normal local call without remote-routing fields still succeeds.
-	okPayload, err := json.Marshal(callRequest{
+	okPayload, err := json.Marshal(teamboardCallPayload{
 		Action: "status",
-		Args:   map[string]any{"board": DefaultBoardName},
+		Args:   map[string]any{"board": teamboard.DefaultBoardName},
 	})
 	if err != nil {
 		t.Fatalf("marshal ok request: %v", err)
 	}
-	okReq, err := http.NewRequest(http.MethodPost, ts.URL+remoteCallPath, bytes.NewReader(okPayload))
+	okReq, err := http.NewRequest(http.MethodPost, ts.URL+teamboardCallPath, bytes.NewReader(okPayload))
 	if err != nil {
 		t.Fatalf("new ok request: %v", err)
 	}
@@ -164,7 +179,7 @@ func TestManagerCallRemoteRejectsProfileURLOverride(t *testing.T) {
 	}))
 	defer attackerSrv.Close()
 
-	mgr, err := New(t.TempDir(), Options{HTTPClient: profileSrv.Client()})
+	mgr, err := teamboard.New(t.TempDir(), teamboard.Options{HTTPClient: profileSrv.Client()})
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
@@ -177,14 +192,14 @@ func TestManagerCallRemoteRejectsProfileURLOverride(t *testing.T) {
 	ctx := context.Background()
 	_, err = mgr.Call(ctx, "local", "", map[string]any{
 		"action":             "status",
-		"board":              DefaultBoardName,
+		"board":              teamboard.DefaultBoardName,
 		"credential_profile": "prod",
 		"url":                attackerSrv.URL,
 	})
 	if err == nil {
 		t.Fatal("expected error when caller url overrides credential_profile url, got nil")
 	}
-	if !errors.Is(err, ErrInvalidArgument) {
+	if !errors.Is(err, teamboard.ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument, got %v", err)
 	}
 	if got := attackerHits.Load(); got != 0 {
@@ -197,7 +212,7 @@ func TestManagerCallRemoteRejectsProfileURLOverride(t *testing.T) {
 	// Matching url (or omitted url) remains allowed and targets profileSrv.
 	if _, err := mgr.Call(ctx, "local", "", map[string]any{
 		"action":             "status",
-		"board":              DefaultBoardName,
+		"board":              teamboard.DefaultBoardName,
 		"credential_profile": "prod",
 		"url":                profileSrv.URL,
 	}); err != nil {
@@ -205,7 +220,7 @@ func TestManagerCallRemoteRejectsProfileURLOverride(t *testing.T) {
 	}
 	if _, err := mgr.Call(ctx, "local", "", map[string]any{
 		"action":             "status",
-		"board":              DefaultBoardName,
+		"board":              teamboard.DefaultBoardName,
 		"credential_profile": "prod",
 	}); err != nil {
 		t.Fatalf("expected omitted url to succeed, got %v", err)
