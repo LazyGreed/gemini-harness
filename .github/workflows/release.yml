@@ -45,19 +45,49 @@ jobs:
           cp install.sh LICENSE dist/
           (cd dist && sha256sum gemini-harness_linux_amd64 gemini-harness_linux_arm64 gemini-harness_linux_amd64.gz gemini-harness_linux_arm64.gz > SHA256SUMS)
 
+      - name: Format release notes
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          ref="refs/tags/$tag"
+          git fetch --force origin "$ref:$ref"
+          previous=""
+          if git rev-parse --verify --quiet "$ref^" >/dev/null; then
+            previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$ref^" || true)
+          fi
+
+          changes=""
+          if [[ $(git cat-file -t "$ref") == tag ]]; then
+            # Keep annotated changes, stripping any previously supplied template.
+            changes=$(git tag -l --format='%(contents)' "$tag" |
+              sed -E '
+                /^## Changes[[:space:]]*$/d
+                /^## Install \/ Update|^\*\*Full Changelog\*\*|^-----BEGIN .*SIGNATURE-----/,$d
+                ' |
+              sed '/./,$!d')
+            # Older tags included the installer without an Install heading.
+            installer=$'```sh\ncurl -fsSL '"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/install.sh"
+            changes=${changes%%"$installer"*}
+            changes=$(printf '%s' "$changes")
+          fi
+          if [[ -z "${changes//[[:space:]]/}" || "$changes" == "Release $tag" || "$changes" == "$tag" ]]; then
+            changes=$(git log --format='- %s' "${previous:+refs/tags/$previous..}$ref")
+          fi
+
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            printf '## Changes\n\n%s\n\n' "$changes"
+            printf '## Install / Update\n\n```sh\ncurl -fsSL %s/releases/latest/download/install.sh | sh\n```\n\n' "$repo"
+            echo 'Or run `gemini-harness update` if already installed. Linux `amd64`/`arm64` binaries, `.gz` archives, and `SHA256SUMS` are attached below.'
+            if [[ -n "$previous" ]]; then
+              printf '\n**Full Changelog**: %s/compare/%s...%s\n' "$repo" "$previous" "$tag"
+            fi
+          } > dist/RELEASE_NOTES.md
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          NOTES_ARGS=(--generate-notes)
-          if [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME" 2>/dev/null || true)" = "tag" ]; then
-            TAG_BODY="$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")"
-            if [ -n "$(printf '%s' "$TAG_BODY" | tr -d '[:space:]')" ]; then
-              printf '%s\n' "$TAG_BODY" > dist/RELEASE_NOTES.md
-              NOTES_ARGS=(--notes-file dist/RELEASE_NOTES.md)
-            fi
-          fi
           gh release create "$GITHUB_REF_NAME" \
             dist/gemini-harness_linux_amd64 \
             dist/gemini-harness_linux_arm64 \
@@ -67,4 +97,4 @@ jobs:
             dist/LICENSE \
             dist/SHA256SUMS \
             --title "Gemini Harness $GITHUB_REF_NAME" \
-            "${NOTES_ARGS[@]}"
+            --notes-file dist/RELEASE_NOTES.md
