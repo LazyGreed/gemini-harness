@@ -141,23 +141,28 @@ func TestPTYOpenCustomEnvAndExtraSignals(t *testing.T) {
 		}
 	}
 
-	// Verify SIGTSTP, SIGHUP, and SIGQUIT are accepted and delivered without error on a child process.
-	sleepOpen, err := m.Call(context.Background(), "pty_session", map[string]any{
-		"action":  "open",
-		"command": "/bin/sleep",
-		"args":    []string{"30"},
-	})
-	if err != nil {
-		t.Fatalf("open sleep session failed: %v", err)
-	}
-	sleepID := sleepOpen.(map[string]any)["session"].(pty.SessionInfo).ID
+	// Verify SIGTSTP, SIGHUP, and SIGQUIT are accepted and delivered without error on live child processes.
 	for _, sig := range []string{"SIGTSTP", "SIGHUP", "SIGQUIT"} {
+		sleepOpen, err := m.Call(context.Background(), "pty_session", map[string]any{
+			"action":  "open",
+			"command": "/bin/sleep 30",
+		})
+		if err != nil {
+			t.Fatalf("open sleep session for %s failed: %v", sig, err)
+		}
+		sleepID := sleepOpen.(map[string]any)["session"].(pty.SessionInfo).ID
 		if _, err := m.Call(context.Background(), "pty_session", map[string]any{
 			"action":     "write",
 			"session_id": sleepID,
 			"signal":     sig,
 		}); err != nil {
 			t.Fatalf("send %s failed: %v", sig, err)
+		}
+		if _, err := m.Call(context.Background(), "pty_session", map[string]any{
+			"action":     "close",
+			"session_id": sleepID,
+		}); err != nil {
+			t.Fatalf("close sleep session for %s failed: %v", sig, err)
 		}
 	}
 }
