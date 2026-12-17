@@ -1,4 +1,4 @@
-package cdp
+package cdp_test
 
 import (
 	"errors"
@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/cdp"
 )
 
 func TestWriteScreenshotFile_SymlinkedRootRejectsIntermediateSymlink(t *testing.T) {
@@ -31,7 +33,7 @@ func TestWriteScreenshotFile_SymlinkedRootRejectsIntermediateSymlink(t *testing.
 		t.Fatal(err)
 	}
 
-	client, err := New(linkRoot, "")
+	client, err := cdp.New(linkRoot, "")
 	if err != nil {
 		t.Fatalf("New(%q): %v", linkRoot, err)
 	}
@@ -40,8 +42,8 @@ func TestWriteScreenshotFile_SymlinkedRootRejectsIntermediateSymlink(t *testing.
 
 	// 1. Raw symlinked root prefix + intermediate symlink under root must fail with ELOOP/ENOTDIR.
 	viaRawRoot := filepath.Join(linkRoot, "dirlink", "nested", "escape-raw.png")
-	if err := client.writeScreenshotFile(viaRawRoot, []byte("evil")); err == nil || (!errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR)) {
-		t.Fatalf("writeScreenshotFile(%q) err = %v, want ELOOP or ENOTDIR", viaRawRoot, err)
+	if err := client.WriteScreenshotFile(viaRawRoot, []byte("evil")); err == nil || (!errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR)) {
+		t.Fatalf("WriteScreenshotFile(%q) err = %v, want ELOOP or ENOTDIR", viaRawRoot, err)
 	}
 	if _, err := os.Stat(filepath.Join(outsideNested, "escape-raw.png")); !os.IsNotExist(err) {
 		t.Fatalf("escape-raw.png must not be created outside root, stat err = %v", err)
@@ -49,8 +51,8 @@ func TestWriteScreenshotFile_SymlinkedRootRejectsIntermediateSymlink(t *testing.
 
 	// 2. Canonicalized root prefix + intermediate symlink under root must also fail with ELOOP/ENOTDIR.
 	viaCanonicalRoot := filepath.Join(realRoot, "dirlink", "nested", "escape-canon.png")
-	if err := client.writeScreenshotFile(viaCanonicalRoot, []byte("evil")); err == nil || (!errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR)) {
-		t.Fatalf("writeScreenshotFile(%q) err = %v, want ELOOP or ENOTDIR", viaCanonicalRoot, err)
+	if err := client.WriteScreenshotFile(viaCanonicalRoot, []byte("evil")); err == nil || (!errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR)) {
+		t.Fatalf("WriteScreenshotFile(%q) err = %v, want ELOOP or ENOTDIR", viaCanonicalRoot, err)
 	}
 	if _, err := os.Stat(filepath.Join(outsideNested, "escape-canon.png")); !os.IsNotExist(err) {
 		t.Fatalf("escape-canon.png must not be created outside root, stat err = %v", err)
@@ -58,8 +60,8 @@ func TestWriteScreenshotFile_SymlinkedRootRejectsIntermediateSymlink(t *testing.
 
 	// 3. Legitimate nested path under symlinked root succeeds.
 	okPath := filepath.Join(linkRoot, "shots", "nested", "ok.png")
-	if err := client.writeScreenshotFile(okPath, []byte("png-ok")); err != nil {
-		t.Fatalf("writeScreenshotFile(%q) failed: %v", okPath, err)
+	if err := client.WriteScreenshotFile(okPath, []byte("png-ok")); err != nil {
+		t.Fatalf("WriteScreenshotFile(%q) failed: %v", okPath, err)
 	}
 	got, err := os.ReadFile(filepath.Join(realRoot, "shots", "nested", "ok.png"))
 	if err != nil || string(got) != "png-ok" {
@@ -77,7 +79,7 @@ func TestWriteScreenshotFile_AtomicRenameAndCleanup(t *testing.T) {
 		}
 	}
 
-	client, err := New(root, "")
+	client, err := cdp.New(root, "")
 	if err != nil {
 		t.Fatalf("New(%q): %v", root, err)
 	}
@@ -87,8 +89,8 @@ func TestWriteScreenshotFile_AtomicRenameAndCleanup(t *testing.T) {
 	shotPath := filepath.Join(shotDir, "shot.png")
 
 	// Initial write.
-	if err := client.writeScreenshotFile(shotPath, []byte("version-1")); err != nil {
-		t.Fatalf("initial writeScreenshotFile failed: %v", err)
+	if err := client.WriteScreenshotFile(shotPath, []byte("version-1")); err != nil {
+		t.Fatalf("initial WriteScreenshotFile failed: %v", err)
 	}
 	info1, err := os.Lstat(shotPath)
 	if err != nil {
@@ -108,8 +110,8 @@ func TestWriteScreenshotFile_AtomicRenameAndCleanup(t *testing.T) {
 	defer oldFD.Close()
 
 	// Overwrite with new contents.
-	if err := client.writeScreenshotFile(shotPath, []byte("version-2-updated")); err != nil {
-		t.Fatalf("overwrite writeScreenshotFile failed: %v", err)
+	if err := client.WriteScreenshotFile(shotPath, []byte("version-2-updated")); err != nil {
+		t.Fatalf("overwrite WriteScreenshotFile failed: %v", err)
 	}
 
 	info2, err := os.Lstat(shotPath)
@@ -142,8 +144,8 @@ func TestWriteScreenshotFile_AtomicRenameAndCleanup(t *testing.T) {
 	if err := os.Symlink(outsideTarget, leafLink); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.writeScreenshotFile(leafLink, []byte("clobber")); err == nil || !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("writeScreenshotFile(symlink leaf) err = %v, want ELOOP", err)
+	if err := client.WriteScreenshotFile(leafLink, []byte("clobber")); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("WriteScreenshotFile(symlink leaf) err = %v, want ELOOP", err)
 	}
 	gotOutside, err := os.ReadFile(outsideTarget)
 	if err != nil || string(gotOutside) != "untouched" {
@@ -155,8 +157,8 @@ func TestWriteScreenshotFile_AtomicRenameAndCleanup(t *testing.T) {
 	if err := os.Mkdir(dirTarget, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.writeScreenshotFile(dirTarget, []byte("data")); err == nil {
-		t.Fatalf("writeScreenshotFile(%q) succeeded on directory, want error", dirTarget)
+	if err := client.WriteScreenshotFile(dirTarget, []byte("data")); err == nil {
+		t.Fatalf("WriteScreenshotFile(%q) succeeded on directory, want error", dirTarget)
 	}
 
 	// Verify no temporary files were left behind in shotDir.

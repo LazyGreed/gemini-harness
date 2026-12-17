@@ -476,13 +476,21 @@ func (c *Client) ensureBiDiSession(ctx context.Context) (*bidiSession, error) {
 }
 
 const (
-	defaultBiDiLaunchTimeout  = 30 * time.Second
+	DefaultBiDiLaunchTimeout  = 30 * time.Second
+	MaxBiDiLaunchTimeout      = 180 * time.Second
+	BiDiLaunchTimeoutEnv      = "GEMINI_HARNESS_BIDI_LAUNCH_TIMEOUT_SEC"
+	defaultBiDiLaunchTimeout  = DefaultBiDiLaunchTimeout
 	minBiDiLaunchTimeout      = 1 * time.Second
-	maxBiDiLaunchTimeout      = 180 * time.Second
-	bidiLaunchTimeoutEnv      = "GEMINI_HARNESS_BIDI_LAUNCH_TIMEOUT_SEC"
+	maxBiDiLaunchTimeout      = MaxBiDiLaunchTimeout
+	bidiLaunchTimeoutEnv      = BiDiLaunchTimeoutEnv
 	bidiPollInterval          = 250 * time.Millisecond
 	bidiConnectAttemptTimeout = 2 * time.Second
 )
+
+// BiDiLaunchTimeout returns the configured WebDriver BiDi browser launch timeout.
+func BiDiLaunchTimeout() time.Duration {
+	return bidiLaunchTimeout()
+}
 
 func bidiLaunchTimeout() time.Duration {
 	raw := strings.TrimSpace(os.Getenv(bidiLaunchTimeoutEnv))
@@ -501,6 +509,11 @@ func bidiLaunchTimeout() time.Duration {
 		return maxBiDiLaunchTimeout
 	}
 	return d
+}
+
+// BiDiLaunchEnv returns a copy of baseEnv with MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 set once.
+func BiDiLaunchEnv(baseEnv []string) []string {
+	return bidiLaunchEnv(baseEnv)
 }
 
 func bidiLaunchEnv(baseEnv []string) []string {

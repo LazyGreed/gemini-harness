@@ -1,4 +1,4 @@
-package gitops
+package gitops_test
 
 import (
 	"context"
@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/gitops"
 )
 
-func initTestRepo(t *testing.T) string {
+func initSecurityTestRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	runGit := func(args ...string) {
@@ -47,12 +49,12 @@ func TestNormalizeRemoteRejectsURLsAndPaths(t *testing.T) {
 		{"my-remote_1", "my-remote_1"},
 	}
 	for _, tc := range valid {
-		got, err := normalizeRemote(tc.in)
+		got, err := gitops.NormalizeRemote(tc.in)
 		if err != nil {
-			t.Fatalf("normalizeRemote(%q) unexpected error: %v", tc.in, err)
+			t.Fatalf("NormalizeRemote(%q) unexpected error: %v", tc.in, err)
 		}
 		if got != tc.want {
-			t.Fatalf("normalizeRemote(%q) = %q, want %q", tc.in, got, tc.want)
+			t.Fatalf("NormalizeRemote(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
@@ -73,8 +75,8 @@ func TestNormalizeRemoteRejectsURLsAndPaths(t *testing.T) {
 		"origin\nbar",
 	}
 	for _, raw := range invalid {
-		if _, err := normalizeRemote(raw); err == nil {
-			t.Fatalf("normalizeRemote(%q) expected error, got nil", raw)
+		if _, err := gitops.NormalizeRemote(raw); err == nil {
+			t.Fatalf("NormalizeRemote(%q) expected error, got nil", raw)
 		}
 	}
 }
@@ -88,8 +90,8 @@ func TestValidateRemoteURL(t *testing.T) {
 		"git@github.com:org/repo.git",
 	}
 	for _, raw := range allowed {
-		if err := validateRemoteURL(ctx, raw); err != nil {
-			t.Fatalf("validateRemoteURL(%q) unexpected error: %v", raw, err)
+		if err := gitops.ValidateRemoteURL(ctx, raw); err != nil {
+			t.Fatalf("ValidateRemoteURL(%q) unexpected error: %v", raw, err)
 		}
 	}
 
@@ -113,39 +115,39 @@ func TestValidateRemoteURL(t *testing.T) {
 		"git@metadata.google.internal:org/repo.git",
 	}
 	for _, raw := range disallowed {
-		err := validateRemoteURL(ctx, raw)
-		if !errors.Is(err, ErrDisallowedRemote) {
-			t.Fatalf("validateRemoteURL(%q) = %v, want ErrDisallowedRemote", raw, err)
+		err := gitops.ValidateRemoteURL(ctx, raw)
+		if !errors.Is(err, gitops.ErrDisallowedRemote) {
+			t.Fatalf("ValidateRemoteURL(%q) = %v, want ErrDisallowedRemote", raw, err)
 		}
 	}
 }
 
 func TestFetchPullPushRejectArbitraryAndDisallowedRemotes(t *testing.T) {
-	upstream := initTestRepo(t)
-	work := initTestRepo(t)
+	upstream := initSecurityTestRepo(t)
+	work := initSecurityTestRepo(t)
 
-	repo, err := New(work)
+	repo, err := gitops.New(work)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
 
 	// Inline file:// URL must be rejected without touching FETCH_HEAD.
-	if _, err := repo.Fetch(ctx, FetchOptions{Remote: "file://" + upstream}); !errors.Is(err, ErrDisallowedRemote) {
+	if _, err := repo.Fetch(ctx, gitops.FetchOptions{Remote: "file://" + upstream}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 		t.Fatalf("Fetch(file://) = %v, want ErrDisallowedRemote", err)
 	}
 	if _, err := os.Stat(filepath.Join(work, ".git", "FETCH_HEAD")); !os.IsNotExist(err) {
 		t.Fatalf("FETCH_HEAD should not exist after rejected fetch, stat err=%v", err)
 	}
-	if _, err := repo.Pull(ctx, PullOptions{Remote: "file://" + upstream}); !errors.Is(err, ErrDisallowedRemote) {
+	if _, err := repo.Pull(ctx, gitops.PullOptions{Remote: "file://" + upstream}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 		t.Fatalf("Pull(file://) = %v, want ErrDisallowedRemote", err)
 	}
-	if _, err := repo.Push(ctx, PushOptions{Remote: "file://" + upstream}); !errors.Is(err, ErrDisallowedRemote) {
+	if _, err := repo.Push(ctx, gitops.PushOptions{Remote: "file://" + upstream}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 		t.Fatalf("Push(file://) = %v, want ErrDisallowedRemote", err)
 	}
 
 	// Unconfigured remote name must be rejected.
-	if _, err := repo.Fetch(ctx, FetchOptions{Remote: "unconfigured"}); !errors.Is(err, ErrDisallowedRemote) {
+	if _, err := repo.Fetch(ctx, gitops.FetchOptions{Remote: "unconfigured"}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 		t.Fatalf("Fetch(unconfigured) = %v, want ErrDisallowedRemote", err)
 	}
 
@@ -166,34 +168,48 @@ func TestFetchPullPushRejectArbitraryAndDisallowedRemotes(t *testing.T) {
 	}
 
 	for _, name := range []string{"badfile", "badhttp", "badmeta"} {
-		if _, err := repo.Fetch(ctx, FetchOptions{Remote: name}); !errors.Is(err, ErrDisallowedRemote) {
+		if _, err := repo.Fetch(ctx, gitops.FetchOptions{Remote: name}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 			t.Fatalf("Fetch(%s) = %v, want ErrDisallowedRemote", name, err)
 		}
-		if _, err := repo.Pull(ctx, PullOptions{Remote: name}); !errors.Is(err, ErrDisallowedRemote) {
+		if _, err := repo.Pull(ctx, gitops.PullOptions{Remote: name}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 			t.Fatalf("Pull(%s) = %v, want ErrDisallowedRemote", name, err)
 		}
-		if _, err := repo.Push(ctx, PushOptions{Remote: name}); !errors.Is(err, ErrDisallowedRemote) {
+		if _, err := repo.Push(ctx, gitops.PushOptions{Remote: name}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 			t.Fatalf("Push(%s) = %v, want ErrDisallowedRemote", name, err)
 		}
 	}
 
 	// badpush has valid fetch URL but disallowed pushurl.
-	if _, err := repo.Push(ctx, PushOptions{Remote: "badpush"}); !errors.Is(err, ErrDisallowedRemote) {
+	if _, err := repo.Push(ctx, gitops.PushOptions{Remote: "badpush"}); !errors.Is(err, gitops.ErrDisallowedRemote) {
 		t.Fatalf("Push(badpush) = %v, want ErrDisallowedRemote", err)
 	}
 }
 
-func TestExecRemoteSetsGitAllowProtocol(t *testing.T) {
-	work := initTestRepo(t)
-	repo, err := New(work)
+func TestFetchEnforcesGitAllowProtocolOnInsteadOfRewrite(t *testing.T) {
+	upstream := initSecurityTestRepo(t)
+	work := initSecurityTestRepo(t)
+
+	// Configure a remote with an allowed https:// URL, then rewrite it via insteadOf to file://.
+	// GIT_ALLOW_PROTOCOL=https:ssh must cause git itself to reject the rewritten file:// transport.
+	for _, args := range [][]string{
+		{"remote", "add", "rewritten", "https://github.com/example/rewritten.git"},
+		{"config", "--local", "url.file://" + upstream + ".insteadOf", "https://github.com/example/rewritten.git"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", work}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	repo, err := gitops.New(work)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := repo.execRemote(context.Background(), "-c", `alias.checkproto=!sh -c 'printf %s "$GIT_ALLOW_PROTOCOL"'`, "checkproto")
-	if err != nil {
-		t.Fatalf("execRemote checkproto failed: %v", err)
+	_, err = repo.Fetch(context.Background(), gitops.FetchOptions{Remote: "rewritten"})
+	if err == nil {
+		t.Fatal("expected Fetch to fail when insteadOf rewrites to file:// under GIT_ALLOW_PROTOCOL=https:ssh")
 	}
-	if strings.TrimSpace(res.stdout) != "https:ssh" {
-		t.Fatalf("GIT_ALLOW_PROTOCOL = %q, want %q", res.stdout, "https:ssh")
+	if !strings.Contains(strings.ToLower(err.Error()), "protocol") && !strings.Contains(strings.ToLower(err.Error()), "transport") && !strings.Contains(strings.ToLower(err.Error()), "not allowed") {
+		t.Fatalf("expected protocol/transport restriction error, got: %v", err)
 	}
 }

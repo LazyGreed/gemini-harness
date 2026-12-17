@@ -69,6 +69,32 @@ type harnessMock struct {
 	jobSeq      atomic.Int32
 	mu          sync.Mutex
 	polls       map[string]int
+	overlapOnce sync.Once
+	overlapCh   chan struct{}
+}
+
+func (m *harnessMock) getOverlapCh() chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.overlapCh == nil {
+		m.overlapCh = make(chan struct{})
+	}
+	return m.overlapCh
+}
+
+func (m *harnessMock) signalOverlap() {
+	ch := m.getOverlapCh()
+	m.overlapOnce.Do(func() { close(ch) })
+}
+
+func (m *harnessMock) waitForOverlap(limit time.Duration) {
+	ch := m.getOverlapCh()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+	}
 }
 
 func (m *harnessMock) reply(w http.ResponseWriter, r *http.Request, value any) {
@@ -229,7 +255,11 @@ func (m *harnessMock) tool(name string, args jsonObj) (map[string]any, string) {
 		defer m.active.Add(-1)
 		for peak := m.peak.Load(); started > peak && !m.peak.CompareAndSwap(peak, started); peak = m.peak.Load() {
 		}
-		time.Sleep(15 * time.Millisecond)
+		if started >= 2 {
+			m.signalOverlap()
+		} else {
+			m.waitForOverlap(15 * time.Millisecond)
+		}
 		file, _ := field[string](args, "path")
 		if name == "read_file" {
 			file, _ = field[string](args, "Path")

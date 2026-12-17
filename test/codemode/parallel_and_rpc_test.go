@@ -1,4 +1,4 @@
-package codemode
+package codemode_test
 
 import (
 	"context"
@@ -11,19 +11,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/codemode"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
-func newTestRunner(t *testing.T, invoke InvokeFunc) *Runner {
+const staleSwarmToolName = "swarm_manage"
+
+func newParallelTestRunner(t *testing.T, invoke codemode.InvokeFunc) *codemode.Runner {
 	t.Helper()
-	specs := []ToolSpec{
+	specs := []codemode.ToolSpec{
 		{Name: "repo_map", Description: "map repo", ReadOnly: true},
 		{Name: "git_ops", Description: "git ops", ReadOnly: true},
 	}
-	r := New(
+	r := codemode.New(
 		t.TempDir(),
 		invoke,
-		func() []ToolSpec { return specs },
+		func() []codemode.ToolSpec { return specs },
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
 	r.SetHostMode(func() bool { return true })
@@ -40,10 +43,10 @@ func TestParallelJSThunksConcurrentRPC(t *testing.T) {
 	bothStarted := make(chan struct{})
 	var started atomic.Int32
 
-	r := newTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
-		if name == swarmToolName {
-			t.Errorf("parallel() must not invoke stale %s", swarmToolName)
-			return nil, fmt.Errorf("unexpected %s call", swarmToolName)
+	r := newParallelTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
+		if name == staleSwarmToolName {
+			t.Errorf("parallel() must not invoke stale %s", staleSwarmToolName)
+			return nil, fmt.Errorf("unexpected %s call", staleSwarmToolName)
 		}
 		cur := inFlight.Add(1)
 		for {
@@ -122,9 +125,9 @@ text(JSON.stringify({ repo, git }));
 }
 
 func TestParallelJSEdgeCases(t *testing.T) {
-	r := newTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
-		if name == swarmToolName {
-			return nil, fmt.Errorf("unexpected %s call", swarmToolName)
+	r := newParallelTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
+		if name == staleSwarmToolName {
+			return nil, fmt.Errorf("unexpected %s call", staleSwarmToolName)
 		}
 		return map[string]any{"tool": name, "args": args}, nil
 	})
@@ -158,10 +161,10 @@ func TestParallelPythonThunksConcurrentRPC(t *testing.T) {
 	bothStarted := make(chan struct{})
 	var started atomic.Int32
 
-	r := newTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
-		if name == swarmToolName {
-			t.Errorf("python parallel() must not invoke stale %s", swarmToolName)
-			return nil, fmt.Errorf("unexpected %s call", swarmToolName)
+	r := newParallelTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
+		if name == staleSwarmToolName {
+			t.Errorf("python parallel() must not invoke stale %s", staleSwarmToolName)
+			return nil, fmt.Errorf("unexpected %s call", staleSwarmToolName)
 		}
 		cur := inFlight.Add(1)
 		for {
@@ -212,29 +215,38 @@ text(res)
 
 func TestStartRPCBridgeRegistersAndUnregistersLoopbackPort(t *testing.T) {
 	ctx := context.Background()
-	r := newTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
+	var observedURL *url.URL
+	var validateDuringErr error
+
+	r := newParallelTestRunner(t, func(ctx context.Context, name string, args map[string]any) (any, error) {
+		rawURL, _ := args["rpc_url"].(string)
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return nil, fmt.Errorf("parse rpc_url %q: %w", rawURL, err)
+		}
+		observedURL = u
+		validateDuringErr = netguard.DefaultFetchPolicy.ValidateURL(ctx, u)
 		return map[string]any{"ok": true}, nil
 	})
 
-	var callsUsed atomic.Int32
-	rpcURL, shutdown, err := r.startRPCBridge(ctx, "test-token", 4, &callsUsed, NewVarStore(nil), "")
+	raw, err := r.Call(ctx, "codemode", map[string]any{
+		"language": "js",
+		"code":     `await tools.repo_map({ rpc_url: process.env.CODEMODE_RPC_URL });`,
+	})
 	if err != nil {
-		t.Fatalf("startRPCBridge: %v", err)
+		t.Fatalf("Runner.Call returned error: %v", err)
 	}
-	defer shutdown()
-
-	u, err := url.Parse(rpcURL)
-	if err != nil {
-		t.Fatalf("parse rpcURL %q: %v", rpcURL, err)
+	res := raw.(map[string]any)
+	if res["ok"] != true || res["exit_code"] != 0 {
+		t.Fatalf("expected ok=true exit_code=0, got ok=%v exit=%v stderr=%q", res["ok"], res["exit_code"], res["stderr"])
 	}
-
-	if err := netguard.DefaultFetchPolicy.ValidateURL(ctx, u); !errors.Is(err, netguard.ErrBlockedPort) {
-		t.Fatalf("ValidateURL(%q) while registered = %v, want ErrBlockedPort", u, err)
+	if observedURL == nil {
+		t.Fatal("expected CODEMODE_RPC_URL to be observed during execution")
 	}
-
-	shutdown()
-
-	if err := netguard.DefaultFetchPolicy.ValidateURL(ctx, u); err != nil {
-		t.Fatalf("ValidateURL(%q) after shutdown = %v, want nil", u, err)
+	if !errors.Is(validateDuringErr, netguard.ErrBlockedPort) {
+		t.Fatalf("ValidateURL(%q) while registered = %v, want ErrBlockedPort", observedURL, validateDuringErr)
+	}
+	if err := netguard.DefaultFetchPolicy.ValidateURL(ctx, observedURL); err != nil {
+		t.Fatalf("ValidateURL(%q) after Call = %v, want nil", observedURL, err)
 	}
 }

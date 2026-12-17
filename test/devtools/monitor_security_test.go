@@ -1,4 +1,4 @@
-package devtools
+package devtools_test
 
 import (
 	"context"
@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/devtools"
 )
 
 func TestMonitorBlocksTOCTOUSymlinkSwap(t *testing.T) {
@@ -25,13 +27,15 @@ func TestMonitorBlocksTOCTOUSymlinkSwap(t *testing.T) {
 			watchAbs := filepath.Join(root, watchRel)
 
 			done := make(chan struct{})
+			timer := time.NewTimer(40 * time.Millisecond)
 			go func() {
 				defer close(done)
-				time.Sleep(40 * time.Millisecond)
+				defer timer.Stop()
+				<-timer.C
 				_ = os.Symlink(secretPath, watchAbs)
 			}()
 
-			res, err := Monitor(context.Background(), root, MonitorOptions{
+			res, err := devtools.Monitor(context.Background(), root, devtools.MonitorOptions{
 				Kind:       kind,
 				Target:     watchRel,
 				Pattern:    "DUMMY_MONITOR_SECRET",

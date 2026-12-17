@@ -145,6 +145,11 @@ func (h *BridgeHub) Close() {
 	}
 }
 
+// IsAllowedBridgeOrigin reports whether an HTTP Origin header is permitted to connect to the loopback browser bridge.
+func IsAllowedBridgeOrigin(origin string) bool {
+	return isAllowedBridgeOrigin(origin)
+}
+
 func isAllowedBridgeOrigin(origin string) bool {
 	if origin == "" {
 		return true

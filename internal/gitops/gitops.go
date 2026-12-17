@@ -1283,6 +1283,11 @@ func (r *Repo) pathspecs(paths []string) ([]string, error) {
 	return specs, nil
 }
 
+// NormalizeRemote validates and normalizes a configured git remote name.
+func NormalizeRemote(raw string) (string, error) {
+	return normalizeRemote(raw)
+}
+
 func normalizeRemote(raw string) (string, error) {
 	remote := strings.TrimSpace(raw)
 	if remote == "" {
@@ -1347,6 +1352,11 @@ func (r *Repo) resolveConfiguredRemote(ctx context.Context, raw string, forPush 
 		}
 	}
 	return remote, nil
+}
+
+// ValidateRemoteURL validates that a git remote URL uses an allowed protocol and non-SSRF host.
+func ValidateRemoteURL(ctx context.Context, rawURL string) error {
+	return validateRemoteURL(ctx, rawURL)
 }
 
 func validateRemoteURL(ctx context.Context, rawURL string) error {

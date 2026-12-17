@@ -1,13 +1,18 @@
-package cdp
+package cdp_test
 
 import (
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func assertUnifiedDOMSnapshotResponse(t *testing.T, expectedProtocol string, resp any) map[string]any {
@@ -115,23 +120,23 @@ func TestNormalizeDOMSnapshotDefaultsAndShapes(t *testing.T) {
 				map[string]any{"text": "Docs", "href": "/docs"},
 			},
 		}},
-		{name: "struct_with_nil_slices", raw: PageDOMSnapshot{Title: "Struct"}},
+		{name: "struct_with_nil_slices", raw: cdp.PageDOMSnapshot{Title: "Struct"}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := buildDOMSnapshotResponse("cdp", "t-1", "", tc.raw)
+			resp := cdp.BuildDOMSnapshotResponse("cdp", "t-1", "", tc.raw)
 			assertUnifiedDOMSnapshotResponse(t, "cdp", resp)
 		})
 	}
 }
 
 func TestBuildDOMSnapshotScript(t *testing.T) {
-	s1 := buildDOMSnapshotScript("", 100)
+	s1 := cdp.BuildDOMSnapshotScript("", 100)
 	if !strings.Contains(s1, ", 500)") {
 		t.Fatalf("expected min max_chars clamp to 500, got: %s", s1)
 	}
-	s2 := buildDOMSnapshotScript("main#app", 99999)
+	s2 := cdp.BuildDOMSnapshotScript("main#app", 99999)
 	if !strings.Contains(s2, `"main#app"`) || !strings.Contains(s2, ", 32000)") {
 		t.Fatalf("expected selector and max_chars clamp to 32000, got: %s", s2)
 	}
@@ -139,7 +144,7 @@ func TestBuildDOMSnapshotScript(t *testing.T) {
 
 func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 	t.Run("cdp", func(t *testing.T) {
-		var returnEmpty bool
+		var returnEmpty atomic.Bool
 		var srv *httptest.Server
 		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -147,7 +152,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "MockChrome/1.0"})
 			case "/json/list":
 				wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/page/target-1"
-				_ = json.NewEncoder(w).Encode([]Target{{
+				_ = json.NewEncoder(w).Encode([]cdp.Target{{
 					ID:                   "target-1",
 					Type:                 "page",
 					Title:                "Mock CDP",
@@ -155,13 +160,13 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 					WebSocketDebuggerURL: wsURL,
 				}})
 			case "/devtools/page/target-1":
-				ws, err := acceptWS(w, r)
+				conn, br, err := testAcceptWS(w, r)
 				if err != nil {
 					return
 				}
-				defer ws.close()
+				defer conn.Close()
 				for {
-					msg, err := ws.readText()
+					msg, err := testReadWSFrame(br)
 					if err != nil {
 						return
 					}
@@ -175,7 +180,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 					}
 					var result any = map[string]any{}
 					if req.Method == "Runtime.evaluate" {
-						if returnEmpty {
+						if returnEmpty.Load() {
 							result = map[string]any{"result": map[string]any{"value": map[string]any{
 								"title": "Empty CDP",
 								"url":   "https://example.test/cdp-empty",
@@ -193,7 +198,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 						}
 					}
 					respBytes, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
-					if err := ws.writeText(respBytes); err != nil {
+					if err := testWriteWSFrame(conn, false, respBytes); err != nil {
 						return
 					}
 				}
@@ -203,7 +208,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		client, err := New(t.TempDir(), srv.URL)
+		client, err := cdp.New(t.TempDir(), srv.URL)
 		if err != nil {
 			t.Fatalf("New client: %v", err)
 		}
@@ -221,7 +226,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 			t.Fatalf("cdp unexpected snapshot content: %#v", snap)
 		}
 
-		returnEmpty = true
+		returnEmpty.Store(true)
 		emptyResp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "dom_snapshot", "backend": "cdp", "selector": "#missing"})
 		if err != nil {
 			t.Fatalf("cdp empty dom_snapshot: %v", err)
@@ -233,15 +238,15 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 	})
 
 	t.Run("bidi", func(t *testing.T) {
-		var returnEmpty bool
+		var returnEmpty atomic.Bool
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ws, err := acceptWS(w, r)
+			conn, br, err := testAcceptWS(w, r)
 			if err != nil {
 				return
 			}
-			defer ws.close()
+			defer conn.Close()
 			for {
-				msg, err := ws.readText()
+				msg, err := testReadWSFrame(br)
 				if err != nil {
 					return
 				}
@@ -263,7 +268,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 					expr, _ := req.Params["expression"].(string)
 					if expr == "document.title || ''" {
 						result = map[string]any{"type": "success", "result": map[string]any{"type": "string", "value": "Mock BiDi"}}
-					} else if returnEmpty {
+					} else if returnEmpty.Load() {
 						result = map[string]any{"type": "success", "result": map[string]any{
 							"type": "object",
 							"value": []any{
@@ -305,7 +310,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 					}
 				}
 				respBytes, _ := json.Marshal(map[string]any{"id": req.ID, "type": "success", "result": result})
-				if err := ws.writeText(respBytes); err != nil {
+				if err := testWriteWSFrame(conn, false, respBytes); err != nil {
 					return
 				}
 			}
@@ -313,7 +318,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 		defer srv.Close()
 
 		bidiURL := srv.URL + "/session"
-		client, err := New(t.TempDir(), bidiURL)
+		client, err := cdp.New(t.TempDir(), bidiURL)
 		if err != nil {
 			t.Fatalf("New bidi client: %v", err)
 		}
@@ -331,7 +336,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 			t.Fatalf("bidi unexpected snapshot content: %#v", snap)
 		}
 
-		returnEmpty = true
+		returnEmpty.Store(true)
 		emptyResp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "dom_snapshot", "backend": "bidi", "selector": "#missing"})
 		if err != nil {
 			t.Fatalf("bidi empty dom_snapshot: %v", err)
@@ -343,7 +348,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 	})
 
 	t.Run("bridge", func(t *testing.T) {
-		client, err := New(t.TempDir(), "")
+		client, err := cdp.New(t.TempDir(), "")
 		if err != nil {
 			t.Fatalf("New bridge client: %v", err)
 		}
@@ -355,24 +360,28 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?token=" + client.bridge.Token()
-		extWS, err := dialWS(ctx, wsURL)
+		rawTok, err := os.ReadFile(client.BridgeStatus().TokenPath)
 		if err != nil {
-			t.Fatalf("dial mock bridge extension: %v", err)
+			t.Fatalf("read bridge token: %v", err)
 		}
-		defer extWS.close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/?token=" + strings.TrimSpace(string(rawTok))
+		extConn, extBR, code := testDialWS(t, wsURL, "moz-extension://test-ext")
+		if code != 101 {
+			t.Fatalf("dial mock bridge extension status = %d, want 101", code)
+		}
+		defer extConn.Close()
 
 		hello, _ := json.Marshal(map[string]any{"type": "hello", "browser": "LibreWolf", "version": "130", "extension_version": "0.3.1"})
-		if err := extWS.writeText(hello); err != nil {
+		if err := testWriteWSFrame(extConn, true, hello); err != nil {
 			t.Fatalf("write hello: %v", err)
 		}
 
-		var returnEmpty bool
+		var returnEmpty atomic.Bool
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			for {
-				msg, err := extWS.readText()
+				msg, err := testReadWSFrame(extBR)
 				if err != nil {
 					return
 				}
@@ -388,7 +397,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 					continue
 				}
 				var result any
-				if returnEmpty {
+				if returnEmpty.Load() {
 					result = map[string]any{
 						"target_id": "42",
 						"snapshot": map[string]any{
@@ -411,19 +420,15 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 					}
 				}
 				respBytes, _ := json.Marshal(map[string]any{"id": req.ID, "ok": true, "result": result})
-				if err := extWS.writeText(respBytes); err != nil {
+				if err := testWriteWSFrame(extConn, true, respBytes); err != nil {
 					return
 				}
 			}
 		}()
 
-		deadline := time.Now().Add(2 * time.Second)
-		for !client.bridge.Connected() && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if !client.bridge.Connected() {
-			t.Fatalf("bridge did not connect")
-		}
+		testutil.WaitUntil(t, 2*time.Second, "bridge connection", func() bool {
+			return client.BridgeStatus().Connected
+		})
 
 		resp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "dom_snapshot", "backend": "bridge"})
 		if err != nil {
@@ -434,7 +439,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 			t.Fatalf("bridge unexpected snapshot content: %#v", snap)
 		}
 
-		returnEmpty = true
+		returnEmpty.Store(true)
 		emptyResp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "dom_snapshot", "backend": "bridge", "selector": "#missing"})
 		if err != nil {
 			t.Fatalf("bridge empty dom_snapshot: %v", err)
@@ -444,7 +449,7 @@ func TestDOMSnapshotSchemaAcrossBackends(t *testing.T) {
 			t.Fatalf("bridge expected empty arrays, got: %#v", emptySnap)
 		}
 
-		extWS.close()
+		_ = extConn.Close()
 		<-done
 	})
 }
@@ -460,7 +465,7 @@ func TestBiDiLaunchEnv(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := bidiLaunchEnv(tc.in)
+			got := cdp.BiDiLaunchEnv(tc.in)
 			count := 0
 			for _, kv := range got {
 				if strings.HasPrefix(kv, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=") {

@@ -48,7 +48,7 @@ All 39 canonical keys accepted by `config.Config` (`internal/config/config.go`, 
 
 ### Execution Mode, Runtime Capabilities, and Job Queue
 
-> **Breaking change (v0.4.3+):** `execution_mode` defaults to `"sandbox"` (Bubblewrap + seccomp), breaking hosts without `bwrap`/user namespaces and disabling `desktop_manage`, `cua_*`, and `codemode` unless `execution_mode = "host"` is explicitly configured and the daemon is restarted. See [v0.4.x Migration Guide](migration-v0.4.md).
+> **Breaking change (v0.4.3+):** `execution_mode` defaults to `"sandbox"` (Bubblewrap + seccomp), breaking hosts without `bwrap`/user namespaces and disabling `desktop_manage`, `cua_*`, and `codemode` unless `execution_mode = "host"` is explicitly configured and the daemon is restarted. See [Sandbox Mode Migration Guide](migration-sandbox-mode.md).
 
 | TOML Key | Env Override | Type | Default | Validation / Notes |
 | :--- | :--- | :--- | :--- | :--- |

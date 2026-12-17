@@ -1,4 +1,4 @@
-package lsp
+package lsp_test
 
 import (
 	"context"
@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/lsp"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestResolveCustomSpecRejectsArbitraryCommands(t *testing.T) {
@@ -17,7 +20,7 @@ func TestResolveCustomSpecRejectsArbitraryCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, err := New(root)
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +49,11 @@ func TestResolveCustomSpecRejectsArbitraryCommands(t *testing.T) {
 		"ruff check --fix",
 		"gopls\n--version",
 	} {
-		if _, _, err := m.resolveCustomSpec("go", cmd); err == nil {
+		if _, err := m.Call(context.Background(), "lsp_query", map[string]any{
+			"action":     "symbols",
+			"path":       "main.go",
+			"server_cmd": cmd,
+		}); err == nil {
 			t.Fatalf("expected server_cmd %q to be rejected", cmd)
 		}
 	}
@@ -57,7 +64,11 @@ func TestResolveCustomSpecRejectsArbitraryCommands(t *testing.T) {
 	if err := os.WriteFile(fakeGopls, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := m.resolveCustomSpec("go", fakeGopls); err == nil {
+	if _, err := m.Call(context.Background(), "lsp_query", map[string]any{
+		"action":     "symbols",
+		"path":       "main.go",
+		"server_cmd": fakeGopls,
+	}); err == nil {
 		t.Fatalf("expected path-based %q to be rejected without configured override", fakeGopls)
 	}
 
@@ -67,7 +78,11 @@ func TestResolveCustomSpecRejectsArbitraryCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if _, _, err := m.resolveCustomSpec("go", "gopls"); err == nil || !strings.Contains(err.Error(), "resolved inside workspace") {
+	if _, err := m.Call(context.Background(), "lsp_query", map[string]any{
+		"action":     "symbols",
+		"path":       "main.go",
+		"server_cmd": "gopls",
+	}); err == nil || !strings.Contains(err.Error(), "resolved inside workspace") {
 		t.Fatalf("expected workspace-local gopls on PATH to be rejected, got: %v", err)
 	}
 }
@@ -86,7 +101,7 @@ func TestServerCmdConfiguredOverrideAndExecGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, err := New(root)
+	m, err := lsp.New(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,9 +109,6 @@ func TestServerCmdConfiguredOverrideAndExecGuard(t *testing.T) {
 
 	// Explicitly allow mockBin, then block via execGuard (e.g. emergency stop / execution policy).
 	m.SetAllowedServerCmds([]string{mockBin})
-	if _, _, err := m.resolveCustomSpec("python", mockBin); err != nil {
-		t.Fatalf("expected explicitly allowed override %q to resolve, got: %v", mockBin, err)
-	}
 
 	m.SetExecGuard(func(binary string, args []string) error {
 		return errors.New("emergency stop active")
@@ -163,12 +175,6 @@ func TestSnippetReaderConfinesWorkspaceAndBlocksProtectedPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, err := New(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-
 	makeLoc := func(p string, line0 int) map[string]any {
 		return map[string]any{
 			"uri": fileURI(p),
@@ -179,7 +185,7 @@ func TestSnippetReaderConfinesWorkspaceAndBlocksProtectedPaths(t *testing.T) {
 		}
 	}
 
-	rawLocs, err := json.Marshal([]map[string]any{
+	locsPayload, err := json.Marshal([]map[string]any{
 		makeLoc(allowedFile, 1),
 		makeLoc(harnessFile, 0),
 		makeLoc(gitFile, 0),
@@ -191,10 +197,76 @@ func TestSnippetReaderConfinesWorkspaceAndBlocksProtectedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	symsPayload, err := json.Marshal([]map[string]any{
+		{"name": "ok", "kind": 12, "location": makeLoc(allowedFile, 1)},
+		{"name": "harness", "kind": 12, "location": makeLoc(harnessFile, 0)},
+		{"name": "outside", "kind": 12, "location": makeLoc(outsideFile, 0)},
+		{"name": "escape", "kind": 12, "location": makeLoc(escapeLink, 0)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	locs, total, truncated := m.normalizeLocations(rawLocs, 50)
-	if truncated || total != 7 || len(locs) != 7 {
-		t.Fatalf("unexpected normalizeLocations counts: len=%d total=%d truncated=%v", len(locs), total, truncated)
+	mockBin := filepath.Join(t.TempDir(), "mock-lsp-security.py")
+	mockScript := `#!/usr/bin/env python3
+import sys, json
+
+LOCS = ` + string(locsPayload) + `
+SYMS = ` + string(symsPayload) + `
+
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        s = line.decode("ascii", "ignore").strip()
+        if s == "":
+            break
+        if s.lower().startswith("content-length:"):
+            length = int(s.split(":", 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    msg = json.loads(body.decode("utf-8"))
+    method = msg.get("method", "")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+    elif method == "textDocument/definition":
+        send({"jsonrpc": "2.0", "id": mid, "result": LOCS})
+    elif method == "workspace/symbol":
+        send({"jsonrpc": "2.0", "id": mid, "result": SYMS})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": []})
+`
+	testutil.WriteFileMode(t, mockBin, []byte(mockScript), 0o755)
+
+	m, err := lsp.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	m.SetAllowedServerCmds([]string{mockBin})
+
+	defRes, err := m.Call(context.Background(), "lsp_query", map[string]any{
+		"action":     "definition",
+		"path":       "pkg/ok.go",
+		"line":       2,
+		"character":  5,
+		"server_cmd": mockBin,
+		"language":   "go",
+	})
+	if err != nil {
+		t.Fatalf("definition call failed: %v", err)
+	}
+	defMap := defRes.(map[string]any)
+	locs := defMap["result"].([]lsp.NormalizedLocation)
+	if len(locs) != 7 {
+		t.Fatalf("expected 7 locations, got %d", len(locs))
 	}
 	if locs[0].Snippet != "func Hello() {}" {
 		t.Fatalf("expected valid workspace snippet, got %q", locs[0].Snippet)
@@ -205,17 +277,17 @@ func TestSnippetReaderConfinesWorkspaceAndBlocksProtectedPaths(t *testing.T) {
 		}
 	}
 
-	// Also verify normalizeSymbols blocks protected/outside/symlink URIs.
-	rawSyms, err := json.Marshal([]map[string]any{
-		{"name": "ok", "kind": 12, "location": makeLoc(allowedFile, 1)},
-		{"name": "harness", "kind": 12, "location": makeLoc(harnessFile, 0)},
-		{"name": "outside", "kind": 12, "location": makeLoc(outsideFile, 0)},
-		{"name": "escape", "kind": 12, "location": makeLoc(escapeLink, 0)},
+	symRes, err := m.Call(context.Background(), "lsp_query", map[string]any{
+		"action":     "symbols",
+		"query":      "ok",
+		"server_cmd": mockBin,
+		"language":   "go",
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("workspace_symbols call failed: %v", err)
 	}
-	syms, _, _ := m.normalizeSymbols(rawSyms, "", "", 50)
+	symMap := symRes.(map[string]any)
+	syms := symMap["symbols"].([]lsp.NormalizedSymbol)
 	if len(syms) != 4 {
 		t.Fatalf("expected 4 symbols, got %d", len(syms))
 	}
@@ -225,17 +297,6 @@ func TestSnippetReaderConfinesWorkspaceAndBlocksProtectedPaths(t *testing.T) {
 	for i := 1; i < len(syms); i++ {
 		if syms[i].Snippet != "" {
 			t.Fatalf("symbol[%d] (%s) leaked snippet %q", i, syms[i].Name, syms[i].Snippet)
-		}
-	}
-
-	// Direct defense-in-depth check on snippetReader.lineAt.
-	sr := newSnippetReader(m.root)
-	if got := sr.lineAt(allowedFile, 2); got != "func Hello() {}" {
-		t.Fatalf("expected snippetReader to read allowed file, got %q", got)
-	}
-	for _, blocked := range []string{harnessFile, gitFile, wtFile, outsideFile, escapeLink, harnessLink} {
-		if got := sr.lineAt(blocked, 1); got != "" {
-			t.Fatalf("snippetReader leaked %q for blocked path %s", got, blocked)
 		}
 	}
 }

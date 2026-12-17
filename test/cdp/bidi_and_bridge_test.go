@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 // minimal test RFC 6455 server/client helpers for unit tests
@@ -322,14 +323,11 @@ func TestBrowserBridgeWebExtensionAuthAndRPC(t *testing.T) {
 		}
 	}()
 
-	// Wait briefly for hello to register
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && cl.BridgeStatus().Browser != "LibreWolf" {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !cl.BridgeStatus().Connected || cl.BridgeStatus().Browser != "LibreWolf" {
-		t.Fatalf("expected LibreWolf bridge connected, got %+v", cl.BridgeStatus())
-	}
+	// Wait for hello to register
+	testutil.WaitUntil(t, 2*time.Second, "LibreWolf bridge connection", func() bool {
+		st := cl.BridgeStatus()
+		return st.Connected && st.Browser == "LibreWolf"
+	})
 
 	// Auto-routing via browser_cdp should seamlessly hit the live bridge!
 	ctx := context.Background()

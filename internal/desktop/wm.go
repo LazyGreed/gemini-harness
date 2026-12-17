@@ -85,6 +85,11 @@ func runWM(ctx context.Context, display string, authCookie []byte, ready chan<- 
 	return ctx.Err()
 }
 
+// BuildX11ClientSetup encodes an X11 connection setup packet with optional MIT-MAGIC-COOKIE-1 authentication.
+func BuildX11ClientSetup(authName string, authData []byte) []byte {
+	return buildX11ClientSetup(authName, authData)
+}
+
 func buildX11ClientSetup(authName string, authData []byte) []byte {
 	namePad := align4(len(authName))
 	dataPad := align4(len(authData))

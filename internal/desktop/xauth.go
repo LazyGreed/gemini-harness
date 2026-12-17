@@ -12,21 +12,30 @@ import (
 )
 
 const (
-	xauthFileName  = "Xauthority"
-	xauthProtoName = "MIT-MAGIC-COOKIE-1"
-	xauthCookieLen = 16
+	XauthFileName  = "Xauthority"
+	XauthProtoName = "MIT-MAGIC-COOKIE-1"
+	XauthCookieLen = 16
 
-	xauthFamilyLocal uint16 = 0x0100 // FamilyLocal (256)
-	xauthFamilyWild  uint16 = 0xFFFF // FamilyWild (65535)
+	XauthFamilyLocal uint16 = 0x0100 // FamilyLocal (256)
+	XauthFamilyWild  uint16 = 0xFFFF // FamilyWild (65535)
+
+	xauthFileName    = XauthFileName
+	xauthProtoName   = XauthProtoName
+	xauthCookieLen   = XauthCookieLen
+	xauthFamilyLocal = XauthFamilyLocal
+	xauthFamilyWild  = XauthFamilyWild
 )
 
-type xauthRecord struct {
+// XauthRecord represents a parsed MIT-MAGIC-COOKIE-1 Xauthority record.
+type XauthRecord struct {
 	Family  uint16
 	Address string
 	Display string
 	Name    string
 	Data    []byte
 }
+
+type xauthRecord = XauthRecord
 
 func appendXauthField(dst []byte, data []byte) []byte {
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(data)))
@@ -74,6 +83,11 @@ func encodeXauthority(hostname, display string, cookie []byte) ([]byte, error) {
 		Data:    cookie,
 	})...)
 	return out, nil
+}
+
+// ParseXauthority parses binary Xauthority records.
+func ParseXauthority(data []byte) ([]XauthRecord, error) {
+	return parseXauthority(data)
 }
 
 func parseXauthority(data []byte) ([]xauthRecord, error) {
@@ -124,6 +138,12 @@ func parseXauthority(data []byte) ([]xauthRecord, error) {
 		})
 	}
 	return records, nil
+}
+
+// CreateXauthority generates a fresh 16-byte random MIT-MAGIC-COOKIE-1 Xauthority
+// file (mode 0600, no symlinks) inside the 0700 private runtimeDir.
+func CreateXauthority(runtimeDir, display string) (string, []byte, error) {
+	return createXauthority(runtimeDir, display)
 }
 
 // createXauthority generates a fresh 16-byte random MIT-MAGIC-COOKIE-1 Xauthority

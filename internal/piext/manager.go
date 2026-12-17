@@ -162,6 +162,16 @@ func New(cfg Config) (*Manager, error) {
 	return m, nil
 }
 
+// RPCURL returns the loopback HTTP RPC endpoint URL bound by this manager.
+func (m *Manager) RPCURL() string {
+	return m.tcpURL
+}
+
+// DiscoverSkills discovers skills from configured global, project, and non-skipped package roots.
+func (m *Manager) DiscoverSkills() []SkillInfo {
+	return m.discoverSkills()
+}
+
 func (m *Manager) writeHarness() error {
 	files := []struct {
 		name    string

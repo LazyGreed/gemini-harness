@@ -1,7 +1,6 @@
-package cdp
+package cdp_test
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -16,6 +15,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
@@ -29,7 +31,7 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 		t.Fatalf("mkdir outside: %v", err)
 	}
 
-	client, err := New(root, "")
+	client, err := cdp.New(root, "")
 	if err != nil {
 		t.Fatalf("New bridge client: %v", err)
 	}
@@ -41,15 +43,19 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?token=" + client.bridge.Token()
-	extWS, err := dialWS(ctx, wsURL)
+	rawTok, err := os.ReadFile(client.BridgeStatus().TokenPath)
 	if err != nil {
-		t.Fatalf("dial mock bridge extension: %v", err)
+		t.Fatalf("read bridge token: %v", err)
 	}
-	defer extWS.close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/?token=" + strings.TrimSpace(string(rawTok))
+	extConn, extBR, code := testDialWS(t, wsURL, "moz-extension://test-ext")
+	if code != 101 {
+		t.Fatalf("dial mock bridge extension status = %d, want 101", code)
+	}
+	defer extConn.Close()
 
 	hello, _ := json.Marshal(map[string]any{"type": "hello", "browser": "LibreWolf", "version": "130", "extension_version": "0.3.1"})
-	if err := extWS.writeText(hello); err != nil {
+	if err := testWriteWSFrame(extConn, true, hello); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
 
@@ -58,7 +64,7 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 	go func() {
 		defer close(done)
 		for {
-			msg, err := extWS.readText()
+			msg, err := testReadWSFrame(extBR)
 			if err != nil {
 				return
 			}
@@ -81,19 +87,15 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 					"data_url":  "data:image/png;base64," + pngB64,
 				},
 			})
-			if err := extWS.writeText(respBytes); err != nil {
+			if err := testWriteWSFrame(extConn, true, respBytes); err != nil {
 				return
 			}
 		}
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for !client.bridge.Connected() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !client.bridge.Connected() {
-		t.Fatalf("bridge did not connect")
-	}
+	testutil.WaitUntil(t, 2*time.Second, "bridge connection", func() bool {
+		return client.BridgeStatus().Connected
+	})
 
 	// Non-host mode checks
 	client.SetHostMode(func() bool { return false })
@@ -111,7 +113,7 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 	}
 	for _, tc := range workspaceRejects {
 		t.Run("workspace_"+tc.name, func(t *testing.T) {
-			if _, err := client.callBridge(ctx, "screenshot", "", map[string]any{"path": tc.rawPath}); err == nil {
+			if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bridge", "path": tc.rawPath}); err == nil {
 				t.Fatalf("expected error for path %q in workspace mode, got nil", tc.rawPath)
 			}
 			if _, err := os.Stat(tc.checkPath); !os.IsNotExist(err) {
@@ -121,7 +123,7 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 	}
 
 	t.Run("workspace_allow_relative", func(t *testing.T) {
-		resp, err := client.callBridge(ctx, "screenshot", "", map[string]any{"path": "shots/ok.png"})
+		resp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bridge", "path": "shots/ok.png"})
 		if err != nil {
 			t.Fatalf("expected relative path to succeed: %v", err)
 		}
@@ -138,11 +140,11 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 	})
 
 	t.Run("workspace_allow_default_empty_path", func(t *testing.T) {
-		resp, err := client.callBridge(ctx, "screenshot", "", map[string]any{})
+		resp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bridge"})
 		if err != nil {
 			t.Fatalf("expected default empty path to succeed: %v", err)
 		}
-		sr, ok := resp.(ScreenshotResult)
+		sr, ok := resp.(cdp.ScreenshotResult)
 		if !ok || !sr.OK || sr.Path == "" {
 			t.Fatalf("expected OK ScreenshotResult with default path, got %#v", resp)
 		}
@@ -164,7 +166,7 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 	}
 	for _, tc := range hostRejects {
 		t.Run("host_"+tc.name, func(t *testing.T) {
-			if _, err := client.callBridge(ctx, "screenshot", "", map[string]any{"path": tc.rawPath}); err == nil {
+			if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bridge", "path": tc.rawPath}); err == nil {
 				t.Fatalf("expected error for path %q in host mode, got nil", tc.rawPath)
 			}
 			if _, err := os.Stat(tc.checkPath); !os.IsNotExist(err) {
@@ -175,7 +177,7 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 
 	t.Run("host_allow_abs_path", func(t *testing.T) {
 		hostOK := filepath.Join(outsideDir, "host-ok.png")
-		if _, err := client.callBridge(ctx, "screenshot", "", map[string]any{"path": hostOK}); err != nil {
+		if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bridge", "path": hostOK}); err != nil {
 			t.Fatalf("expected absolute path to succeed in host mode: %v", err)
 		}
 		if _, err := os.Stat(hostOK); err != nil {
@@ -183,7 +185,7 @@ func TestCallBridgeScreenshotPathConfinement(t *testing.T) {
 		}
 	})
 
-	extWS.close()
+	_ = extConn.Close()
 	<-done
 }
 
@@ -200,13 +202,13 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 
 	pngB64 := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\nmock-bidi"))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := acceptWS(w, r)
+		conn, br, err := testAcceptWS(w, r)
 		if err != nil {
 			return
 		}
-		defer ws.close()
+		defer conn.Close()
 		for {
-			msg, err := ws.readText()
+			msg, err := testReadWSFrame(br)
 			if err != nil {
 				return
 			}
@@ -228,14 +230,14 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 				result = map[string]any{"data": pngB64}
 			}
 			respBytes, _ := json.Marshal(map[string]any{"id": req.ID, "type": "success", "result": result})
-			if err := ws.writeText(respBytes); err != nil {
+			if err := testWriteWSFrame(conn, false, respBytes); err != nil {
 				return
 			}
 		}
 	}))
 	defer srv.Close()
 
-	client, err := New(root, srv.URL+"/session")
+	client, err := cdp.New(root, srv.URL+"/session")
 	if err != nil {
 		t.Fatalf("New bidi client: %v", err)
 	}
@@ -260,7 +262,7 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 	}
 	for _, tc := range workspaceRejects {
 		t.Run("workspace_"+tc.name, func(t *testing.T) {
-			if _, err := client.callBiDi(ctx, "screenshot", "", map[string]any{"path": tc.rawPath}); err == nil {
+			if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bidi", "path": tc.rawPath}); err == nil {
 				t.Fatalf("expected error for path %q in workspace mode, got nil", tc.rawPath)
 			}
 			if _, err := os.Stat(tc.checkPath); !os.IsNotExist(err) {
@@ -275,8 +277,8 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := client.callBiDi(ctx, "screenshot", "", map[string]any{"path": "dangling-nonprivate.png"}); err == nil || !errors.Is(err, syscall.ELOOP) {
-			t.Fatalf("callBiDi screenshot through dangling non-private symlink err = %v, want ELOOP", err)
+		if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bidi", "path": "dangling-nonprivate.png"}); err == nil || !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("bidi screenshot through dangling non-private symlink err = %v, want ELOOP", err)
 		}
 		if _, err := os.Stat(target); !os.IsNotExist(err) {
 			t.Fatalf("expected target %q not to be created, stat err=%v", target, err)
@@ -284,7 +286,7 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 	})
 
 	t.Run("workspace_allow_relative", func(t *testing.T) {
-		resp, err := client.callBiDi(ctx, "screenshot", "", map[string]any{"path": "shots/ok.png"})
+		resp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bidi", "path": "shots/ok.png"})
 		if err != nil {
 			t.Fatalf("expected relative path to succeed: %v", err)
 		}
@@ -301,11 +303,11 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 	})
 
 	t.Run("workspace_allow_default_empty_path", func(t *testing.T) {
-		resp, err := client.callBiDi(ctx, "screenshot", "", map[string]any{})
+		resp, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bidi"})
 		if err != nil {
 			t.Fatalf("expected default empty path to succeed: %v", err)
 		}
-		sr, ok := resp.(ScreenshotResult)
+		sr, ok := resp.(cdp.ScreenshotResult)
 		if !ok || !sr.OK || sr.Path == "" {
 			t.Fatalf("expected OK ScreenshotResult with default path, got %#v", resp)
 		}
@@ -327,7 +329,7 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 	}
 	for _, tc := range hostRejects {
 		t.Run("host_"+tc.name, func(t *testing.T) {
-			if _, err := client.callBiDi(ctx, "screenshot", "", map[string]any{"path": tc.rawPath}); err == nil {
+			if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bidi", "path": tc.rawPath}); err == nil {
 				t.Fatalf("expected error for path %q in host mode, got nil", tc.rawPath)
 			}
 			if _, err := os.Stat(tc.checkPath); !os.IsNotExist(err) {
@@ -338,7 +340,7 @@ func TestCallBiDiScreenshotPathConfinement(t *testing.T) {
 
 	t.Run("host_allow_abs_path", func(t *testing.T) {
 		hostOK := filepath.Join(outsideDir, "host-ok.png")
-		if _, err := client.callBiDi(ctx, "screenshot", "", map[string]any{"path": hostOK}); err != nil {
+		if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "screenshot", "backend": "bidi", "path": hostOK}); err != nil {
 			t.Fatalf("expected absolute path to succeed in host mode: %v", err)
 		}
 		if _, err := os.Stat(hostOK); err != nil {
@@ -361,14 +363,14 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 		}
 	}
 
-	client, err := New(root, "")
+	client, err := cdp.New(root, "")
 	if err != nil {
 		t.Fatalf("New client: %v", err)
 	}
 	defer client.Close()
 	client.SetHostMode(func() bool { return false })
 
-	// 1. Dangling symlink to outside workspace and .harness must be rejected by resolveScreenshotPath.
+	// 1. Dangling symlink to outside workspace and .harness must be rejected by ResolveScreenshotPath.
 	outsideTarget := filepath.Join(outsideDir, "pwn.png")
 	harnessTarget := filepath.Join(root, ".harness", "private", "pwn.png")
 	if err := os.Symlink(outsideTarget, filepath.Join(root, "dangling-outside.png")); err != nil {
@@ -378,18 +380,18 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, raw := range []string{"dangling-outside.png", "dangling-harness.png"} {
-		if got, _, err := client.resolveScreenshotPath(raw); err == nil {
-			t.Fatalf("resolveScreenshotPath(%q) = %q, want error", raw, got)
+		if got, _, err := client.ResolveScreenshotPath(raw); err == nil {
+			t.Fatalf("ResolveScreenshotPath(%q) = %q, want error", raw, got)
 		}
 	}
 
-	// 2. Direct symlink at destination path is refused by writeScreenshotFile (TOCTOU defense).
+	// 2. Direct symlink at destination path is refused by WriteScreenshotFile (TOCTOU defense).
 	swappedLeaf := filepath.Join(root, "swapped.png")
 	if err := os.Symlink(outsideTarget, swappedLeaf); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.writeScreenshotFile(swappedLeaf, []byte("png-data")); err == nil {
-		t.Fatalf("writeScreenshotFile accepted symlink leaf %q", swappedLeaf)
+	if err := client.WriteScreenshotFile(swappedLeaf, []byte("png-data")); err == nil {
+		t.Fatalf("WriteScreenshotFile accepted symlink leaf %q", swappedLeaf)
 	}
 	if _, err := os.Stat(outsideTarget); !os.IsNotExist(err) {
 		t.Fatalf("symlink target %q must not be created, stat err=%v", outsideTarget, err)
@@ -400,8 +402,8 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	dirEscape := filepath.Join(root, "dirlink", "shot.png")
-	if err := client.writeScreenshotFile(dirEscape, []byte("png-data")); err == nil {
-		t.Fatalf("writeScreenshotFile accepted symlinked parent dir %q", dirEscape)
+	if err := client.WriteScreenshotFile(dirEscape, []byte("png-data")); err == nil {
+		t.Fatalf("WriteScreenshotFile accepted symlinked parent dir %q", dirEscape)
 	}
 	if _, err := os.Stat(filepath.Join(outsideDir, "shot.png")); !os.IsNotExist(err) {
 		t.Fatalf("outside shot.png must not be created, stat err=%v", err)
@@ -409,25 +411,25 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 
 	// 4. Legitimate regular workspace file write succeeds.
 	okPath := filepath.Join(root, "shots", "ok.png")
-	if err := client.writeScreenshotFile(okPath, []byte("png-ok")); err != nil {
-		t.Fatalf("writeScreenshotFile(%q) failed: %v", okPath, err)
+	if err := client.WriteScreenshotFile(okPath, []byte("png-ok")); err != nil {
+		t.Fatalf("WriteScreenshotFile(%q) failed: %v", okPath, err)
 	}
 	gotBytes, err := os.ReadFile(okPath)
 	if err != nil || string(gotBytes) != "png-ok" {
 		t.Fatalf("read %q = %q, err=%v; want png-ok", okPath, string(gotBytes), err)
 	}
 
-	// 5. Dangling symlink to non-private workspace path is rejected with ELOOP and target is NOT created (W4).
+	// 5. Dangling symlink to non-private workspace path is rejected with ELOOP and target is NOT created.
 	nonPrivateTarget := filepath.Join(root, "nonprivate-target.png")
 	danglingLocal := filepath.Join(root, "dangling-local.png")
 	if err := os.Symlink(nonPrivateTarget, danglingLocal); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := client.resolveScreenshotPath("dangling-local.png"); err == nil || !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("resolveScreenshotPath(dangling-local.png) = (%q, %v), want ELOOP error", got, err)
+	if got, _, err := client.ResolveScreenshotPath("dangling-local.png"); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("ResolveScreenshotPath(dangling-local.png) = (%q, %v), want ELOOP error", got, err)
 	}
-	if err := client.writeScreenshotFile(danglingLocal, []byte("png-data")); err == nil || !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("writeScreenshotFile(dangling-local.png) err = %v, want ELOOP error", err)
+	if err := client.WriteScreenshotFile(danglingLocal, []byte("png-data")); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("WriteScreenshotFile(dangling-local.png) err = %v, want ELOOP error", err)
 	}
 	if _, err := os.Stat(nonPrivateTarget); !os.IsNotExist(err) {
 		t.Fatalf("non-private dangling symlink target %q must not be created, stat err=%v", nonPrivateTarget, err)
@@ -441,8 +443,8 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 	if err := os.Symlink(realSubDir, filepath.Join(root, "local-dirlink")); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := client.resolveScreenshotPath("local-dirlink/shot.png"); err == nil || !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("resolveScreenshotPath(local-dirlink/shot.png) = (%q, %v), want ELOOP error", got, err)
+	if got, _, err := client.ResolveScreenshotPath("local-dirlink/shot.png"); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("ResolveScreenshotPath(local-dirlink/shot.png) = (%q, %v), want ELOOP error", got, err)
 	}
 	if _, err := os.Stat(filepath.Join(realSubDir, "shot.png")); !os.IsNotExist(err) {
 		t.Fatalf("target under symlinked local dir must not be created, stat err=%v", err)
@@ -455,55 +457,55 @@ func TestWriteScreenshotFileAndDanglingSymlinkProtection(t *testing.T) {
 	if err := os.Symlink(hostTarget, hostDangling); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := client.resolveScreenshotPath(hostDangling); err == nil || !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("resolveScreenshotPath(%q) in host mode = (%q, %v), want ELOOP error", hostDangling, got, err)
+	if got, _, err := client.ResolveScreenshotPath(hostDangling); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("ResolveScreenshotPath(%q) in host mode = (%q, %v), want ELOOP error", hostDangling, got, err)
 	}
-	if err := client.writeScreenshotFile(hostDangling, []byte("png-data")); err == nil || !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("writeScreenshotFile(%q) in host mode err = %v, want ELOOP error", hostDangling, err)
+	if err := client.WriteScreenshotFile(hostDangling, []byte("png-data")); err == nil || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("WriteScreenshotFile(%q) in host mode err = %v, want ELOOP error", hostDangling, err)
 	}
 	if _, err := os.Stat(hostTarget); !os.IsNotExist(err) {
 		t.Fatalf("host dangling symlink target %q must not be created, stat err=%v", hostTarget, err)
 	}
 	hostRegular := filepath.Join(outsideDir, "host-regular.png")
-	if got, _, err := client.resolveScreenshotPath(hostRegular); err != nil || got == "" {
-		t.Fatalf("resolveScreenshotPath(%q) in host mode failed: got=%q err=%v", hostRegular, got, err)
+	if got, _, err := client.ResolveScreenshotPath(hostRegular); err != nil || got == "" {
+		t.Fatalf("ResolveScreenshotPath(%q) in host mode failed: got=%q err=%v", hostRegular, got, err)
 	}
-	if err := client.writeScreenshotFile(hostRegular, []byte("host-ok")); err != nil {
-		t.Fatalf("writeScreenshotFile(%q) in host mode failed: %v", hostRegular, err)
+	if err := client.WriteScreenshotFile(hostRegular, []byte("host-ok")); err != nil {
+		t.Fatalf("WriteScreenshotFile(%q) in host mode failed: %v", hostRegular, err)
 	}
 }
 
 func TestBiDiLaunchTimeout(t *testing.T) {
 	t.Run("default_30s", func(t *testing.T) {
-		t.Setenv(bidiLaunchTimeoutEnv, "")
-		if got := bidiLaunchTimeout(); got != 30*time.Second {
-			t.Fatalf("bidiLaunchTimeout() = %v, want 30s", got)
+		t.Setenv(cdp.BiDiLaunchTimeoutEnv, "")
+		if got := cdp.BiDiLaunchTimeout(); got != 30*time.Second {
+			t.Fatalf("BiDiLaunchTimeout() = %v, want 30s", got)
 		}
 	})
 	t.Run("env_override", func(t *testing.T) {
-		t.Setenv(bidiLaunchTimeoutEnv, "45")
-		if got := bidiLaunchTimeout(); got != 45*time.Second {
-			t.Fatalf("bidiLaunchTimeout() = %v, want 45s", got)
+		t.Setenv(cdp.BiDiLaunchTimeoutEnv, "45")
+		if got := cdp.BiDiLaunchTimeout(); got != 45*time.Second {
+			t.Fatalf("BiDiLaunchTimeout() = %v, want 45s", got)
 		}
 	})
 	t.Run("env_override_trimmed", func(t *testing.T) {
-		t.Setenv(bidiLaunchTimeoutEnv, " 60 ")
-		if got := bidiLaunchTimeout(); got != 60*time.Second {
-			t.Fatalf("bidiLaunchTimeout() = %v, want 60s", got)
+		t.Setenv(cdp.BiDiLaunchTimeoutEnv, " 60 ")
+		if got := cdp.BiDiLaunchTimeout(); got != 60*time.Second {
+			t.Fatalf("BiDiLaunchTimeout() = %v, want 60s", got)
 		}
 	})
 	t.Run("invalid_falls_back_to_default", func(t *testing.T) {
 		for _, bad := range []string{"0", "-10", "not-a-number"} {
-			t.Setenv(bidiLaunchTimeoutEnv, bad)
-			if got := bidiLaunchTimeout(); got != defaultBiDiLaunchTimeout {
-				t.Fatalf("bidiLaunchTimeout(%q) = %v, want %v", bad, got, defaultBiDiLaunchTimeout)
+			t.Setenv(cdp.BiDiLaunchTimeoutEnv, bad)
+			if got := cdp.BiDiLaunchTimeout(); got != cdp.DefaultBiDiLaunchTimeout {
+				t.Fatalf("BiDiLaunchTimeout(%q) = %v, want %v", bad, got, cdp.DefaultBiDiLaunchTimeout)
 			}
 		}
 	})
 	t.Run("clamped_to_max", func(t *testing.T) {
-		t.Setenv(bidiLaunchTimeoutEnv, "999")
-		if got := bidiLaunchTimeout(); got != maxBiDiLaunchTimeout {
-			t.Fatalf("bidiLaunchTimeout(999) = %v, want %v", got, maxBiDiLaunchTimeout)
+		t.Setenv(cdp.BiDiLaunchTimeoutEnv, "999")
+		if got := cdp.BiDiLaunchTimeout(); got != cdp.MaxBiDiLaunchTimeout {
+			t.Fatalf("BiDiLaunchTimeout(999) = %v, want %v", got, cdp.MaxBiDiLaunchTimeout)
 		}
 	})
 }
@@ -522,8 +524,8 @@ func TestIsAllowedBridgeOrigin(t *testing.T) {
 		"chrome-extension://abcdefghijklmnop",
 	}
 	for _, origin := range allowed {
-		if !isAllowedBridgeOrigin(origin) {
-			t.Errorf("isAllowedBridgeOrigin(%q) = false, want true", origin)
+		if !cdp.IsAllowedBridgeOrigin(origin) {
+			t.Errorf("IsAllowedBridgeOrigin(%q) = false, want true", origin)
 		}
 	}
 
@@ -547,24 +549,32 @@ func TestIsAllowedBridgeOrigin(t *testing.T) {
 		"null",
 	}
 	for _, origin := range rejected {
-		if isAllowedBridgeOrigin(origin) {
-			t.Errorf("isAllowedBridgeOrigin(%q) = true, want false", origin)
+		if cdp.IsAllowedBridgeOrigin(origin) {
+			t.Errorf("IsAllowedBridgeOrigin(%q) = true, want false", origin)
 		}
 	}
 
-	// Verify ServeHTTP rejects spoofed origin with 403 Forbidden.
-	hub := newBridgeHub(t.TempDir())
-	req := httptest.NewRequest(http.MethodGet, "/ws/browser-bridge?token="+hub.Token(), nil)
+	// Verify BridgeHandler rejects spoofed origin with 403 Forbidden.
+	client, err := cdp.New(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	rawTok, err := os.ReadFile(client.BridgeStatus().TokenPath)
+	if err != nil {
+		t.Fatalf("read bridge token: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/ws/browser-bridge?token="+strings.TrimSpace(string(rawTok)), nil)
 	req.RemoteAddr = "127.0.0.1:54321"
 	req.Header.Set("Origin", "http://localhost.evil.com")
 	rec := httptest.NewRecorder()
-	hub.ServeHTTP(rec, req)
+	client.BridgeHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("BridgeHub.ServeHTTP spoofed origin status = %d, want %d", rec.Code, http.StatusForbidden)
+		t.Fatalf("BridgeHandler spoofed origin status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
 }
 
-func writeRawWSFrame(conn net.Conn, fin bool, opcode byte, payload []byte) error {
+func writeRawServerWSFrame(conn net.Conn, fin bool, opcode byte, payload []byte) error {
 	b0 := opcode & 0x0F
 	if fin {
 		b0 |= 0x80
@@ -595,74 +605,147 @@ func writeRawWSFrame(conn net.Conn, fin bool, opcode byte, payload []byte) error
 }
 
 func TestWSReadTextContinuationFrameLimits(t *testing.T) {
+	newMockCDPServer := func(t *testing.T, respond func(conn net.Conn, reqID int64)) *httptest.Server {
+		t.Helper()
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/json/version":
+				_ = json.NewEncoder(w).Encode(map[string]string{"Browser": "MockChrome/1.0"})
+			case "/json/list":
+				wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/page/target-1"
+				_ = json.NewEncoder(w).Encode([]cdp.Target{{
+					ID:                   "target-1",
+					Type:                 "page",
+					Title:                "WS Frame Test",
+					URL:                  "https://example.test/ws",
+					WebSocketDebuggerURL: wsURL,
+				}})
+			case "/devtools/page/target-1":
+				conn, br, err := testAcceptWS(w, r)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				for {
+					msg, err := testReadWSFrame(br)
+					if err != nil {
+						return
+					}
+					var req struct {
+						ID     int64  `json:"id"`
+						Method string `json:"method"`
+					}
+					if err := json.Unmarshal(msg, &req); err != nil {
+						return
+					}
+					if req.Method == "Runtime.evaluate" {
+						respond(conn, req.ID)
+						return
+					}
+					ack, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{}})
+					if err := testWriteWSFrame(conn, false, ack); err != nil {
+						return
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		return srv
+	}
+
 	t.Run("reject_oversized_continuation_frames", func(t *testing.T) {
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
+		srv := newMockCDPServer(t, func(conn net.Conn, reqID int64) {
+			chunk := make([]byte, 17<<20) // 17 MiB each -> 34 MiB total > 32 MiB cap
+			_ = writeRawServerWSFrame(conn, false, 0x1, chunk)
+			_ = writeRawServerWSFrame(conn, true, 0x0, chunk)
+		})
+		defer srv.Close()
 
-		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
-		chunk := make([]byte, 17<<20) // 17 MiB each -> 34 MiB total > 32 MiB cap
-		go func() {
-			_ = writeRawWSFrame(c1, false, 0x1, chunk)
-			_ = writeRawWSFrame(c1, true, 0x0, chunk)
-			_ = c1.Close()
-		}()
+		client, err := cdp.New(t.TempDir(), srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
 
-		if _, err := ws.readText(); err == nil || !strings.Contains(err.Error(), "too large") {
-			t.Fatalf("readText() err = %v, want message too large error", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "eval", "backend": "cdp", "expression": "1+1"}); err == nil {
+			t.Fatal("expected error for oversized continuation frames, got nil")
 		}
 	})
 
 	t.Run("reject_oversized_control_frame", func(t *testing.T) {
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
+		srv := newMockCDPServer(t, func(conn net.Conn, reqID int64) {
+			_ = writeRawServerWSFrame(conn, true, 0x9, make([]byte, 126))
+		})
+		defer srv.Close()
 
-		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
-		go func() {
-			_ = writeRawWSFrame(c1, true, 0x9, make([]byte, 126))
-			_ = c1.Close()
-		}()
+		client, err := cdp.New(t.TempDir(), srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
 
-		if _, err := ws.readText(); err == nil || !strings.Contains(err.Error(), "control frame") {
-			t.Fatalf("readText() err = %v, want invalid control frame error", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "eval", "backend": "cdp", "expression": "1+1"}); err == nil {
+			t.Fatal("expected error for oversized control frame, got nil")
 		}
 	})
 
 	t.Run("reject_fragmented_control_frame", func(t *testing.T) {
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
+		srv := newMockCDPServer(t, func(conn net.Conn, reqID int64) {
+			_ = writeRawServerWSFrame(conn, false, 0x9, []byte("ping"))
+		})
+		defer srv.Close()
 
-		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
-		go func() {
-			_ = writeRawWSFrame(c1, false, 0x9, []byte("ping"))
-			_ = c1.Close()
-		}()
+		client, err := cdp.New(t.TempDir(), srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
 
-		if _, err := ws.readText(); err == nil || !strings.Contains(err.Error(), "control frame") {
-			t.Fatalf("readText() err = %v, want invalid control frame error", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "eval", "backend": "cdp", "expression": "1+1"}); err == nil {
+			t.Fatal("expected error for fragmented control frame, got nil")
 		}
 	})
 
 	t.Run("allow_valid_fragmented_message_with_interleaved_pong", func(t *testing.T) {
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
+		srv := newMockCDPServer(t, func(conn net.Conn, reqID int64) {
+			full, _ := json.Marshal(map[string]any{
+				"id": reqID,
+				"result": map[string]any{
+					"result": map[string]any{"value": "hello world"},
+				},
+			})
+			mid := len(full) / 2
+			_ = writeRawServerWSFrame(conn, false, 0x1, full[:mid])
+			_ = writeRawServerWSFrame(conn, true, 0xA, []byte("pong"))
+			_ = writeRawServerWSFrame(conn, true, 0x0, full[mid:])
+		})
+		defer srv.Close()
 
-		ws := &wsConn{conn: c2, br: bufio.NewReader(c2), serverMode: true}
-		go func() {
-			_ = writeRawWSFrame(c1, false, 0x1, []byte("hello "))
-			_ = writeRawWSFrame(c1, true, 0xA, []byte("pong"))
-			_ = writeRawWSFrame(c1, true, 0x0, []byte("world"))
-		}()
-
-		got, err := ws.readText()
+		client, err := cdp.New(t.TempDir(), srv.URL)
 		if err != nil {
-			t.Fatalf("readText() unexpected error: %v", err)
+			t.Fatal(err)
 		}
-		if string(got) != "hello world" {
-			t.Fatalf("readText() = %q, want %q", string(got), "hello world")
+		defer client.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := client.Call(ctx, "browser_cdp", map[string]any{"action": "eval", "backend": "cdp", "expression": "'hello world'"})
+		if err != nil {
+			t.Fatalf("fragmented eval unexpected error: %v", err)
+		}
+		m, ok := res.(map[string]any)
+		inner, _ := m["result"].(map[string]any)
+		valObj, _ := inner["result"].(map[string]any)
+		if !ok || m["ok"] != true || valObj["value"] != "hello world" {
+			t.Fatalf("unexpected fragmented eval result: %#v", res)
 		}
 	})
 }

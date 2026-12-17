@@ -1,4 +1,4 @@
-package piext
+package piext_test
 
 import (
 	"context"
@@ -7,20 +7,21 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/piext"
 )
 
 func TestManagerRegistersAndUnregistersLoopbackPort(t *testing.T) {
 	ctx := context.Background()
 
-	m, err := New(Config{WorkspaceRoot: t.TempDir()})
+	m, err := piext.New(piext.Config{WorkspaceRoot: t.TempDir()})
 	if err != nil {
 		t.Fatalf("New manager: %v", err)
 	}
 	defer func() { _ = m.Close() }()
 
-	u, err := url.Parse(m.tcpURL)
+	u, err := url.Parse(m.RPCURL())
 	if err != nil {
-		t.Fatalf("parse manager tcpURL %q: %v", m.tcpURL, err)
+		t.Fatalf("parse manager RPCURL %q: %v", m.RPCURL(), err)
 	}
 
 	if err := netguard.DefaultFetchPolicy.ValidateURL(ctx, u); !errors.Is(err, netguard.ErrBlockedPort) {

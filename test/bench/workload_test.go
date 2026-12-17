@@ -1,4 +1,4 @@
-package bench
+package bench_test
 
 import (
 	"bytes"
@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/bench"
 )
 
 func hasHiddenPathSegment(p string) bool {
@@ -39,41 +41,126 @@ func mockToolSchema(name string, props ...string) map[string]any {
 }
 
 func TestFixtureDirIsNonHidden(t *testing.T) {
-	if FixtureDir != "bench_fixture" {
-		t.Fatalf("FixtureDir = %q, want %q", FixtureDir, "bench_fixture")
+	if bench.FixtureDir != "bench_fixture" {
+		t.Fatalf("FixtureDir = %q, want %q", bench.FixtureDir, "bench_fixture")
 	}
-	if hasHiddenPathSegment(FixtureDir) {
-		t.Fatalf("FixtureDir %q must not be dot-prefixed", FixtureDir)
+	if hasHiddenPathSegment(bench.FixtureDir) {
+		t.Fatalf("FixtureDir %q must not be dot-prefixed", bench.FixtureDir)
 	}
 }
 
 func TestPrepareFixturesLocalDirAndCleanup(t *testing.T) {
 	ws := t.TempDir()
-	f1, f2, cleanup, err := prepareFixtures(context.Background(), nil, options{fixtureDir: ws}, catalog{}, "direct")
-	if err != nil {
-		t.Fatalf("prepareFixtures failed: %v", err)
-	}
-	want1 := path.Join(FixtureDir, FirstFile)
-	want2 := path.Join(FixtureDir, SecondFile)
-	if f1 != want1 || f2 != want2 {
-		t.Fatalf("got (%q, %q), want (%q, %q)", f1, f2, want1, want2)
-	}
-	if hasHiddenPathSegment(f1) || hasHiddenPathSegment(f2) {
-		t.Fatalf("fixture paths must not contain hidden segments: %q, %q", f1, f2)
+	want1 := path.Join(bench.FixtureDir, bench.FirstFile)
+	want2 := path.Join(bench.FixtureDir, bench.SecondFile)
+	if hasHiddenPathSegment(want1) || hasHiddenPathSegment(want2) {
+		t.Fatalf("fixture paths must not contain hidden segments: %q, %q", want1, want2)
 	}
 
-	got1, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(f1)))
-	if err != nil || strings.TrimSpace(string(got1)) != Marker {
-		t.Fatalf("first fixture content = %q, err = %v, want %q", string(got1), err, Marker)
-	}
-	got2, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(f2)))
-	if err != nil || strings.TrimSpace(string(got2)) != SecondMarker {
-		t.Fatalf("second fixture content = %q, err = %v, want %q", string(got2), err, SecondMarker)
-	}
+	var mu sync.Mutex
+	var checkedLocal bool
+	var localErr error
 
-	cleanup()
-	if _, err := os.Stat(filepath.Join(ws, FixtureDir)); !os.IsNotExist(err) {
-		t.Fatalf("expected %s to be removed by cleanup, stat err = %v", FixtureDir, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"ok":true,"status":"ok"}`)
+			return
+		}
+		var req struct {
+			Method string  `json:"method"`
+			ID     uint64  `json:"id"`
+			Params jsonObj `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "bench-session")
+			reply["result"] = map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]string{"name": "mock", "version": "1"},
+			}
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+			return
+		case "tools/list":
+			reply["result"] = map[string]any{
+				"tools": []any{
+					mockToolSchema("file_read", "path"),
+					mockToolSchema("file_search", "pattern", "path"),
+				},
+			}
+		case "tools/call":
+			name, _ := field[string](req.Params, "name")
+			args, _ := field[jsonObj](req.Params, "arguments")
+			rel, _ := field[string](args, "path")
+
+			var payload map[string]any
+			if name == "file_search" {
+				pat, _ := field[string](args, "pattern")
+				data, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(rel)))
+				if err == nil && strings.Contains(string(data), pat) {
+					payload = map[string]any{
+						"ok":    true,
+						"count": 1,
+						"matches": []any{
+							map[string]any{"path": rel, "line": 1, "text": strings.TrimSpace(string(data))},
+						},
+					}
+				} else {
+					payload = map[string]any{"ok": true, "count": 0, "matches": []any{}}
+				}
+			} else {
+				mu.Lock()
+				if !checkedLocal {
+					checkedLocal = true
+					got1, err1 := os.ReadFile(filepath.Join(ws, filepath.FromSlash(want1)))
+					got2, err2 := os.ReadFile(filepath.Join(ws, filepath.FromSlash(want2)))
+					switch {
+					case rel != want1:
+						localErr = fmt.Errorf("file_read path = %q, want %q", rel, want1)
+					case err1 != nil || strings.TrimSpace(string(got1)) != bench.Marker:
+						localErr = fmt.Errorf("first fixture content = %q, err = %v, want %q", string(got1), err1, bench.Marker)
+					case err2 != nil || strings.TrimSpace(string(got2)) != bench.SecondMarker:
+						localErr = fmt.Errorf("second fixture content = %q, err = %v, want %q", string(got2), err2, bench.SecondMarker)
+					}
+				}
+				mu.Unlock()
+
+				data, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(rel)))
+				if err != nil {
+					payload = map[string]any{"ok": false, "error": err.Error()}
+				} else {
+					payload = map[string]any{"ok": true, "path": rel, "content": string(data)}
+				}
+			}
+			raw, _ := json.Marshal(payload)
+			reply["result"] = map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": string(raw)}},
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	defer server.Close()
+
+	var out, diagnostics bytes.Buffer
+	code := bench.Run(context.Background(), []string{"-url", server.URL, "-iterations", "1", "-concurrency", "1", "-fixture-dir", ws}, &out, &diagnostics)
+	if code != 0 {
+		t.Fatalf("Run exited %d, want 0\nstdout: %s\nstderr: %s", code, out.String(), diagnostics.String())
+	}
+	if !checkedLocal {
+		t.Fatal("expected file_read call to verify prepared local fixtures")
+	}
+	if localErr != nil {
+		t.Fatal(localErr)
+	}
+	if _, err := os.Stat(filepath.Join(ws, bench.FixtureDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed by cleanup, stat err = %v", bench.FixtureDir, err)
 	}
 }
 
@@ -161,8 +248,8 @@ func TestSearchWorkloadWithDefaultNonHiddenFileSearch(t *testing.T) {
 						}
 					case "shell_exec":
 						cmd, _ := field[string](args, "command")
-						if cmd == "rm -rf "+FixtureDir {
-							_ = os.RemoveAll(filepath.Join(ws, FixtureDir))
+						if cmd == "rm -rf "+bench.FixtureDir {
+							_ = os.RemoveAll(filepath.Join(ws, bench.FixtureDir))
 							cleaned = true
 						}
 						payload = map[string]any{"ok": true, "exit_code": 0, "stdout": ""}
@@ -186,12 +273,12 @@ func TestSearchWorkloadWithDefaultNonHiddenFileSearch(t *testing.T) {
 			}
 
 			var out, diagnostics bytes.Buffer
-			code := Run(context.Background(), args, &out, &diagnostics)
+			code := bench.Run(context.Background(), args, &out, &diagnostics)
 			if code != 0 {
 				t.Fatalf("Run exited %d, want 0\nstdout: %s\nstderr: %s", code, out.String(), diagnostics.String())
 			}
 
-			var report Report
+			var report bench.Report
 			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
 				t.Fatalf("decode report: %v", err)
 			}
@@ -210,11 +297,11 @@ func TestSearchWorkloadWithDefaultNonHiddenFileSearch(t *testing.T) {
 			if searchCalls != 6 {
 				t.Fatalf("expected 6 file_search calls, got %d", searchCalls)
 			}
-			if _, err := os.Stat(filepath.Join(ws, FixtureDir)); !os.IsNotExist(err) {
-				t.Fatalf("expected %s to be cleaned up, stat err = %v", FixtureDir, err)
+			if _, err := os.Stat(filepath.Join(ws, bench.FixtureDir)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s to be cleaned up, stat err = %v", bench.FixtureDir, err)
 			}
 			if mode == "mcp-auto" && !cleaned {
-				t.Fatalf("expected MCP cleanup command `rm -rf %s` to run", FixtureDir)
+				t.Fatalf("expected MCP cleanup command `rm -rf %s` to run", bench.FixtureDir)
 			}
 		})
 	}

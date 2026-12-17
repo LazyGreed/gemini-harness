@@ -190,6 +190,11 @@ func checkScreenshotTarget(dirFD *os.File, base, cleaned string) error {
 	}
 }
 
+// WriteScreenshotFile atomically writes screenshot bytes to fullPath while refusing symlinks and workspace escapes.
+func (c *Client) WriteScreenshotFile(fullPath string, data []byte) error {
+	return c.writeScreenshotFile(fullPath, data)
+}
+
 func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 	cleaned := filepath.Clean(fullPath)
 	if fi, err := os.Lstat(cleaned); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -372,6 +377,11 @@ func (c *Client) rejectSymlinkScreenshotPath(rawPath string, isHost bool) error 
 		}
 	}
 	return nil
+}
+
+// ResolveScreenshotPath resolves and validates a screenshot output path against workspace confinement and symlink rules.
+func (c *Client) ResolveScreenshotPath(rawPath string) (fullPath, displayPath string, err error) {
+	return c.resolveScreenshotPath(rawPath)
 }
 
 func (c *Client) resolveScreenshotPath(rawPath string) (fullPath, displayPath string, err error) {

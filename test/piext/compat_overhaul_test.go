@@ -1,4 +1,4 @@
-package piext
+package piext_test
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/piext"
 )
 
 func TestAutoSkipAgentLoopTUISubagentPackages(t *testing.T) {
@@ -98,7 +100,7 @@ export default function(pi) {
 		t.Fatal(err)
 	}
 
-	mgr, err := New(Config{
+	mgr, err := piext.New(piext.Config{
 		WorkspaceRoot:  tmp,
 		HomeDir:        tmp,
 		ExtensionPaths: []string{extRoot},
@@ -116,13 +118,13 @@ export default function(pi) {
 	}
 
 	st := mgr.Status()
-	byName := map[string]ExtensionStatus{}
+	byName := map[string]piext.ExtensionStatus{}
 	for _, ext := range st.Extensions {
 		byName[ext.Name] = ext
 	}
 
 	// Stateless tool loads cleanly.
-	if ext, ok := byName["pi-calc-tool"]; !ok || ext.Status != StatusLoaded {
+	if ext, ok := byName["pi-calc-tool"]; !ok || ext.Status != piext.StatusLoaded {
 		t.Fatalf("expected calc-tool loaded, got %+v (all: %+v)", ext, st.Extensions)
 	}
 	// Subagent and TUI packages are auto-skipped and do NOT advertise broken tools.
@@ -131,8 +133,8 @@ export default function(pi) {
 		if !ok {
 			t.Fatalf("expected %s in extension status", skippedName)
 		}
-		if ext.Status != StatusSkipped {
-			t.Fatalf("expected %s status=%s, got %+v", skippedName, StatusSkipped, ext)
+		if ext.Status != piext.StatusSkipped {
+			t.Fatalf("expected %s status=%s, got %+v", skippedName, piext.StatusSkipped, ext)
 		}
 		if ext.SkipReason == "" || ext.Category == "" {
 			t.Fatalf("expected non-empty category and skip_reason for %s, got %+v", skippedName, ext)
@@ -175,7 +177,7 @@ export default function(pi) {
 		t.Fatal(err)
 	}
 
-	mgr, err := New(Config{
+	mgr, err := piext.New(piext.Config{
 		WorkspaceRoot:            tmp,
 		HomeDir:                  tmp,
 		ExtensionPaths:           []string{filepath.Join(agentDir, "index.js")},
@@ -199,7 +201,7 @@ export default function(pi) {
 		if strings.Contains(err.Error(), "TypeError") {
 			t.Fatalf("unexpected TypeError calling pi:Agent: %v", err)
 		}
-		if !errors.Is(err, ErrUnsupportedInHeadless) {
+		if !errors.Is(err, piext.ErrUnsupportedInHeadless) {
 			t.Fatalf("expected nil or ErrUnsupportedInHeadless, got: %v", err)
 		}
 	} else if res == nil {
@@ -212,7 +214,7 @@ export default function(pi) {
 		if strings.Contains(customErr.Error(), "TypeError") {
 			t.Fatalf("unexpected TypeError on ctx.ui.custom: %v", customErr)
 		}
-		if !errors.Is(customErr, ErrUnsupportedInHeadless) {
+		if !errors.Is(customErr, piext.ErrUnsupportedInHeadless) {
 			t.Fatalf("expected ErrUnsupportedInHeadless on ctx.ui.custom, got: %v", customErr)
 		}
 	}
@@ -276,7 +278,7 @@ export default function(pi) {
 	}
 
 	// DiscoverPackageSkillDirs (used by skill_manage(list)) must exclude auto-skipped package skills.
-	dirs := DiscoverPackageSkillDirs(workspace, home)
+	dirs := piext.DiscoverPackageSkillDirs(workspace, home)
 	foundCalc := false
 	for _, sd := range dirs {
 		if sd.DirName == "workflow-authoring" {
@@ -290,8 +292,8 @@ export default function(pi) {
 		t.Fatalf("expected calc-guide in DiscoverPackageSkillDirs, got %+v", dirs)
 	}
 
-	// Manager.discoverSkills (default config) must also exclude auto-skipped package skills.
-	mgr, err := New(Config{
+	// Manager.DiscoverSkills (default config) must also exclude auto-skipped package skills.
+	mgr, err := piext.New(piext.Config{
 		WorkspaceRoot:  workspace,
 		HomeDir:        home,
 		StartTimeout:   10 * time.Second,
@@ -302,22 +304,22 @@ export default function(pi) {
 	}
 	defer mgr.Close()
 
-	skills := mgr.discoverSkills()
+	skills := mgr.DiscoverSkills()
 	foundCalc = false
 	for _, s := range skills {
 		if s.Name == "workflow-authoring" {
-			t.Fatalf("Manager.discoverSkills must exclude skill from auto-skipped package, got %+v", s)
+			t.Fatalf("Manager.DiscoverSkills must exclude skill from auto-skipped package, got %+v", s)
 		}
 		if s.Name == "calc-guide" {
 			foundCalc = true
 		}
 	}
 	if !foundCalc {
-		t.Fatalf("expected calc-guide in Manager.discoverSkills, got %+v", skills)
+		t.Fatalf("expected calc-guide in Manager.DiscoverSkills, got %+v", skills)
 	}
 
 	// Explicit AllowAutoSkipped override re-enables the package's bundled skill.
-	mgrOptIn, err := New(Config{
+	mgrOptIn, err := piext.New(piext.Config{
 		WorkspaceRoot:    workspace,
 		HomeDir:          home,
 		AllowAutoSkipped: []string{"@tintinweb/pi-subagents"},
@@ -330,7 +332,7 @@ export default function(pi) {
 	defer mgrOptIn.Close()
 
 	foundOptIn := false
-	for _, s := range mgrOptIn.discoverSkills() {
+	for _, s := range mgrOptIn.DiscoverSkills() {
 		if s.Name == "workflow-authoring" {
 			foundOptIn = true
 		}
@@ -417,7 +419,7 @@ export default function(pi) {
 		t.Fatal(err)
 	}
 
-	mgr, err := New(Config{
+	mgr, err := piext.New(piext.Config{
 		WorkspaceRoot:  workspace,
 		HomeDir:        home,
 		StartTimeout:   10 * time.Second,
@@ -432,7 +434,7 @@ export default function(pi) {
 	if err != nil {
 		t.Fatalf("ListPackages failed: %v", err)
 	}
-	pkgByName := map[string]PackageInfo{}
+	pkgByName := map[string]piext.PackageInfo{}
 	for _, p := range pkgs {
 		pkgByName[p.Name] = p
 	}
@@ -440,14 +442,14 @@ export default function(pi) {
 	ctx := context.Background()
 
 	// Verify agent_loop package: compat reports compatible=false, auto_skipped=true, and matches pkg_list.
-	tpsReport, err := VerifyPackageCompat(ctx, tpsDir)
+	tpsReport, err := piext.VerifyPackageCompat(ctx, tpsDir)
 	if err != nil {
 		t.Fatalf("VerifyPackageCompat(tps) failed: %v", err)
 	}
 	if tpsReport.Compatible {
 		t.Fatalf("expected compatible=false for agent_loop package, got %+v", tpsReport)
 	}
-	if !tpsReport.AutoSkipped || tpsReport.Category != CategoryAgentLoop || tpsReport.AutoSkipReason == "" {
+	if !tpsReport.AutoSkipped || tpsReport.Category != piext.CategoryAgentLoop || tpsReport.AutoSkipReason == "" {
 		t.Fatalf("expected auto_skipped=true category=agent_loop with reason, got %+v", tpsReport)
 	}
 	for _, hookName := range []string{"before_agent_start", "turn_start", "turn_end"} {
@@ -455,8 +457,8 @@ export default function(pi) {
 		for _, chk := range tpsReport.Checks {
 			if chk.Category == "hook" && chk.Name == hookName {
 				matched = true
-				if chk.Status != CapabilityUnsupported {
-					t.Fatalf("expected hook %s status=%s, got %+v", hookName, CapabilityUnsupported, chk)
+				if chk.Status != piext.CapabilityUnsupported {
+					t.Fatalf("expected hook %s status=%s, got %+v", hookName, piext.CapabilityUnsupported, chk)
 				}
 			}
 		}
@@ -468,42 +470,42 @@ export default function(pi) {
 	if !ok {
 		t.Fatalf("expected @monotykamary/pi-tps in ListPackages, got %+v", pkgs)
 	}
-	if !tpsPkg.AutoSkipped || tpsPkg.Category != CategoryAgentLoop || tpsPkg.AutoSkipReason != tpsReport.AutoSkipReason {
+	if !tpsPkg.AutoSkipped || tpsPkg.Category != piext.CategoryAgentLoop || tpsPkg.AutoSkipReason != tpsReport.AutoSkipReason {
 		t.Fatalf("compat/pkg_list mismatch for pi-tps: pkg=%+v report=%+v", tpsPkg, tpsReport)
 	}
 
 	// Verify subagent package: compat reports compatible=false, auto_skipped=true, and matches pkg_list.
-	subReport, err := VerifyPackageCompat(ctx, subDir)
+	subReport, err := piext.VerifyPackageCompat(ctx, subDir)
 	if err != nil {
 		t.Fatalf("VerifyPackageCompat(subagents) failed: %v", err)
 	}
 	if subReport.Compatible {
 		t.Fatalf("expected compatible=false for subagent package, got %+v", subReport)
 	}
-	if !subReport.AutoSkipped || subReport.Category != CategorySubagent || subReport.AutoSkipReason == "" {
+	if !subReport.AutoSkipped || subReport.Category != piext.CategorySubagent || subReport.AutoSkipReason == "" {
 		t.Fatalf("expected auto_skipped=true category=subagent with reason, got %+v", subReport)
 	}
 	subPkg, ok := pkgByName["@tintinweb/pi-subagents"]
 	if !ok {
 		t.Fatalf("expected @tintinweb/pi-subagents in ListPackages, got %+v", pkgs)
 	}
-	if !subPkg.AutoSkipped || subPkg.Category != CategorySubagent || subPkg.AutoSkipReason != subReport.AutoSkipReason {
+	if !subPkg.AutoSkipped || subPkg.Category != piext.CategorySubagent || subPkg.AutoSkipReason != subReport.AutoSkipReason {
 		t.Fatalf("compat/pkg_list mismatch for pi-subagents: pkg=%+v report=%+v", subPkg, subReport)
 	}
 
 	// Verify supported stateless package: compatible=true, auto_skipped=false, matches pkg_list.
-	okReport, err := VerifyPackageCompat(ctx, okDir)
+	okReport, err := piext.VerifyPackageCompat(ctx, okDir)
 	if err != nil {
 		t.Fatalf("VerifyPackageCompat(stateless-helper) failed: %v", err)
 	}
-	if !okReport.Compatible || okReport.AutoSkipped || okReport.AutoSkipReason != "" || okReport.Category != CategorySupported {
+	if !okReport.Compatible || okReport.AutoSkipped || okReport.AutoSkipReason != "" || okReport.Category != piext.CategorySupported {
 		t.Fatalf("expected compatible=true auto_skipped=false for stateless package, got %+v", okReport)
 	}
 	okPkg, ok := pkgByName["stateless-helper"]
 	if !ok {
 		t.Fatalf("expected stateless-helper in ListPackages, got %+v", pkgs)
 	}
-	if okPkg.AutoSkipped || okPkg.AutoSkipReason != "" || okPkg.Category != CategorySupported {
+	if okPkg.AutoSkipped || okPkg.AutoSkipReason != "" || okPkg.Category != piext.CategorySupported {
 		t.Fatalf("expected stateless-helper not auto-skipped in ListPackages, got %+v", okPkg)
 	}
 }

@@ -64,6 +64,40 @@ func RunInternal(args []string) (bool, error) {
 	return true, s.run(ctx)
 }
 
+// SupervisorSpec holds the display, geometry, and private runtime directory
+// parameters used to build hardened Xvfb and browser launch specifications.
+type SupervisorSpec struct {
+	Display    string
+	Width      int
+	Height     int
+	RuntimeDir string
+}
+
+// XauthPath returns the private Xauthority file path for this supervisor spec.
+func (spec SupervisorSpec) XauthPath() string {
+	return (&supervisor{runtimeDir: spec.RuntimeDir}).xauthPath()
+}
+
+// Env returns the isolated environment variables for desktop child services.
+func (spec SupervisorSpec) Env() []string {
+	return (&supervisor{display: spec.Display, width: spec.Width, height: spec.Height, runtimeDir: spec.RuntimeDir}).env()
+}
+
+// XvfbArgs returns the hardened Xvfb launch argument vector.
+func (spec SupervisorSpec) XvfbArgs(xvfbBin string) []string {
+	return (&supervisor{display: spec.Display, width: spec.Width, height: spec.Height, runtimeDir: spec.RuntimeDir}).xvfbArgs(xvfbBin)
+}
+
+// BrowserArgs returns the hardened browser launch argument vector.
+func (spec SupervisorSpec) BrowserArgs(browserBin, target string, cdpPort int) []string {
+	return (&supervisor{display: spec.Display, width: spec.Width, height: spec.Height, runtimeDir: spec.RuntimeDir}).browserArgs(browserBin, target, cdpPort)
+}
+
+// PickEphemeralLoopbackPort allocates an unused ephemeral TCP port on 127.0.0.1.
+func PickEphemeralLoopbackPort() (int, error) {
+	return pickEphemeralLoopbackPort()
+}
+
 type supervisor struct {
 	display        string
 	width, height  int
