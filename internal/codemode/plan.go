@@ -169,9 +169,11 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 		}
 
 		var (
-			stepOut any
-			stepErr error
-			tool    = strings.TrimSpace(step.Tool)
+			stepOut    any
+			stepErr    error
+			stepOK     = true
+			stepErrMsg string
+			tool       = strings.TrimSpace(step.Tool)
 		)
 
 		if len(step.ParallelReads) > 0 {
@@ -204,6 +206,10 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 						entry["result"] = SelectFields(item.Result, step.Select)
 					} else {
 						entry["error"] = item.Error
+						if stepOK {
+							stepOK = false
+							stepErrMsg = item.Error
+						}
 					}
 					projected[i] = entry
 				}
@@ -231,6 +237,7 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 				if err != nil {
 					stepErr = err
 				} else {
+					stepOK, stepErrMsg = resultStatus(res)
 					stepOut = SelectFields(res, step.Select)
 				}
 			}
@@ -260,9 +267,15 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 		results = append(results, StepResult{
 			ID:     stepID,
 			Tool:   tool,
-			OK:     true,
+			OK:     stepOK,
 			Result: stepOut,
+			Error:  stepErrMsg,
 		})
+		if !stepOK && !step.ContinueOnError {
+			planOK = false
+			planErrMsg = stepErrMsg
+			break
+		}
 	}
 
 	finalOut := SelectFields(lastOutput, plan.Select)
@@ -345,6 +358,10 @@ func (r *Runner) executeParallelReads(
 					results[idx] = ParallelReadItem{Path: p, OK: false, Error: err.Error()}
 					continue
 				}
+				if ok, errMsg := resultStatus(res); !ok {
+					results[idx] = ParallelReadItem{Path: p, OK: false, Result: res, Error: errMsg}
+					continue
+				}
 				results[idx] = ParallelReadItem{Path: p, OK: true, Result: res}
 			}
 		}()
@@ -413,4 +430,111 @@ func valuesEqual(a, b any) bool {
 		return true
 	}
 	return fmt.Sprint(a) == fmt.Sprint(b)
+}
+
+func resultStatus(value any) (bool, string) {
+	if value == nil {
+		return true, ""
+	}
+	if result, ok := value.(map[string]any); ok {
+		errMsg, _ := result["error"].(string)
+		errMsg = strings.TrimSpace(errMsg)
+		if okVal, exists := result["ok"].(bool); exists {
+			if okVal {
+				return true, ""
+			}
+			if errMsg == "" {
+				errMsg = "operation returned ok=false"
+			}
+			return false, errMsg
+		}
+		if errMsg != "" {
+			return false, errMsg
+		}
+		return true, ""
+	}
+	if result, ok := value.(interface{ ToolFailed() bool }); ok {
+		if result.ToolFailed() {
+			return false, structErrorField(value)
+		}
+		return true, ""
+	}
+	if result, ok := value.(interface{ Succeeded() bool }); ok {
+		if !result.Succeeded() {
+			return false, structErrorField(value)
+		}
+		return true, ""
+	}
+	if okVal, found := structOKField(value); found {
+		if okVal {
+			return true, ""
+		}
+		return false, structErrorField(value)
+	}
+	return true, ""
+}
+
+func structOKField(value any) (bool, bool) {
+	rv, ok := derefStruct(value)
+	if !ok {
+		return false, false
+	}
+	field, found := rv.Type().FieldByName("OK")
+	if !found || !field.IsExported() || field.Type.Kind() != reflect.Bool {
+		return false, false
+	}
+	tagName, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+	if tagName != "ok" {
+		return false, false
+	}
+	fv, ok := fieldByIndexSafe(rv, field.Index)
+	if !ok {
+		return false, false
+	}
+	return fv.Bool(), true
+}
+
+func structErrorField(value any) string {
+	rv, ok := derefStruct(value)
+	if ok {
+		if field, found := rv.Type().FieldByName("Error"); found && field.IsExported() && field.Type.Kind() == reflect.String {
+			if fv, ok := fieldByIndexSafe(rv, field.Index); ok {
+				if msg := strings.TrimSpace(fv.String()); msg != "" {
+					return msg
+				}
+			}
+		}
+	}
+	return "operation returned ok=false"
+}
+
+func derefStruct(value any) (reflect.Value, bool) {
+	if value == nil {
+		return reflect.Value{}, false
+	}
+	rv := reflect.ValueOf(value)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return reflect.Value{}, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	return rv, true
+}
+
+func fieldByIndexSafe(rv reflect.Value, index []int) (reflect.Value, bool) {
+	cur := rv
+	for _, idx := range index {
+		if cur.Kind() == reflect.Pointer {
+			if cur.IsNil() {
+				return reflect.Value{}, false
+			}
+			cur = cur.Elem()
+		}
+		cur = cur.Field(idx)
+	}
+	return cur, true
 }

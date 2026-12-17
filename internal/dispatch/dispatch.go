@@ -1046,9 +1046,13 @@ func CallSucceeded(value any, err error) bool {
 		return false
 	}
 	if result, ok := value.(map[string]any); ok {
-		if ok, exists := result["ok"].(bool); exists {
-			return ok
+		if okVal, exists := result["ok"].(bool); exists {
+			return okVal
 		}
+		if errMsg, exists := result["error"].(string); exists && strings.TrimSpace(errMsg) != "" {
+			return false
+		}
+		return true
 	}
 	if result, ok := value.(BatchResponse); ok {
 		return result.OK
@@ -1056,7 +1060,48 @@ func CallSucceeded(value any, err error) bool {
 	if result, ok := value.(interface{ ToolFailed() bool }); ok {
 		return !result.ToolFailed()
 	}
+	if result, ok := value.(interface{ Succeeded() bool }); ok {
+		return result.Succeeded()
+	}
+	if okVal, found := structOKField(value); found {
+		return okVal
+	}
 	return true
+}
+
+func structOKField(value any) (bool, bool) {
+	if value == nil {
+		return false, false
+	}
+	rv := reflect.ValueOf(value)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return false, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return false, false
+	}
+	field, found := rv.Type().FieldByName("OK")
+	if !found || !field.IsExported() || field.Type.Kind() != reflect.Bool {
+		return false, false
+	}
+	tagName, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+	if tagName != "ok" {
+		return false, false
+	}
+	cur := rv
+	for _, idx := range field.Index {
+		if cur.Kind() == reflect.Pointer {
+			if cur.IsNil() {
+				return false, false
+			}
+			cur = cur.Elem()
+		}
+		cur = cur.Field(idx)
+	}
+	return cur.Bool(), true
 }
 
 // BatchItem represents a single operation outcome in a batch response.
@@ -1194,9 +1239,10 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 					}
 					if spilled, ok := d.batchSpiller(ctx, results[i].Name, values[i]); ok {
 						if encoded, err := json.Marshal(spilled); err == nil {
+							origOK := results[i].OK
 							cumulativeBytes = cumulativeBytes - len(results[i].Result) + len(encoded)
 							results[i].Result = encoded
-							results[i].OK = CallSucceeded(spilled, nil)
+							results[i].OK = origOK && CallSucceeded(spilled, nil)
 						}
 					}
 				}
@@ -1247,8 +1293,9 @@ func (d *Dispatcher) batchResultWithValue(ctx context.Context, call PreparedCall
 			if d.batchSpiller != nil {
 				if replacement, ok := d.batchSpiller(ctx, call.Op.Name, value); ok {
 					if encoded, spillErr := json.Marshal(replacement); spillErr == nil && len(encoded) <= MaxBatchResult {
+						origOK := item.OK
 						item.Result = encoded
-						item.OK = CallSucceeded(replacement, nil)
+						item.OK = origOK && CallSucceeded(replacement, nil)
 						value = replacement
 						spilled = true
 					} else {
