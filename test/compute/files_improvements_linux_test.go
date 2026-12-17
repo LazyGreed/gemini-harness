@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/compute"
-	"github.com/LazyGreed/gemini-harness/internal/gateway"
 )
 
 func TestFileReadImageNativeMCPAndCleanJSON(t *testing.T) {
@@ -45,17 +44,19 @@ func TestFileReadImageNativeMCPAndCleanJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("file_read %s failed: %v", tc.name, err)
 		}
-		responder, ok := res.(interface{ MCPToolResponse() gateway.ToolResponse })
+		responder, ok := res.(interface {
+			MCPToolResponseParts() (any, any, bool)
+		})
 		if !ok {
-			t.Fatalf("expected MCPToolResponse implementation for %s, got %T", tc.name, res)
+			t.Fatalf("expected MCPToolResponseParts implementation for %s, got %T", tc.name, res)
 		}
-		mcpResp := responder.MCPToolResponse()
-		if mcpResp.IsError {
-			t.Fatalf("unexpected IsError=true for %s", tc.name)
+		content, _, isErr := responder.MCPToolResponseParts()
+		if isErr {
+			t.Fatalf("unexpected isError=true for %s", tc.name)
 		}
-		blocks, ok := mcpResp.Content.([]map[string]any)
+		blocks, ok := content.([]map[string]any)
 		if !ok || len(blocks) != 2 {
-			t.Fatalf("expected 2 MCP content blocks for %s, got %#v", tc.name, mcpResp.Content)
+			t.Fatalf("expected 2 MCP content blocks for %s, got %#v", tc.name, content)
 		}
 		if blocks[0]["type"] != "text" || blocks[1]["type"] != "image" {
 			t.Fatalf("unexpected block types for %s: %#v", tc.name, blocks)
@@ -90,7 +91,9 @@ func TestFileReadImageNativeMCPAndCleanJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("file_read huge.png failed: %v", err)
 	}
-	if _, isMCP := bigRes.(interface{ MCPToolResponse() gateway.ToolResponse }); isMCP {
+	if _, isMCP := bigRes.(interface {
+		MCPToolResponseParts() (any, any, bool)
+	}); isMCP {
 		t.Fatalf("expected >5MiB image to fall back to metadata map, got %T", bigRes)
 	}
 	m, ok := bigRes.(map[string]any)

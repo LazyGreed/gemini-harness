@@ -1,15 +1,15 @@
-package masking
+package masking_test
 
 import (
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/masking"
 )
 
 func TestMaskStringPsAuxNoCardFalsePositives(t *testing.T) {
-	v := NewSecretVault()
+	v := masking.NewSecretVault()
 
-	// Realistic ps aux output including VSZ/RSS pairs and decimals whose digit runs
-	// would previously trigger the loose (?:\d[ -]?){13,19} Luhn matcher.
 	psAux := strings.Join([]string{
 		"USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND",
 		"root           1  0.0  0.0  22548 13412 ?        Ss   Dec09   0:04 /sbin/init",
@@ -68,7 +68,7 @@ func TestMaskStringValidCardsMaskedAndReversible(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			v := NewSecretVault()
+			v := masking.NewSecretVault()
 			masked, count := v.MaskString(tc.input)
 			if count != 1 {
 				t.Fatalf("expected 1 masked card, got %d (masked=%q)", count, masked)
@@ -88,7 +88,7 @@ func TestMaskStringValidCardsMaskedAndReversible(t *testing.T) {
 }
 
 func TestMaskStringAdjacentCardsBothMasked(t *testing.T) {
-	v := NewSecretVault()
+	v := masking.NewSecretVault()
 	in := "cards: 4532015112830366,5105105105105100"
 	masked, count := v.MaskString(in)
 	if count != 2 {
@@ -121,7 +121,7 @@ func TestMaskStringInvalidCardFormatsRejected(t *testing.T) {
 
 	for _, tc := range negatives {
 		t.Run(tc.name, func(t *testing.T) {
-			v := NewSecretVault()
+			v := masking.NewSecretVault()
 			masked, count := v.MaskString(tc.input)
 			if count != 0 || masked != tc.input {
 				t.Fatalf("expected no masking for %q, got count=%d masked=%q", tc.input, count, masked)
@@ -131,7 +131,7 @@ func TestMaskStringInvalidCardFormatsRejected(t *testing.T) {
 }
 
 func TestUnmaskValueSkipsStructuralKeys(t *testing.T) {
-	v := NewSecretVault()
+	v := masking.NewSecretVault()
 	secret := "sk-live-AbCdEf1234567890GhIjKlMnOp"
 	tok, count := v.MaskString(secret)
 	if count != 1 || tok == secret {
@@ -164,7 +164,7 @@ func TestUnmaskValueSkipsStructuralKeys(t *testing.T) {
 }
 
 func TestMaskStringReMasksKnownVaultedSecretsWithoutContext(t *testing.T) {
-	v := NewSecretVault()
+	v := masking.NewSecretVault()
 	secret := "OpaqueProdSecretValue98765"
 	maskedLine, count := v.MaskString("API_KEY=" + secret)
 	if count != 1 {
@@ -175,7 +175,6 @@ func TestMaskStringReMasksKnownVaultedSecretsWithoutContext(t *testing.T) {
 		t.Fatalf("unexpected token %q", tok)
 	}
 
-	// Secret echoed in a filesystem error without KEY= prefix must still be re-masked.
 	errMsg := "open /nonexistent/" + secret + ": no such file or directory"
 	maskedErr, errCount := v.MaskString(errMsg)
 	if errCount != 1 {
@@ -190,7 +189,7 @@ func TestMaskStringReMasksKnownVaultedSecretsWithoutContext(t *testing.T) {
 }
 
 func TestMaskValueReMasksKnownVaultedSecretsInSkipMaskKeys(t *testing.T) {
-	v := NewSecretVault()
+	v := masking.NewSecretVault()
 	secret := "OpaqueSessionLeakSecret42"
 	maskedLine, count := v.MaskString("PASSWORD=" + secret)
 	if count != 1 {
@@ -198,7 +197,6 @@ func TestMaskValueReMasksKnownVaultedSecretsInSkipMaskKeys(t *testing.T) {
 	}
 	tok := strings.TrimPrefix(maskedLine, "PASSWORD=")
 
-	// Map with skipMaskKeys containing already-vaulted plaintext secret.
 	m := map[string]any{
 		"name":       secret,
 		"session_id": "s-" + secret,
@@ -219,7 +217,6 @@ func TestMaskValueReMasksKnownVaultedSecretsInSkipMaskKeys(t *testing.T) {
 		t.Fatalf("sha256 unexpectedly altered: got %q", maskedMap["sha256"])
 	}
 
-	// Struct with json:"name" and json:"session_id" fields.
 	type resultStruct struct {
 		Name      string `json:"name"`
 		SessionID string `json:"session_id"`
@@ -241,9 +238,8 @@ func TestMaskValueReMasksKnownVaultedSecretsInSkipMaskKeys(t *testing.T) {
 }
 
 func TestMaskStringAWSExampleKeyExemptedAndRealKeyMasked(t *testing.T) {
-	v := NewSecretVault()
+	v := masking.NewSecretVault()
 
-	// Official AWS documentation example key contains "EXAMPLE" and is intentionally exempted.
 	exampleKey := "AKIAIOSFODNN7EXAMPLE"
 	exampleInput := "aws_access_key_id=" + exampleKey
 	maskedExample, exampleCount := v.MaskString(exampleInput)
@@ -257,7 +253,6 @@ func TestMaskStringAWSExampleKeyExemptedAndRealKeyMasked(t *testing.T) {
 		t.Fatalf("AWS example key must not produce placeholder: %q", maskedExample)
 	}
 
-	// Non-example AWS access key ID matching AKIA[0-9A-Z]{16} must be masked and reversible.
 	realKey := "AKIA7F9K2M4Q8X1Z3W5V"
 	realInput := "aws_access_key_id=" + realKey
 	maskedReal, realCount := v.MaskString(realInput)

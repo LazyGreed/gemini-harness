@@ -19,16 +19,26 @@ var (
 
 // HasProtectedSegment checks whether p contains ".git", ".harness", or any extra protected segment.
 func HasProtectedSegment(p string, extra ...string) (string, bool) {
-	cleaned := filepath.Clean(p)
-	for part := range strings.SplitSeq(cleaned, string(filepath.Separator)) {
-		if part == ".git" || part == ".harness" {
-			return part, true
+	if strings.Contains(p, "..") {
+		p = filepath.Clean(p)
+	}
+	for start := 0; start < len(p); {
+		end := start
+		for end < len(p) && p[end] != filepath.Separator {
+			end++
+		}
+		part := p[start:end]
+		if len(part) > 0 && part[0] == '.' {
+			if part == ".git" || part == ".harness" {
+				return part, true
+			}
 		}
 		for _, item := range extra {
 			if item != "" && part == item {
 				return part, true
 			}
 		}
+		start = end + 1
 	}
 	return "", false
 }

@@ -1,14 +1,49 @@
-package hub
+package hub_test
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/hub"
 	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
+
+type persistedOAuthClient struct {
+	ID           string    `json:"client_id"`
+	AuthMethod   string    `json:"token_endpoint_auth_method"`
+	Name         string    `json:"client_name,omitempty"`
+	RedirectURIs []string  `json:"redirect_uris"`
+	CreatedAt    time.Time `json:"created_at,omitempty"`
+	LastUsedAt   time.Time `json:"last_used_at,omitempty"`
+}
+
+type persistedOAuthToken struct {
+	TokenHash string    `json:"token_hash"`
+	Username  string    `json:"username"`
+	ClientID  string    `json:"client_id"`
+	Kind      string    `json:"kind"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type persistedOAuthState struct {
+	Clients map[string]persistedOAuthClient `json:"clients"`
+	Tokens  map[string]persistedOAuthToken  `json:"tokens"`
+}
+
+const testMaxOAuthStateSize = 32 << 20
+
+func bearerAccepted(srv *hub.Server, token string) bool {
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec.Code != http.StatusUnauthorized
+}
 
 func TestAddUserExistingPurgesPersistedOAuthState(t *testing.T) {
 	dir := t.TempDir()
@@ -34,8 +69,8 @@ allow_users = ["alice", "bob"]
 	aliceRefresh := "ghubr_alice_refresh_token_value"
 	bobAccess := "ghub_bob_access_token_value"
 	now := time.Now()
-	st := oauthState{
-		Clients: map[string]oauthClient{
+	st := persistedOAuthState{
+		Clients: map[string]persistedOAuthClient{
 			"client-1": {
 				ID:           "client-1",
 				AuthMethod:   oauth.AuthNone,
@@ -45,23 +80,23 @@ allow_users = ["alice", "bob"]
 				LastUsedAt:   now,
 			},
 		},
-		Tokens: map[string]oauthTokenRecord{
-			HashToken(aliceAccess): {
-				TokenHash: HashToken(aliceAccess),
+		Tokens: map[string]persistedOAuthToken{
+			hub.HashToken(aliceAccess): {
+				TokenHash: hub.HashToken(aliceAccess),
 				Username:  "alice",
 				ClientID:  "client-1",
 				Kind:      "access",
 				ExpiresAt: now.Add(time.Hour),
 			},
-			HashToken(aliceRefresh): {
-				TokenHash: HashToken(aliceRefresh),
+			hub.HashToken(aliceRefresh): {
+				TokenHash: hub.HashToken(aliceRefresh),
 				Username:  "alice",
 				ClientID:  "client-1",
 				Kind:      "refresh",
 				ExpiresAt: now.Add(24 * time.Hour),
 			},
-			HashToken(bobAccess): {
-				TokenHash: HashToken(bobAccess),
+			hub.HashToken(bobAccess): {
+				TokenHash: hub.HashToken(bobAccess),
 				Username:  "bob",
 				ClientID:  "client-1",
 				Kind:      "access",
@@ -69,29 +104,27 @@ allow_users = ["alice", "bob"]
 			},
 		},
 	}
-	if err := oauth.WriteJSONAtomic(statePath, st, maxOAuthStateSize, nil); err != nil {
+	if err := oauth.WriteJSONAtomic(statePath, st, testMaxOAuthStateSize, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	cfg, err := LoadConfig(cfgPath)
+	cfg, err := hub.LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.LookupUID = func(string) (int, error) { return 1001, nil }
 	cfg.DisableWake = true
-	srv, err := New(cfg)
+	srv, err := hub.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Overwrite alice's existing token via add-user.
-	res, err := ManageUser(cfgPath, "add-user", "alice")
+	res, err := hub.ManageUser(cfgPath, "add-user", "alice")
 	if err != nil || res.Token == "" || res.Token == "ghs_alice_initial_secret" {
 		t.Fatalf("add-user overwrite failed: %v %+v", err, res)
 	}
 
-	// Verify hub.toml replaced alice's token while preserving bob's.
-	updatedCfg, err := LoadConfig(cfgPath)
+	updatedCfg, err := hub.LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,29 +138,27 @@ allow_users = ["alice", "bob"]
 		t.Fatal("bob token unexpectedly modified by alice add-user overwrite")
 	}
 
-	// Verify persisted OAuth state purged alice's tokens while preserving bob's.
-	var persisted oauthState
-	if err := oauth.ReadJSONFile(statePath, &persisted, true, maxOAuthStateSize); err != nil {
+	var persisted persistedOAuthState
+	if err := oauth.ReadJSONFile(statePath, &persisted, true, testMaxOAuthStateSize); err != nil {
 		t.Fatal(err)
 	}
-	if _, exists := persisted.Tokens[HashToken(aliceAccess)]; exists {
+	if _, exists := persisted.Tokens[hub.HashToken(aliceAccess)]; exists {
 		t.Fatal("alice access token still persisted after add-user overwrite")
 	}
-	if _, exists := persisted.Tokens[HashToken(aliceRefresh)]; exists {
+	if _, exists := persisted.Tokens[hub.HashToken(aliceRefresh)]; exists {
 		t.Fatal("alice refresh token still persisted after add-user overwrite")
 	}
-	if _, exists := persisted.Tokens[HashToken(bobAccess)]; !exists {
+	if _, exists := persisted.Tokens[hub.HashToken(bobAccess)]; !exists {
 		t.Fatal("bob access token unexpectedly purged by alice add-user overwrite")
 	}
 
-	// ReloadConfig should also invalidate alice's in-memory OAuth token while keeping bob's.
 	if err := srv.ReloadConfig(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := srv.resolveOAuthToken(aliceAccess); ok {
+	if bearerAccepted(srv, aliceAccess) {
 		t.Fatal("alice OAuth access token still resolved after ReloadConfig")
 	}
-	if _, ok := srv.resolveOAuthToken(bobAccess); !ok {
+	if !bearerAccepted(srv, bobAccess) {
 		t.Fatal("bob OAuth access token stopped resolving after alice add-user overwrite")
 	}
 }
@@ -148,19 +179,17 @@ allow_users = []
 		t.Fatal(err)
 	}
 
-	// 1. New user creation succeeds when state_path does not yet exist.
-	aliceRes, err := ManageUser(cfgPath, "add-user", "alice")
+	aliceRes, err := hub.ManageUser(cfgPath, "add-user", "alice")
 	if err != nil || aliceRes.Token == "" {
 		t.Fatalf("add-user for new user alice failed: %v %+v", err, aliceRes)
 	}
 
-	// 2. Seed persisted OAuth state for alice, then add brand-new user bob.
 	aliceAccess := "ghub_alice_access_token_value"
 	now := time.Now()
-	st := oauthState{
-		Tokens: map[string]oauthTokenRecord{
-			HashToken(aliceAccess): {
-				TokenHash: HashToken(aliceAccess),
+	st := persistedOAuthState{
+		Tokens: map[string]persistedOAuthToken{
+			hub.HashToken(aliceAccess): {
+				TokenHash: hub.HashToken(aliceAccess),
 				Username:  "alice",
 				ClientID:  "client-1",
 				Kind:      "access",
@@ -168,16 +197,16 @@ allow_users = []
 			},
 		},
 	}
-	if err := oauth.WriteJSONAtomic(statePath, st, maxOAuthStateSize, nil); err != nil {
+	if err := oauth.WriteJSONAtomic(statePath, st, testMaxOAuthStateSize, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	bobRes, err := ManageUser(cfgPath, "add-user", "bob")
+	bobRes, err := hub.ManageUser(cfgPath, "add-user", "bob")
 	if err != nil || bobRes.Token == "" {
 		t.Fatalf("add-user for new user bob failed: %v %+v", err, bobRes)
 	}
 
-	updatedCfg, err := LoadConfig(cfgPath)
+	updatedCfg, err := hub.LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,12 +217,11 @@ allow_users = []
 		t.Fatalf("unexpected tokens map after adding alice and bob: %v", updatedCfg.Tokens)
 	}
 
-	// Alice's persisted OAuth token must remain intact.
-	var persisted oauthState
-	if err := oauth.ReadJSONFile(statePath, &persisted, true, maxOAuthStateSize); err != nil {
+	var persisted persistedOAuthState
+	if err := oauth.ReadJSONFile(statePath, &persisted, true, testMaxOAuthStateSize); err != nil {
 		t.Fatal(err)
 	}
-	if _, exists := persisted.Tokens[HashToken(aliceAccess)]; !exists {
+	if _, exists := persisted.Tokens[hub.HashToken(aliceAccess)]; !exists {
 		t.Fatal("alice persisted OAuth token unexpectedly removed when adding new user bob")
 	}
 }

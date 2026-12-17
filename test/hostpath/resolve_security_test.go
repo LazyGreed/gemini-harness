@@ -1,9 +1,11 @@
-package hostpath
+package hostpath_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 func TestResolveBlocksWorkspaceWTInHostMode(t *testing.T) {
@@ -44,7 +46,7 @@ func TestResolveBlocksWorkspaceWTInHostMode(t *testing.T) {
 		filepath.Join("..", "ws", ".git", "config"),
 	}
 	for _, raw := range blocked {
-		if got, err := Resolve(root, raw, true); err == nil {
+		if got, err := hostpath.Resolve(root, raw, true); err == nil {
 			t.Errorf("Resolve(%q, allowHost=true) = %q, want error", raw, got)
 		}
 	}
@@ -59,7 +61,7 @@ func TestResolveBlocksWorkspaceWTInHostMode(t *testing.T) {
 		filepath.Join("..", "outside", "ok.txt"),
 	}
 	for _, raw := range allowed {
-		got, err := Resolve(root, raw, true)
+		got, err := hostpath.Resolve(root, raw, true)
 		if err != nil {
 			t.Errorf("Resolve(%q, allowHost=true) unexpected error: %v", raw, err)
 			continue
@@ -70,13 +72,13 @@ func TestResolveBlocksWorkspaceWTInHostMode(t *testing.T) {
 	}
 
 	// Non-workspace .wt outside root remains accessible in host mode.
-	if got, err := Resolve(root, filepath.Join("..", "outside", ".wt", "external.txt"), true); err != nil || got == "" {
+	if got, err := hostpath.Resolve(root, filepath.Join("..", "outside", ".wt", "external.txt"), true); err != nil || got == "" {
 		t.Errorf("Resolve outside .wt failed: got=%q err=%v", got, err)
 	}
 
 	// A scoped workspace rooted inside .wt still resolves its own files.
 	for _, allowHost := range []bool{false, true} {
-		if got, err := Resolve(wtDir, "secret.txt", allowHost); err != nil || got == "" {
+		if got, err := hostpath.Resolve(wtDir, "secret.txt", allowHost); err != nil || got == "" {
 			t.Errorf("Resolve(wtDir, secret.txt, allowHost=%v) failed: got=%q err=%v", allowHost, got, err)
 		}
 	}
@@ -98,7 +100,6 @@ func TestResolveBlocksDanglingSymlinks(t *testing.T) {
 		}
 	}
 
-	// Dangling symlinks pointing to non-existent targets in forbidden/outside locations.
 	mustSymlink := func(target, link string) {
 		t.Helper()
 		if err := os.Symlink(target, link); err != nil {
@@ -127,12 +128,11 @@ func TestResolveBlocksDanglingSymlinks(t *testing.T) {
 		"loop-a",
 	}
 	for _, raw := range workspaceBlocked {
-		if got, err := Resolve(root, raw, false); err == nil {
+		if got, err := hostpath.Resolve(root, raw, false); err == nil {
 			t.Errorf("Resolve(%q, allowHost=false) = %q, want error", raw, got)
 		}
 	}
 
-	// Protected workspace directories remain blocked even in host mode.
 	hostBlocked := []string{
 		"harness-link.png",
 		"git-link.png",
@@ -140,17 +140,16 @@ func TestResolveBlocksDanglingSymlinks(t *testing.T) {
 		"loop-a",
 	}
 	for _, raw := range hostBlocked {
-		if got, err := Resolve(root, raw, true); err == nil {
+		if got, err := hostpath.Resolve(root, raw, true); err == nil {
 			t.Errorf("Resolve(%q, allowHost=true) = %q, want error", raw, got)
 		}
 	}
 
-	// Dangling symlink staying inside workspace resolves cleanly.
 	canonicalRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := Resolve(root, "in-ws-link.png", false)
+	got, err := hostpath.Resolve(root, "in-ws-link.png", false)
 	if err != nil {
 		t.Fatalf("Resolve(in-ws-link.png, allowHost=false) unexpected error: %v", err)
 	}

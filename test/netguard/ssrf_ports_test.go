@@ -1,4 +1,4 @@
-package netguard
+package netguard_test
 
 import (
 	"context"
@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/url"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 func TestRegisterAndUnregisterBlockedLoopbackPort(t *testing.T) {
 	const port uint16 = 49322
-	defer UnregisterBlockedLoopbackPort(port)
+	defer netguard.UnregisterBlockedLoopbackPort(port)
 
 	ctx := context.Background()
 	targets := []string{
@@ -24,32 +26,32 @@ func TestRegisterAndUnregisterBlockedLoopbackPort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := ValidateFetchURL(ctx, u); err != nil {
+		if err := netguard.ValidateFetchURL(ctx, u); err != nil {
 			t.Fatalf("expected %s allowed before registration, got %v", raw, err)
 		}
 	}
 
-	RegisterBlockedLoopbackPort(port)
+	netguard.RegisterBlockedLoopbackPort(port)
 	for _, raw := range targets {
 		u, err := url.Parse(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := ValidateFetchURL(ctx, u); !errors.Is(err, ErrBlockedPort) {
+		if err := netguard.ValidateFetchURL(ctx, u); !errors.Is(err, netguard.ErrBlockedPort) {
 			t.Fatalf("expected %s blocked with ErrBlockedPort, got %v", raw, err)
 		}
 	}
-	if err := SafeDialControl("tcp", fmt.Sprintf("127.0.0.1:%d", port), nil); !errors.Is(err, ErrBlockedPort) {
+	if err := netguard.SafeDialControl("tcp", fmt.Sprintf("127.0.0.1:%d", port), nil); !errors.Is(err, netguard.ErrBlockedPort) {
 		t.Fatalf("expected SafeDialControl ErrBlockedPort, got %v", err)
 	}
 
-	UnregisterBlockedLoopbackPort(port)
+	netguard.UnregisterBlockedLoopbackPort(port)
 	for _, raw := range targets {
 		u, err := url.Parse(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := ValidateFetchURL(ctx, u); err != nil {
+		if err := netguard.ValidateFetchURL(ctx, u); err != nil {
 			t.Fatalf("expected %s allowed after unregistration, got %v", raw, err)
 		}
 	}

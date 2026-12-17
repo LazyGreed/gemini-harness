@@ -1,16 +1,18 @@
-package oauth
+package oauth_test
 
 import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
 
 func TestCSRFStoreBoundedCapAndTTLEviction(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
-	store := NewBoundedCSRFStore(5*time.Minute, 3)
-	store.now = func() time.Time { return now }
+	store := oauth.NewBoundedCSRFStore(5*time.Minute, 3)
+	store.SetClock(func() time.Time { return now })
 
 	issue := func() (string, *http.Cookie) {
 		rec := httptest.NewRecorder()
@@ -50,7 +52,6 @@ func TestCSRFStoreBoundedCapAndTTLEviction(t *testing.T) {
 		t.Fatalf("expected 2 tokens remaining, got %d", got)
 	}
 
-	// Advance past TTL: expired tokens must fail Verify and be pruned on next Issue.
 	now = now.Add(6 * time.Minute)
 	if verify(t4, c4) {
 		t.Fatal("expected expired token t4 to fail verification")
@@ -68,18 +69,17 @@ func TestCSRFStoreBoundedCapAndTTLEviction(t *testing.T) {
 }
 
 func TestTrustedProxyClientIPAndRateLimiter(t *testing.T) {
-	prefixes, err := ParseTrustedProxyCIDRs([]string{"127.0.0.1", "10.0.0.0/8", "::1/128"})
+	prefixes, err := oauth.ParseTrustedProxyCIDRs([]string{"127.0.0.1", "10.0.0.0/8", "::1/128"})
 	if err != nil {
 		t.Fatalf("ParseTrustedProxyCIDRs failed: %v", err)
 	}
-	if _, err := ParseTrustedProxyCIDRs([]string{"not-an-ip"}); err == nil {
+	if _, err := oauth.ParseTrustedProxyCIDRs([]string{"not-an-ip"}); err == nil {
 		t.Fatal("expected error for invalid CIDR")
 	}
 
-	ipFn := TrustedProxyClientIP(prefixes, true)
-	limiter := NewRateLimiterWithClientIP(5*time.Minute, 2, ipFn)
+	ipFn := oauth.TrustedProxyClientIP(prefixes, true)
+	limiter := oauth.NewRateLimiterWithClientIP(5*time.Minute, 2, ipFn)
 
-	// 1. Trusted proxy with CF-Connecting-IP isolates external clients behind 127.0.0.1.
 	for i := range 2 {
 		req := httptest.NewRequest(http.MethodPost, "/register", nil)
 		req.RemoteAddr = "127.0.0.1:41000"
@@ -102,7 +102,6 @@ func TestTrustedProxyClientIPAndRateLimiter(t *testing.T) {
 		t.Fatal("caller B behind same loopback proxy must not be locked out by caller A")
 	}
 
-	// 2. X-Forwarded-For selects rightmost untrusted hop when CF-Connecting-IP is absent.
 	reqXFF := httptest.NewRequest(http.MethodGet, "/authorize", nil)
 	reqXFF.RemoteAddr = "127.0.0.1:41003"
 	reqXFF.Header.Set("X-Forwarded-For", "192.0.2.1, 203.0.113.77, 10.1.2.3")
@@ -110,7 +109,6 @@ func TestTrustedProxyClientIPAndRateLimiter(t *testing.T) {
 		t.Fatalf("expected rightmost untrusted XFF hop 203.0.113.77, got %q", got)
 	}
 
-	// 3. Untrusted direct peer cannot spoof forwarded headers to evade rate limits.
 	for i, spoof := range []string{"198.51.100.1", "198.51.100.2"} {
 		req := httptest.NewRequest(http.MethodPost, "/register", nil)
 		req.RemoteAddr = "192.0.2.55:50000"
@@ -130,11 +128,10 @@ func TestTrustedProxyClientIPAndRateLimiter(t *testing.T) {
 }
 
 func TestEncodedJSONSize(t *testing.T) {
-	sz, err := EncodedJSONSize(map[string]string{"k": "v"})
+	sz, err := oauth.EncodedJSONSize(map[string]string{"k": "v"})
 	if err != nil {
 		t.Fatalf("EncodedJSONSize error: %v", err)
 	}
-	// {"k":"v"}\n => 10 bytes
 	if sz != 10 {
 		t.Fatalf("expected 10 bytes, got %d", sz)
 	}

@@ -1,4 +1,4 @@
-package gateway
+package gateway_test
 
 import (
 	"bytes"
@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 )
 
 func TestInitializeInstructions(t *testing.T) {
-	srv, err := New(Config{
+	srv, err := gateway.New(gateway.Config{
 		Root:         t.TempDir(),
 		PublicURL:    "http://127.0.0.1:8080",
 		TrustedProxy: true,

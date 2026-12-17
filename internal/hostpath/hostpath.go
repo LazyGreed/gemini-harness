@@ -77,13 +77,24 @@ func Resolve(workspaceRoot, raw string, allowHost bool) (string, error) {
 }
 
 func hasProtectedSegment(p string, includeWT bool) string {
-	for _, part := range strings.Split(filepath.Clean(p), string(filepath.Separator)) {
-		if part == ".harness" || part == ".git" {
-			return part
+	if strings.Contains(p, "..") {
+		p = filepath.Clean(p)
+	}
+	for start := 0; start < len(p); {
+		end := start
+		for end < len(p) && p[end] != filepath.Separator {
+			end++
 		}
-		if includeWT && part == ".wt" {
-			return part
+		part := p[start:end]
+		if len(part) >= 3 && part[0] == '.' {
+			if part == ".harness" || part == ".git" {
+				return part
+			}
+			if includeWT && part == ".wt" {
+				return part
+			}
 		}
+		start = end + 1
 	}
 	return ""
 }

@@ -124,10 +124,8 @@ func (e *Engine) resolvePatchTarget(target string) (rel, abs string, err error) 
 			rel = canonRel
 		}
 	} else {
-		for _, part := range strings.Split(filepath.Clean(abs), string(filepath.Separator)) {
-			if part == ".harness" || part == ".git" {
-				return "", "", fmt.Errorf("patch cannot modify protected path %q", target)
-			}
+		if _, isProtected := safefs.HasProtectedSegment(abs); isProtected {
+			return "", "", fmt.Errorf("patch cannot modify protected path %q", target)
 		}
 	}
 	// Reject symlink targets even when the link points inside the workspace.

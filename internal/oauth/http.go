@@ -12,8 +12,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 // Problem represents an OAuth 2.1 JSON error response (RFC 6749 / RFC 6750).
@@ -126,46 +127,12 @@ func ReadForm(w http.ResponseWriter, r *http.Request, limit int64) (url.Values, 
 
 // ParseAuthority validates and parses a strict HTTP Host authority (host[:port], no userinfo/path/query).
 func ParseAuthority(raw string) (*url.URL, bool) {
-	u, err := url.Parse("http://" + raw)
-	if err != nil || u.Host != raw || u.Hostname() == "" || u.User != nil ||
-		strings.ContainsAny(raw, "/?#@% \t\r\n") || strings.HasSuffix(raw, ":") {
-		return nil, false
-	}
-	name := u.Hostname()
-	if u.Port() != "" {
-		port, err := strconv.ParseUint(u.Port(), 10, 16)
-		if err != nil || port == 0 {
-			return nil, false
-		}
-	}
-	if strings.ContainsAny(name, "[]:") || strings.HasPrefix(raw, "[") {
-		ip, err := netip.ParseAddr(name)
-		if err != nil || !ip.Is6() || !strings.HasPrefix(raw, "[") {
-			return nil, false
-		}
-	} else {
-		for _, r := range strings.ToLower(name) {
-			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.') {
-				return nil, false
-			}
-		}
-	}
-	return u, true
+	return netguard.ParseAuthority(raw)
 }
 
 // ParseOrigin validates and normalizes an HTTP(S) origin (scheme + authority, no path/query/fragment/userinfo).
 func ParseOrigin(raw string) (*url.URL, bool) {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" ||
-		strings.ContainsAny(raw, "?#") {
-		return nil, false
-	}
-	if _, ok := ParseAuthority(u.Host); !ok {
-		return nil, false
-	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
-	return u, true
+	return netguard.ParseOrigin(raw)
 }
 
 // IsPrimaryLoopbackHost reports whether host is exactly localhost, 127.0.0.1, or ::1.
@@ -175,11 +142,7 @@ func IsPrimaryLoopbackHost(host string) bool {
 
 // IsLoopbackHost reports whether host is localhost or a loopback IP address.
 func IsLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.Unmap().IsLoopback()
+	return netguard.IsLoopbackHost(host)
 }
 
 // IsPublicHost reports whether host looks like a non-private, non-local public hostname or global unicast IP.

@@ -62,12 +62,14 @@ type Config struct {
 	IdleTimeoutMin    int               `toml:"idle_timeout_min"`
 	WakeTimeoutSec    int               `toml:"wake_timeout_sec"`
 
-	// Optional dependency hooks for testing; ignored by TOML encoding/decoding.
-	LookupUID   func(username string) (int, error)          `toml:"-"`
-	WakeUser    func(ctx context.Context, username string) error `toml:"-"`
-	StopUser    func(ctx context.Context, username string) error `toml:"-"`
-	DisableWake bool                                         `toml:"-"`
-	Now         func() time.Time                             `toml:"-"`
+	// Optional dependency hooks and bounds for testing; ignored by TOML encoding/decoding.
+	LookupUID            func(username string) (int, error)               `toml:"-"`
+	WakeUser             func(ctx context.Context, username string) error `toml:"-"`
+	StopUser             func(ctx context.Context, username string) error `toml:"-"`
+	DisableWake          bool                                             `toml:"-"`
+	Now                  func() time.Time                                 `toml:"-"`
+	MaxOAuthCSRFTokens   int                                              `toml:"-"`
+	MaxRegisteredClients int                                              `toml:"-"`
 }
 
 // DefaultConfig returns safe defaults for /etc/gemini-harness/hub.toml.
@@ -252,6 +254,14 @@ func New(cfg Config) (*Server, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	maxCSRF := cfg.MaxOAuthCSRFTokens
+	if maxCSRF <= 0 {
+		maxCSRF = maxOAuthCSRFTokens
+	}
+	maxClients := cfg.MaxRegisteredClients
+	if maxClients <= 0 {
+		maxClients = maxRegisteredClients
+	}
 	srv := &Server{
 		cfg:                cfg,
 		allowed:            allowed,
@@ -263,10 +273,10 @@ func New(cfg Config) (*Server, error) {
 		now:                nowFn,
 		proxies:            make(map[string]*httputil.ReverseProxy),
 		lastActive:         make(map[string]time.Time),
-		csrf:               oauth.NewBoundedCSRFStore(csrfTokenTTL, maxOAuthCSRFTokens),
+		csrf:               oauth.NewBoundedCSRFStore(csrfTokenTTL, maxCSRF),
 		dashCSRF:           oauth.NewBoundedCSRFStore(csrfTokenTTL, maxDashboardCSRFTokens),
 		limiter:            oauth.NewRateLimiterWithClientIP(rateLimitWindow, rateLimitMaxHits, clientIPFn),
-		maxClients:         maxRegisteredClients,
+		maxClients:         maxClients,
 	}
 	if err := srv.loadOAuthState(); err != nil {
 		return nil, err

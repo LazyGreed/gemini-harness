@@ -280,6 +280,16 @@ func (c *CSRFStore) Len() int {
 	return len(c.tokens)
 }
 
+// SetClock overrides the clock used for token expiry checks (defaults to time.Now when nil).
+func (c *CSRFStore) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	c.mu.Lock()
+	c.now = now
+	c.mu.Unlock()
+}
+
 // Issue generates a random CSRF token, sets an HttpOnly SameSite=Strict cookie, and records its expiry.
 func (c *CSRFStore) Issue(w http.ResponseWriter, namespace, cookieName, cookiePath string, secure bool) string {
 	tok := RandomToken(24)

@@ -83,25 +83,49 @@ func IsLoopbackIP(addr netip.Addr) bool {
 // IsLoopbackHost reports whether host (bare IP, host, or host:port) refers to localhost or a loopback IP.
 func IsLoopbackHost(host string) bool {
 	trimmed := strings.TrimSpace(host)
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsAny(trimmed, "/?#@% \t\r\n") {
 		return false
 	}
-	if ip, err := netip.ParseAddr(trimmed); err == nil {
-		return IsLoopbackIP(ip)
+	first := trimmed[0]
+	if first == '[' {
+		if trimmed[len(trimmed)-1] == ']' {
+			ip, err := netip.ParseAddr(trimmed[1 : len(trimmed)-1])
+			return err == nil && ip.Is6() && IsLoopbackIP(ip)
+		}
+		ap, err := netip.ParseAddrPort(trimmed)
+		return err == nil && ap.Port() != 0 && IsLoopbackIP(ap.Addr())
 	}
-	u, ok := ParseAuthority(strings.ToLower(trimmed))
-	if !ok {
-		return false
+	if first == 'l' || first == 'L' {
+		name := trimmed
+		if colon := strings.IndexByte(trimmed, ':'); colon >= 0 {
+			portStr := trimmed[colon+1:]
+			if portStr == "" {
+				return false
+			}
+			port, err := strconv.ParseUint(portStr, 10, 16)
+			if err != nil || port == 0 {
+				return false
+			}
+			name = trimmed[:colon]
+		}
+		if strings.HasSuffix(name, ".") {
+			name = name[:len(name)-1]
+		}
+		return strings.EqualFold(name, "localhost")
 	}
-	name := strings.TrimSuffix(u.Hostname(), ".")
-	if name == "localhost" {
-		return true
+	if colon := strings.IndexByte(trimmed, ':'); colon >= 0 {
+		if strings.IndexByte(trimmed[:colon], '.') >= 0 {
+			ap, err := netip.ParseAddrPort(trimmed)
+			return err == nil && ap.Port() != 0 && IsLoopbackIP(ap.Addr())
+		}
+		ip, err := netip.ParseAddr(trimmed)
+		return err == nil && IsLoopbackIP(ip)
 	}
-	ip, err := netip.ParseAddr(name)
-	if err != nil {
-		return false
+	if first >= '0' && first <= '9' {
+		ip, err := netip.ParseAddr(trimmed)
+		return err == nil && IsLoopbackIP(ip)
 	}
-	return IsLoopbackIP(ip)
+	return false
 }
 
 // IsLoopbackRemoteAddr reports whether an http.Request RemoteAddr (ip or ip:port) is loopback.

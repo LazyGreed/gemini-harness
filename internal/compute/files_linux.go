@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"unicode/utf8"
 
-	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
@@ -34,8 +33,8 @@ const (
 	maxImageFileSize = 5 << 20
 )
 
-// ImageFileResult carries a read image file and implements gateway's
-// MCPToolResponse interface so MCP clients receive both JSON metadata and a
+// ImageFileResult carries a read image file and exposes MCP content blocks
+// via MCPToolResponseParts so MCP clients receive both JSON metadata and a
 // native MCP image content block, while direct JSON serialization omits base64 data.
 type ImageFileResult struct {
 	Path      string `json:"path"`
@@ -47,9 +46,9 @@ type ImageFileResult struct {
 	Data      string `json:"-"`
 }
 
-// MCPToolResponse converts ImageFileResult into an MCP gateway.ToolResponse
-// containing a JSON metadata text block and a native image content block.
-func (r ImageFileResult) MCPToolResponse() gateway.ToolResponse {
+// MCPToolResponseParts converts ImageFileResult into MCP content blocks and
+// structured metadata without coupling compute to the gateway ACL.
+func (r ImageFileResult) MCPToolResponseParts() (content any, structured any, isError bool) {
 	meta := map[string]any{
 		"path":       r.Path,
 		"type":       r.Type,
@@ -59,21 +58,17 @@ func (r ImageFileResult) MCPToolResponse() gateway.ToolResponse {
 		"sha256":     r.SHA256,
 	}
 	encoded, _ := json.Marshal(meta)
-	content := []map[string]any{
+	blocks := []map[string]any{
 		{"type": "text", "text": string(encoded)},
 	}
 	if r.Data != "" {
-		content = append(content, map[string]any{
+		blocks = append(blocks, map[string]any{
 			"type":     "image",
 			"data":     r.Data,
 			"mimeType": r.MIMEType,
 		})
 	}
-	return gateway.ToolResponse{
-		Content:           content,
-		StructuredContent: meta,
-		IsError:           false,
-	}
+	return blocks, meta, false
 }
 
 func (e *Engine) fileCall(ctx context.Context, name string, a *arguments) (any, error) {

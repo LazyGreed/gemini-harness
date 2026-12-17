@@ -1,13 +1,18 @@
-package compute
+//go:build linux
+
+package compute_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/compute"
 )
 
-func setupComputeWTBypassTest(t *testing.T) (*Engine, string, string) {
+func setupComputeWTBypassTest(t *testing.T) (*compute.Engine, string, string) {
 	t.Helper()
 	parent := t.TempDir()
 	t.Setenv("HOME", parent)
@@ -21,27 +26,32 @@ func setupComputeWTBypassTest(t *testing.T) (*Engine, string, string) {
 		t.Fatal(err)
 	}
 
-	eng, err := New(Config{Root: root, ExecutionMode: "host"})
+	eng, err := compute.New(compute.Config{Root: root, ExecutionMode: "host"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 
-	wtDir := filepath.Join(eng.cfg.Root, ".wt", "stream-1")
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wtDir := filepath.Join(canonicalRoot, ".wt", "stream-1")
 	if err := os.MkdirAll(wtDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(wtDir, "secret.txt"), []byte("secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(eng.cfg.Root, "normal.txt"), []byte("hello\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(canonicalRoot, "normal.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	outsideFile := filepath.Join(outside, "ok.txt")
 	if err := os.WriteFile(outsideFile, []byte("outside\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return eng, eng.cfg.Root, outsideFile
+	return eng, canonicalRoot, outsideFile
 }
 
 func TestFileCallBlocksWorkspaceWTBypass(t *testing.T) {
@@ -72,8 +82,13 @@ func TestFileCallBlocksWorkspaceWTBypass(t *testing.T) {
 	}
 }
 
-func TestResolvePatchTargetBlocksWorkspaceWTBypass(t *testing.T) {
+func makeSingleLinePatch(target, oldLine, newLine string) string {
+	return fmt.Sprintf("--- a/%s\n+++ b/%s\n@@ -1,1 +1,1 @@\n-%s\n+%s\n", target, target, oldLine, newLine)
+}
+
+func TestApplyPatchBlocksWorkspaceWTBypass(t *testing.T) {
 	eng, root, outsideFile := setupComputeWTBypassTest(t)
+	ctx := context.Background()
 
 	blocked := []string{
 		filepath.Join("..", "ws", ".wt", "stream-1", "secret.txt"),
@@ -83,21 +98,29 @@ func TestResolvePatchTargetBlocksWorkspaceWTBypass(t *testing.T) {
 		filepath.Join("..", "ws", ".git", "config"),
 	}
 	for _, target := range blocked {
-		if rel, abs, err := eng.resolvePatchTarget(target); err == nil {
-			t.Errorf("resolvePatchTarget(%q) = (%q, %q), want error", target, rel, abs)
+		patch := makeSingleLinePatch(target, "secret", "pwn")
+		if _, err := eng.Call(ctx, "apply_patch", map[string]any{"patch": patch, "dry_run": true}); err == nil {
+			t.Errorf("apply_patch(%q) succeeded, want error", target)
 		}
 	}
 
-	if _, abs, err := eng.resolvePatchTarget(outsideFile); err != nil || abs == "" {
-		t.Errorf("resolvePatchTarget(outsideFile) failed: abs=%q err=%v", abs, err)
+	outsidePatch := makeSingleLinePatch(outsideFile, "outside", "outside-updated")
+	if _, err := eng.Call(ctx, "apply_patch", map[string]any{"patch": outsidePatch, "dry_run": true}); err != nil {
+		t.Errorf("apply_patch(outsideFile) failed: %v", err)
 	}
 
-	rel, abs, err := eng.resolvePatchTarget(filepath.Join("..", "ws", "normal.txt"))
+	normalTarget := filepath.Join("..", "ws", "normal.txt")
+	normalPatch := makeSingleLinePatch(normalTarget, "hello", "world")
+	res, err := eng.Call(ctx, "apply_patch", map[string]any{"patch": normalPatch, "dry_run": true})
 	if err != nil {
-		t.Fatalf("resolvePatchTarget(../ws/normal.txt) unexpected error: %v", err)
+		t.Fatalf("apply_patch(../ws/normal.txt) unexpected error: %v", err)
 	}
-	wantAbs := filepath.Join(root, "normal.txt")
-	if rel != "normal.txt" || abs != wantAbs {
-		t.Errorf("resolvePatchTarget(../ws/normal.txt) = (%q, %q), want (%q, %q)", rel, abs, "normal.txt", wantAbs)
+	m, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T", res)
+	}
+	files, _ := m["files"].([]map[string]any)
+	if len(files) != 1 || files[0]["path"] != "normal.txt" {
+		t.Fatalf("unexpected apply_patch files result: %#v", files)
 	}
 }

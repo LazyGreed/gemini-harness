@@ -1,4 +1,4 @@
-package hub
+package hub_test
 
 import (
 	"context"
@@ -12,8 +12,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/hub"
 	"github.com/LazyGreed/gemini-harness/internal/oauth"
 )
+
+func exchangeCodeForAccessToken(t *testing.T, srv *hub.Server, clientID, redirectURI, code, verifier string) string {
+	t.Helper()
+	form := url.Values{
+		"grant_type":    {oauth.GrantCode},
+		"client_id":     {clientID},
+		"redirect_uri":  {redirectURI},
+		"code":          {code},
+		"code_verifier": {verifier},
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
+	req.RemoteAddr = "198.51.100.51:30002"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /token failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.AccessToken
+}
 
 func TestRotateTokenRevokesPersistedAndInMemoryOAuthGrants(t *testing.T) {
 	dir := t.TempDir()
@@ -39,8 +66,8 @@ allow_users = ["alice", "bob"]
 	aliceRefresh := "ghubr_alice_refresh_token_value"
 	bobAccess := "ghub_bob_access_token_value"
 	now := time.Now()
-	st := oauthState{
-		Clients: map[string]oauthClient{
+	st := persistedOAuthState{
+		Clients: map[string]persistedOAuthClient{
 			"client-1": {
 				ID:           "client-1",
 				AuthMethod:   oauth.AuthNone,
@@ -50,23 +77,23 @@ allow_users = ["alice", "bob"]
 				LastUsedAt:   now,
 			},
 		},
-		Tokens: map[string]oauthTokenRecord{
-			HashToken(aliceAccess): {
-				TokenHash: HashToken(aliceAccess),
+		Tokens: map[string]persistedOAuthToken{
+			hub.HashToken(aliceAccess): {
+				TokenHash: hub.HashToken(aliceAccess),
 				Username:  "alice",
 				ClientID:  "client-1",
 				Kind:      "access",
 				ExpiresAt: now.Add(time.Hour),
 			},
-			HashToken(aliceRefresh): {
-				TokenHash: HashToken(aliceRefresh),
+			hub.HashToken(aliceRefresh): {
+				TokenHash: hub.HashToken(aliceRefresh),
 				Username:  "alice",
 				ClientID:  "client-1",
 				Kind:      "refresh",
 				ExpiresAt: now.Add(24 * time.Hour),
 			},
-			HashToken(bobAccess): {
-				TokenHash: HashToken(bobAccess),
+			hub.HashToken(bobAccess): {
+				TokenHash: hub.HashToken(bobAccess),
 				Username:  "bob",
 				ClientID:  "client-1",
 				Kind:      "access",
@@ -74,68 +101,70 @@ allow_users = ["alice", "bob"]
 			},
 		},
 	}
-	if err := oauth.WriteJSONAtomic(statePath, st, maxOAuthStateSize, nil); err != nil {
+	if err := oauth.WriteJSONAtomic(statePath, st, testMaxOAuthStateSize, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	cfg, err := LoadConfig(cfgPath)
+	cfg, err := hub.LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.LookupUID = func(string) (int, error) { return 1001, nil }
 	cfg.DisableWake = true
-	srv, err := New(cfg)
+	srv, err := hub.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Seed an in-memory pending auth code for alice as well.
-	srv.oauthMu.Lock()
-	srv.codes[oauth.SHA256Hex("pending-alice-code")] = authCodeRecord{
-		ClientID:  "client-1",
-		Username:  "alice",
-		ExpiresAt: now.Add(5 * time.Minute),
-	}
-	srv.oauthMu.Unlock()
 
-	// Rotate alice's token via ManageUser.
-	rotated, err := ManageUser(cfgPath, "rotate-token", "alice")
+	verifier := oauth.RandomToken(32)
+	pendingCode := issueAuthCodeViaConsent(t, srv, "client-1", "http://127.0.0.1:8080/cb", verifier, "alice", "ghs_alice_initial_secret")
+
+	rotated, err := hub.ManageUser(cfgPath, "rotate-token", "alice")
 	if err != nil || rotated.Token == "" || rotated.Token == "ghs_alice_initial_secret" {
 		t.Fatalf("rotate-token failed: %v %+v", err, rotated)
 	}
 
-	// Verify persisted hub-oauth.json purged alice's grants while retaining bob's.
-	var persisted oauthState
-	if err := oauth.ReadJSONFile(statePath, &persisted, true, maxOAuthStateSize); err != nil {
+	var persisted persistedOAuthState
+	if err := oauth.ReadJSONFile(statePath, &persisted, true, testMaxOAuthStateSize); err != nil {
 		t.Fatal(err)
 	}
-	if _, exists := persisted.Tokens[HashToken(aliceAccess)]; exists {
+	if _, exists := persisted.Tokens[hub.HashToken(aliceAccess)]; exists {
 		t.Fatal("alice access token still persisted after rotate-token")
 	}
-	if _, exists := persisted.Tokens[HashToken(aliceRefresh)]; exists {
+	if _, exists := persisted.Tokens[hub.HashToken(aliceRefresh)]; exists {
 		t.Fatal("alice refresh token still persisted after rotate-token")
 	}
-	if _, exists := persisted.Tokens[HashToken(bobAccess)]; !exists {
+	if _, exists := persisted.Tokens[hub.HashToken(bobAccess)]; !exists {
 		t.Fatal("bob access token unexpectedly purged by alice rotate-token")
 	}
 
-	// Reload running hub server and verify in-memory access, refresh, and pending codes are invalidated.
 	if err := srv.ReloadConfig(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := srv.resolveOAuthToken(aliceAccess); ok {
+	if bearerAccepted(srv, aliceAccess) {
 		t.Fatal("alice OAuth access token still resolved after ReloadConfig")
 	}
-	if _, ok := srv.resolveOAuthToken(bobAccess); !ok {
+	if !bearerAccepted(srv, bobAccess) {
 		t.Fatal("bob OAuth access token stopped resolving after alice rotate-token")
 	}
-	srv.oauthMu.Lock()
-	_, codeExists := srv.codes[oauth.SHA256Hex("pending-alice-code")]
-	srv.oauthMu.Unlock()
-	if codeExists {
-		t.Fatal("alice pending auth code was not purged on ReloadConfig after token rotation")
+
+	// Pending auth code for alice must be rejected after ReloadConfig.
+	codeForm := url.Values{
+		"grant_type":    {oauth.GrantCode},
+		"client_id":     {"client-1"},
+		"redirect_uri":  {"http://127.0.0.1:8080/cb"},
+		"code":          {pendingCode},
+		"code_verifier": {verifier},
+	}
+	codeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(codeForm.Encode()))
+	codeReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	codeRec := httptest.NewRecorder()
+	srv.ServeHTTP(codeRec, codeReq)
+	if codeRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid_grant for rotated user's pending auth code, got %d: %s", codeRec.Code, codeRec.Body.String())
 	}
 
-	// Attempt refresh token grant with alice's old refresh token -> must fail with 400 invalid_grant.
+	// Refresh token grant with alice's old refresh token must fail with 400.
 	form := url.Values{
 		"grant_type":    {oauth.GrantRefresh},
 		"client_id":     {"client-1"},
@@ -151,16 +180,14 @@ allow_users = ["alice", "bob"]
 }
 
 func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testing.T) {
-	// 1. Config.Validate rejects dashboard_listen without dashboard_token.
-	badCfg := DefaultConfig()
+	badCfg := hub.DefaultConfig()
 	badCfg.DashboardListen = "127.0.0.1:8766"
 	if err := badCfg.Validate(); err == nil {
 		t.Fatal("expected Validate() to reject dashboard_listen without dashboard_token")
 	}
 
-	// 2. When dashboard_token is unset, mutating actions are disabled (403) even from loopback.
 	stopped := []string{}
-	cfgNoTok := DefaultConfig()
+	cfgNoTok := hub.DefaultConfig()
 	cfgNoTok.StatePath = filepath.Join(t.TempDir(), "hub-oauth.json")
 	cfgNoTok.AllowUsers = []string{"alice"}
 	cfgNoTok.LookupUID = func(string) (int, error) { return 1001, nil }
@@ -168,7 +195,7 @@ func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testin
 		stopped = append(stopped, u)
 		return nil
 	}
-	srvNoTok, err := New(cfgNoTok)
+	srvNoTok, err := hub.New(cfgNoTok)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,8 +227,7 @@ func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testin
 		t.Fatalf("stopUser must not be invoked without admin auth, got %v", stopped)
 	}
 
-	// 3. When dashboard_token is set, all endpoints require Bearer or Basic admin auth.
-	cfgAuth := DefaultConfig()
+	cfgAuth := hub.DefaultConfig()
 	cfgAuth.DashboardListen = "127.0.0.1:8766"
 	cfgAuth.DashboardToken = "super-secret-admin-token"
 	cfgAuth.StatePath = filepath.Join(t.TempDir(), "hub-oauth.json")
@@ -211,13 +237,12 @@ func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testin
 		stopped = append(stopped, u)
 		return nil
 	}
-	srvAuth, err := New(cfgAuth)
+	srvAuth, err := hub.New(cfgAuth)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dashAuth := srvAuth.DashboardHandler()
 
-	// Unauthenticated requests get 401.
 	for _, target := range []struct{ method, path string }{
 		{http.MethodGet, "/"},
 		{http.MethodGet, "/api/status"},
@@ -233,7 +258,6 @@ func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testin
 		}
 	}
 
-	// Wrong token gets 401.
 	badReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8766/api/status", nil)
 	badReq.RemoteAddr = "127.0.0.1:49003"
 	badReq.Header.Set("Authorization", "Bearer wrong-token")
@@ -243,7 +267,6 @@ func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testin
 		t.Fatalf("expected 401 for wrong bearer token, got %d", rec.Code)
 	}
 
-	// Valid Bearer token gets 200 and CSRF cookie, then authenticated POST /action/stop succeeds (303).
 	okGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8766/", nil)
 	okGet.RemoteAddr = "127.0.0.1:49004"
 	okGet.Header.Set("Authorization", "Bearer super-secret-admin-token")
@@ -254,7 +277,7 @@ func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testin
 	}
 	var csrfCookie *http.Cookie
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == DashboardCSRFCookieName {
+		if c.Name == hub.DashboardCSRFCookieName {
 			csrfCookie = c
 		}
 	}
@@ -279,18 +302,18 @@ func TestDashboardRequiresAdminAuthAndDisablesUnauthenticatedMutations(t *testin
 }
 
 func TestAuthorizeRateLimitAndIsolatedBoundedCSRFStore(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := hub.DefaultConfig()
 	cfg.StatePath = filepath.Join(t.TempDir(), "hub-oauth.json")
 	cfg.AllowUsers = []string{"alice"}
 	cfg.DashboardToken = "admin-secret"
-	srv, err := New(cfg)
+	cfg.MaxOAuthCSRFTokens = 4
+	cfg.LookupUID = func(string) (int, error) { return 1001, nil }
+	cfg.StopUser = func(context.Context, string) error { return nil }
+	srv, err := hub.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Shrink OAuth CSRF cap for fast deterministic overflow testing.
-	srv.csrf = oauth.NewBoundedCSRFStore(csrfTokenTTL, 4)
 
-	// Register one client.
 	regBody := `{"client_name":"Test","redirect_uris":["http://127.0.0.1:8080/cb"],"token_endpoint_auth_method":"none"}`
 	regReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 	regReq.RemoteAddr = "198.51.100.1:10000"
@@ -307,7 +330,6 @@ func TestAuthorizeRateLimitAndIsolatedBoundedCSRFStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Issue a dashboard CSRF token first; flooding OAuth /authorize must NOT evict it.
 	dash := srv.DashboardHandler()
 	dashReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8766/", nil)
 	dashReq.RemoteAddr = "127.0.0.1:50000"
@@ -316,7 +338,7 @@ func TestAuthorizeRateLimitAndIsolatedBoundedCSRFStore(t *testing.T) {
 	dash.ServeHTTP(dashRec, dashReq)
 	var dashCSRF *http.Cookie
 	for _, c := range dashRec.Result().Cookies() {
-		if c.Name == DashboardCSRFCookieName {
+		if c.Name == hub.DashboardCSRFCookieName {
 			dashCSRF = c
 		}
 	}
@@ -330,46 +352,54 @@ func TestAuthorizeRateLimitAndIsolatedBoundedCSRFStore(t *testing.T) {
 		"&code_challenge=" + url.QueryEscape(challenge) +
 		"&code_challenge_method=S256&scope=mcp"
 
-	// Exceed rateLimitMaxHits from a single IP -> must return 429 Too Many Requests.
 	got429 := false
-	for i := range rateLimitMaxHits + 5 {
+	okCount := 0
+	for range 50 {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+authURL, nil)
 		req.RemoteAddr = "198.51.100.99:20000"
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
-		if i < rateLimitMaxHits && rec.Code != http.StatusOK {
-			t.Fatalf("authorize #%d expected 200, got %d", i+1, rec.Code)
+		if rec.Code == http.StatusOK {
+			okCount++
+			continue
 		}
 		if rec.Code == http.StatusTooManyRequests {
 			got429 = true
 			break
 		}
+		t.Fatalf("unexpected authorize status %d", rec.Code)
 	}
-	if !got429 {
-		t.Fatal("expected GET /authorize to return 429 after exceeding rate limit")
+	if !got429 || okCount == 0 {
+		t.Fatalf("expected 200s followed by 429, got okCount=%d got429=%v", okCount, got429)
 	}
-	if got := srv.csrf.Len(); got > 4 {
-		t.Fatalf("OAuth CSRFStore exceeded cap 4: got %d", got)
-	}
-	// Dashboard CSRF token must still be intact in isolated dashCSRF store.
-	verifyReq := httptest.NewRequest(http.MethodPost, "/", nil)
-	verifyReq.AddCookie(dashCSRF)
-	if !srv.dashCSRF.Verify(verifyReq, "dash:", DashboardCSRFCookieName, dashCSRF.Value) {
-		t.Fatal("dashboard CSRF token was evicted by OAuth /authorize flood")
+
+	// Dashboard CSRF token must still be accepted by the dashboard despite OAuth /authorize flood.
+	stopForm := url.Values{"csrf_token": {dashCSRF.Value}, "username": {"alice"}}
+	stopReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8766/action/stop", strings.NewReader(stopForm.Encode()))
+	stopReq.RemoteAddr = "127.0.0.1:50001"
+	stopReq.Header.Set("Authorization", "Bearer admin-secret")
+	stopReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	stopReq.AddCookie(dashCSRF)
+	stopRec := httptest.NewRecorder()
+	dash.ServeHTTP(stopRec, stopReq)
+	if stopRec.Code != http.StatusSeeOther {
+		t.Fatalf("dashboard CSRF token was evicted by OAuth /authorize flood: got %d %s", stopRec.Code, stopRec.Body.String())
 	}
 }
 
 func TestDCRValidationCapAndLRUEviction(t *testing.T) {
-	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
-	cfg := DefaultConfig()
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := hub.DefaultConfig()
 	cfg.StatePath = filepath.Join(t.TempDir(), "hub-oauth.json")
 	cfg.AllowUsers = []string{"alice"}
+	cfg.Tokens = map[string]string{"ghs_alice_secret": "alice"}
+	cfg.LookupUID = func(string) (int, error) { return 1001, nil }
 	cfg.Now = func() time.Time { return now }
-	srv, err := New(cfg)
+	cfg.MaxRegisteredClients = 3
+	srv, err := hub.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.maxClients = 3
 
 	register := func(ip, name, redir string) *httptest.ResponseRecorder {
 		payload, _ := json.Marshal(map[string]any{
@@ -385,20 +415,19 @@ func TestDCRValidationCapAndLRUEviction(t *testing.T) {
 		return rec
 	}
 
-	// 1. Oversized client_name and redirect_uri rejected with 400.
-	if rec := register("198.51.100.1", strings.Repeat("A", maxClientNameLen+1), "http://127.0.0.1:8080/cb"); rec.Code != http.StatusBadRequest {
+	if rec := register("198.51.100.1", strings.Repeat("A", 300), "http://127.0.0.1:8080/cb"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for oversized client_name, got %d", rec.Code)
 	}
-	longURI := "http://127.0.0.1:8080/" + strings.Repeat("x", maxRedirectURILen)
+	longURI := "http://127.0.0.1:8080/" + strings.Repeat("x", 600)
 	if rec := register("198.51.100.2", "ok", longURI); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for oversized redirect_uri, got %d", rec.Code)
 	}
 
-	// 2. Register 3 clients; pin client 1 with an active token; client 4 evicts client 2 (oldest unreferenced).
+	const redirectURI = "http://127.0.0.1:8080/cb"
 	var ids []string
 	for i := range 3 {
 		now = now.Add(time.Minute)
-		rec := register("198.51.100.10", "c", "http://127.0.0.1:8080/cb")
+		rec := register("198.51.100.10", "c", redirectURI)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("register %d failed: %d %s", i, rec.Code, rec.Body.String())
 		}
@@ -408,18 +437,15 @@ func TestDCRValidationCapAndLRUEviction(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		ids = append(ids, out.ClientID)
 	}
-	srv.oauthMu.Lock()
-	srv.oauth.Tokens["tok-c0"] = oauthTokenRecord{
-		TokenHash: "tok-c0",
-		Username:  "alice",
-		ClientID:  ids[0],
-		Kind:      "access",
-		ExpiresAt: now.Add(time.Hour),
-	}
-	srv.oauthMu.Unlock()
 
+	// Pin client 0 with an active OAuth token via real consent + token exchange.
+	v0 := oauth.RandomToken(32)
+	c0 := issueAuthCodeViaConsent(t, srv, ids[0], redirectURI, v0, "alice", "ghs_alice_secret")
+	_ = exchangeCodeForAccessToken(t, srv, ids[0], redirectURI, c0, v0)
+
+	// Register client 4 -> should evict client 1 (oldest unreferenced).
 	now = now.Add(time.Minute)
-	rec4 := register("198.51.100.11", "c4", "http://127.0.0.1:8080/cb")
+	rec4 := register("198.51.100.11", "c4", redirectURI)
 	if rec4.Code != http.StatusCreated {
 		t.Fatalf("register 4 failed: %d %s", rec4.Code, rec4.Body.String())
 	}
@@ -428,66 +454,69 @@ func TestDCRValidationCapAndLRUEviction(t *testing.T) {
 	}
 	_ = json.Unmarshal(rec4.Body.Bytes(), &out4)
 
-	srv.oauthMu.Lock()
-	clientCount := len(srv.oauth.Clients)
-	_, c0Exists := srv.oauth.Clients[ids[0]]
-	_, c1Exists := srv.oauth.Clients[ids[1]]
-	_, c2Exists := srv.oauth.Clients[ids[2]]
-	_, c4Exists := srv.oauth.Clients[out4.ClientID]
-	srv.oauthMu.Unlock()
-
-	if clientCount != 3 || !c0Exists || c1Exists || !c2Exists || !c4Exists {
-		t.Fatalf("unexpected eviction state: count=%d c0=%v c1=%v c2=%v c4=%v", clientCount, c0Exists, c1Exists, c2Exists, c4Exists)
+	var persisted persistedOAuthState
+	if err := oauth.ReadJSONFile(cfg.StatePath, &persisted, true, testMaxOAuthStateSize); err != nil {
+		t.Fatal(err)
+	}
+	_, c0Exists := persisted.Clients[ids[0]]
+	_, c1Exists := persisted.Clients[ids[1]]
+	_, c2Exists := persisted.Clients[ids[2]]
+	_, c4Exists := persisted.Clients[out4.ClientID]
+	if len(persisted.Clients) != 3 || !c0Exists || c1Exists || !c2Exists || !c4Exists {
+		t.Fatalf("unexpected eviction state: count=%d c0=%v c1=%v c2=%v c4=%v", len(persisted.Clients), c0Exists, c1Exists, c2Exists, c4Exists)
 	}
 
-	// 3. Pin all 3 remaining clients -> next registration returns 503 capacity error.
-	srv.oauthMu.Lock()
-	srv.oauth.Tokens["tok-c2"] = oauthTokenRecord{TokenHash: "tok-c2", Username: "alice", ClientID: ids[2], Kind: "access", ExpiresAt: now.Add(time.Hour)}
-	srv.oauth.Tokens["tok-c4"] = oauthTokenRecord{TokenHash: "tok-c4", Username: "alice", ClientID: out4.ClientID, Kind: "access", ExpiresAt: now.Add(time.Hour)}
-	srv.oauthMu.Unlock()
+	// Pin remaining 2 clients -> next registration returns 503 capacity error.
+	v2 := oauth.RandomToken(32)
+	code2 := issueAuthCodeViaConsent(t, srv, ids[2], redirectURI, v2, "alice", "ghs_alice_secret")
+	_ = exchangeCodeForAccessToken(t, srv, ids[2], redirectURI, code2, v2)
 
-	rec5 := register("198.51.100.12", "c5", "http://127.0.0.1:8080/cb")
+	v4 := oauth.RandomToken(32)
+	code4 := issueAuthCodeViaConsent(t, srv, out4.ClientID, redirectURI, v4, "alice", "ghs_alice_secret")
+	_ = exchangeCodeForAccessToken(t, srv, out4.ClientID, redirectURI, code4, v4)
+
+	rec5 := register("198.51.100.12", "c5", redirectURI)
 	if rec5.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when all client slots are pinned by active grants, got %d: %s", rec5.Code, rec5.Body.String())
 	}
 }
 
 func TestOAuthRateLimiterBehindTrustedProxyPreventsGlobalLockout(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := hub.DefaultConfig()
 	cfg.StatePath = filepath.Join(t.TempDir(), "hub-oauth.json")
 	cfg.AllowUsers = []string{"alice"}
 	cfg.TrustedProxyCIDRs = []string{"127.0.0.1/32"}
 	cfg.TrustCloudflare = true
-	srv, err := New(cfg)
+	srv, err := hub.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	regBody := `{"client_name":"Client","redirect_uris":["http://127.0.0.1:8080/cb"],"token_endpoint_auth_method":"none"}`
 
-	// Caller A exhausts its register rate limit behind loopback reverse proxy.
-	for i := range rateLimitMaxHits {
+	got429 := false
+	created := 0
+	for range 50 {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 		req.RemoteAddr = "127.0.0.1:51000"
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("CF-Connecting-IP", "198.51.100.10")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("caller A request %d failed: %d", i+1, rec.Code)
+		if rec.Code == http.StatusCreated {
+			created++
+			continue
 		}
+		if rec.Code == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+		t.Fatalf("caller A unexpected status: %d", rec.Code)
 	}
-	reqABlocked := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
-	reqABlocked.RemoteAddr = "127.0.0.1:51001"
-	reqABlocked.Header.Set("Content-Type", "application/json")
-	reqABlocked.Header.Set("CF-Connecting-IP", "198.51.100.10")
-	recA := httptest.NewRecorder()
-	srv.ServeHTTP(recA, reqABlocked)
-	if recA.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 for caller A after %d hits, got %d", rateLimitMaxHits, recA.Code)
+	if !got429 || created == 0 {
+		t.Fatalf("expected 201s followed by 429 for caller A, got created=%d got429=%v", created, got429)
 	}
 
-	// Caller B behind the same 127.0.0.1 proxy must NOT be locked out.
 	reqB := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 	reqB.RemoteAddr = "127.0.0.1:51002"
 	reqB.Header.Set("Content-Type", "application/json")

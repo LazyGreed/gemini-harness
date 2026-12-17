@@ -35,6 +35,9 @@ type SecretVault struct {
 	valToToken    map[string]string
 	tokenToVal    map[string]string
 	order         []string
+	orderHead     int
+	knownCache    []vaultEntry
+	vaultedCount  atomic.Int64
 	maskedCount   atomic.Uint64
 	unmaskedCount atomic.Uint64
 }
@@ -375,18 +378,24 @@ func (v *SecretVault) tokenFor(kind, secret string) string {
 	if limit <= 0 {
 		limit = defaultMaxVaultEntries
 	}
-	for len(v.valToToken) >= limit && len(v.order) > 0 {
-		oldest := v.order[0]
-		v.order[0] = ""
-		v.order = v.order[1:]
+	if len(v.valToToken) >= limit && len(v.order) > 0 {
+		oldest := v.order[v.orderHead]
 		if oldTok, ok := v.valToToken[oldest]; ok {
 			delete(v.valToToken, oldest)
 			delete(v.tokenToVal, oldTok)
 		}
+		v.order[v.orderHead] = secret
+		v.orderHead++
+		if v.orderHead >= len(v.order) {
+			v.orderHead = 0
+		}
+	} else {
+		v.order = append(v.order, secret)
 	}
 	v.valToToken[secret] = tok
 	v.tokenToVal[tok] = secret
-	v.order = append(v.order, secret)
+	v.knownCache = nil
+	v.vaultedCount.Store(int64(len(v.valToToken)))
 	return tok
 }
 
@@ -396,8 +405,22 @@ type vaultEntry struct {
 }
 
 func (v *SecretVault) knownEntries() []vaultEntry {
+	if v.vaultedCount.Load() == 0 {
+		return nil
+	}
 	v.mu.RLock()
-	defer v.mu.RUnlock()
+	if v.knownCache != nil {
+		entries := v.knownCache
+		v.mu.RUnlock()
+		return entries
+	}
+	v.mu.RUnlock()
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.knownCache != nil {
+		return v.knownCache
+	}
 	if len(v.valToToken) == 0 {
 		return nil
 	}
@@ -413,6 +436,7 @@ func (v *SecretVault) knownEntries() []vaultEntry {
 		}
 		return entries[i].val < entries[j].val
 	})
+	v.knownCache = entries
 	return entries
 }
 
@@ -474,14 +498,170 @@ func (v *SecretVault) maskKnownReflectValue(rv reflect.Value) (reflect.Value, in
 	}
 }
 
+const (
+	hintPrivateKey uint16 = 1 << iota
+	hintAPIKey
+	hintJWT
+	hintBearer
+	hintQueryParam
+	hintDBPass
+	hintKeyAssign
+	hintCard
+)
+
+// scanSecretHints performs a single-pass zero-alloc byte scan to determine which
+// secret rule families could possibly match s, allowing MaskString to bail out
+// in nanoseconds on clean inputs without invoking any regexp engine.
+func scanSecretHints(s string) uint16 {
+	n := len(s)
+	if n < 13 {
+		return 0
+	}
+	var hints uint16
+	var hasEq, hasQuerySep, hasAt, hasSchemeSep bool
+	digits := 0
+	for i := 0; i < n; i++ {
+		b := s[i]
+		switch {
+		case b >= '0' && b <= '9':
+			digits++
+		case b == '=':
+			hasEq = true
+			hints |= hintKeyAssign
+		case b == ':':
+			hints |= hintKeyAssign
+			if !hasSchemeSep && i+2 < n && s[i+1] == '/' && s[i+2] == '/' {
+				hasSchemeSep = true
+			}
+		case b == '?' || b == '&':
+			hasQuerySep = true
+		case b == '@':
+			hasAt = true
+		case b == '-':
+			if hints&hintPrivateKey == 0 && i+11 <= n && s[i:i+11] == "-----BEGIN " {
+				hints |= hintPrivateKey
+			}
+		case b == 'e':
+			if hints&hintJWT == 0 && i+2 < n && s[i+1] == 'y' && s[i+2] == 'J' {
+				hints |= hintJWT
+			}
+		case b == 'b' || b == 'B':
+			if hints&hintBearer == 0 && i+6 < n &&
+				(s[i+1] == 'e' || s[i+1] == 'E') &&
+				(s[i+2] == 'a' || s[i+2] == 'A') &&
+				(s[i+3] == 'r' || s[i+3] == 'R') &&
+				(s[i+4] == 'e' || s[i+4] == 'E') &&
+				(s[i+5] == 'r' || s[i+5] == 'R') {
+				next := s[i+6]
+				if next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '\f' || next == '\v' {
+					hints |= hintBearer
+				}
+			}
+		case b == 's':
+			if hints&hintAPIKey == 0 && i+2 < n && s[i+1] == 'k' && s[i+2] == '-' {
+				hints |= hintAPIKey
+			}
+		case b == 'r':
+			if hints&hintAPIKey == 0 && i+2 < n && s[i+1] == 'k' && s[i+2] == '_' {
+				hints |= hintAPIKey
+			}
+		case b == 'A':
+			if hints&hintAPIKey == 0 && i+3 < n {
+				c1, c2, c3 := s[i+1], s[i+2], s[i+3]
+				if (c1 == 'I' && c2 == 'z' && c3 == 'a') ||
+					((c1 == 'K' || c1 == 'S') && c2 == 'I' && c3 == 'A') {
+					hints |= hintAPIKey
+				}
+			}
+		case b == 'g':
+			if hints&hintAPIKey == 0 && i+3 < n {
+				c1 := s[i+1]
+				if (c1 == 'h' && s[i+3] == '_') ||
+					(c1 == 'i' && i+11 <= n && s[i:i+11] == "github_pat_") ||
+					(c1 == 'l' && i+6 <= n && s[i:i+6] == "glpat-") ||
+					(c1 == 'm' && i+5 <= n && s[i:i+5] == "gmcp_") {
+					hints |= hintAPIKey
+				}
+			}
+		case b == 'x':
+			if hints&hintAPIKey == 0 && i+4 < n && s[i+1] == 'o' && s[i+2] == 'x' && s[i+4] == '-' {
+				hints |= hintAPIKey
+			}
+		case b == 'S':
+			if hints&hintAPIKey == 0 && i+2 < n && s[i+1] == 'G' && s[i+2] == '.' {
+				hints |= hintAPIKey
+			}
+		case b == 'h':
+			if hints&hintAPIKey == 0 && i+2 < n && s[i+1] == 'f' && s[i+2] == '_' {
+				hints |= hintAPIKey
+			}
+		case b == 'n':
+			if hints&hintAPIKey == 0 && i+3 < n && s[i+1] == 'p' && s[i+2] == 'm' && s[i+3] == '_' {
+				hints |= hintAPIKey
+			}
+		case b == 'p':
+			if hints&hintAPIKey == 0 && i+4 < n && s[i+1] == 'y' && s[i+2] == 'p' && s[i+3] == 'i' && s[i+4] == '-' {
+				hints |= hintAPIKey
+			}
+		}
+	}
+	if hasEq && hasQuerySep {
+		hints |= hintQueryParam
+	}
+	if hasSchemeSep && hasAt {
+		hints |= hintDBPass
+	}
+	if digits >= 13 {
+		hints |= hintCard
+	}
+	return hints
+}
+
+func ruleHintMask(idx int) uint16 {
+	switch idx {
+	case 0:
+		return hintPrivateKey
+	case 1:
+		return hintAPIKey
+	case 2:
+		return hintJWT
+	case 3:
+		return hintBearer
+	case 4, 5, 6, 7:
+		return hintQueryParam
+	case 8:
+		return hintDBPass
+	case 9:
+		return hintKeyAssign
+	case 10:
+		return hintCard
+	default:
+		return ^uint16(0)
+	}
+}
+
 // MaskString replaces all rule-matched secrets in input with stable in-memory placeholders.
 func (v *SecretVault) MaskString(input string) (string, int) {
 	if v == nil || input == "" {
 		return input, 0
 	}
+	hints := scanSecretHints(input)
+	if hints == 0 {
+		if v.vaultedCount.Load() == 0 {
+			return input, 0
+		}
+		if knownMasked, kn := v.maskKnownVaulted(input); kn > 0 {
+			v.maskedCount.Add(uint64(kn))
+			return knownMasked, kn
+		}
+		return input, 0
+	}
 	out := input
 	total := 0
-	for _, rule := range secretRules {
+	for idx, rule := range secretRules {
+		if hints&ruleHintMask(idx) == 0 {
+			continue
+		}
 		if rule.group == 0 {
 			if rule.validateBounds == nil {
 				out = rule.re.ReplaceAllStringFunc(out, func(match string) string {

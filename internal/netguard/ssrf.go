@@ -132,13 +132,14 @@ func (p Policy) ValidateAddr(addr netip.Addr) error {
 	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return fmt.Errorf("%w: link-local/multicast/unspecified %q", ErrBlockedAddress, addr.String())
 	}
-	if thisNetworkPrefix.Contains(addr) || reservedV4Prefix.Contains(addr) {
-		return fmt.Errorf("%w: reserved/non-routable %q", ErrBlockedAddress, addr.String())
-	}
-	if cgnatPrefix.Contains(addr) {
-		return fmt.Errorf("%w: CGNAT/metadata %q", ErrBlockedAddress, addr.String())
-	}
-	if addr == awsIMDSv6 {
+	if addr.Is4() {
+		if thisNetworkPrefix.Contains(addr) || reservedV4Prefix.Contains(addr) {
+			return fmt.Errorf("%w: reserved/non-routable %q", ErrBlockedAddress, addr.String())
+		}
+		if cgnatPrefix.Contains(addr) {
+			return fmt.Errorf("%w: CGNAT/metadata %q", ErrBlockedAddress, addr.String())
+		}
+	} else if addr == awsIMDSv6 {
 		return fmt.Errorf("%w: cloud metadata %q", ErrBlockedAddress, addr.String())
 	}
 	if addr.IsPrivate() && !p.AllowPrivate {

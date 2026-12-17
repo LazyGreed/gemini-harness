@@ -67,6 +67,23 @@ type ToolResponse struct {
 	IsError           bool `json:"isError"`
 }
 
+func asToolResponse(result any) (ToolResponse, bool) {
+	if response, ok := result.(interface{ MCPToolResponse() ToolResponse }); ok {
+		return response.MCPToolResponse(), true
+	}
+	if parts, ok := result.(interface {
+		MCPToolResponseParts() (content any, structured any, isError bool)
+	}); ok {
+		content, structured, isError := parts.MCPToolResponseParts()
+		return ToolResponse{
+			Content:           content,
+			StructuredContent: structured,
+			IsError:           isError,
+		}, true
+	}
+	return ToolResponse{}, false
+}
+
 // Resource is a text resource advertised at a stable URI.
 type Resource struct {
 	URI      string `json:"uri"`
@@ -854,8 +871,7 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 	if callErr != nil {
 		result = map[string]any{"ok": false, "error": callErr.Error()}
 		isError = true
-	} else if response, ok := result.(interface{ MCPToolResponse() ToolResponse }); ok {
-		reply := response.MCPToolResponse()
+	} else if reply, ok := asToolResponse(result); ok {
 		if len(spec.OutputSchema) != 0 {
 			encoded, err := json.Marshal(reply.StructuredContent)
 			if err != nil {
