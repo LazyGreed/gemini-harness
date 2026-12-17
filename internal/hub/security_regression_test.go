@@ -141,7 +141,7 @@ allow_users = ["alice", "bob"]
 		"client_id":     {"client-1"},
 		"refresh_token": {aliceRefresh},
 	}
-	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -292,7 +292,7 @@ func TestAuthorizeRateLimitAndIsolatedBoundedCSRFStore(t *testing.T) {
 
 	// Register one client.
 	regBody := `{"client_name":"Test","redirect_uris":["http://127.0.0.1:8080/cb"],"token_endpoint_auth_method":"none"}`
-	regReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regBody))
+	regReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 	regReq.RemoteAddr = "198.51.100.1:10000"
 	regReq.Header.Set("Content-Type", "application/json")
 	regRec := httptest.NewRecorder()
@@ -333,7 +333,7 @@ func TestAuthorizeRateLimitAndIsolatedBoundedCSRFStore(t *testing.T) {
 	// Exceed rateLimitMaxHits from a single IP -> must return 429 Too Many Requests.
 	got429 := false
 	for i := range rateLimitMaxHits + 5 {
-		req := httptest.NewRequest(http.MethodGet, authURL, nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+authURL, nil)
 		req.RemoteAddr = "198.51.100.99:20000"
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -377,7 +377,7 @@ func TestDCRValidationCapAndLRUEviction(t *testing.T) {
 			"redirect_uris":              []string{redir},
 			"token_endpoint_auth_method": "none",
 		})
-		req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(string(payload)))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(string(payload)))
 		req.RemoteAddr = ip + ":40000"
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -467,7 +467,7 @@ func TestOAuthRateLimiterBehindTrustedProxyPreventsGlobalLockout(t *testing.T) {
 
 	// Caller A exhausts its register rate limit behind loopback reverse proxy.
 	for i := range rateLimitMaxHits {
-		req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regBody))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 		req.RemoteAddr = "127.0.0.1:51000"
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("CF-Connecting-IP", "198.51.100.10")
@@ -477,7 +477,7 @@ func TestOAuthRateLimiterBehindTrustedProxyPreventsGlobalLockout(t *testing.T) {
 			t.Fatalf("caller A request %d failed: %d", i+1, rec.Code)
 		}
 	}
-	reqABlocked := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regBody))
+	reqABlocked := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 	reqABlocked.RemoteAddr = "127.0.0.1:51001"
 	reqABlocked.Header.Set("Content-Type", "application/json")
 	reqABlocked.Header.Set("CF-Connecting-IP", "198.51.100.10")
@@ -488,7 +488,7 @@ func TestOAuthRateLimiterBehindTrustedProxyPreventsGlobalLockout(t *testing.T) {
 	}
 
 	// Caller B behind the same 127.0.0.1 proxy must NOT be locked out.
-	reqB := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regBody))
+	reqB := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 	reqB.RemoteAddr = "127.0.0.1:51002"
 	reqB.Header.Set("Content-Type", "application/json")
 	reqB.Header.Set("CF-Connecting-IP", "203.0.113.20")

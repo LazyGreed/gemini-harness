@@ -53,6 +53,7 @@ await new Promise((resolve) => setTimeout(resolve, 10000));
 				func() []codemode.ToolSpec { return nil },
 				func(name string) (any, error) { return map[string]any{"name": name}, nil },
 			)
+			runner.SetHostMode(func() bool { return true })
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)

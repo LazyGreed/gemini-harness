@@ -194,6 +194,7 @@ func TestCallSupportsStructuredPlanAndScriptAdvancedHelpers(t *testing.T) {
 		},
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
+	runner.SetHostMode(func() bool { return true })
 
 	// Structured plan invoked through Call preserves backward compatibility.
 	planResAny, err := runner.Call(context.Background(), "codemode", map[string]any{
@@ -300,6 +301,7 @@ func TestParallelReadsForwardsProjectAndRangeArgsAndJSLineOffset(t *testing.T) {
 		},
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
+	runner.SetHostMode(func() bool { return true })
 
 	// 1. Structured Plan forwards project_id and start_line/end_line/max_lines in parallel_reads.
 	planRes, err := runner.RunPlan(context.Background(), codemode.Plan{

@@ -17,6 +17,7 @@ func TestPTYConcurrentResizeAndCloseSafe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	openRes, err := m.Call(context.Background(), "pty_session", map[string]any{
 		"action":  "open",
 		"command": "/bin/sh",

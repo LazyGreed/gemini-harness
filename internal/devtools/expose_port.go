@@ -406,6 +406,9 @@ func (e *PortExposer) validateTarget(rawHost string, port int) (*url.URL, string
 	if _, forbidden := e.reservedPorts[port]; forbidden {
 		return nil, "", fmt.Errorf("%w: port %d is reserved for harness services", ErrExposeForbiddenPort, port)
 	}
+	if netguard.IsBlockedLoopbackPort(port) {
+		return nil, "", fmt.Errorf("%w: port %d is blocked by netguard loopback policy", ErrExposeForbiddenPort, port)
+	}
 	host := strings.TrimSpace(rawHost)
 	if host == "" {
 		host = "127.0.0.1"
@@ -453,6 +456,7 @@ func newLoopbackProxyTransport(expectedHost string, expectedPort int) *http.Tran
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
+		Control:   netguard.SafeDialControl,
 	}
 	expectedPortStr := strconv.Itoa(expectedPort)
 	return &http.Transport{

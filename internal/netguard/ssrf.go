@@ -25,8 +25,10 @@ var (
 )
 
 var (
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	awsIMDSv6   = netip.MustParseAddr("fd00:ec2::254")
+	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	reservedV4Prefix  = netip.MustParsePrefix("240.0.0.0/4")
+	awsIMDSv6         = netip.MustParseAddr("fd00:ec2::254")
 
 	blockedLoopbackPortsMu sync.RWMutex
 	blockedLoopbackPorts   = map[uint16]bool{}
@@ -59,6 +61,15 @@ func isRegisteredBlockedLoopbackPort(port uint16) bool {
 	blocked := blockedLoopbackPorts[port]
 	blockedLoopbackPortsMu.RUnlock()
 	return blocked
+}
+
+// IsBlockedLoopbackPort reports whether port is blocked on loopback targets by
+// DefaultFetchPolicy (statically or via RegisterBlockedLoopbackPort).
+func IsBlockedLoopbackPort(port int) bool {
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	return DefaultFetchPolicy.isBlockedLoopbackPort(uint16(port))
 }
 
 // Policy configures which network destinations are permitted by SSRF validation.
@@ -120,6 +131,9 @@ func (p Policy) ValidateAddr(addr netip.Addr) error {
 	}
 	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return fmt.Errorf("%w: link-local/multicast/unspecified %q", ErrBlockedAddress, addr.String())
+	}
+	if thisNetworkPrefix.Contains(addr) || reservedV4Prefix.Contains(addr) {
+		return fmt.Errorf("%w: reserved/non-routable %q", ErrBlockedAddress, addr.String())
 	}
 	if cgnatPrefix.Contains(addr) {
 		return fmt.Errorf("%w: CGNAT/metadata %q", ErrBlockedAddress, addr.String())
@@ -260,6 +274,7 @@ func (p Policy) NewDialer(timeout time.Duration) *net.Dialer {
 // NewHTTPTransport returns a cloned http.Transport whose DialContext enforces p.
 func (p Policy) NewHTTPTransport(dialTimeout time.Duration) *http.Transport {
 	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
 	base.DialContext = p.NewDialer(dialTimeout).DialContext
 	return base
 }

@@ -32,6 +32,7 @@ func TestPTYIdempotentReattach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	info := openTestSession(t, m, "/bin/sh")
@@ -66,6 +67,7 @@ func TestPTYOpenRejectsCanceledContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -83,6 +85,7 @@ func TestPTYReadReturnsOnContextCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	info := openTestSession(t, m, "/bin/cat")

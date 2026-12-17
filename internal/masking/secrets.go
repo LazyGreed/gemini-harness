@@ -4,14 +4,19 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"reflect"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
+
+const defaultMaxVaultEntries = 4096
 
 // SecretMaskStats reports in-memory masking activity without ever exposing secret values.
 type SecretMaskStats struct {
@@ -25,19 +30,30 @@ type SecretMaskStats struct {
 // Values are held strictly in process memory and never persisted to disk.
 type SecretVault struct {
 	salt          []byte
+	maxEntries    int
 	mu            sync.RWMutex
 	valToToken    map[string]string
 	tokenToVal    map[string]string
+	order         []string
 	maskedCount   atomic.Uint64
 	unmaskedCount atomic.Uint64
 }
 
 // NewSecretVault creates a fresh in-memory vault with an ephemeral random HMAC key.
 func NewSecretVault() *SecretVault {
+	return NewSecretVaultWithLimit(defaultMaxVaultEntries)
+}
+
+// NewSecretVaultWithLimit creates a fresh in-memory vault bounded to maxEntries secrets.
+func NewSecretVaultWithLimit(maxEntries int) *SecretVault {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxVaultEntries
+	}
 	salt := make([]byte, 32)
 	_, _ = rand.Read(salt)
 	return &SecretVault{
 		salt:       salt,
+		maxEntries: maxEntries,
 		valToToken: make(map[string]string),
 		tokenToVal: make(map[string]string),
 	}
@@ -319,6 +335,21 @@ func hasValidCardBoundsAndContext(s string, start, end int) bool {
 	return cardContextRE.MatchString(s[winStart:winEnd])
 }
 
+func (v *SecretVault) computeToken(kind, secret string, attempt uint32) string {
+	mac := hmac.New(sha256.New, v.salt)
+	_, _ = mac.Write([]byte(kind))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(secret))
+	if attempt > 0 {
+		var buf [4]byte
+		binary.BigEndian.PutUint32(buf[:], attempt)
+		_, _ = mac.Write([]byte{0})
+		_, _ = mac.Write(buf[:])
+	}
+	sum := hex.EncodeToString(mac.Sum(nil))[:8]
+	return "{{" + kind + "_" + sum + "}}"
+}
+
 func (v *SecretVault) tokenFor(kind, secret string) string {
 	v.mu.RLock()
 	if tok, ok := v.valToToken[secret]; ok {
@@ -327,21 +358,35 @@ func (v *SecretVault) tokenFor(kind, secret string) string {
 	}
 	v.mu.RUnlock()
 
-	mac := hmac.New(sha256.New, v.salt)
-	_, _ = mac.Write([]byte(kind))
-	_, _ = mac.Write([]byte{0})
-	_, _ = mac.Write([]byte(secret))
-	sum := hex.EncodeToString(mac.Sum(nil))[:8]
-	tok := "{{" + kind + "_" + sum + "}}"
+	tok := v.computeToken(kind, secret, 0)
 
 	v.mu.Lock()
+	defer v.mu.Unlock()
 	if existing, ok := v.valToToken[secret]; ok {
-		v.mu.Unlock()
 		return existing
+	}
+	for attempt := uint32(1); ; attempt++ {
+		if prev, collides := v.tokenToVal[tok]; !collides || prev == secret {
+			break
+		}
+		tok = v.computeToken(kind, secret, attempt)
+	}
+	limit := v.maxEntries
+	if limit <= 0 {
+		limit = defaultMaxVaultEntries
+	}
+	for len(v.valToToken) >= limit && len(v.order) > 0 {
+		oldest := v.order[0]
+		v.order[0] = ""
+		v.order = v.order[1:]
+		if oldTok, ok := v.valToToken[oldest]; ok {
+			delete(v.valToToken, oldest)
+			delete(v.tokenToVal, oldTok)
+		}
 	}
 	v.valToToken[secret] = tok
 	v.tokenToVal[tok] = secret
-	v.mu.Unlock()
+	v.order = append(v.order, secret)
 	return tok
 }
 
@@ -408,6 +453,22 @@ func (v *SecretVault) maskKnownReflectValue(rv reflect.Value) (reflect.Value, in
 			return rv, 0
 		}
 		return v.maskKnownReflectValue(rv.Elem())
+	case reflect.Slice:
+		if rv.IsNil() || rv.Len() == 0 || rv.Type().Elem().Kind() != reflect.Uint8 {
+			return rv, 0
+		}
+		raw := rv.Bytes()
+		if !utf8.Valid(raw) {
+			return rv, 0
+		}
+		masked, n := v.maskKnownVaulted(string(raw))
+		if n == 0 {
+			return rv, 0
+		}
+		v.maskedCount.Add(uint64(n))
+		out := reflect.MakeSlice(rv.Type(), len(masked), len(masked))
+		reflect.Copy(out, reflect.ValueOf([]byte(masked)))
+		return out, n
 	default:
 		return rv, 0
 	}
@@ -583,6 +644,24 @@ func (v *SecretVault) MaskValue(val any) (any, int) {
 			return out, total
 		}
 		return x, 0
+	case json.RawMessage:
+		if len(x) == 0 || !utf8.Valid(x) {
+			return x, 0
+		}
+		masked, n := v.MaskString(string(x))
+		if n == 0 {
+			return x, 0
+		}
+		return json.RawMessage(masked), n
+	case []byte:
+		if len(x) == 0 || !utf8.Valid(x) {
+			return x, 0
+		}
+		masked, n := v.MaskString(string(x))
+		if n == 0 {
+			return x, 0
+		}
+		return []byte(masked), n
 	case []string:
 		var out []string
 		total := 0
@@ -687,8 +766,21 @@ func (v *SecretVault) maskReflectValue(rv reflect.Value, visited map[uintptr]boo
 		}
 		return rv, 0
 	case reflect.Slice:
-		if rv.IsNil() || rv.Len() == 0 || rv.Type().Elem().Kind() == reflect.Uint8 {
+		if rv.IsNil() || rv.Len() == 0 {
 			return rv, 0
+		}
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			raw := rv.Bytes()
+			if !utf8.Valid(raw) {
+				return rv, 0
+			}
+			masked, n := v.MaskString(string(raw))
+			if n == 0 {
+				return rv, 0
+			}
+			out := reflect.MakeSlice(rv.Type(), len(masked), len(masked))
+			reflect.Copy(out, reflect.ValueOf([]byte(masked)))
+			return out, n
 		}
 		ptr := rv.Pointer()
 		if visited[ptr] {

@@ -1,7 +1,6 @@
 package devtools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,13 +11,17 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
+
+const maxFallbackTestOutputBytes = 4 << 20
 
 // ShellExecutor runs a shell command inside the active execution boundary (Bubblewrap in sandbox mode, host in host mode).
 type ShellExecutor func(ctx context.Context, cwd, command string, timeoutSec int) (exitCode int, combined string, err error)
@@ -150,9 +153,20 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 			cmd = exec.CommandContext(runCtx, bin, cmdArgs...)
 		}
 		cmd.Dir = dir
-		var combined bytes.Buffer
-		cmd.Stdout = &combined
-		cmd.Stderr = &combined
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return err
+			}
+			return os.ErrProcessDone
+		}
+		cmd.WaitDelay = 500 * time.Millisecond
+		combined := safefs.NewLimitedBuffer(maxFallbackTestOutputBytes)
+		cmd.Stdout = combined
+		cmd.Stderr = combined
 		runErr := cmd.Run()
 		if runErr != nil {
 			var exitErr *exec.ExitError
@@ -162,7 +176,7 @@ func RunTests(ctx context.Context, workspaceRoot string, opts TestRunOptions) (T
 				return TestRunResult{}, fmt.Errorf("test_run: %w", runErr)
 			}
 		}
-		raw = combined.String()
+		raw = combined.StringUTF8()
 	}
 	dur := time.Since(start).Seconds()
 

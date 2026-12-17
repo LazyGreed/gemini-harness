@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -279,13 +280,19 @@ func (e *Engine) buildSandboxArgs(ctx context.Context, request Request, rel stri
 		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin:/opt/cuda/bin", "--setenv", "TERM", "dumb",
 		"--setenv", "UV_CACHE_DIR", "/tmp/compute-home/.cache/uv", "--setenv", "HF_HOME", "/tmp/compute-home/.cache/hf",
 	)
+	envFD := 0
 	if request.EnvProfile != "" {
 		profile, err := e.loadProfile(request.EnvProfile)
 		if err != nil {
 			return nil, nil, err
 		}
-		for key, value := range profile {
-			args = append(args, "--setenv", key, value)
+		if len(profile) > 0 {
+			envFile, err := openEnvProfileFile(profile)
+			if err != nil {
+				return nil, nil, fmt.Errorf("prepare scoped environment: %w", err)
+			}
+			envFD = 3 + len(files)
+			files = append(files, envFile)
 		}
 	}
 
@@ -302,13 +309,24 @@ func (e *Engine) buildSandboxArgs(ctx context.Context, request Request, rel stri
 	}
 	// Check the physical working directory inside the sandbox, where it cannot
 	// resolve into the host. The shell retains that directory through exec.
-	args = append(args, "/bin/bash", "--noprofile", "--norc", "-p", "-c", `
+	wrapperScript := `
 cd -P -- "$1" || exit 125
 actual=$(pwd -P) || exit 125
 [ "$actual" = "$1" ] || exit 125
 shift
 exec "$@"
-`, "compute", filepath.Join(root, rel))
+`
+	if envFD > 0 {
+		wrapperScript = fmt.Sprintf(`
+while IFS= read -r -d '' __k && IFS= read -r -d '' __v; do
+printf -v "$__k" '%%s' "$__v"
+export "$__k"
+done <&%d
+exec %d<&-
+unset __k __v
+`, envFD, envFD) + wrapperScript
+	}
+	args = append(args, "/bin/bash", "--noprofile", "--norc", "-p", "-c", wrapperScript, "compute", filepath.Join(root, rel))
 	args = append(args, program...)
 	built = true
 	return args, files, nil
@@ -473,6 +491,9 @@ func (e *Engine) loadProfile(name string) (map[string]string, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("invalid scoped environment store")
 	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, errors.New("scoped environment store must not be group- or world-accessible")
+	}
 	raw, err := readBounded(file, 64<<10)
 	if err != nil {
 		return nil, errors.New("cannot read scoped environment store")
@@ -491,6 +512,41 @@ func (e *Engine) loadProfile(name string) (map[string]string, error) {
 		}
 	}
 	return profile, nil
+}
+
+func openEnvProfileFile(profile map[string]string) (*os.File, error) {
+	keys := make([]string, 0, len(profile))
+	for k := range profile {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var buf bytes.Buffer
+	for _, k := range keys {
+		buf.WriteString(k)
+		buf.WriteByte(0)
+		buf.WriteString(profile[k])
+		buf.WriteByte(0)
+	}
+
+	tmp, err := os.CreateTemp("", "compute-env-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(tmp.Name()); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	reopened, err := openCommandFile(tmp)
+	_ = tmp.Close()
+	if err != nil {
+		return nil, err
+	}
+	return reopened, nil
 }
 
 func defaultCommandEnv(base []string) []string {
@@ -700,7 +756,9 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 	truncated := stdoutTruncated || stderrTruncated
 	var spillPath any
 	if len(out) > limit || len(errOut) > limit {
-		if path, spillErr := writeSpillFile(out, errOut, stdoutTruncated, stderrTruncated); spillErr == nil {
+		spillOut := e.maskSpillText(out)
+		spillErrOut := e.maskSpillText(errOut)
+		if path, spillErr := writeSpillFile(spillOut, spillErrOut, stdoutTruncated, stderrTruncated); spillErr == nil {
 			spillPath = path
 		} else {
 			truncated = true

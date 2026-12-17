@@ -32,6 +32,8 @@ const (
 	maxDashboardCSRFTokens = 256
 	maxRegisteredClients   = 256
 	maxAuthCodes           = 1024
+	maxActiveTokens        = 4096
+	maxRotatedRefresh      = 4096
 	maxClientNameLen       = 256
 	maxRedirectURILen      = 512
 	dcrIdleTTL             = 30 * 24 * time.Hour
@@ -65,12 +67,21 @@ type oauthTokenRecord struct {
 	Username  string    `json:"username"`
 	ClientID  string    `json:"client_id"`
 	Kind      string    `json:"kind"` // "access" or "refresh"
+	Family    string    `json:"family,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type rotatedRefreshRecord struct {
+	ClientID  string    `json:"client_id"`
+	Username  string    `json:"username"`
+	Family    string    `json:"family"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
 type oauthState struct {
-	Clients map[string]oauthClient      `json:"clients"`
-	Tokens  map[string]oauthTokenRecord `json:"tokens"` // keyed by token_hash
+	Clients        map[string]oauthClient          `json:"clients"`
+	Tokens         map[string]oauthTokenRecord     `json:"tokens"` // keyed by token_hash
+	RotatedRefresh map[string]rotatedRefreshRecord `json:"rotated_refresh,omitempty"`
 }
 
 func (s *Server) loadOAuthState() error {
@@ -81,6 +92,9 @@ func (s *Server) loadOAuthState() error {
 	}
 	if s.oauth.Tokens == nil {
 		s.oauth.Tokens = make(map[string]oauthTokenRecord)
+	}
+	if s.oauth.RotatedRefresh == nil {
+		s.oauth.RotatedRefresh = make(map[string]rotatedRefreshRecord)
 	}
 	if s.codes == nil {
 		s.codes = make(map[string]authCodeRecord)
@@ -119,6 +133,11 @@ func (s *Server) loadOAuthState() error {
 	} else {
 		s.oauth.Tokens = make(map[string]oauthTokenRecord)
 	}
+	if loaded.RotatedRefresh != nil {
+		s.oauth.RotatedRefresh = loaded.RotatedRefresh
+	} else {
+		s.oauth.RotatedRefresh = make(map[string]rotatedRefreshRecord)
+	}
 	return nil
 }
 
@@ -129,6 +148,12 @@ func (s *Server) purgeRevokedOAuthState(allowed, rotated map[string]bool) error 
 	for k, rec := range s.oauth.Tokens {
 		if !allowed[rec.Username] || rotated[rec.Username] {
 			delete(s.oauth.Tokens, k)
+			changed = true
+		}
+	}
+	for k, rec := range s.oauth.RotatedRefresh {
+		if !allowed[rec.Username] || rotated[rec.Username] {
+			delete(s.oauth.RotatedRefresh, k)
 			changed = true
 		}
 	}
@@ -665,6 +690,11 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.limiter.Allow(r, "token") {
+		w.Header().Set("Retry-After", "60")
+		oauth.WriteJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
 	params, err := oauth.ReadForm(w, r, oauth.MaxOAuthBody)
 	if err != nil {
 		oauth.WriteProblem(w, err)
@@ -717,10 +747,11 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "User is no longer authorized"))
 			return
 		}
-		s.issueTokenPair(r.Context(), w, rec.Username, rec.ClientID)
+		s.issueTokenPair(r.Context(), w, rec.Username, rec.ClientID, "")
 	case oauth.GrantRefresh:
 		refreshRaw := strings.TrimSpace(params.Get("refresh_token"))
 		h := oauth.SHA256Hex(refreshRaw)
+		now := s.now()
 
 		s.oauthMu.Lock()
 		clientID, _, authErr := s.authenticateClientLocked(r, params)
@@ -730,8 +761,22 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec, ok := s.oauth.Tokens[h]
-		if !ok || rec.Kind != "refresh" || time.Now().After(rec.ExpiresAt) || rec.ClientID != clientID {
-			if ok && time.Now().After(rec.ExpiresAt) {
+		if !ok {
+			if rotated, wasRotated := s.oauth.RotatedRefresh[h]; wasRotated && rotated.ClientID == clientID && !now.After(rotated.ExpiresAt) {
+				s.revokeFamilyLocked(rotated.Family)
+				if err := s.saveOAuthStateLocked(r.Context()); err != nil && !oauth.IsUncertainDurability(err) {
+					slog.Warn("hub: failed to persist refresh reuse revocation", "error", err)
+				}
+				s.oauthMu.Unlock()
+				oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "Refresh token reuse detected; session revoked"))
+				return
+			}
+			s.oauthMu.Unlock()
+			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "Refresh token is invalid or expired"))
+			return
+		}
+		if rec.Kind != "refresh" || now.After(rec.ExpiresAt) || rec.ClientID != clientID {
+			if now.After(rec.ExpiresAt) {
 				delete(s.oauth.Tokens, h)
 				if err := s.saveOAuthStateLocked(r.Context()); err != nil && !oauth.IsUncertainDurability(err) {
 					slog.Warn("hub: failed to persist expired refresh cleanup", "error", err)
@@ -741,9 +786,20 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "Refresh token is invalid or expired"))
 			return
 		}
+		family := rec.Family
+		if family == "" {
+			family = h
+		}
 		delete(s.oauth.Tokens, h)
+		s.recordRotatedRefreshLocked(h, rotatedRefreshRecord{
+			ClientID:  rec.ClientID,
+			Username:  rec.Username,
+			Family:    family,
+			ExpiresAt: rec.ExpiresAt,
+		})
 		if err := s.saveOAuthStateLocked(r.Context()); err != nil && !oauth.IsUncertainDurability(err) {
 			s.oauth.Tokens[h] = rec
+			delete(s.oauth.RotatedRefresh, h)
 			s.oauthMu.Unlock()
 			oauth.WriteProblem(w, oauth.Problem{Status: http.StatusInternalServerError, Code: "server_error", Description: "Could not persist refresh token rotation"})
 			return
@@ -754,25 +810,79 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 			oauth.WriteProblem(w, oauth.BadRequest("invalid_grant", "User is no longer authorized"))
 			return
 		}
-		s.issueTokenPair(r.Context(), w, rec.Username, rec.ClientID)
+		s.issueTokenPair(r.Context(), w, rec.Username, rec.ClientID, family)
 	default:
 		oauth.WriteProblem(w, oauth.BadRequest("unsupported_grant_type", "Grant type is unsupported"))
 	}
 }
 
-func (s *Server) issueTokenPair(ctx context.Context, w http.ResponseWriter, username, clientID string) {
+func (s *Server) pruneExpiredTokensLocked(now time.Time) {
+	for k, rec := range s.oauth.Tokens {
+		if now.After(rec.ExpiresAt) {
+			delete(s.oauth.Tokens, k)
+		}
+	}
+	for k, rec := range s.oauth.RotatedRefresh {
+		if now.After(rec.ExpiresAt) {
+			delete(s.oauth.RotatedRefresh, k)
+		}
+	}
+}
+
+func (s *Server) revokeFamilyLocked(family string) {
+	if family == "" {
+		return
+	}
+	for k, rec := range s.oauth.Tokens {
+		if rec.Family == family {
+			delete(s.oauth.Tokens, k)
+		}
+	}
+}
+
+func (s *Server) recordRotatedRefreshLocked(hash string, rec rotatedRefreshRecord) {
+	if s.oauth.RotatedRefresh == nil {
+		s.oauth.RotatedRefresh = make(map[string]rotatedRefreshRecord)
+	}
+	for len(s.oauth.RotatedRefresh) >= maxRotatedRefresh {
+		var victim string
+		var victimExp time.Time
+		for k, v := range s.oauth.RotatedRefresh {
+			if victim == "" || v.ExpiresAt.Before(victimExp) || (v.ExpiresAt.Equal(victimExp) && k < victim) {
+				victim = k
+				victimExp = v.ExpiresAt
+			}
+		}
+		if victim == "" {
+			break
+		}
+		delete(s.oauth.RotatedRefresh, victim)
+	}
+	s.oauth.RotatedRefresh[hash] = rec
+}
+
+func (s *Server) issueTokenPair(ctx context.Context, w http.ResponseWriter, username, clientID, family string) {
 	accessRaw := "ghub_" + oauth.RandomToken(32)
 	refreshRaw := "ghubr_" + oauth.RandomToken(32)
 	accessHash := HashToken(accessRaw)
 	refreshHash := HashToken(refreshRaw)
-	now := time.Now()
+	if family == "" {
+		family = refreshHash
+	}
+	now := s.now()
 
 	s.oauthMu.Lock()
+	s.pruneExpiredTokensLocked(now)
+	if len(s.oauth.Tokens)+2 > maxActiveTokens {
+		s.oauthMu.Unlock()
+		oauth.WriteProblem(w, oauth.Capacity("OAuth token capacity reached"))
+		return
+	}
 	s.oauth.Tokens[accessHash] = oauthTokenRecord{
-		TokenHash: accessHash, Username: username, ClientID: clientID, Kind: "access", ExpiresAt: now.Add(accessTokenTTL),
+		TokenHash: accessHash, Username: username, ClientID: clientID, Kind: "access", Family: family, ExpiresAt: now.Add(accessTokenTTL),
 	}
 	s.oauth.Tokens[refreshHash] = oauthTokenRecord{
-		TokenHash: refreshHash, Username: username, ClientID: clientID, Kind: "refresh", ExpiresAt: now.Add(refreshTokenTTL),
+		TokenHash: refreshHash, Username: username, ClientID: clientID, Kind: "refresh", Family: family, ExpiresAt: now.Add(refreshTokenTTL),
 	}
 	if err := s.saveOAuthStateLocked(ctx); err != nil && !oauth.IsUncertainDurability(err) {
 		delete(s.oauth.Tokens, accessHash)

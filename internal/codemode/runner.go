@@ -207,7 +207,7 @@ func (r *Runner) requireHostMode() error {
 	r.mu.RLock()
 	hostMode := r.hostMode
 	r.mu.RUnlock()
-	if hostMode != nil && !hostMode() {
+	if hostMode == nil || !hostMode() {
 		return errors.New(`codemode executes host node/python3 directly and requires execution_mode = "host"`)
 	}
 	return nil

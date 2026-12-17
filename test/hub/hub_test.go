@@ -29,7 +29,7 @@ func registerHubClient(t *testing.T, srv *hub.Server, name, authMethod string, r
 		payload["token_endpoint_auth_method"] = authMethod
 	}
 	b, _ := json.Marshal(payload)
-	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(string(b)))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(string(b)))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -55,7 +55,7 @@ func issueAuthCodeViaConsent(t *testing.T, srv *hub.Server, clientID, redirectUR
 		"&code_challenge=" + url.QueryEscape(challenge) +
 		"&code_challenge_method=S256&state=xyz"
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+authURL, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("authorize returned %d: %s", rec.Code, rec.Body.String())
 	}
@@ -77,7 +77,7 @@ func issueAuthCodeViaConsent(t *testing.T, srv *hub.Server, clientID, redirectUR
 		"username":       {username},
 		"token":          {userSecret},
 	}
-	req := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/oauth/consent", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(csrfCookie)
 	rec = httptest.NewRecorder()
@@ -139,7 +139,7 @@ func TestHubRoutesAndIsolatesPerUser(t *testing.T) {
 
 	// 1. Health check
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("healthz status=%d", rec.Code)
 	}
@@ -150,13 +150,13 @@ func TestHubRoutesAndIsolatesPerUser(t *testing.T) {
 
 	// 2. Unauthenticated rejected
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 
 	// 3. Alice routed cleanly with hub:alice principal
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer tok-alice")
 	req.Header.Set(hub.PrincipalHeader, "spoofed:root")
 	rec = httptest.NewRecorder()
@@ -169,7 +169,7 @@ func TestHubRoutesAndIsolatesPerUser(t *testing.T) {
 	}
 
 	// 4. Bob below min_uid rejected
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer tok-bob")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -244,7 +244,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 	// 1. Discovery endpoints return 200 without auth
 	for _, p := range []string{"/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"} {
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+p, nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s returned %d: %s", p, rec.Code, rec.Body.String())
 		}
@@ -273,7 +273,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 		"&code_challenge=" + url.QueryEscape(challenge) +
 		"&code_challenge_method=S256&state=xyz"
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+authURL, nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Approve Access") {
 		t.Fatalf("authorize returned %d", rec.Code)
 	}
@@ -296,7 +296,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 		"username":       {"alice"},
 		"token":          {"alice-pass"},
 	}
-	badReq := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(badForm.Encode()))
+	badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/oauth/consent", strings.NewReader(badForm.Encode()))
 	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	badRec := httptest.NewRecorder()
 	srv.ServeHTTP(badRec, badReq)
@@ -313,7 +313,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 		"username":       {"alice"},
 		"token":          {"alice-pass"},
 	}
-	req := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/oauth/consent", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(csrfCookie)
 	rec = httptest.NewRecorder()
@@ -336,7 +336,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 		"redirect_uri":  {redir},
 		"code_verifier": {verifier},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(tokForm.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(tokForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -353,7 +353,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 	}
 
 	// 5. Access /mcp using OAuth access_token
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -363,7 +363,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 
 	// 6. /revoke rejects unauthenticated callers, authenticates client, and persists revocation
 	revForm := url.Values{"token": {tokResp.AccessToken}}
-	revReq := httptest.NewRequest(http.MethodPost, "/revoke", strings.NewReader(revForm.Encode()))
+	revReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/revoke", strings.NewReader(revForm.Encode()))
 	revReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	revRec := httptest.NewRecorder()
 	srv.ServeHTTP(revRec, revReq)
@@ -373,7 +373,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 
 	otherID, otherSecret := registerHubClient(t, srv, "Other", "", []string{redir})
 	revForm = url.Values{"client_id": {otherID}, "client_secret": {otherSecret}, "token": {tokResp.AccessToken}}
-	revReq = httptest.NewRequest(http.MethodPost, "/revoke", strings.NewReader(revForm.Encode()))
+	revReq = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/revoke", strings.NewReader(revForm.Encode()))
 	revReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	revRec = httptest.NewRecorder()
 	srv.ServeHTTP(revRec, revReq)
@@ -381,7 +381,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 		t.Fatalf("wrong-client /revoke status=%d", revRec.Code)
 	}
 	// Token must still work after wrong-client revoke attempt
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -390,7 +390,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 	}
 
 	revForm = url.Values{"client_id": {clientID}, "client_secret": {clientSecret}, "token": {tokResp.AccessToken}}
-	revReq = httptest.NewRequest(http.MethodPost, "/revoke", strings.NewReader(revForm.Encode()))
+	revReq = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/revoke", strings.NewReader(revForm.Encode()))
 	revReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	revRec = httptest.NewRecorder()
 	srv.ServeHTTP(revRec, revReq)
@@ -401,7 +401,7 @@ func TestHubOAuth21PKCEFlowAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
 	rec = httptest.NewRecorder()
 	reloaded.ServeHTTP(rec, req)
@@ -468,7 +468,7 @@ func TestHubLifecycleManageReloadAndReap(t *testing.T) {
 	}
 
 	// Verify rotated token resolves alice via ServeHTTP
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+rotated.Token)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -490,7 +490,7 @@ func TestHubLifecycleManageReloadAndReap(t *testing.T) {
 	if err := srv.ReloadConfig(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+rotated.Token)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -537,7 +537,7 @@ func TestHubOAuthCORSOriginAllowlist(t *testing.T) {
 		"https://chatgpt.com",
 	}
 	for _, orig := range allowed {
-		req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/.well-known/oauth-authorization-server", nil)
 		req.Header.Set("Origin", orig)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -548,7 +548,7 @@ func TestHubOAuthCORSOriginAllowlist(t *testing.T) {
 			t.Fatalf("allowed origin %q: got ACAO=%q", orig, got)
 		}
 
-		optReq := httptest.NewRequest(http.MethodOptions, "/.well-known/oauth-authorization-server", nil)
+		optReq := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1/.well-known/oauth-authorization-server", nil)
 		optReq.Header.Set("Origin", orig)
 		optRec := httptest.NewRecorder()
 		srv.ServeHTTP(optRec, optReq)
@@ -568,7 +568,7 @@ func TestHubOAuthCORSOriginAllowlist(t *testing.T) {
 		"https://hub.example.ts.net.evil.com",
 	}
 	for _, orig := range blocked {
-		req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/.well-known/oauth-authorization-server", nil)
 		req.Header.Set("Origin", orig)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -576,7 +576,7 @@ func TestHubOAuthCORSOriginAllowlist(t *testing.T) {
 			t.Fatalf("disallowed origin %q reflected into ACAO=%q", orig, got)
 		}
 
-		optReq := httptest.NewRequest(http.MethodOptions, "/.well-known/oauth-authorization-server", nil)
+		optReq := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1/.well-known/oauth-authorization-server", nil)
 		optReq.Header.Set("Origin", orig)
 		optRec := httptest.NewRecorder()
 		srv.ServeHTTP(optRec, optReq)
@@ -615,7 +615,7 @@ func TestHubOAuthRegisterAndRedirectAllowlist(t *testing.T) {
 			"client_name":   "Evil",
 			"redirect_uris": []string{uri},
 		})
-		req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(string(body)))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(string(body)))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -649,7 +649,7 @@ func TestHubOAuthRegisterAndRedirectAllowlist(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.query, nil))
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+tc.query, nil))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400 for %s, got %d", tc.name, rec.Code)
 			}
@@ -662,7 +662,7 @@ func TestHubOAuthRegisterAndRedirectAllowlist(t *testing.T) {
 			"&redirect_uri=" + url.QueryEscape("https://oauth-redirect.googleusercontent.com/r/test") +
 			"&code_challenge=" + validChallenge + "&code_challenge_method=" + badMethod
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, q, nil))
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+q, nil))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for code_challenge_method=%q, got %d", badMethod, rec.Code)
 		}
@@ -685,7 +685,7 @@ func TestHubOAuthConsentHeadersAndMetadata(t *testing.T) {
 		"&redirect_uri=" + url.QueryEscape(redir) +
 		"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+authURL, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("authorize returned %d", rec.Code)
 	}
@@ -704,7 +704,7 @@ func TestHubOAuthConsentHeadersAndMetadata(t *testing.T) {
 		"&redirect_uri=" + url.QueryEscape(cgRedir) +
 		"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
 	cgRec := httptest.NewRecorder()
-	srv.ServeHTTP(cgRec, httptest.NewRequest(http.MethodGet, cgAuthURL, nil))
+	srv.ServeHTTP(cgRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+cgAuthURL, nil))
 	if cgRec.Code != http.StatusOK {
 		t.Fatalf("ChatGPT authorize returned %d: %s", cgRec.Code, cgRec.Body.String())
 	}
@@ -713,7 +713,7 @@ func TestHubOAuthConsentHeadersAndMetadata(t *testing.T) {
 		t.Fatalf("expected ChatGPT CSP=%q, got %q", wantCGCSP, got)
 	}
 	badResRec := httptest.NewRecorder()
-	srv.ServeHTTP(badResRec, httptest.NewRequest(http.MethodGet, cgAuthURL+"&resource="+url.QueryEscape("https://wrong.example/mcp"), nil))
+	srv.ServeHTTP(badResRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+cgAuthURL+"&resource="+url.QueryEscape("https://wrong.example/mcp"), nil))
 	if badResRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for mismatched resource on hub /authorize, got %d", badResRec.Code)
 	}
@@ -774,7 +774,7 @@ func TestHubOAuthConsentCSPFormActionOrigins(t *testing.T) {
 				"&redirect_uri=" + url.QueryEscape(tc.redirect) +
 				"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
 			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authURL, nil))
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+authURL, nil))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("authorize for %s returned %d: %s", tc.redirect, rec.Code, rec.Body.String())
 			}
@@ -794,7 +794,7 @@ func TestHubOAuthConsentCSPFormActionOrigins(t *testing.T) {
 	}
 	for _, bad := range untrusted {
 		regBody := `{"client_name":"bad","redirect_uris":["` + bad + `"]}`
-		regReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regBody))
+		regReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/register", strings.NewReader(regBody))
 		regReq.Header.Set("Content-Type", "application/json")
 		regRec := httptest.NewRecorder()
 		srv.ServeHTTP(regRec, regReq)
@@ -806,7 +806,7 @@ func TestHubOAuthConsentCSPFormActionOrigins(t *testing.T) {
 			"&redirect_uri=" + url.QueryEscape(bad) +
 			"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
 		authRec := httptest.NewRecorder()
-		srv.ServeHTTP(authRec, httptest.NewRequest(http.MethodGet, authURL, nil))
+		srv.ServeHTTP(authRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+authURL, nil))
 		if authRec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 authorizing untrusted %s, got %d", bad, authRec.Code)
 		}
@@ -844,7 +844,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 		"redirect_uri":  {redir},
 		"code_verifier": {verifier},
 	}
-	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -862,7 +862,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 		"redirect_uri":  {redir},
 		"code_verifier": {verifier},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -871,7 +871,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 	}
 
 	form.Del("client_secret")
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -889,7 +889,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 		"redirect_uri":  {redir},
 		"code_verifier": {verifier},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -906,7 +906,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 		"redirect_uri":  {redir},
 		"code_verifier": {verifier},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth(confID, confSecret)
 	rec = httptest.NewRecorder()
@@ -923,7 +923,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 		"redirect_uri":  {redir},
 		"code_verifier": {verifier},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth(confID, confSecret)
 	rec = httptest.NewRecorder()
@@ -946,7 +946,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 		"client_id":     {confID},
 		"client_secret": {"bad-secret"},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(refForm.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(refForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -956,7 +956,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 
 	// 7. Refresh token succeeds with valid client_secret via form
 	refForm.Set("client_secret", confSecret)
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(refForm.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(refForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -973,7 +973,7 @@ func TestHubOAuthTokenClientAuth(t *testing.T) {
 		"redirect_uri":  {redir},
 		"code_verifier": {verifier},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -1170,7 +1170,7 @@ func TestHubAuthorizeUserFailsClosedWhenAllowUsersEmpty(t *testing.T) {
 		t.Fatal("expected AuthorizeUser to fail closed when allow_users is empty")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer tok-alice")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -1250,7 +1250,7 @@ func TestHubReloadConfigInvalidatesRevokedOAuthTokens(t *testing.T) {
 			"redirect_uri":  {redir},
 			"code_verifier": {verifier},
 		}
-		req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(tokForm.Encode()))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(tokForm.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -1276,7 +1276,7 @@ func TestHubReloadConfigInvalidatesRevokedOAuthTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+aliceAccess)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -1291,7 +1291,7 @@ func TestHubReloadConfigInvalidatesRevokedOAuthTokens(t *testing.T) {
 		"client_id":     {clientID},
 		"client_secret": {clientSecret},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(refForm.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/token", strings.NewReader(refForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -1300,7 +1300,7 @@ func TestHubReloadConfigInvalidatesRevokedOAuthTokens(t *testing.T) {
 	}
 
 	// Bob's token must still resolve
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+bobAccess)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -1316,7 +1316,7 @@ func TestHubReloadConfigInvalidatesRevokedOAuthTokens(t *testing.T) {
 	if err := srv.ReloadConfig(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer "+bobAccess)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)

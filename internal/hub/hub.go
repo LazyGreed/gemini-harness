@@ -85,8 +85,16 @@ func DefaultConfig() Config {
 // LoadConfig reads and validates a hub TOML configuration file.
 func LoadConfig(path string) (Config, error) {
 	cfg := DefaultConfig()
-	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+	md, err := toml.DecodeFile(path, &cfg)
+	if err != nil {
 		return Config{}, fmt.Errorf("hub: read config %s: %w", path, err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, k := range undecoded {
+			keys = append(keys, k.String())
+		}
+		return Config{}, fmt.Errorf("hub: unknown config key(s) in %s: %s", path, strings.Join(keys, ", "))
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -401,6 +409,10 @@ func (s *Server) proxyFor(username, sockPath string) *httputil.ReverseProxy {
 // ServeHTTP handles /healthz, OAuth 2.1 + PKCE endpoints, and authenticated per-user reverse proxying.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !s.allowedHost(r.Host) {
+		http.Error(w, "Invalid Host", http.StatusForbidden)
+		return
+	}
 	if r.URL.Path == "/healthz" {
 		s.serveHealth(w)
 		return
@@ -437,26 +449,34 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.proxyFor(username, sock).ServeHTTP(w, r)
 }
 
-func (s *Server) serveHealth(w http.ResponseWriter) {
+func (s *Server) allowedHost(raw string) bool {
+	u, ok := oauth.ParseAuthority(strings.ToLower(strings.TrimSpace(raw)))
+	if !ok {
+		return false
+	}
+	if oauth.IsPrimaryLoopbackHost(u.Hostname()) {
+		return true
+	}
 	s.mu.Lock()
-	allowUsers := append([]string(nil), s.cfg.AllowUsers...)
-	listen := s.cfg.Listen
-	sockDir := s.cfg.SocketDir
+	pubRaw := strings.TrimSpace(s.cfg.PublicURL)
 	s.mu.Unlock()
-	active := []string{}
-	for _, u := range allowUsers {
-		if _, err := os.Stat(s.SocketPath(u)); err == nil {
-			active = append(active, u)
+	if pubRaw != "" {
+		if pubU, err := url.Parse(pubRaw); err == nil && pubU.Host != "" {
+			if strings.EqualFold(u.Host, pubU.Host) {
+				return true
+			}
+			if pubU.Port() == "" && u.Port() == "" && strings.EqualFold(u.Hostname(), pubU.Hostname()) {
+				return true
+			}
 		}
 	}
+	return false
+}
+
+func (s *Server) serveHealth(w http.ResponseWriter) {
 	oauth.NoStore(w)
 	oauth.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"mode":           "hub",
-		"listen":         listen,
-		"socket_dir":     sockDir,
-		"allow_users":    allowUsers,
-		"active_sockets": active,
+		"ok": true,
 	})
 }
 

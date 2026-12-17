@@ -35,6 +35,7 @@ func TestCodemodeJSAndPythonOrchestration(t *testing.T) {
 			return map[string]any{"name": name, "args": []string{"msg"}}, nil
 		},
 	)
+	runner.SetHostMode(func() bool { return true })
 
 	if _, err := codemode.ResolveJSRuntime(exec.LookPath); err == nil {
 		res, err := runner.Call(context.Background(), "codemode", map[string]any{
@@ -223,6 +224,7 @@ func TestCodemodeJSHelpers(t *testing.T) {
 		func() []codemode.ToolSpec { return []codemode.ToolSpec{{Name: "swarm_manage", Description: "Swarm"}} },
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
+	runner.SetHostMode(func() bool { return true })
 
 	res, err := runner.Call(context.Background(), "codemode", map[string]any{
 		"language": "js",
@@ -257,6 +259,7 @@ func TestCodemodeUTF8SafeTruncation(t *testing.T) {
 		func() []codemode.ToolSpec { return nil },
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
+	runner.SetHostMode(func() bool { return true })
 
 	res, err := runner.Call(context.Background(), "codemode", map[string]any{
 		"language":         "python",
@@ -318,6 +321,7 @@ func TestCodemodeLazyListToolsAndGatedSwarm(t *testing.T) {
 		},
 		func(name string) (any, error) { return map[string]any{"name": name}, nil },
 	)
+	runner.SetHostMode(func() bool { return true })
 
 	if _, err := exec.LookPath("python3"); err == nil {
 		listCalls.Store(0)

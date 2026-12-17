@@ -209,12 +209,17 @@ func (m *Manager) Close() error {
 	return nil
 }
 
+func (m *Manager) isHostMode() bool {
+	m.mu.Lock()
+	fn := m.hostMode
+	m.mu.Unlock()
+	return fn != nil && fn()
+}
+
 // ResolveCWD resolves a working directory relative to the workspace (or host in host mode),
 // ensuring it is an existing directory and does not enter protected .harness/.git/.wt paths.
 func (m *Manager) ResolveCWD(raw string) (string, string, error) {
-	m.mu.Lock()
-	isHost := m.hostMode != nil && m.hostMode()
-	m.mu.Unlock()
+	isHost := m.isHostMode()
 	resolved, err := hostpath.Resolve(m.root, raw, isHost)
 	if err != nil {
 		return "", "", err
@@ -236,6 +241,9 @@ func (m *Manager) ResolveCWD(raw string) (string, string, error) {
 func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if !m.isHostMode() {
+		return nil, errors.New(`pty_session executes an unsandboxed host PTY and requires execution_mode = "host" (RFC-0008)`)
 	}
 	// Reattaching is idempotent: a client that lost its response after a tunnel
 	// drop can open with the saved session_id and receive the live session.
@@ -300,9 +308,10 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 	cmd.Stdout = slave
 	cmd.Stderr = slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid:  true,
-		Setctty: true,
-		Ctty:    0,
+		Setsid:    true,
+		Setctty:   true,
+		Ctty:      0,
+		Pdeathsig: syscall.SIGKILL,
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -341,6 +350,19 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 		_ = master.Close()
 		_ = cmd.Wait()
 		return nil, errors.New("pty manager is closed")
+	}
+	runningCount = 0
+	for _, existing := range m.sessions {
+		if existing.isRunning() {
+			runningCount++
+		}
+	}
+	if runningCount >= m.maxSessions {
+		m.mu.Unlock()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = master.Close()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("maximum active PTY sessions (%d) reached; close an existing session first", m.maxSessions)
 	}
 	m.sessions[id] = s
 	m.mu.Unlock()

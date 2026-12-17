@@ -29,12 +29,17 @@ func TestPTYManagerLifecycle(t *testing.T) {
 	}
 	defer m.Close()
 
-	// Reject traversal and .harness cwd.
+	// Reject traversal and .harness cwd in sandbox mode, and reject pty_session open in sandbox mode.
 	for _, bad := range []string{"..", "../outside", ".harness", "/tmp"} {
-		if _, err := m.Call(context.Background(), "pty_session", map[string]any{"action": "open", "cwd": bad}); err == nil {
+		if _, _, err := m.ResolveCWD(bad); err == nil {
 			t.Fatalf("expected cwd %q to be rejected", bad)
 		}
 	}
+	if _, err := m.Call(context.Background(), "pty_session", map[string]any{"action": "open", "command": "/bin/sh"}); err == nil {
+		t.Fatal("expected pty_session open to be rejected in sandbox mode")
+	}
+
+	m.SetHostMode(func() bool { return true })
 
 	// Open interactive sh session in subdirectory.
 	openRes, err := m.Call(context.Background(), "pty_session", map[string]any{
@@ -50,7 +55,7 @@ func TestPTYManagerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := openRes.(map[string]any)["session"].(pty.SessionInfo)
-	if info.ID == "" || !info.Running || info.CWD != "sub" {
+	if info.ID == "" || !info.Running || !strings.HasSuffix(info.CWD, string(filepath.Separator)+"sub") {
 		t.Fatalf("unexpected open session: %+v", info)
 	}
 
@@ -154,6 +159,7 @@ func TestPTYPruneExitedSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	runningInfo := openTestSession(t, m, "/bin/cat")
@@ -204,6 +210,7 @@ func TestPTYWaitForPatternNoMissedWakeup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	info := openTestSession(t, m, "/bin/sh")
@@ -256,6 +263,7 @@ func TestPTYNaturalExitRejectsFurtherWritesAndSignals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	info := openTestSession(t, m, "/bin/sh -c 'echo PTY_NAT_EXIT'")
@@ -293,6 +301,7 @@ func TestPTYConcurrentWriteAndCloseSafe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	info := openTestSession(t, m, "/bin/cat")

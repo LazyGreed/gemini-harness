@@ -16,6 +16,7 @@ func TestPTYExecActionRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	info := openTestSession(t, m, "/bin/sh")
@@ -57,6 +58,7 @@ func TestPTYOpenCustomEnvAndExtraSignals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SetHostMode(func() bool { return true })
 	defer m.Close()
 
 	// 1. Reject invalid env key.

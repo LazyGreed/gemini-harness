@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/masking"
 )
 
 // Config is trusted server configuration. Each Engine has one workspace root.
@@ -82,9 +83,39 @@ type Engine struct {
 	closeOnce           sync.Once
 	closeErr            error
 
-	writeMu sync.Mutex
-	mu      sync.Mutex
-	active  map[*context.CancelFunc]struct{}
+	writeMu     sync.Mutex
+	mu          sync.Mutex
+	active      map[*context.CancelFunc]struct{}
+	spillVault  *masking.SecretVault
+	spillMasker func(string) string
+}
+
+// SetSpillMasker configures a custom masking function applied to stdout/stderr
+// before writing spill files to /tmp. When unset, Engine uses an internal
+// masking.SecretVault so raw secrets are never persisted to disk.
+func (e *Engine) SetSpillMasker(fn func(string) string) {
+	e.mu.Lock()
+	e.spillMasker = fn
+	e.mu.Unlock()
+}
+
+func (e *Engine) maskSpillText(text string) string {
+	if text == "" {
+		return text
+	}
+	e.mu.Lock()
+	fn := e.spillMasker
+	vault := e.spillVault
+	if fn == nil && vault == nil {
+		vault = masking.NewSecretVault()
+		e.spillVault = vault
+	}
+	e.mu.Unlock()
+	if fn != nil {
+		return fn(text)
+	}
+	masked, _ := vault.MaskString(text)
+	return masked
 }
 
 // Root returns the canonical workspace root configured for this Engine.
