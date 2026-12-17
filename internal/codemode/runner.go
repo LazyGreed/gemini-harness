@@ -389,11 +389,13 @@ func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *h
 		writeRPC(w, true, body.Value, "")
 	case "var_get":
 		val, ok := vars.LookupPath(body.Key)
-		if !ok {
-			writeRPC(w, true, nil, "")
-			return
-		}
-		writeRPC(w, true, val, "")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"result": val,
+			"found":  ok,
+			"error":  "",
+		})
 	case "var_all":
 		writeRPC(w, true, vars.Snapshot(), "")
 	case "select":
@@ -726,10 +728,12 @@ function _normalizeFields(fields) {
   out.sort();
   return out;
 }
+const _FORBIDDEN_PROJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 function _projectObject(src, cleaned) {
-  const out = {};
+  const out = Object.create(null);
   for (const field of cleaned) {
     const parts = field.split(".");
+    if (parts.some((p) => !p || _FORBIDDEN_PROJECT_KEYS.has(p))) continue;
     let cur = src;
     let found = true;
     for (const part of parts) {
@@ -743,8 +747,8 @@ function _projectObject(src, cleaned) {
     let dst = out;
     for (let i = 0; i < parts.length - 1; i++) {
       const key = parts[i];
-      if (!dst[key] || typeof dst[key] !== "object" || Array.isArray(dst[key])) {
-        dst[key] = {};
+      if (!Object.prototype.hasOwnProperty.call(dst, key) || !dst[key] || typeof dst[key] !== "object" || Array.isArray(dst[key])) {
+        dst[key] = Object.create(null);
       }
       dst = dst[key];
     }
@@ -795,7 +799,7 @@ RPC_URL = os.environ["__RPC_URL_ENV__"]
 RPC_TOKEN = os.environ["__RPC_TOKEN_ENV__"]
 USER_CODE = sys.stdin.read()
 
-def _rpc(payload):
+def _rpc_raw(payload):
     req = urllib.request.Request(
         RPC_URL,
         data=json.dumps(payload).encode("utf-8"),
@@ -806,7 +810,10 @@ def _rpc(payload):
         data = json.loads(resp.read().decode("utf-8"))
     if not data.get("ok"):
         raise RuntimeError(data.get("error") or "codemode rpc failed")
-    return data.get("result")
+    return data
+
+def _rpc(payload):
+    return _rpc_raw(payload).get("result")
 
 _outputs = []
 def text(val):
@@ -876,8 +883,10 @@ class _Vars(dict):
             self.set(k, v)
 
     def get(self, key, default=None):
-        val = _rpc({"action": "var_get", "key": key})
-        return default if val is None else val
+        resp = _rpc_raw({"action": "var_get", "key": key})
+        if resp.get("found"):
+            return resp.get("result")
+        return default
 
     def all(self):
         snap = _rpc({"action": "var_all"})

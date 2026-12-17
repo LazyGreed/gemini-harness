@@ -59,16 +59,77 @@ async function execInTab(tabId, code) {
 }
 
 function buildCoordResolverJS(x, y, coordSpace) {
+  const rawX = Number(x);
+  const rawY = Number(y);
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+    throw new Error("x and y coordinates must be finite numbers");
+  }
+  const space = String(coordSpace || "").trim().toLowerCase();
+  const clampedX = space === "normalized" ? Math.max(0, Math.min(1000, rawX)) : rawX;
+  const clampedY = space === "normalized" ? Math.max(0, Math.min(1000, rawY)) : rawY;
   return `(() => {
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     const vh = window.innerHeight || document.documentElement.clientHeight || 720;
-    const rawX = ${Number(x)};
-    const rawY = ${Number(y)};
-    const space = ${JSON.stringify(String(coordSpace || "").toLowerCase())};
+    const rawX = ${clampedX};
+    const rawY = ${clampedY};
+    const space = ${JSON.stringify(space)};
     const px = space === "normalized" ? (rawX / 1000) * vw : rawX;
     const py = space === "normalized" ? (rawY / 1000) * vh : rawY;
     return { x: px, y: py };
   })()`;
+}
+
+function buildInsertTextJS(text) {
+  return `((el, text) => {
+    if ("value" in el && typeof el.value === "string") {
+      const val = el.value;
+      let start = val.length;
+      let end = val.length;
+      let hasSelection = false;
+      try {
+        if (typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+          start = el.selectionStart;
+          end = el.selectionEnd;
+          hasSelection = true;
+        }
+      } catch (_) {}
+      el.value = val.slice(0, start) + text + val.slice(end);
+      if (hasSelection && typeof el.setSelectionRange === "function") {
+        const caret = start + text.length;
+        try {
+          el.setSelectionRange(caret, caret);
+        } catch (_) {}
+      }
+    } else if (el.isContentEditable) {
+      const selection = typeof window.getSelection === "function" ? window.getSelection() : null;
+      if (selection && selection.rangeCount > 0) {
+        const range = selection.getRangeAt(0);
+        if (el.contains(range.commonAncestorContainer)) {
+          range.deleteContents();
+          const node = document.createTextNode(text);
+          range.insertNode(node);
+          range.setStartAfter(node);
+          range.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } else {
+          const node = document.createTextNode(text);
+          el.appendChild(node);
+          const rangeEnd = document.createRange();
+          rangeEnd.setStartAfter(node);
+          rangeEnd.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(rangeEnd);
+        }
+      } else {
+        el.textContent = (el.textContent || "") + text;
+      }
+    } else {
+      el.textContent = (el.textContent || "") + text;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  })(el, ${JSON.stringify(text)})`;
 }
 
 function hasCoords(params) {
@@ -397,15 +458,13 @@ async function handleRPC(method, params) {
       const sel = String(params.selector || "").trim();
       const text = String(params.text || "");
       const tabId = await resolveTabId(params);
+      const insertJS = buildInsertTextJS(text);
       if (sel) {
         const code = `(() => {
           const el = document.querySelector(${JSON.stringify(sel)});
           if (!el) return { err: "selector not found" };
           el.focus();
-          if ("value" in el) el.value = ${JSON.stringify(text)};
-          else el.textContent = ${JSON.stringify(text)};
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
+          ${insertJS};
           return { ok: true };
         })()`;
         const res = await execInTab(tabId, code);
@@ -418,19 +477,13 @@ async function handleRPC(method, params) {
             const el = document.elementFromPoint(pt.x, pt.y);
             if (!el) return { err: "no element at coordinates" };
             el.focus();
-            if ("value" in el) el.value = ${JSON.stringify(text)};
-            else el.textContent = ${JSON.stringify(text)};
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-            el.dispatchEvent(new Event("change", { bubbles: true }));
+            ${insertJS};
             return { ok: true, x: pt.x, y: pt.y };
           })()`
         : `(() => {
             const el = document.activeElement;
             if (!el) return { err: "no active element" };
-            if ("value" in el) el.value = ${JSON.stringify(text)};
-            else el.textContent = ${JSON.stringify(text)};
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-            el.dispatchEvent(new Event("change", { bubbles: true }));
+            ${insertJS};
             return { ok: true };
           })()`;
       const res = await execInTab(tabId, code);

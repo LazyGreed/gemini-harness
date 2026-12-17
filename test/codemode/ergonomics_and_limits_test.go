@@ -507,3 +507,110 @@ func TestMaxOutputCharsHonorsSmallLimit(t *testing.T) {
 		defer os.Remove(sp)
 	}
 }
+
+func TestJSProjectObjectBlocksPrototypePollution(t *testing.T) {
+	if _, err := codemode.ResolveJSRuntime(exec.LookPath); err != nil {
+		t.Skipf("no js runtime available: %v", err)
+	}
+	r := newErgonomicsRunner(t, nil)
+	res, err := r.Call(context.Background(), "codemode", map[string]any{
+		"language": "js",
+		"code": `
+const payload = JSON.parse('{"__proto__":{"polluted":"yes"},"constructor":{"prototype":{"polluted2":"yes"}},"prototype":{"x":1},"safe":{"nested":"ok"}}');
+const projected = selectFields(payload, ["__proto__.polluted", "constructor.prototype.polluted2", "prototype.x", "safe.nested"]);
+return {
+  projected,
+  protoNull: Object.getPrototypeOf(projected) === null,
+  nestedProtoNull: Object.getPrototypeOf(projected.safe) === null,
+  objectPolluted: ({}).polluted === "yes",
+  objectPolluted2: ({}).polluted2 === "yes",
+  hasProtoKey: Object.prototype.hasOwnProperty.call(projected, "__proto__"),
+  hasConstructorKey: Object.prototype.hasOwnProperty.call(projected, "constructor"),
+  hasPrototypeKey: Object.prototype.hasOwnProperty.call(projected, "prototype"),
+};
+`,
+	})
+	if err != nil {
+		t.Fatalf("js prototype pollution test failed: %v", err)
+	}
+	m := res.(map[string]any)
+	if m["ok"] != true {
+		t.Fatalf("expected js ok=true, got %+v", m)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(m["output"].(string)), &parsed); err != nil {
+		t.Fatalf("unmarshal js output: %v (raw=%q)", err, m["output"])
+	}
+	if parsed["protoNull"] != true || parsed["nestedProtoNull"] != true {
+		t.Fatalf("expected null-prototype projected objects, got %+v", parsed)
+	}
+	if parsed["objectPolluted"] != false || parsed["objectPolluted2"] != false {
+		t.Fatalf("Object.prototype was polluted: %+v", parsed)
+	}
+	if parsed["hasProtoKey"] != false || parsed["hasConstructorKey"] != false || parsed["hasPrototypeKey"] != false {
+		t.Fatalf("forbidden keys leaked into projected object: %+v", parsed)
+	}
+	projected, _ := parsed["projected"].(map[string]any)
+	safe, _ := projected["safe"].(map[string]any)
+	if safe["nested"] != "ok" {
+		t.Fatalf("expected safe.nested=ok, got %#v", projected)
+	}
+}
+
+func TestPythonVarsGetDistinguishesStoredNoneFromMissing(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+	r := newErgonomicsRunner(t, nil)
+	res, err := r.Call(context.Background(), "codemode", map[string]any{
+		"language": "python",
+		"vars": map[string]any{
+			"seeded_none": nil,
+		},
+		"code": `
+vars.set("stored_none", None)
+vars.set("nested", {"empty": None, "val": 7})
+text({
+    "stored_none": vars.get("stored_none", "fallback"),
+    "seeded_none": vars.get("seeded_none", "fallback"),
+    "nested_none": vars.get("nested.empty", "fallback"),
+    "nested_val": vars.get("nested.val", "fallback"),
+    "missing": vars.get("does_not_exist", "fallback"),
+    "missing_nested": vars.get("nested.missing", "fallback"),
+    "missing_default_none": vars.get("does_not_exist"),
+})
+`,
+	})
+	if err != nil {
+		t.Fatalf("python vars.get None test failed: %v", err)
+	}
+	m := res.(map[string]any)
+	if m["ok"] != true {
+		t.Fatalf("expected python ok=true, got %+v", m)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(m["output"].(string)), &parsed); err != nil {
+		t.Fatalf("unmarshal python output: %v (raw=%q)", err, m["output"])
+	}
+	if parsed["stored_none"] != nil {
+		t.Fatalf("expected stored_none=nil, got %#v", parsed["stored_none"])
+	}
+	if parsed["seeded_none"] != nil {
+		t.Fatalf("expected seeded_none=nil, got %#v", parsed["seeded_none"])
+	}
+	if parsed["nested_none"] != nil {
+		t.Fatalf("expected nested_none=nil, got %#v", parsed["nested_none"])
+	}
+	if parsed["nested_val"] != float64(7) {
+		t.Fatalf("expected nested_val=7, got %#v", parsed["nested_val"])
+	}
+	if parsed["missing"] != "fallback" {
+		t.Fatalf("expected missing='fallback', got %#v", parsed["missing"])
+	}
+	if parsed["missing_nested"] != "fallback" {
+		t.Fatalf("expected missing_nested='fallback', got %#v", parsed["missing_nested"])
+	}
+	if parsed["missing_default_none"] != nil {
+		t.Fatalf("expected missing_default_none=nil, got %#v", parsed["missing_default_none"])
+	}
+}

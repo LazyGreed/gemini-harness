@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 type taskIDKey struct{}
@@ -93,10 +94,7 @@ func FindEvidenceRecords(ctx context.Context, readNames func(int) ([]string, err
 func (m *Manager) capture(ctx context.Context, name string, args map[string]any, result Result) (Result, error) {
 	payload := structuredPayload(result)
 	taskID, _ := ctx.Value(taskIDKey{}).(string)
-	intent := strings.TrimSpace(argutil.Str(args, "intent", ""))
-	if len(intent) > 512 {
-		intent = intent[:512]
-	}
+	intent := safefs.TrimAndTruncateUTF8(argutil.Str(args, "intent", ""), 512)
 	base := evidence{
 		TaskID: taskID, StepName: name, Intent: intent, WindowTitle: windowTitle(payload),
 		Action:       map[string]any{"tool": name, "arguments": args},
