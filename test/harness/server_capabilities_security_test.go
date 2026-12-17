@@ -1,4 +1,4 @@
-package harness
+package harness_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/harness"
 )
 
 func TestListenDashboardDisabledInHubMode(t *testing.T) {
@@ -31,30 +32,30 @@ func TestListenDashboardDisabledInHubMode(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ln, cleanup, err := listenDashboard(tc.cfg)
+			ln, cleanup, err := harness.ListenDashboard(tc.cfg)
 			if err != nil {
-				t.Fatalf("listenDashboard(%s) returned error: %v", tc.name, err)
+				t.Fatalf("ListenDashboard(%s) returned error: %v", tc.name, err)
 			}
 			if ln != nil {
 				_ = ln.Close()
 				if cleanup != nil {
 					cleanup()
 				}
-				t.Fatalf("listenDashboard(%s) bound %v in Hub mode; want nil listener", tc.name, ln.Addr())
+				t.Fatalf("ListenDashboard(%s) bound %v in Hub mode; want nil listener", tc.name, ln.Addr())
 			}
 			if cleanup != nil {
-				t.Fatalf("listenDashboard(%s) returned non-nil cleanup for nil listener", tc.name)
+				t.Fatalf("ListenDashboard(%s) returned non-nil cleanup for nil listener", tc.name)
 			}
 		})
 	}
 
 	// Local standalone mode still binds loopback dashboard.
-	ln, cleanup, err := listenDashboard(config.Config{DashboardPort: 0})
+	ln, cleanup, err := harness.ListenDashboard(config.Config{DashboardPort: 0})
 	if err != nil {
-		t.Fatalf("standalone listenDashboard failed: %v", err)
+		t.Fatalf("standalone ListenDashboard failed: %v", err)
 	}
 	if ln == nil {
-		t.Fatalf("standalone listenDashboard returned nil listener")
+		t.Fatalf("standalone ListenDashboard returned nil listener")
 	}
 	defer func() {
 		_ = ln.Close()
@@ -85,7 +86,7 @@ func TestReadResourceAndGetPromptMaskSecrets(t *testing.T) {
 	cfg.DisableDesktop = true
 	cfg.EnableSecretMasking = true
 
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -146,20 +147,23 @@ func TestCapabilitiesContextModeIndexMasksSecrets(t *testing.T) {
 	cfg.DisableDesktop = true
 	cfg.EnableSecretMasking = true
 
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer app.Close()
 
 	ctx := context.Background()
-	res, err := app.callContextMode(ctx, "context_mode", map[string]any{
-		"action":  "index",
-		"source":  "audit-note",
-		"content": "secret=" + secret + "\n",
+	res, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "context_mode",
+		"args": map[string]any{
+			"action":  "index",
+			"source":  "audit-note",
+			"content": "secret=" + secret + "\n",
+		},
 	})
 	if err != nil {
-		t.Fatalf("callContextMode(index): %v", err)
+		t.Fatalf("context_mode(index): %v", err)
 	}
 	m, ok := res.(map[string]any)
 	if !ok || m["ok"] != true {
@@ -198,7 +202,7 @@ func TestCapabilitiesMachineRouteEnforcesAllowNetworkAndWorkDir(t *testing.T) {
 	cfg.AllowNetwork = false
 	cfg.AllowMachineRoute = true
 
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -207,37 +211,49 @@ func TestCapabilitiesMachineRouteEnforcesAllowNetworkAndWorkDir(t *testing.T) {
 	ctx := context.Background()
 
 	// Register SSH target and confirm exec is blocked when AllowNetwork=false.
-	if _, err := app.callMachineRoute(ctx, "machine_route", map[string]any{
-		"action":     "register",
-		"machine_id": "remote-ssh",
-		"transport":  "ssh",
-		"host":       "10.0.0.10",
-		"user":       "ops",
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{
+			"action":     "register",
+			"machine_id": "remote-ssh",
+			"transport":  "ssh",
+			"host":       "10.0.0.10",
+			"user":       "ops",
+		},
 	}); err != nil {
 		t.Fatalf("register ssh machine: %v", err)
 	}
-	if _, err := app.callMachineRoute(ctx, "machine_route", map[string]any{
-		"action":     "exec",
-		"machine_id": "remote-ssh",
-		"command":    "uname",
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{
+			"action":     "exec",
+			"machine_id": "remote-ssh",
+			"command":    "uname",
+		},
 	}); err == nil || !strings.Contains(err.Error(), "allow_network=false") {
 		t.Fatalf("expected allow_network=false error for ssh exec, got %v", err)
 	}
 
 	// Register local target (defaulting WorkspaceRoot to app workspace) and confirm .harness work_dir is blocked.
-	if _, err := app.callMachineRoute(ctx, "machine_route", map[string]any{
-		"action":     "register",
-		"machine_id": "local-box",
-		"transport":  "local",
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{
+			"action":     "register",
+			"machine_id": "local-box",
+			"transport":  "local",
+		},
 	}); err != nil {
 		t.Fatalf("register local machine: %v", err)
 	}
-	if _, err := app.callMachineRoute(ctx, "machine_route", map[string]any{
-		"action":     "exec",
-		"machine_id": "local-box",
-		"command":    "/bin/sh",
-		"args":       []any{"-c", "pwd"},
-		"work_dir":   ".harness/private",
+	if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{
+			"action":     "exec",
+			"machine_id": "local-box",
+			"command":    "/bin/sh",
+			"args":       []any{"-c", "pwd"},
+			"work_dir":   ".harness/private",
+		},
 	}); err == nil || !strings.Contains(err.Error(), ".harness") {
 		t.Fatalf("expected .harness confinement error for local exec, got %v", err)
 	}

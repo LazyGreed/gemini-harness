@@ -206,13 +206,13 @@ func (op Operation) actionInputSchema(action string) json.RawMessage {
 	}
 	req := []string{"action"}
 	for _, key := range strings.Fields(spec.required) {
-		if a, exists := op.Arguments[key]; exists && !a.hidden {
+		if a, exists := op.Arguments[key]; exists && !a.Hidden {
 			props[key] = argumentSchemaField(a)
 			req = append(req, key)
 		}
 	}
 	for _, key := range strings.Fields(spec.optional) {
-		if a, exists := op.Arguments[key]; exists && !a.hidden {
+		if a, exists := op.Arguments[key]; exists && !a.Hidden {
 			props[key] = argumentSchemaField(a)
 		}
 	}
@@ -262,7 +262,7 @@ func (op Operation) DescriptionSummary(includeSchema bool) Operation {
 	op.InputSchema = nil
 	op.Arguments = maps.Clone(op.Arguments)
 	for name, arg := range op.Arguments {
-		if arg.hidden {
+		if arg.Hidden {
 			delete(op.Arguments, name)
 		}
 	}
@@ -279,7 +279,7 @@ func (op Operation) Schema() json.RawMessage {
 	var scopedEnums []SchemaFields
 	for _, name := range slices.Sorted(maps.Keys(op.Arguments)) {
 		arg := op.Arguments[name]
-		if arg.hidden {
+		if arg.Hidden {
 			continue
 		}
 		field := SchemaFields{"type": arg.Type}

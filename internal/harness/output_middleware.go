@@ -102,11 +102,11 @@ var (
 	untrustedMarkerNeutralizer = strings.NewReplacer("<<<", "< < <", ">>>", "> > >")
 )
 
-// postProcessOutput enforces the deterministic actionable-output invariant:
+// PostProcessOutput enforces the deterministic actionable-output invariant:
 // noisy command/log outputs are masked via masking.DefaultRuleSet and oversized outputs
 // are indexed locally in contextmode.Store, returning a bounded masked excerpt and
 // a context_id handle with zero LLM/model calls.
-func (app *Application) postProcessOutput(ctx context.Context, opName string, args map[string]any, res any) any {
+func (app *Application) PostProcessOutput(ctx context.Context, opName string, args map[string]any, res any) any {
 	applySecretMask := func(v any) any {
 		if opName == "describe" || app.secretVault == nil || !app.SecretMaskingEnabled() {
 			return v

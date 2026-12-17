@@ -33,6 +33,102 @@ func extractProjectRoot(row map[string]any, ref string) (string, error) {
 	return root, nil
 }
 
+type projectIndexEntry struct {
+	root  string
+	count int
+}
+
+// ProjectIndex provides O(1) lookup of registered project roots by project_id,
+// unique name (exact or case-insensitive), or normalized root_path.
+type ProjectIndex struct {
+	byID       map[string]string
+	byName     map[string]projectIndexEntry
+	byFoldName map[string]projectIndexEntry
+	byNormRoot map[string]projectIndexEntry
+}
+
+// NewProjectIndex builds an immutable O(1) lookup index over project registry rows.
+func NewProjectIndex(rows []map[string]any) *ProjectIndex {
+	n := len(rows)
+	idx := &ProjectIndex{
+		byID:       make(map[string]string, n),
+		byName:     make(map[string]projectIndexEntry, n),
+		byFoldName: make(map[string]projectIndexEntry, n),
+		byNormRoot: make(map[string]projectIndexEntry, n),
+	}
+	addEntry := func(m map[string]projectIndexEntry, key, root string) {
+		if key == "" {
+			return
+		}
+		cur := m[key]
+		cur.count++
+		if cur.count == 1 {
+			cur.root = root
+		}
+		m[key] = cur
+	}
+	for _, row := range rows {
+		root := strings.TrimSpace(argutil.Str(row, "root_path", ""))
+		if pid := strings.TrimSpace(argutil.Str(row, "project_id", "")); pid != "" {
+			if _, exists := idx.byID[pid]; !exists {
+				idx.byID[pid] = root
+			}
+		}
+		if name := strings.TrimSpace(argutil.Str(row, "name", "")); name != "" {
+			addEntry(idx.byName, name, root)
+			addEntry(idx.byFoldName, strings.ToLower(name), root)
+		}
+		if norm := normalizeProjectPath(root); norm != "" {
+			addEntry(idx.byNormRoot, norm, root)
+		}
+	}
+	return idx
+}
+
+// Resolve looks up a project reference in O(1) time without scanning rows.
+func (idx *ProjectIndex) Resolve(projectID string) (string, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return "", nil
+	}
+	if root, ok := idx.byID[projectID]; ok {
+		if root == "" {
+			return "", fmt.Errorf("project %q has no root_path", projectID)
+		}
+		return root, nil
+	}
+	if entry, ok := idx.byName[projectID]; ok {
+		if entry.count > 1 {
+			return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, entry.count)
+		}
+		if entry.root == "" {
+			return "", fmt.Errorf("project %q has no root_path", projectID)
+		}
+		return entry.root, nil
+	}
+	if entry, ok := idx.byFoldName[strings.ToLower(projectID)]; ok {
+		if entry.count > 1 {
+			return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, entry.count)
+		}
+		if entry.root == "" {
+			return "", fmt.Errorf("project %q has no root_path", projectID)
+		}
+		return entry.root, nil
+	}
+	if normRef := normalizeProjectPath(projectID); normRef != "" {
+		if entry, ok := idx.byNormRoot[normRef]; ok {
+			if entry.count > 1 {
+				return "", fmt.Errorf("ambiguous project root_path %q matches %d projects (pass project_id)", projectID, entry.count)
+			}
+			if entry.root == "" {
+				return "", fmt.Errorf("project %q has no root_path", projectID)
+			}
+			return entry.root, nil
+		}
+	}
+	return "", fmt.Errorf("unknown project_id %q (register via project_manage first)", projectID)
+}
+
 // ResolveProjectRoot looks up an explicitly registered project by project_id,
 // unique project name (exact or case-insensitive), or normalized root_path.
 // Unknown references fail explicitly without global active-project fallback.
@@ -46,52 +142,59 @@ func ResolveProjectRoot(ctx context.Context, listProjects func(context.Context) 
 		return "", fmt.Errorf("project lookup failed for %q: %w", projectID, err)
 	}
 	rows := FirstRows(res, "projects", 500)
+
+	var (
+		exactRow   map[string]any
+		exactCount int
+		foldRow    map[string]any
+		foldCount  int
+		rootRow    map[string]any
+		rootCount  int
+	)
+	normRef := normalizeProjectPath(projectID)
 	for _, row := range rows {
 		if strings.TrimSpace(argutil.Str(row, "project_id", "")) == projectID {
 			return extractProjectRoot(row, projectID)
 		}
-	}
-
-	var exactName []map[string]any
-	for _, row := range rows {
-		if strings.TrimSpace(argutil.Str(row, "name", "")) == projectID {
-			exactName = append(exactName, row)
-		}
-	}
-	if len(exactName) == 1 {
-		return extractProjectRoot(exactName[0], projectID)
-	}
-	if len(exactName) > 1 {
-		return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, len(exactName))
-	}
-
-	var foldName []map[string]any
-	for _, row := range rows {
-		if strings.EqualFold(strings.TrimSpace(argutil.Str(row, "name", "")), projectID) {
-			foldName = append(foldName, row)
-		}
-	}
-	if len(foldName) == 1 {
-		return extractProjectRoot(foldName[0], projectID)
-	}
-	if len(foldName) > 1 {
-		return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, len(foldName))
-	}
-
-	normRef := normalizeProjectPath(projectID)
-	if normRef != "" {
-		var rootMatches []map[string]any
-		for _, row := range rows {
-			if normalizeProjectPath(argutil.Str(row, "root_path", "")) == normRef {
-				rootMatches = append(rootMatches, row)
+		if name := strings.TrimSpace(argutil.Str(row, "name", "")); name != "" {
+			if name == projectID {
+				exactCount++
+				if exactCount == 1 {
+					exactRow = row
+				}
+			}
+			if strings.EqualFold(name, projectID) {
+				foldCount++
+				if foldCount == 1 {
+					foldRow = row
+				}
 			}
 		}
-		if len(rootMatches) == 1 {
-			return extractProjectRoot(rootMatches[0], projectID)
+		if normRef != "" && normalizeProjectPath(argutil.Str(row, "root_path", "")) == normRef {
+			rootCount++
+			if rootCount == 1 {
+				rootRow = row
+			}
 		}
-		if len(rootMatches) > 1 {
-			return "", fmt.Errorf("ambiguous project root_path %q matches %d projects (pass project_id)", projectID, len(rootMatches))
-		}
+	}
+
+	if exactCount == 1 {
+		return extractProjectRoot(exactRow, projectID)
+	}
+	if exactCount > 1 {
+		return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, exactCount)
+	}
+	if foldCount == 1 {
+		return extractProjectRoot(foldRow, projectID)
+	}
+	if foldCount > 1 {
+		return "", fmt.Errorf("ambiguous project name %q matches %d projects (pass project_id)", projectID, foldCount)
+	}
+	if rootCount == 1 {
+		return extractProjectRoot(rootRow, projectID)
+	}
+	if rootCount > 1 {
+		return "", fmt.Errorf("ambiguous project root_path %q matches %d projects (pass project_id)", projectID, rootCount)
 	}
 	return "", fmt.Errorf("unknown project_id %q (register via project_manage first)", projectID)
 }

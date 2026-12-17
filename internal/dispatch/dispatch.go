@@ -45,9 +45,12 @@ type CallBackend func(context.Context, string, map[string]any) (any, error)
 
 // Dispatcher validates, routes, audits, and executes MCP operations.
 type Dispatcher struct {
-	catalog       map[string]Operation
-	published     map[string]Operation
-	routes        map[string]CallBackend
+	catalog        map[string]Operation
+	published      map[string]Operation
+	sortedVisible  []Operation
+	conciseVisible []Operation
+	compactVisible []Operation
+	routes         map[string]CallBackend
 	reads         chan struct{}
 	latch         context.Context
 	trip          context.CancelFunc
@@ -81,12 +84,58 @@ func New(operations, published []Operation, routes map[string]CallBackend, audit
 		audit:     auditLog,
 	}
 	for _, op := range operations {
-		d.catalog[op.Name] = op
+		d.catalog[op.Name] = op.withIndexes()
 	}
 	for _, op := range published {
-		d.published[op.Name] = op
+		d.published[op.Name] = op.withIndexes()
 	}
+	d.buildCatalogIndexes()
 	return d
+}
+
+func (d *Dispatcher) buildCatalogIndexes() {
+	sorted := SortedOperations(d.catalog)
+	d.sortedVisible = make([]Operation, 0, len(sorted))
+	d.conciseVisible = make([]Operation, 0, len(sorted))
+	d.compactVisible = make([]Operation, 0, len(sorted))
+	for _, item := range sorted {
+		if item.hideFromDescribe {
+			continue
+		}
+		d.sortedVisible = append(d.sortedVisible, item)
+
+		desc := item.Description
+		if strings.HasPrefix(item.Name, "pi:") {
+			desc = TruncatePiDescription(desc)
+		}
+		compactEntry := Operation{
+			Name:        item.Name,
+			Description: truncatePiDescriptionLimit(desc, 40),
+			ReadOnly:    item.ReadOnly,
+			ArgsHint:    item.buildArgsHint(36),
+		}
+		if len(item.Actions) > 0 {
+			for _, act := range slices.Sorted(maps.Keys(item.Actions)) {
+				if item.Actions[act] {
+					compactEntry.ReadActions = append(compactEntry.ReadActions, act)
+				} else {
+					compactEntry.WriteActions = append(compactEntry.WriteActions, act)
+				}
+			}
+		}
+		d.compactVisible = append(d.compactVisible, compactEntry)
+
+		concise := Operation{
+			Name:        item.Name,
+			Description: desc,
+			ReadOnly:    item.ReadOnly,
+			ArgsHint:    item.BuildArgsHint(),
+		}
+		if len(item.Actions) > 0 {
+			concise.Actions = item.Actions
+		}
+		d.conciseVisible = append(d.conciseVisible, concise)
+	}
 }
 
 // SetRoute installs or overrides a backend route handler.
@@ -334,103 +383,110 @@ func (d *Dispatcher) handleDescribe(args map[string]any) (any, error) {
 	compact := args["compact"] == true
 	query := strings.ToLower(strings.TrimSpace(argutil.Str(args, "query", "")))
 
-	type scoredOp struct {
-		op    Operation
-		score int
-	}
-	candidates := make([]scoredOp, 0, len(d.catalog))
-	for _, item := range SortedOperations(d.catalog) {
-		if item.hideFromDescribe {
-			continue
-		}
-		if query != "" {
-			score := scoreOperationIntent(item, query)
-			if score == 0 {
-				continue
-			}
-			candidates = append(candidates, scoredOp{op: item, score: score})
-		} else {
-			candidates = append(candidates, scoredOp{op: item, score: 1})
-		}
-	}
 	var extra map[string]any
 	if d.describeExtra != nil {
 		extra = d.describeExtra()
 	}
-	if query != "" && len(extra) > 0 {
-		for _, pt := range extractPiDescribeTools(extra) {
-			name := pt.Name
-			if !strings.HasPrefix(name, "pi:") {
-				name = "pi:" + name
-			}
-			if _, exists := d.catalog[name]; exists {
-				continue
-			}
-			piOp := Operation{
-				Name:        name,
-				Description: pt.Description,
-				ReadOnly:    false,
-				backend:     "piext",
-			}
-			if includeSchemas && d.piextLookup != nil {
-				if fullOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
-					piOp = fullOp
-				}
-			}
-			if score := scoreOperationIntent(piOp, query); score > 0 {
-				candidates = append(candidates, scoredOp{op: piOp, score: score})
-			}
-		}
-	}
-	if query != "" {
-		sort.SliceStable(candidates, func(i, j int) bool {
-			if candidates[i].score != candidates[j].score {
-				return candidates[i].score > candidates[j].score
-			}
-			return candidates[i].op.Name < candidates[j].op.Name
-		})
-	}
-	items := make([]Operation, 0, len(candidates))
-	for _, c := range candidates {
-		item := c.op
-		if includeSchemas {
-			items = append(items, item.DescriptionSummary(true))
-			continue
-		}
-		desc := item.Description
-		if strings.HasPrefix(item.Name, "pi:") {
-			desc = TruncatePiDescription(desc)
-		}
+
+	var items []Operation
+	if query == "" && !includeSchemas {
 		if compact {
-			entry := Operation{
-				Name:        item.Name,
-				Description: truncatePiDescriptionLimit(desc, 40),
-				ReadOnly:    item.ReadOnly,
-				ArgsHint:    item.buildArgsHint(36),
+			items = slices.Clone(d.compactVisible)
+		} else {
+			items = slices.Clone(d.conciseVisible)
+		}
+	} else {
+		type scoredOp struct {
+			op    Operation
+			score int
+		}
+		candidates := make([]scoredOp, 0, len(d.sortedVisible))
+		for _, item := range d.sortedVisible {
+			if query != "" {
+				score := scoreOperationIntent(item, query)
+				if score == 0 {
+					continue
+				}
+				candidates = append(candidates, scoredOp{op: item, score: score})
+			} else {
+				candidates = append(candidates, scoredOp{op: item, score: 1})
 			}
-			if len(item.Actions) > 0 {
-				for _, act := range slices.Sorted(maps.Keys(item.Actions)) {
-					if item.Actions[act] {
-						entry.ReadActions = append(entry.ReadActions, act)
-					} else {
-						entry.WriteActions = append(entry.WriteActions, act)
+		}
+		if query != "" && len(extra) > 0 {
+			for _, pt := range extractPiDescribeTools(extra) {
+				name := pt.Name
+				if !strings.HasPrefix(name, "pi:") {
+					name = "pi:" + name
+				}
+				if _, exists := d.catalog[name]; exists {
+					continue
+				}
+				piOp := Operation{
+					Name:        name,
+					Description: pt.Description,
+					ReadOnly:    false,
+					backend:     "piext",
+				}
+				if includeSchemas && d.piextLookup != nil {
+					if fullOp, ok := d.piextLookup(strings.TrimPrefix(name, "pi:")); ok {
+						piOp = fullOp
 					}
 				}
+				if score := scoreOperationIntent(piOp, query); score > 0 {
+					candidates = append(candidates, scoredOp{op: piOp, score: score})
+				}
 			}
-			items = append(items, entry)
-			continue
 		}
-		// Concise default discovery entry: name, description, read_only, args_hint, and action map (schemas load on demand via name=...).
-		concise := Operation{
-			Name:        item.Name,
-			Description: desc,
-			ReadOnly:    item.ReadOnly,
-			ArgsHint:    item.BuildArgsHint(),
+		if query != "" {
+			sort.SliceStable(candidates, func(i, j int) bool {
+				if candidates[i].score != candidates[j].score {
+					return candidates[i].score > candidates[j].score
+				}
+				return candidates[i].op.Name < candidates[j].op.Name
+			})
 		}
-		if len(item.Actions) > 0 {
-			concise.Actions = item.Actions
+		items = make([]Operation, 0, len(candidates))
+		for _, c := range candidates {
+			item := c.op
+			if includeSchemas {
+				items = append(items, item.DescriptionSummary(true))
+				continue
+			}
+			desc := item.Description
+			if strings.HasPrefix(item.Name, "pi:") {
+				desc = TruncatePiDescription(desc)
+			}
+			if compact {
+				entry := Operation{
+					Name:        item.Name,
+					Description: truncatePiDescriptionLimit(desc, 40),
+					ReadOnly:    item.ReadOnly,
+					ArgsHint:    item.buildArgsHint(36),
+				}
+				if len(item.Actions) > 0 {
+					for _, act := range slices.Sorted(maps.Keys(item.Actions)) {
+						if item.Actions[act] {
+							entry.ReadActions = append(entry.ReadActions, act)
+						} else {
+							entry.WriteActions = append(entry.WriteActions, act)
+						}
+					}
+				}
+				items = append(items, entry)
+				continue
+			}
+			// Concise default discovery entry: name, description, read_only, args_hint, and action map (schemas load on demand via name=...).
+			concise := Operation{
+				Name:        item.Name,
+				Description: desc,
+				ReadOnly:    item.ReadOnly,
+				ArgsHint:    item.BuildArgsHint(),
+			}
+			if len(item.Actions) > 0 {
+				concise.Actions = item.Actions
+			}
+			items = append(items, concise)
 		}
-		items = append(items, concise)
 	}
 	resp := map[string]any{"ok": true, "operations": items}
 	if len(extra) > 0 {

@@ -1,4 +1,4 @@
-package dispatch
+package dispatch_test
 
 import (
 	"context"
@@ -7,29 +7,30 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 )
 
-func testCatalogMap(ops []Operation) map[string]Operation {
-	m := make(map[string]Operation, len(ops))
+func testCatalogMap(ops []dispatch.Operation) map[string]dispatch.Operation {
+	m := make(map[string]dispatch.Operation, len(ops))
 	for _, op := range ops {
 		m[op.Name] = op
 	}
 	return m
 }
 
-func newTestDispatcherWithConfig(cfg config.Config) *Dispatcher {
-	ops := PruneDisabledOperations(HarnessCatalog(60), cfg)
+func newTestDispatcherWithConfig(cfg config.Config) *dispatch.Dispatcher {
+	ops := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(60), cfg)
 	cat := testCatalogMap(ops)
-	published := ToolSignatures("compact", cat)
-	return New(ops, published, nil, nil, nil)
+	published := dispatch.ToolSignatures("compact", cat)
+	return dispatch.New(ops, published, nil, nil, nil)
 }
 
 func TestPruneDisabledOperations_FeatureFlagsAndProfiles(t *testing.T) {
-	base := HarnessCatalog(60)
+	base := dispatch.HarnessCatalog(60)
 
 	t.Run("default config hides disabled flags and adaptive_plan but keeps in catalog", func(t *testing.T) {
 		cfg := config.Default()
-		pruned := PruneDisabledOperations(base, cfg)
+		pruned := dispatch.PruneDisabledOperations(base, cfg)
 		byName := testCatalogMap(pruned)
 
 		for _, name := range []string{"team_board", "machine_route", "browser_cdp", "adaptive_plan"} {
@@ -71,7 +72,7 @@ func TestPruneDisabledOperations_FeatureFlagsAndProfiles(t *testing.T) {
 		cfg.AllowMachineRoute = true
 		cfg.AllowBrowserCDP = true
 
-		byName := testCatalogMap(PruneDisabledOperations(base, cfg))
+		byName := testCatalogMap(dispatch.PruneDisabledOperations(base, cfg))
 		for _, name := range []string{"team_board", "machine_route", "browser_cdp", "adaptive_plan", "codemode", "monitor"} {
 			op, ok := byName[name]
 			if !ok {
@@ -90,7 +91,7 @@ func TestPruneDisabledOperations_FeatureFlagsAndProfiles(t *testing.T) {
 		cfg.AllowMachineRoute = true
 		cfg.AllowBrowserCDP = true
 
-		byName := testCatalogMap(PruneDisabledOperations(base, cfg))
+		byName := testCatalogMap(dispatch.PruneDisabledOperations(base, cfg))
 		if !byName["adaptive_plan"].HideFromDescribe() {
 			t.Errorf("expected adaptive_plan hidden under standard profile")
 		}
@@ -119,7 +120,7 @@ func TestPruneDisabledOperations_FeatureFlagsAndProfiles(t *testing.T) {
 			t.Fatalf("describe failed: %v", err)
 		}
 		resp := raw.(map[string]any)
-		ops := resp["operations"].([]Operation)
+		ops := resp["operations"].([]dispatch.Operation)
 		listed := make(map[string]bool, len(ops))
 		for _, op := range ops {
 			listed[op.Name] = true
@@ -139,22 +140,22 @@ func TestPruneDisabledOperations_FeatureFlagsAndProfiles(t *testing.T) {
 
 func TestBuildArgsHintAndDescribePropagation(t *testing.T) {
 	t.Run("ordering skips action and hidden and formats suffixes", func(t *testing.T) {
-		op := Operation{
+		op := dispatch.Operation{
 			Name: "sample",
 			Actions: map[string]bool{
 				"list": true,
 				"set":  false,
 			},
-			Arguments: map[string]Argument{
-				"action":  {Type: "string", Default: "list"},
-				"secret":  {Type: "string", hidden: true},
-				"z_req":   {Type: "string", Required: true},
-				"a_req":   {Type: "string", Required: true},
-				"b_def":   {Type: "integer", Default: 42},
-				"a_def":   {Type: "boolean", Default: false},
-				"empty":   {Type: "string", Default: ""},
-				"z_opt":   {Type: "string"},
-				"a_opt":   {Type: "string"},
+			Arguments: map[string]dispatch.Argument{
+				"action": {Type: "string", Default: "list"},
+				"secret": {Type: "string", Hidden: true},
+				"z_req":  {Type: "string", Required: true},
+				"a_req":  {Type: "string", Required: true},
+				"b_def":  {Type: "integer", Default: 42},
+				"a_def":  {Type: "boolean", Default: false},
+				"empty":  {Type: "string", Default: ""},
+				"z_opt":  {Type: "string"},
+				"a_opt":  {Type: "string"},
 			},
 		}
 		got := op.BuildArgsHint()
@@ -165,14 +166,14 @@ func TestBuildArgsHintAndDescribePropagation(t *testing.T) {
 	})
 
 	t.Run("caps cleanly at 120 chars on token boundary", func(t *testing.T) {
-		args := map[string]Argument{}
+		args := map[string]dispatch.Argument{}
 		for _, name := range []string{
 			"alpha_parameter", "beta_parameter", "gamma_parameter", "delta_parameter",
 			"epsilon_parameter", "zeta_parameter", "eta_parameter", "theta_parameter",
 		} {
-			args[name] = Argument{Type: "string"}
+			args[name] = dispatch.Argument{Type: "string"}
 		}
-		op := Operation{Name: "many", Arguments: args}
+		op := dispatch.Operation{Name: "many", Arguments: args}
 		got := op.BuildArgsHint()
 		if len(got) > 120 {
 			t.Fatalf("BuildArgsHint() len = %d > 120: %q", len(got), got)
@@ -183,15 +184,20 @@ func TestBuildArgsHintAndDescribePropagation(t *testing.T) {
 	})
 
 	t.Run("describe default and compact populate args_hint and OutputSchema allows it", func(t *testing.T) {
-		d := newTestDispatcherWithConfig(config.Default())
+		cfg := config.Default()
+		ops := dispatch.PruneDisabledOperations(dispatch.HarnessCatalog(60), cfg)
+		cat := testCatalogMap(ops)
+		published := dispatch.ToolSignatures("compact", cat)
+		d := dispatch.New(ops, published, nil, nil, nil)
+
 		for _, compact := range []bool{false, true} {
 			raw, err := d.Call(context.Background(), "describe", map[string]any{"compact": compact})
 			if err != nil {
 				t.Fatalf("describe(compact=%v) failed: %v", compact, err)
 			}
-			ops := raw.(map[string]any)["operations"].([]Operation)
+			listedOps := raw.(map[string]any)["operations"].([]dispatch.Operation)
 			found := false
-			for _, op := range ops {
+			for _, op := range listedOps {
 				if op.Name == "file_read" {
 					found = true
 					if !strings.HasPrefix(op.ArgsHint, "path*") {
@@ -212,8 +218,16 @@ func TestBuildArgsHintAndDescribePropagation(t *testing.T) {
 		}
 
 		// Verify OutputSchema includes args_hint in both operationFields and compact.
-		descOp, ok := d.published["describe"]
-		if !ok {
+		var descOp dispatch.Operation
+		foundDesc := false
+		for _, op := range published {
+			if op.Name == "describe" {
+				descOp = op
+				foundDesc = true
+				break
+			}
+		}
+		if !foundDesc {
 			t.Fatal("describe not in published tools")
 		}
 		schemaStr := string(descOp.OutputSchema())
@@ -225,9 +239,9 @@ func TestBuildArgsHintAndDescribePropagation(t *testing.T) {
 
 func TestDescribeBatchNames(t *testing.T) {
 	d := newTestDispatcherWithConfig(config.Default())
-	d.SetPiExtLookup(func(toolName string) (Operation, bool) {
+	d.SetPiExtLookup(func(toolName string) (dispatch.Operation, bool) {
 		if toolName == "custom_tool" {
-			return NewPiToolOperation("custom_tool", "A custom Pi tool", map[string]any{
+			return dispatch.NewPiToolOperation("custom_tool", "A custom Pi tool", map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"target": map[string]any{"type": "string"},
@@ -235,7 +249,7 @@ func TestDescribeBatchNames(t *testing.T) {
 				"required": []any{"target"},
 			}), true
 		}
-		return Operation{}, false
+		return dispatch.Operation{}, false
 	})
 
 	t.Run("resolves catalog, published, and pi tool in order", func(t *testing.T) {
@@ -249,7 +263,7 @@ func TestDescribeBatchNames(t *testing.T) {
 		if resp["ok"] != true {
 			t.Fatalf("expected ok=true, got %#v", resp["ok"])
 		}
-		ops := resp["operations"].([]Operation)
+		ops := resp["operations"].([]dispatch.Operation)
 		if len(ops) != 3 {
 			t.Fatalf("expected 3 operations, got %d", len(ops))
 		}
@@ -272,7 +286,7 @@ func TestDescribeBatchNames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("batch describe with action failed: %v", err)
 		}
-		ops := raw.(map[string]any)["operations"].([]Operation)
+		ops := raw.(map[string]any)["operations"].([]dispatch.Operation)
 		if len(ops) != 1 || ops[0].Name != "git_ops" {
 			t.Fatalf("unexpected operations: %+v", ops)
 		}
@@ -302,10 +316,20 @@ func TestDescribeBatchNames(t *testing.T) {
 
 func TestBindMissingArgumentSelfHealing(t *testing.T) {
 	t.Run("missing required action lists sorted valid actions", func(t *testing.T) {
-		op := actions(
-			signature("test", "demo_mux", "Demo multiplexed op", false, required("action", "string"), optional("id", "string")),
-			"status list", "delete create",
-		)
+		op := dispatch.Operation{
+			Name:        "demo_mux",
+			Description: "Demo multiplexed op",
+			Actions: map[string]bool{
+				"status": true,
+				"list":   true,
+				"delete": false,
+				"create": false,
+			},
+			Arguments: map[string]dispatch.Argument{
+				"action": {Type: "string", Required: true},
+				"id":     {Type: "string"},
+			},
+		}
 		_, _, err := op.Bind(map[string]any{})
 		if err == nil {
 			t.Fatal("expected missing action error")
@@ -317,7 +341,7 @@ func TestBindMissingArgumentSelfHealing(t *testing.T) {
 	})
 
 	t.Run("missing required arg on standard op appends valid arguments", func(t *testing.T) {
-		ops := testCatalogMap(HarnessCatalog(60))
+		ops := testCatalogMap(dispatch.HarnessCatalog(60))
 		_, _, err := ops["file_read"].Bind(map[string]any{})
 		if err == nil {
 			t.Fatal("expected missing path error")
@@ -331,11 +355,20 @@ func TestBindMissingArgumentSelfHealing(t *testing.T) {
 	})
 
 	t.Run("missing required arg on action op uses validActionArgs when available", func(t *testing.T) {
-		// git_ops has actionSchemasByOp entries; construct a clone with a required arg to test validActionArgs.
-		op := actions(
-			signature("gitops", "git_ops", "Git ops", false, defaulted("action", "status"), required("message", "string"), optional("repo_path", "string"), optional("unrelated", "string")),
-			"status", "commit",
-		)
+		op := dispatch.Operation{
+			Name:        "git_ops",
+			Description: "Git ops",
+			Actions: map[string]bool{
+				"status": true,
+				"commit": false,
+			},
+			Arguments: map[string]dispatch.Argument{
+				"action":    {Type: "string", Default: "status"},
+				"message":   {Type: "string", Required: true},
+				"repo_path": {Type: "string"},
+				"unrelated": {Type: "string"},
+			},
+		}
 		_, _, err := op.Bind(map[string]any{"action": "commit"})
 		if err == nil {
 			t.Fatal("expected missing message error")

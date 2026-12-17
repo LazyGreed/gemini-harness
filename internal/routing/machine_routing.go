@@ -155,6 +155,8 @@ type MachineRegistry struct {
 	statePath string
 	mu        sync.RWMutex
 	machines  map[MachineID]MachineSpec
+	sortedIDs []MachineID
+	tagIndex  map[string][]MachineID
 }
 
 // NewMachineRegistry creates a MachineRegistry backed by statePath.
@@ -189,6 +191,7 @@ func NewMachineRegistry(statePath string) (*MachineRegistry, error) {
 		}
 		reg.machines[spec.ID] = cloneMachineSpec(spec)
 	}
+	reg.rebuildIndexesLocked()
 	return reg, nil
 }
 
@@ -202,12 +205,14 @@ func (r *MachineRegistry) Register(spec MachineSpec) error {
 
 	prev, existed := r.machines[spec.ID]
 	r.machines[spec.ID] = cloneMachineSpec(spec)
+	r.rebuildIndexesLocked()
 	if err := r.saveLocked(); err != nil {
 		if existed {
 			r.machines[spec.ID] = prev
 		} else {
 			delete(r.machines, spec.ID)
 		}
+		r.rebuildIndexesLocked()
 		return err
 	}
 	return nil
@@ -226,8 +231,10 @@ func (r *MachineRegistry) Unregister(id MachineID) error {
 		return fmt.Errorf("%w: %q", ErrMachineNotFound, id)
 	}
 	delete(r.machines, id)
+	r.rebuildIndexesLocked()
 	if err := r.saveLocked(); err != nil {
 		r.machines[id] = prev
+		r.rebuildIndexesLocked()
 		return err
 	}
 	return nil
@@ -267,29 +274,57 @@ func (r *MachineRegistry) ResolveByTag(tag string) []MachineSpec {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	var out []MachineSpec
-	for _, spec := range r.listLocked() {
-		if !spec.Enabled {
-			continue
-		}
-		for _, candidate := range spec.Tags {
-			if candidate == tag {
-				out = append(out, spec)
-				break
-			}
+	ids := r.tagIndex[tag]
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]MachineSpec, 0, len(ids))
+	for _, id := range ids {
+		if spec, ok := r.machines[id]; ok && spec.Enabled {
+			out = append(out, cloneMachineSpec(spec))
 		}
 	}
 	return out
 }
 
-func (r *MachineRegistry) listLocked() []MachineSpec {
-	out := make([]MachineSpec, 0, len(r.machines))
-	for _, spec := range r.machines {
-		out = append(out, cloneMachineSpec(spec))
+func (r *MachineRegistry) rebuildIndexesLocked() {
+	ids := make([]MachineID, 0, len(r.machines))
+	for id := range r.machines {
+		ids = append(ids, id)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ID < out[j].ID
+	sort.Slice(ids, func(i, j int) bool {
+		return ids[i] < ids[j]
 	})
+	r.sortedIDs = ids
+
+	tagIdx := make(map[string][]MachineID)
+	for _, id := range ids {
+		spec := r.machines[id]
+		if !spec.Enabled || len(spec.Tags) == 0 {
+			continue
+		}
+		var seen map[string]struct{}
+		if len(spec.Tags) > 1 {
+			seen = make(map[string]struct{}, len(spec.Tags))
+		}
+		for _, t := range spec.Tags {
+			if seen != nil {
+				if _, dup := seen[t]; dup {
+					continue
+				}
+				seen[t] = struct{}{}
+			}
+			tagIdx[t] = append(tagIdx[t], id)
+		}
+	}
+	r.tagIndex = tagIdx
+}
+
+func (r *MachineRegistry) listLocked() []MachineSpec {
+	out := make([]MachineSpec, 0, len(r.sortedIDs))
+	for _, id := range r.sortedIDs {
+		out = append(out, cloneMachineSpec(r.machines[id]))
+	}
 	return out
 }
 

@@ -350,7 +350,7 @@ func (app *Application) buildDispatcher(ops, published []dispatch.Operation, aud
 		}
 		return routing.ApplyProjectRouting(ctx, opName, args, app.ResolveProjectRoot)
 	})
-	d.SetPostProcessor(app.postProcessOutput)
+	d.SetPostProcessor(app.PostProcessOutput)
 	d.SetBatchSpiller(app.spillBatchItem)
 	if app.piext != nil {
 		app.wirePiExtHooks(d)
@@ -535,6 +535,11 @@ func (app *Application) TryLockProjectImport() bool { return app.projectImport.T
 
 // UnlockProjectImport releases the exclusive project-import admission lock.
 func (app *Application) UnlockProjectImport() { app.projectImport.Unlock() }
+
+// EmergencyController returns the dashboard Controller backed by app.
+func (app *Application) EmergencyController() dashboard.Controller {
+	return appEmergencyController{app: app}
+}
 
 type appEmergencyController struct {
 	app *Application

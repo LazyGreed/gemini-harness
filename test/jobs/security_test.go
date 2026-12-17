@@ -1,6 +1,6 @@
 //go:build linux
 
-package jobs
+package jobs_test
 
 import (
 	"context"
@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/jobs"
 )
 
-func testBuilder(root string) Builder {
+func testSecurityBuilder(root string) jobs.Builder {
 	return func(ctx context.Context, args map[string]any) (*exec.Cmd, error) {
 		cmdStr, _ := args["command"].(string)
 		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr)
@@ -24,7 +26,7 @@ func TestRemotePrincipalCannotResumeAdmissionAfterEmergencyStop(t *testing.T) {
 	root := t.TempDir()
 
 	// 1. Trigger durable Emergency Stop and close manager to simulate harness restart.
-	m1, err := New(root, testBuilder(root))
+	m1, err := jobs.New(root, testSecurityBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,13 +38,13 @@ func TestRemotePrincipalCannotResumeAdmissionAfterEmergencyStop(t *testing.T) {
 	}
 
 	// 2. Reopen manager on same workspace (durable emergency.stop persists).
-	m2, err := New(root, testBuilder(root))
+	m2, err := jobs.New(root, testSecurityBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m2.Close()
 
-	remoteCtx := WithOwner(context.Background(), "link:remote-client")
+	remoteCtx := jobs.WithOwner(context.Background(), "link:remote-client")
 
 	// Remote principal cannot start jobs while emergency stop is active.
 	_, err = m2.Call(remoteCtx, "job_start", map[string]any{"command": "true"})
@@ -60,7 +62,7 @@ func TestRemotePrincipalCannotResumeAdmissionAfterEmergencyStop(t *testing.T) {
 	}
 
 	// Durable emergency.stop marker must still exist and admission must remain closed.
-	stopMarker := filepath.Join(root, StoreRelPath, EmergencyStopFile)
+	stopMarker := filepath.Join(root, jobs.StoreRelPath, jobs.EmergencyStopFile)
 	if _, statErr := os.Stat(stopMarker); statErr != nil {
 		t.Fatalf("expected %s to remain present after rejected remote resume_admission: %v", stopMarker, statErr)
 	}
@@ -86,7 +88,7 @@ func TestRemotePrincipalCannotResumeAdmissionAfterEmergencyStop(t *testing.T) {
 func TestRemotePrincipalCannotResumeAdmissionAfterUncleanShutdown(t *testing.T) {
 	root := t.TempDir()
 
-	m1, err := New(root, testBuilder(root))
+	m1, err := jobs.New(root, testSecurityBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,18 +96,18 @@ func TestRemotePrincipalCannotResumeAdmissionAfterUncleanShutdown(t *testing.T) 
 		t.Fatal(err)
 	}
 	// Simulate unclean shutdown by leaving admission.open behind.
-	guardPath := filepath.Join(root, StoreRelPath, AdmissionGuardFile)
+	guardPath := filepath.Join(root, jobs.StoreRelPath, jobs.AdmissionGuardFile)
 	if err := os.WriteFile(guardPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	m2, err := New(root, testBuilder(root))
+	m2, err := jobs.New(root, testSecurityBuilder(root))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m2.Close()
 
-	remoteCtx := WithOwner(context.Background(), "link:remote-client")
+	remoteCtx := jobs.WithOwner(context.Background(), "link:remote-client")
 	_, err = m2.Call(remoteCtx, "job_control", map[string]any{"action": "resume_admission"})
 	if err == nil || !strings.Contains(err.Error(), "reserved for local operators") {
 		t.Fatalf("expected remote resume_admission after unclean shutdown to be rejected, got: %v", err)

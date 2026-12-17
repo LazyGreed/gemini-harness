@@ -1,19 +1,21 @@
-package cli
+package cli_test
 
 import (
 	"bytes"
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/cli"
 )
 
 func TestRunTeamBoardServeRejectsNonLoopbackWithoutAuthToken(t *testing.T) {
 	t.Setenv("TEAMBOARD_UI_AUTH_TOKEN", "")
 	var stdout, stderr bytes.Buffer
-	code, err := runTeamBoard(
+	code, err := cli.Run(
 		context.Background(),
-		t.TempDir(),
-		[]string{"serve", "--ui-listen", "0.0.0.0:8768", "--ui-allow-non-loopback"},
+		[]string{"--workspace-root", t.TempDir(), "teamboard", "serve", "--ui-listen", "0.0.0.0:8768", "--ui-allow-non-loopback"},
+		cli.DefaultBuildInfo(),
 		&stdout,
 		&stderr,
 	)
@@ -28,10 +30,10 @@ func TestRunTeamBoardServeRejectsNonLoopbackWithoutAuthToken(t *testing.T) {
 func TestRunTeamBoardUIRejectsNonLoopbackWithoutAuthToken(t *testing.T) {
 	t.Setenv("TEAMBOARD_UI_AUTH_TOKEN", "")
 	var stdout, stderr bytes.Buffer
-	code, err := runTeamBoard(
+	code, err := cli.Run(
 		context.Background(),
-		t.TempDir(),
-		[]string{"ui", "--listen", "0.0.0.0:8768", "--allow-non-loopback"},
+		[]string{"--workspace-root", t.TempDir(), "teamboard", "ui", "--listen", "0.0.0.0:8768", "--allow-non-loopback"},
+		cli.DefaultBuildInfo(),
 		&stdout,
 		&stderr,
 	)

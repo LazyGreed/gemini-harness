@@ -1,8 +1,10 @@
-package harness
+package harness_test
 
 import (
 	"reflect"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/harness"
 )
 
 func TestPreEditPathsForOpDiffHeaders(t *testing.T) {
@@ -56,9 +58,9 @@ func TestPreEditPathsForOpDiffHeaders(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := preEditPathsForOp(tc.op, map[string]any{"patch": tc.patch})
+			got := harness.ExtractPreEditPaths(tc.op, map[string]any{"patch": tc.patch})
 			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("preEditPathsForOp() = %#v, want %#v", got, tc.want)
+				t.Fatalf("ExtractPreEditPaths() = %#v, want %#v", got, tc.want)
 			}
 		})
 	}

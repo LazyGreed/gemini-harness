@@ -1,9 +1,11 @@
-package hooks
+package hooks_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/hooks"
 )
 
 func TestRestoreEditBackupsDoesNotFollowSwappedSymlink(t *testing.T) {
@@ -24,7 +26,7 @@ func TestRestoreEditBackupsDoesNotFollowSwappedSymlink(t *testing.T) {
 		t.Fatalf("write victim: %v", err)
 	}
 
-	backups, err := SnapshotEditBackups(tmp, []string{"target.txt"}, false)
+	backups, err := hooks.SnapshotEditBackups(tmp, []string{"target.txt"}, false)
 	if err != nil {
 		t.Fatalf("SnapshotEditBackups: %v", err)
 	}
@@ -41,7 +43,7 @@ func TestRestoreEditBackupsDoesNotFollowSwappedSymlink(t *testing.T) {
 		t.Fatalf("symlink target -> victim: %v", err)
 	}
 
-	if err := RestoreEditBackups(backups); err != nil {
+	if err := hooks.RestoreEditBackups(backups); err != nil {
 		t.Fatalf("RestoreEditBackups: %v", err)
 	}
 
@@ -81,7 +83,7 @@ func TestRestoreEditBackupsRemovesNewlyCreatedFile(t *testing.T) {
 	tmp := t.TempDir()
 	created := filepath.Join(tmp, "created.txt")
 
-	backups, err := SnapshotEditBackups(tmp, []string{"created.txt"}, false)
+	backups, err := hooks.SnapshotEditBackups(tmp, []string{"created.txt"}, false)
 	if err != nil {
 		t.Fatalf("SnapshotEditBackups: %v", err)
 	}
@@ -92,7 +94,7 @@ func TestRestoreEditBackupsRemovesNewlyCreatedFile(t *testing.T) {
 	if err := os.WriteFile(created, []byte("new\n"), 0o600); err != nil {
 		t.Fatalf("write created file: %v", err)
 	}
-	if err := RestoreEditBackups(backups); err != nil {
+	if err := hooks.RestoreEditBackups(backups); err != nil {
 		t.Fatalf("RestoreEditBackups: %v", err)
 	}
 	if _, err := os.Lstat(created); !os.IsNotExist(err) {

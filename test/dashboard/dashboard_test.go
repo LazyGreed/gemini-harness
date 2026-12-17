@@ -1,4 +1,4 @@
-package dashboard
+package dashboard_test
 
 import (
 	"bytes"
@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/dashboard"
 )
 
 type fakeController struct {
@@ -54,9 +56,9 @@ func (f *fakeController) StoppedChan() <-chan struct{} {
 func TestControlCenterSPASubpaths(t *testing.T) {
 	const host = "127.0.0.1:8765"
 	ctrl := newFakeController()
-	dash, err := NewWithActions(host, ctrl, func(context.Context) Data {
-		return Data{Version: "test", WorkspaceRoot: "/tmp/ws"}
-	}, &Actions{})
+	dash, err := dashboard.NewWithActions(host, ctrl, func(context.Context) dashboard.Data {
+		return dashboard.Data{Version: "test", WorkspaceRoot: "/tmp/ws"}
+	}, &dashboard.Actions{})
 	if err != nil {
 		t.Fatalf("NewWithActions: %v", err)
 	}
@@ -125,9 +127,9 @@ func TestEmergencyClearEndpointSecurityAndRecovery(t *testing.T) {
 	const host = "127.0.0.1:8765"
 	ctrl := newFakeController()
 	clearCalls := 0
-	dash, err := NewWithActions(host, ctrl, func(context.Context) Data {
-		return Data{Version: "test"}
-	}, &Actions{
+	dash, err := dashboard.NewWithActions(host, ctrl, func(context.Context) dashboard.Data {
+		return dashboard.Data{Version: "test"}
+	}, &dashboard.Actions{
 		ClearEmergencyStop: func(context.Context) (any, error) {
 			clearCalls++
 			ctrl.ClearEmergencyStop()

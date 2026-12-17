@@ -1,9 +1,11 @@
-package dispatch
+package dispatch_test
 
 import (
 	"context"
 	"encoding/json"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 )
 
 func TestJobControlKillAcceptsWaitSec(t *testing.T) {
@@ -11,7 +13,7 @@ func TestJobControlKillAcceptsWaitSec(t *testing.T) {
 
 	var gotName string
 	var gotArgs map[string]any
-	d := newTestDispatcherWithRoutes(map[string]CallBackend{
+	d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 		"jobs": func(ctx context.Context, name string, args map[string]any) (any, error) {
 			gotName = name
 			gotArgs = args
@@ -52,7 +54,7 @@ func TestJobControlKillAcceptsWaitSec(t *testing.T) {
 	}
 
 	// Verify action-scoped describe schema includes wait_sec for kill.
-	descAny, err := d.handleDescribe(map[string]any{
+	descAny, err := d.Call(context.Background(), "describe", map[string]any{
 		"name":   "job_control",
 		"action": "kill",
 	})

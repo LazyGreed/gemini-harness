@@ -1,30 +1,32 @@
-package dispatch
+package dispatch_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
+	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 	"github.com/LazyGreed/gemini-harness/internal/masking"
 )
 
-func newTestDispatcherWithRoutes(routes map[string]CallBackend) *Dispatcher {
-	ops := HarnessCatalog(60)
-	catalog := make(map[string]Operation, len(ops))
+func newTestDispatcherWithRoutes(routes map[string]dispatch.CallBackend) *dispatch.Dispatcher {
+	ops := dispatch.HarnessCatalog(60)
+	catalog := make(map[string]dispatch.Operation, len(ops))
 	for _, op := range ops {
 		catalog[op.Name] = op
 	}
-	published := ToolSignatures("compact", catalog)
-	return New(ops, published, routes, nil, nil)
+	published := dispatch.ToolSignatures("compact", catalog)
+	return dispatch.New(ops, published, routes, nil, nil)
 }
 
 func TestBeforeToolMutationBlockedByEmergencyStop(t *testing.T) {
 	t.Parallel()
 
 	backendCalled := false
-	d := newTestDispatcherWithRoutes(map[string]CallBackend{
+	d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 		"gitops": func(ctx context.Context, name string, args map[string]any) (any, error) {
 			backendCalled = true
 			return map[string]any{"ok": true}, nil
@@ -47,7 +49,7 @@ func TestBeforeToolMutationBlockedByEmergencyStop(t *testing.T) {
 
 	d.EmergencyStop()
 	_, err = d.Execute(context.Background(), call, true)
-	if !errors.Is(err, ErrEmergencyStop) {
+	if !errors.Is(err, dispatch.ErrEmergencyStop) {
 		t.Fatalf("expected ErrEmergencyStop when beforeTool escalates to mutating action, got: %v", err)
 	}
 	if backendCalled {
@@ -59,7 +61,7 @@ func TestBeforeToolMutationBlockedOnInspectAndBatchRead(t *testing.T) {
 	t.Parallel()
 
 	backendCalled := false
-	d := newTestDispatcherWithRoutes(map[string]CallBackend{
+	d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 		"gitops": func(ctx context.Context, name string, args map[string]any) (any, error) {
 			backendCalled = true
 			return map[string]any{"ok": true}, nil
@@ -96,7 +98,7 @@ func TestBeforeToolMutationBlockedOnInspectAndBatchRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("batch_read returned top-level error: %v", err)
 	}
-	resp, ok := respAny.(BatchResponse)
+	resp, ok := respAny.(dispatch.BatchResponse)
 	if !ok {
 		t.Fatalf("expected BatchResponse, got %T", respAny)
 	}
@@ -114,7 +116,7 @@ func TestBeforeToolMutationRevalidatedAndReroutedBeforeProjectRouter(t *testing.
 	var order []string
 	var routedProject string
 	var backendPath string
-	d := newTestDispatcherWithRoutes(map[string]CallBackend{
+	d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 		"compute": func(ctx context.Context, name string, args map[string]any) (any, error) {
 			order = append(order, "backend")
 			backendPath, _ = args["path"].(string)
@@ -131,7 +133,7 @@ func TestBeforeToolMutationRevalidatedAndReroutedBeforeProjectRouter(t *testing.
 	d.SetProjectRouter(func(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
 		order = append(order, "projectRouter")
 		routedProject, _ = args["project_id"].(string)
-		cp := cloneArgMap(args)
+		cp := maps.Clone(args)
 		cp["path"] = "/projects/" + routedProject + "/" + fmt.Sprint(args["path"])
 		return cp, nil
 	})
@@ -159,7 +161,7 @@ func TestBeforeToolInvalidMutationRejectedAndInPlaceMutationIsolated(t *testing.
 
 	t.Run("invalid mutated args rejected by Prepare", func(t *testing.T) {
 		backendCalled := false
-		d := newTestDispatcherWithRoutes(map[string]CallBackend{
+		d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 			"gitops": func(ctx context.Context, name string, args map[string]any) (any, error) {
 				backendCalled = true
 				return map[string]any{"ok": true}, nil
@@ -182,7 +184,7 @@ func TestBeforeToolInvalidMutationRejectedAndInPlaceMutationIsolated(t *testing.
 
 	t.Run("in-place mutation with nil return does not affect backend args", func(t *testing.T) {
 		var seenAction string
-		d := newTestDispatcherWithRoutes(map[string]CallBackend{
+		d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 			"gitops": func(ctx context.Context, name string, args map[string]any) (any, error) {
 				seenAction, _ = args["action"].(string)
 				return map[string]any{"ok": true}, nil
@@ -222,7 +224,7 @@ func TestExecuteMasksVaultedSecretsInErrorsAndPartialResults(t *testing.T) {
 	envTok := strings.TrimPrefix(maskedEnv, "API_KEY=")
 
 	var beforeToolSaw string
-	d := newTestDispatcherWithRoutes(map[string]CallBackend{
+	d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 		"compute": func(ctx context.Context, name string, args map[string]any) (any, error) {
 			p, _ := args["path"].(string)
 			return map[string]any{"partial": "attempted " + p}, fmt.Errorf("open %s: no such file or directory", p)
@@ -285,7 +287,7 @@ func TestLspQueryWithServerCmdNotReadOnlyAndBlockedByEmergencyStop(t *testing.T)
 	t.Parallel()
 
 	backendCalled := false
-	d := newTestDispatcherWithRoutes(map[string]CallBackend{
+	d := newTestDispatcherWithRoutes(map[string]dispatch.CallBackend{
 		"lsp": func(ctx context.Context, name string, args map[string]any) (any, error) {
 			backendCalled = true
 			return map[string]any{"ok": true}, nil
@@ -351,7 +353,7 @@ func TestLspQueryWithServerCmdNotReadOnlyAndBlockedByEmergencyStop(t *testing.T)
 	if err != nil {
 		t.Fatalf("batch_read returned top-level error: %v", err)
 	}
-	resp := respAny.(BatchResponse)
+	resp := respAny.(dispatch.BatchResponse)
 	if resp.OK || resp.FailedCount != 1 || !strings.Contains(resp.Results[0].Error, "is mutating") {
 		t.Fatalf("expected batch_read to reject lsp_query with server_cmd, got %+v", resp)
 	}
@@ -366,7 +368,7 @@ func TestLspQueryWithServerCmdNotReadOnlyAndBlockedByEmergencyStop(t *testing.T)
 	if err != nil {
 		t.Fatalf("Prepare failed: %v", err)
 	}
-	if _, err := d.Execute(context.Background(), call, true); !errors.Is(err, ErrEmergencyStop) {
+	if _, err := d.Execute(context.Background(), call, true); !errors.Is(err, dispatch.ErrEmergencyStop) {
 		t.Fatalf("expected ErrEmergencyStop for lsp_query with server_cmd, got: %v", err)
 	}
 	if backendCalled {
@@ -385,7 +387,7 @@ func TestLspQueryWithServerCmdNotReadOnlyAndBlockedByEmergencyStop(t *testing.T)
 	if err != nil {
 		t.Fatalf("Prepare read-only lsp_query failed: %v", err)
 	}
-	if _, err := d.Execute(context.Background(), roCall, true); !errors.Is(err, ErrEmergencyStop) {
+	if _, err := d.Execute(context.Background(), roCall, true); !errors.Is(err, dispatch.ErrEmergencyStop) {
 		t.Fatalf("expected ErrEmergencyStop when beforeTool injects server_cmd, got: %v", err)
 	}
 	if backendCalled {

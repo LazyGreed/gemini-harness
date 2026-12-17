@@ -1,4 +1,4 @@
-package harness
+package harness_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/harness"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
 
@@ -20,17 +21,20 @@ func TestWorkflowBridgeHandoffPreservesRecoveryLedgersBeyondTaskLimit(t *testing
 	}
 	cfg := config.Default()
 	cfg.WorkspaceRoot = ws
-	app, err := New(cfg, false)
+	app, err := harness.New(cfg, false)
 	if err != nil {
 		t.Fatalf("harness.New: %v", err)
 	}
 	defer app.Close()
 
 	ctx := context.Background()
-	projRes, err := app.workflow.Call(ctx, "project_manage", map[string]any{
-		"action":    "upsert",
-		"name":      "proj-many",
-		"root_path": "proj-many",
+	projRes, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "project_manage",
+		"args": map[string]any{
+			"action":    "upsert",
+			"name":      "proj-many",
+			"root_path": "proj-many",
+		},
 	})
 	if err != nil {
 		t.Fatalf("project_manage upsert: %v", err)
@@ -45,11 +49,14 @@ func TestWorkflowBridgeHandoffPreservesRecoveryLedgersBeyondTaskLimit(t *testing
 	const totalTasks = 35
 	for i := 1; i <= totalTasks; i++ {
 		tid := fmt.Sprintf("task-%02d", i)
-		if _, err := app.workflow.Call(ctx, "task_manage", map[string]any{
-			"action":     "create",
-			"task_id":    tid,
-			"project_id": projID,
-			"title":      fmt.Sprintf("Task %02d", i),
+		if _, err := app.Dispatch().Call(ctx, "act", map[string]any{
+			"name": "task_manage",
+			"args": map[string]any{
+				"action":     "create",
+				"task_id":    tid,
+				"project_id": projID,
+				"title":      fmt.Sprintf("Task %02d", i),
+			},
 		}); err != nil {
 			t.Fatalf("task_manage create %s: %v", tid, err)
 		}
@@ -66,7 +73,7 @@ func TestWorkflowBridgeHandoffPreservesRecoveryLedgersBeyondTaskLimit(t *testing
 		{taskID: "task-35", scope: "build", fail: "BuildThirtyFive"},
 		{taskID: "task-other", scope: "lint", fail: "LintOther"},
 	} {
-		if _, err := app.workflow.Call(ctx, "recovery_ledger", map[string]any{
+		if _, err := app.Workflow().Call(ctx, "recovery_ledger", map[string]any{
 			"action":   "baseline",
 			"task_id":  tc.taskID,
 			"scope":    tc.scope,

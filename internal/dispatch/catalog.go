@@ -29,7 +29,7 @@ type Argument struct {
 	alias        string
 	packed       bool
 	csv          bool
-	hidden       bool
+	Hidden       bool     `json:"-"`
 	items        string
 	minItems     int
 	maxItems     int
@@ -64,6 +64,25 @@ type Operation struct {
 	backend          string
 	hideFromDescribe bool
 	hideFromTools    bool
+	aliasIndex       map[string]string
+}
+
+// withIndexes returns a copy of op with pre-built O(1) alias lookup maps.
+func (op Operation) withIndexes() Operation {
+	if len(op.Arguments) == 0 {
+		return op
+	}
+	var idx map[string]string
+	for canonical, spec := range op.Arguments {
+		if spec.alias != "" {
+			if idx == nil {
+				idx = make(map[string]string, 4)
+			}
+			idx[spec.alias] = canonical
+		}
+	}
+	op.aliasIndex = idx
+	return op
 }
 
 // Backend returns the routing backend identifier for op.
@@ -290,7 +309,7 @@ func DesktopCatalog(names map[string]bool) ([]Operation, error) {
 				Type:     def.Type,
 				Required: def.Required,
 				alias:    def.Alias,
-				hidden:   def.Hidden,
+				Hidden:   def.Hidden,
 				desktop:  def.Shape,
 			}
 		}
@@ -653,7 +672,7 @@ func (op Operation) buildArgsHint(maxArgsHintLen int) string {
 	var reqArgs, defArgs, optArgs []string
 	skipAction := len(op.Actions) > 0
 	for name, spec := range op.Arguments {
-		if spec.hidden {
+		if spec.Hidden {
 			continue
 		}
 		if skipAction && name == "action" {
@@ -723,7 +742,7 @@ func (op Operation) buildArgsHint(maxArgsHintLen int) string {
 func (op Operation) validArguments() []string {
 	valid := make([]string, 0, len(op.Arguments))
 	for k, spec := range op.Arguments {
-		if spec.hidden {
+		if spec.Hidden {
 			continue
 		}
 		valid = append(valid, k)
@@ -732,41 +751,86 @@ func (op Operation) validArguments() []string {
 	return valid
 }
 
-func (op Operation) actionAllowedArgs(action string) (map[string]bool, []string, bool) {
-	table, ok := actionSchemasByOp[op.Name]
+type precomputedActionSpec struct {
+	allowed map[string]struct{}
+	fields  []string
+}
+
+var precomputedActionSchemas map[string]map[string]precomputedActionSpec
+
+func init() {
+	precomputedActionSchemas = make(map[string]map[string]precomputedActionSpec, len(actionSchemasByOp))
+	for opName, table := range actionSchemasByOp {
+		actionsMap := make(map[string]precomputedActionSpec, len(table))
+		for act, spec := range table {
+			reqFields := strings.Fields(spec.required)
+			optFields := strings.Fields(spec.optional)
+			allowed := make(map[string]struct{}, 2+len(reqFields)+len(optFields))
+			allowed["action"] = struct{}{}
+			allowed["project_id"] = struct{}{}
+			for _, k := range reqFields {
+				allowed[k] = struct{}{}
+			}
+			for _, k := range optFields {
+				allowed[k] = struct{}{}
+			}
+			fields := make([]string, 0, len(allowed))
+			for k := range allowed {
+				fields = append(fields, k)
+			}
+			sort.Strings(fields)
+			actionsMap[act] = precomputedActionSpec{
+				allowed: allowed,
+				fields:  fields,
+			}
+		}
+		precomputedActionSchemas[opName] = actionsMap
+	}
+}
+
+func (op Operation) lookupActionSchema(action string) (precomputedActionSpec, bool) {
+	table, ok := precomputedActionSchemas[op.Name]
 	if !ok {
-		return nil, nil, false
+		return precomputedActionSpec{}, false
 	}
 	spec, ok := table[action]
-	if !ok {
-		return nil, nil, false
+	return spec, ok
+}
+
+func (op Operation) isActionArgAllowed(pre precomputedActionSpec, key string) bool {
+	if key == "action" {
+		return true
 	}
-	allowed := map[string]bool{"action": true}
-	for _, k := range strings.Fields(spec.required) {
-		if a, exists := op.Arguments[k]; exists && !a.hidden {
-			allowed[k] = true
+	if _, ok := pre.allowed[key]; !ok {
+		return false
+	}
+	a, exists := op.Arguments[key]
+	return exists && !a.Hidden
+}
+
+func (op Operation) formatActionAllowedArgs(pre precomputedActionSpec) []string {
+	valid := make([]string, 0, len(pre.fields))
+	for _, k := range pre.fields {
+		if k == "action" {
+			valid = append(valid, k)
+			continue
+		}
+		if a, exists := op.Arguments[k]; exists && !a.Hidden {
+			valid = append(valid, k)
 		}
 	}
-	for _, k := range strings.Fields(spec.optional) {
-		if a, exists := op.Arguments[k]; exists && !a.hidden {
-			allowed[k] = true
-		}
-	}
-	if a, exists := op.Arguments["project_id"]; exists && !a.hidden {
-		allowed["project_id"] = true
-	}
-	return allowed, slices.Sorted(maps.Keys(allowed)), true
+	return valid
 }
 
 // Bind validates and normalizes raw arguments against op's schema, returning bound args and read-only classification.
 func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 	args := make(map[string]any, len(raw))
 	var action string
-	var allowedAction map[string]bool
-	var validActionArgs []string
+	var actionSpec precomputedActionSpec
+	var hasActionSpec bool
 	if len(op.Actions) > 0 {
 		if rawAction, present := raw["action"]; present {
-			if err := op.bindSingleArgument(args, raw, "action", rawAction, "", nil, nil); err != nil {
+			if err := op.bindSingleArgument(args, raw, "action", rawAction, "", precomputedActionSpec{}, false); err != nil {
 				return nil, false, err
 			}
 		} else if spec, ok := op.Arguments["action"]; ok {
@@ -782,13 +846,13 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		allowedAction, validActionArgs, _ = op.actionAllowedArgs(action)
+		actionSpec, hasActionSpec = op.lookupActionSchema(action)
 	}
 	for name, value := range raw {
 		if len(op.Actions) > 0 && name == "action" {
 			continue
 		}
-		if err := op.bindSingleArgument(args, raw, name, value, action, allowedAction, validActionArgs); err != nil {
+		if err := op.bindSingleArgument(args, raw, name, value, action, actionSpec, hasActionSpec); err != nil {
 			return nil, false, err
 		}
 	}
@@ -800,7 +864,10 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 			if name == "action" && len(op.Actions) > 0 {
 				return nil, false, fmt.Errorf("%s: missing argument %q (valid actions: %s)", op.Name, "action", strings.Join(slices.Sorted(maps.Keys(op.Actions)), ", "))
 			}
-			valid := validActionArgs
+			var valid []string
+			if hasActionSpec {
+				valid = op.formatActionAllowedArgs(actionSpec)
+			}
 			if len(valid) == 0 {
 				valid = op.validArguments()
 			}
@@ -831,11 +898,11 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 	return args, readOnly, nil
 }
 
-func (op Operation) bindSingleArgument(args, raw map[string]any, name string, value any, action string, allowedAction map[string]bool, validActionArgs []string) error {
+func (op Operation) bindSingleArgument(args, raw map[string]any, name string, value any, action string, actionSpec precomputedActionSpec, hasActionSpec bool) error {
 	key, spec, legacy := op.argument(name)
 	if key == "" {
-		if allowedAction != nil {
-			return fmt.Errorf("%s: unknown argument %q for action %q (valid: %s)", op.Name, name, action, strings.Join(validActionArgs, ", "))
+		if hasActionSpec {
+			return fmt.Errorf("%s: unknown argument %q for action %q (valid: %s)", op.Name, name, action, strings.Join(op.formatActionAllowedArgs(actionSpec), ", "))
 		}
 		valid := op.validArguments()
 		if len(valid) == 0 {
@@ -843,8 +910,8 @@ func (op Operation) bindSingleArgument(args, raw map[string]any, name string, va
 		}
 		return fmt.Errorf("%s: unknown argument %q (valid: %s)", op.Name, name, strings.Join(valid, ", "))
 	}
-	if allowedAction != nil && !allowedAction[key] {
-		return fmt.Errorf("%s: unknown argument %q for action %q (valid: %s)", op.Name, name, action, strings.Join(validActionArgs, ", "))
+	if hasActionSpec && !op.isActionArgAllowed(actionSpec, key) {
+		return fmt.Errorf("%s: unknown argument %q for action %q (valid: %s)", op.Name, name, action, strings.Join(op.formatActionAllowedArgs(actionSpec), ", "))
 	}
 	if _, present := raw[key]; legacy && present {
 		return fmt.Errorf("%s: supply only one of %s and %s", op.Name, key, name)
@@ -1065,6 +1132,12 @@ func (op Operation) validateEnumsAndDomain(args map[string]any, action string) e
 func (op Operation) argument(name string) (string, Argument, bool) {
 	if spec, ok := op.Arguments[name]; ok {
 		return name, spec, false
+	}
+	if op.aliasIndex != nil {
+		if canonical, ok := op.aliasIndex[name]; ok {
+			return canonical, op.Arguments[canonical], true
+		}
+		return "", Argument{}, false
 	}
 	for canonical, spec := range op.Arguments {
 		if spec.alias != "" && spec.alias == name {

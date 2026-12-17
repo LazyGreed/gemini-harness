@@ -1,23 +1,25 @@
-package harness
+package harness_test
 
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
+	"github.com/LazyGreed/gemini-harness/internal/harness"
 )
 
-func newEstopTestApp(t *testing.T) *Application {
+func newEstopTestApp(t *testing.T) *harness.Application {
 	t.Helper()
 	cfg := config.Default()
 	cfg.WorkspaceRoot = t.TempDir()
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = false
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -28,21 +30,21 @@ func TestEmergencyStopAndClearConcurrentRace(t *testing.T) {
 	app := newEstopTestApp(t)
 	defer app.Close()
 
-	ctrl := appEmergencyController{app: app}
+	ctrl := app.EmergencyController()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	var wg sync.WaitGroup
 	const iterations = 15
 
-	// Concurrent EmergencyStop callers via appEmergencyController.
+	// Concurrent EmergencyStop callers via EmergencyController.
 	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range iterations {
 				ctrl.EmergencyStop()
-				time.Sleep(time.Millisecond)
+				runtime.Gosched()
 			}
 		}()
 	}
@@ -54,7 +56,7 @@ func TestEmergencyStopAndClearConcurrentRace(t *testing.T) {
 			defer wg.Done()
 			for range iterations {
 				_, _ = app.ClearEmergencyStop(ctx)
-				time.Sleep(time.Millisecond)
+				runtime.Gosched()
 			}
 		}()
 	}
@@ -65,7 +67,7 @@ func TestEmergencyStopAndClearConcurrentRace(t *testing.T) {
 		defer wg.Done()
 		for range iterations {
 			app.Stop()
-			time.Sleep(time.Millisecond)
+			runtime.Gosched()
 		}
 	}()
 
@@ -76,7 +78,7 @@ func TestEmergencyStopAndClearConcurrentRace(t *testing.T) {
 		for range iterations * 2 {
 			_ = ctrl.IsStopped()
 			_, _ = app.Health(ctx)
-			time.Sleep(500 * time.Microsecond)
+			runtime.Gosched()
 		}
 	}()
 
@@ -132,7 +134,7 @@ func TestEmergencyStopAndClearConcurrentRace(t *testing.T) {
 
 func TestClearEmergencyStopCannotResurrectAfterClose(t *testing.T) {
 	app := newEstopTestApp(t)
-	ctrl := appEmergencyController{app: app}
+	ctrl := app.EmergencyController()
 
 	ctrl.EmergencyStop()
 	select {
@@ -154,10 +156,10 @@ func TestClearEmergencyStopCannotResurrectAfterClose(t *testing.T) {
 	}
 }
 
-func TestClearEmergencyStopConcurrentCloseRace(t *testing.T) {
+func TestEmergencyControllerClearConcurrentCloseRace(t *testing.T) {
 	for range 5 {
 		app := newEstopTestApp(t)
-		ctrl := appEmergencyController{app: app}
+		ctrl := app.EmergencyController()
 		ctrl.EmergencyStop()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

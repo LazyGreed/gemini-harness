@@ -14,6 +14,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/dashboard"
 	"github.com/LazyGreed/gemini-harness/internal/harness"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
@@ -153,20 +154,15 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 	}
 	jobID := startVal.(map[string]any)["id"].(string)
 	var logBody map[string]any
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
+	testutil.WaitUntil(t, 4*time.Second, "job log output", func() bool {
 		lr := doJSON(http.MethodGet, "/api/job/log?id="+jobID+"&tail_lines=50", nil, "", "", "")
-		if lr.Code == 200 {
-			_ = json.Unmarshal(lr.Body.Bytes(), &logBody)
-			if tail, _ := logBody["tail"].(string); strings.Contains(tail, "hello-control-center") {
-				break
-			}
+		if lr.Code != 200 {
+			return false
 		}
-		time.Sleep(80 * time.Millisecond)
-	}
-	if tail, _ := logBody["tail"].(string); !strings.Contains(tail, "hello-control-center") {
-		t.Fatalf("expected job log tail to contain output, got %+v", logBody)
-	}
+		_ = json.Unmarshal(lr.Body.Bytes(), &logBody)
+		tail, _ := logBody["tail"].(string)
+		return strings.Contains(tail, "hello-control-center")
+	})
 	missingLog := doJSON(http.MethodGet, "/api/job/log?id=job_nonexistent", nil, "", "", "")
 	if missingLog.Code != http.StatusNotFound && missingLog.Code != http.StatusBadRequest {
 		t.Fatalf("expected 404/400 for missing job log, got %d", missingLog.Code)

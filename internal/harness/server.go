@@ -236,7 +236,7 @@ func Serve(ctx context.Context, cfg config.Config, configPath, version string, n
 
 // ServeWithOverrides starts the MCP gateway and loopback dashboard HTTP servers while recording startup CLI overrides.
 func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, version string, noDesktop, resetJobStop bool, level string, cliOverrides map[string]config.CLIOverride, out io.Writer, ready *os.File) (err error) {
-	gatewayListener, cleanupGateway, err := listenMCP(cfg)
+	gatewayListener, cleanupGateway, err := ListenMCP(cfg)
 	if err != nil {
 		return err
 	}
@@ -245,7 +245,7 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	}
 	defer gatewayListener.Close()
 
-	dashboardListener, cleanupDashboard, err := listenDashboard(cfg)
+	dashboardListener, cleanupDashboard, err := ListenDashboard(cfg)
 	if err != nil {
 		return err
 	}
@@ -338,7 +338,8 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	return errors.Join(err, mcpHTTP.Shutdown(shutdown), dashShutdownErr)
 }
 
-func listenMCP(cfg config.Config) (net.Listener, func(), error) {
+// ListenMCP binds the MCP TCP or Unix-socket listener and registers loopback port protection.
+func ListenMCP(cfg config.Config) (net.Listener, func(), error) {
 	if cfg.UnixSocket == "" {
 		l, err := net.Listen("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
 		if err != nil {
@@ -369,7 +370,8 @@ func dashboardEnabled(cfg config.Config) bool {
 	return strings.TrimSpace(cfg.UnixSocket) == "" && !cfg.TrustedProxy
 }
 
-func listenDashboard(cfg config.Config) (net.Listener, func(), error) {
+// ListenDashboard binds the loopback Control Center listener unless disabled in Hub mode.
+func ListenDashboard(cfg config.Config) (net.Listener, func(), error) {
 	if !dashboardEnabled(cfg) {
 		return nil, nil, nil
 	}

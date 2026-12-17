@@ -1,4 +1,4 @@
-package harness
+package harness_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/harness"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
@@ -23,21 +24,21 @@ func TestListenMCPAndDashboardRegisterBlockedLoopbackPorts(t *testing.T) {
 		{
 			name: "listenMCP loopback",
 			open: func() (net.Listener, func(), error) {
-				return listenMCP(config.Config{Host: "127.0.0.1", Port: 0})
+				return harness.ListenMCP(config.Config{Host: "127.0.0.1", Port: 0})
 			},
 			path: "/mcp",
 		},
 		{
 			name: "listenMCP unspecified",
 			open: func() (net.Listener, func(), error) {
-				return listenMCP(config.Config{Host: "0.0.0.0", Port: 0})
+				return harness.ListenMCP(config.Config{Host: "0.0.0.0", Port: 0})
 			},
 			path: "/mcp",
 		},
 		{
 			name: "listenDashboard loopback",
 			open: func() (net.Listener, func(), error) {
-				return listenDashboard(config.Config{DashboardPort: 0})
+				return harness.ListenDashboard(config.Config{DashboardPort: 0})
 			},
 			path: "/",
 		},

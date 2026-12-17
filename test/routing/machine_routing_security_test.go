@@ -1,4 +1,4 @@
-package routing
+package routing_test
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/LazyGreed/gemini-harness/internal/routing"
 )
 
 func TestMachineExecutorWorkDirConfinement(t *testing.T) {
@@ -28,28 +30,28 @@ func TestMachineExecutorWorkDirConfinement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reg, err := NewMachineRegistry(filepath.Join(t.TempDir(), "machines.json"))
+	reg, err := routing.NewMachineRegistry(filepath.Join(t.TempDir(), "machines.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Register(MachineSpec{
+	if err := reg.Register(routing.MachineSpec{
 		ID:            "local-ws",
-		Transport:     TransportLocal,
+		Transport:     routing.TransportLocal,
 		WorkspaceRoot: ws,
 		Enabled:       true,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Register(MachineSpec{
+	if err := reg.Register(routing.MachineSpec{
 		ID:            "local-harness-root",
-		Transport:     TransportLocal,
+		Transport:     routing.TransportLocal,
 		WorkspaceRoot: filepath.Join(ws, ".harness", "private"),
 		Enabled:       true,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	exec := NewMachineExecutor(reg)
+	exec := routing.NewMachineExecutor(reg)
 	blockedDirs := []string{
 		".harness",
 		".harness/private",
@@ -63,29 +65,29 @@ func TestMachineExecutorWorkDirConfinement(t *testing.T) {
 	}
 	for _, wd := range blockedDirs {
 		t.Run("blocked_"+wd, func(t *testing.T) {
-			_, err := exec.Execute(context.Background(), ExecRequest{
+			_, err := exec.Execute(context.Background(), routing.ExecRequest{
 				MachineID: "local-ws",
 				Command:   "/bin/sh",
 				Args:      []string{"-c", "pwd"},
 				WorkDir:   wd,
 			})
-			if !errors.Is(err, ErrInvalidMachine) {
+			if !errors.Is(err, routing.ErrInvalidMachine) {
 				t.Fatalf("Execute(work_dir=%q) err = %v, want ErrInvalidMachine", wd, err)
 			}
 		})
 	}
 
 	// Protected WorkspaceRoot itself must also be rejected.
-	if _, err := exec.Execute(context.Background(), ExecRequest{
+	if _, err := exec.Execute(context.Background(), routing.ExecRequest{
 		MachineID: "local-harness-root",
 		Command:   "/bin/sh",
 		Args:      []string{"-c", "pwd"},
-	}); !errors.Is(err, ErrInvalidMachine) {
+	}); !errors.Is(err, routing.ErrInvalidMachine) {
 		t.Fatalf("Execute on .harness WorkspaceRoot err = %v, want ErrInvalidMachine", err)
 	}
 
 	// Valid relative directory inside workspace succeeds.
-	res, err := exec.Execute(context.Background(), ExecRequest{
+	res, err := exec.Execute(context.Background(), routing.ExecRequest{
 		MachineID: "local-ws",
 		Command:   "/bin/sh",
 		Args:      []string{"-c", "pwd"},
@@ -108,23 +110,23 @@ func TestMachineExecutorEnvFiltering(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "/tmp/fake-ssh-agent.sock")
 
 	ws := t.TempDir()
-	reg, err := NewMachineRegistry(filepath.Join(t.TempDir(), "machines.json"))
+	reg, err := routing.NewMachineRegistry(filepath.Join(t.TempDir(), "machines.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Register(MachineSpec{
+	if err := reg.Register(routing.MachineSpec{
 		ID:            "local-env",
-		Transport:     TransportLocal,
+		Transport:     routing.TransportLocal,
 		WorkspaceRoot: ws,
 		Enabled:       true,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	exec := NewMachineExecutor(reg)
+	exec := routing.NewMachineExecutor(reg)
 
 	// Even with empty req.Env, sensitive host env vars must be stripped.
-	res, err := exec.Execute(context.Background(), ExecRequest{
+	res, err := exec.Execute(context.Background(), routing.ExecRequest{
 		MachineID: "local-env",
 		Command:   "/usr/bin/env",
 	})
@@ -148,7 +150,7 @@ func TestMachineExecutorEnvFiltering(t *testing.T) {
 	}
 
 	// Explicit safe req.Env entries are passed through.
-	res, err = exec.Execute(context.Background(), ExecRequest{
+	res, err = exec.Execute(context.Background(), routing.ExecRequest{
 		MachineID: "local-env",
 		Command:   "/usr/bin/env",
 		Env:       []string{"SAFE_TAG=allowed-value"},
@@ -161,11 +163,11 @@ func TestMachineExecutorEnvFiltering(t *testing.T) {
 	}
 
 	// Dangerous loader/shell override in req.Env is rejected.
-	if _, err := exec.Execute(context.Background(), ExecRequest{
+	if _, err := exec.Execute(context.Background(), routing.ExecRequest{
 		MachineID: "local-env",
 		Command:   "/usr/bin/env",
 		Env:       []string{"LD_PRELOAD=/tmp/evil.so"},
-	}); !errors.Is(err, ErrInvalidMachine) {
+	}); !errors.Is(err, routing.ErrInvalidMachine) {
 		t.Fatalf("expected ErrInvalidMachine for LD_PRELOAD override, got %v", err)
 	}
 }
@@ -176,13 +178,13 @@ func TestMachineExecutorAllowNetworkSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reg, err := NewMachineRegistry(filepath.Join(t.TempDir(), "machines.json"))
+	reg, err := routing.NewMachineRegistry(filepath.Join(t.TempDir(), "machines.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Register(MachineSpec{
+	if err := reg.Register(routing.MachineSpec{
 		ID:        "remote-box",
-		Transport: TransportSSH,
+		Transport: routing.TransportSSH,
 		Host:      "remote.example",
 		User:      "ops",
 		Enabled:   true,
@@ -190,22 +192,22 @@ func TestMachineExecutorAllowNetworkSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	blockedExec := NewMachineExecutor(reg,
-		WithSSHBinary(fakeSSH),
-		WithAllowNetwork(func() bool { return false }),
+	blockedExec := routing.NewMachineExecutor(reg,
+		routing.WithSSHBinary(fakeSSH),
+		routing.WithAllowNetwork(func() bool { return false }),
 	)
-	if _, err := blockedExec.Execute(context.Background(), ExecRequest{
+	if _, err := blockedExec.Execute(context.Background(), routing.ExecRequest{
 		MachineID: "remote-box",
 		Command:   "uname",
 	}); err == nil || !strings.Contains(err.Error(), "allow_network=false") {
 		t.Fatalf("expected allow_network=false error, got %v", err)
 	}
 
-	allowedExec := NewMachineExecutor(reg,
-		WithSSHBinary(fakeSSH),
-		WithAllowNetwork(func() bool { return true }),
+	allowedExec := routing.NewMachineExecutor(reg,
+		routing.WithSSHBinary(fakeSSH),
+		routing.WithAllowNetwork(func() bool { return true }),
 	)
-	res, err := allowedExec.Execute(context.Background(), ExecRequest{
+	res, err := allowedExec.Execute(context.Background(), routing.ExecRequest{
 		MachineID: "remote-box",
 		Command:   "uname",
 	})

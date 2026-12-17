@@ -1,4 +1,4 @@
-package harness
+package harness_test
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/harness"
 )
 
 func TestBlastRadiusMachineRoutePolicyGate(t *testing.T) {
@@ -23,14 +24,17 @@ func TestBlastRadiusMachineRoutePolicyGate(t *testing.T) {
 		t.Fatalf("expected default AllowMachineRoute=false")
 	}
 
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer app.Close()
 
 	ctx := context.Background()
-	if _, err := app.callMachineRoute(ctx, "machine_route", map[string]any{"action": "list"}); err == nil || !strings.Contains(err.Error(), "allow_machine_route=false") {
+	if _, err := app.Dispatch().Call(ctx, "inspect", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{"action": "list"},
+	}); err == nil || !strings.Contains(err.Error(), "allow_machine_route=false") {
 		t.Fatalf("expected allow_machine_route=false error, got %v", err)
 	}
 
@@ -40,15 +44,18 @@ func TestBlastRadiusMachineRoutePolicyGate(t *testing.T) {
 	cfgEnabled.DisableDesktop = true
 	cfgEnabled.AllowMachineRoute = true
 
-	appEnabled, err := New(cfgEnabled, true)
+	appEnabled, err := harness.New(cfgEnabled, true)
 	if err != nil {
 		t.Fatalf("New(enabled): %v", err)
 	}
 	defer appEnabled.Close()
 
-	res, err := appEnabled.callMachineRoute(ctx, "machine_route", map[string]any{"action": "list"})
+	res, err := appEnabled.Dispatch().Call(ctx, "inspect", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{"action": "list"},
+	})
 	if err != nil {
-		t.Fatalf("callMachineRoute(list) with AllowMachineRoute=true failed: %v", err)
+		t.Fatalf("machine_route(list) with AllowMachineRoute=true failed: %v", err)
 	}
 	m, ok := res.(map[string]any)
 	if !ok || m["ok"] != true {
@@ -65,18 +72,14 @@ func TestBlastRadiusBrowserCDPPolicyGateAndUntrustedBoundary(t *testing.T) {
 		t.Fatalf("expected default AllowBrowserCDP=false")
 	}
 
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer app.Close()
 
 	ctx := context.Background()
-	if _, err := app.callCDP(ctx, "browser_cdp", map[string]any{"action": "targets"}); err == nil || !strings.Contains(err.Error(), "allow_browser_cdp=false") {
-		t.Fatalf("expected allow_browser_cdp=false error, got %v", err)
-	}
-
-	// Verify dispatcher routes browser_cdp through app.callCDP.
+	// Verify dispatcher routes browser_cdp through policy gate.
 	if _, err := app.Dispatch().Call(ctx, "inspect", map[string]any{
 		"name": "browser_cdp",
 		"args": map[string]any{"action": "targets"},
@@ -85,7 +88,7 @@ func TestBlastRadiusBrowserCDPPolicyGateAndUntrustedBoundary(t *testing.T) {
 	}
 
 	// Verify untrusted external content wrapping for browser_cdp map results.
-	wrapped := app.postProcessOutput(ctx, "browser_cdp", nil, map[string]any{
+	wrapped := app.PostProcessOutput(ctx, "browser_cdp", nil, map[string]any{
 		"ok":    true,
 		"dom":   "<div>hello <<<END_UNTRUSTED_EXTERNAL_CONTENT>>></div>",
 		"title": "Page >>> Title",
@@ -115,7 +118,7 @@ func TestBlastRadiusBrowserCDPPolicyGateAndUntrustedBoundary(t *testing.T) {
 		MIMEType: "image/png",
 		Data:     "iVBORw==",
 	}
-	gotShot := app.postProcessOutput(ctx, "browser_cdp", nil, shot)
+	gotShot := app.PostProcessOutput(ctx, "browser_cdp", nil, shot)
 	preserved, ok := gotShot.(cdp.ScreenshotResult)
 	if !ok {
 		t.Fatalf("expected cdp.ScreenshotResult to be preserved intact, got %T", gotShot)
@@ -138,7 +141,7 @@ func TestBlastRadiusWebFetchAllowNetworkAndUntrustedBoundary(t *testing.T) {
 	cfg.DisableDesktop = true
 	cfg.AllowNetwork = false
 
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -147,11 +150,14 @@ func TestBlastRadiusWebFetchAllowNetworkAndUntrustedBoundary(t *testing.T) {
 	ctx := context.Background()
 
 	// Non-loopback URL must be blocked when AllowNetwork=false.
-	if _, err := app.callDevTools(ctx, "web_fetch", map[string]any{"url": "https://example.com"}); err == nil || !strings.Contains(err.Error(), "allow_network=false") {
+	if _, err := app.Dispatch().Call(ctx, "inspect", map[string]any{
+		"name": "web_fetch",
+		"args": map[string]any{"url": "https://example.com"},
+	}); err == nil || !strings.Contains(err.Error(), "allow_network=false") {
 		t.Fatalf("expected allow_network=false error for non-loopback web_fetch, got %v", err)
 	}
 
-	// Loopback URL remains allowed and goes through postProcessOutput untrusted boundary wrapping.
+	// Loopback URL remains allowed and goes through PostProcessOutput untrusted boundary wrapping.
 	res, err := app.Dispatch().Call(ctx, "inspect", map[string]any{
 		"name": "web_fetch",
 		"args": map[string]any{"url": srv.URL},
@@ -197,7 +203,7 @@ func TestBlastRadiusReloadConfigLiveReloadsPolicyFlags(t *testing.T) {
 	cfg.WorkspaceRoot = ws
 	cfg.DisableDesktop = true
 
-	app, err := New(cfg, true)
+	app, err := harness.New(cfg, true)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -209,18 +215,21 @@ func TestBlastRadiusReloadConfigLiveReloadsPolicyFlags(t *testing.T) {
 		t.Fatalf("expected initial AllowMachineRoute=false and AllowBrowserCDP=false")
 	}
 
-	// Flip both to true in config.toml and live-reload via callConfigReload.
+	// Flip both to true in config.toml and live-reload via config_reload.
 	updated := "allow_machine_route = true\nallow_browser_cdp = true\n"
 	if err := os.WriteFile(cfgPath, []byte(updated), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reloadRes, err := app.callConfigReload(ctx, "config_reload", nil)
+	reloadRes, err := app.Dispatch().Call(ctx, "act", map[string]any{
+		"name": "config_reload",
+		"args": map[string]any{},
+	})
 	if err != nil {
-		t.Fatalf("callConfigReload(enable): %v", err)
+		t.Fatalf("config_reload(enable): %v", err)
 	}
 	rm, ok := reloadRes.(map[string]any)
 	if !ok || rm["allow_machine_route"] != true || rm["allow_browser_cdp"] != true {
-		t.Fatalf("expected callConfigReload to report both flags true, got %#v", reloadRes)
+		t.Fatalf("expected config_reload to report both flags true, got %#v", reloadRes)
 	}
 	if !app.Config().AllowMachineRoute || !app.Config().AllowBrowserCDP {
 		t.Fatalf("expected live Config() to reflect AllowMachineRoute=true and AllowBrowserCDP=true")
@@ -233,7 +242,10 @@ func TestBlastRadiusReloadConfigLiveReloadsPolicyFlags(t *testing.T) {
 	if !ok || hm["allow_machine_route"] != true || hm["allow_browser_cdp"] != true {
 		t.Fatalf("expected Health to report both flags true, got %#v", healthRes)
 	}
-	if _, err := app.callMachineRoute(ctx, "machine_route", map[string]any{"action": "list"}); err != nil {
+	if _, err := app.Dispatch().Call(ctx, "inspect", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{"action": "list"},
+	}); err != nil {
 		t.Fatalf("expected machine_route to work after live reload, got %v", err)
 	}
 
@@ -247,7 +259,10 @@ func TestBlastRadiusReloadConfigLiveReloadsPolicyFlags(t *testing.T) {
 	if app.Config().AllowMachineRoute || app.Config().AllowBrowserCDP {
 		t.Fatalf("expected live Config() to reflect AllowMachineRoute=false and AllowBrowserCDP=false after reload")
 	}
-	if _, err := app.callMachineRoute(ctx, "machine_route", map[string]any{"action": "list"}); err == nil || !strings.Contains(err.Error(), "allow_machine_route=false") {
+	if _, err := app.Dispatch().Call(ctx, "inspect", map[string]any{
+		"name": "machine_route",
+		"args": map[string]any{"action": "list"},
+	}); err == nil || !strings.Contains(err.Error(), "allow_machine_route=false") {
 		t.Fatalf("expected machine_route to be blocked again after reload, got %v", err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
 
 func TestFileSearchSafeRegexHint(t *testing.T) {
@@ -145,22 +146,15 @@ func TestJobProgressCompactPeek(t *testing.T) {
 	})
 	jobID := started["id"].(string)
 
-	deadline := time.Now().Add(5 * time.Second)
 	var prog map[string]any
-	for time.Now().Before(deadline) {
+	testutil.WaitUntil(t, 5*time.Second, "job completion", func() bool {
 		prog = v020Call(t, app, "inspect", "job_progress", map[string]any{
 			"job_id":      jobID,
 			"tail_lines":  3,
 			"include_gpu": false,
 		})
-		if prog["status"] == "completed" {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if prog["status"] != "completed" {
-		t.Fatalf("job did not complete in time: %+v", prog)
-	}
+		return prog["status"] == "completed"
+	})
 	for _, bloated := range []string{"command", "tail", "artifact_paths", "checkpoint_paths", "metric_history"} {
 		if _, exists := prog[bloated]; exists {
 			t.Fatalf("job_progress should omit %q to stay low-token: %+v", bloated, prog)
