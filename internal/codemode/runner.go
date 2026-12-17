@@ -110,6 +110,9 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 	if rawPlan, hasPlan := args["plan"]; hasPlan && rawPlan != nil {
 		return r.callPlan(ctx, rawPlan, args)
 	}
+	if strings.TrimSpace(argutil.Str(args, "code", "")) == "" {
+		return nil, errors.New("code or plan is required for codemode")
+	}
 	if err := r.requireHostMode(); err != nil {
 		return nil, err
 	}
@@ -143,6 +146,8 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 
 	runErr := cmd.Run()
 	exitCode := exitCodeFromErr(runErr)
+	timedOut := runErr != nil && errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	canceled := runErr != nil && !timedOut && errors.Is(runCtx.Err(), context.Canceled)
 	outRaw := stdout.StringUTF8()
 	errRaw := stderr.StringUTF8()
 	outStr, outTrunc := formatOutput(outRaw, stdout.Truncated(), opts.maxOut)
@@ -153,6 +158,8 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 
 	res := map[string]any{
 		"ok":           exitCode == 0 && runErr == nil,
+		"timed_out":    timedOut,
+		"canceled":     canceled,
 		"language":     opts.lang,
 		"exit_code":    exitCode,
 		"tool_calls":   int(callsUsed.Load()),
@@ -160,6 +167,13 @@ func (r *Runner) Call(ctx context.Context, name string, args map[string]any) (an
 		"output":       outStr,
 		"stderr":       errStr,
 		"truncated":    outTrunc || errTrunc,
+	}
+	if timedOut {
+		res["error"] = fmt.Sprintf("codemode timed out after %ds", opts.timeoutSec)
+	} else if canceled {
+		res["error"] = "codemode canceled"
+	} else if runErr != nil && strings.TrimSpace(errStr) == "" {
+		res["error"] = runErr.Error()
 	}
 	if outTrunc || errTrunc {
 		if spillPath, spillErr := writeSpillFile(outRaw, errRaw, stdout.Truncated(), stderr.Truncated()); spillErr == nil {
@@ -228,7 +242,7 @@ func (r *Runner) hasTool(name string) bool {
 func parseCallOptions(args map[string]any, hasSwarm bool) (callOptions, error) {
 	code := argutil.Str(args, "code", "")
 	if strings.TrimSpace(code) == "" {
-		return callOptions{}, errors.New("code is required for codemode")
+		return callOptions{}, errors.New("code or plan is required for codemode")
 	}
 	selectCols, err := argutil.ParseStrSlice(args, "select")
 	if err != nil {
@@ -247,7 +261,7 @@ func parseCallOptions(args map[string]any, hasSwarm bool) (callOptions, error) {
 		code:       code,
 		timeoutSec: argutil.Int(args, "timeout_sec", defaultTimeoutSec, 1, maxTimeoutSec),
 		maxCalls:   argutil.Int(args, "max_tool_calls", defaultMaxCalls, 1, maxAllowedCalls),
-		maxOut:     argutil.Int(args, "max_output_chars", defaultMaxOutput, 512, maxAllowedOutput),
+		maxOut:     argutil.Int(args, "max_output_chars", defaultMaxOutput, 1, maxAllowedOutput),
 		vars:       initialVars,
 		selectCols: selectCols,
 		projectID:  strings.TrimSpace(argutil.Str(args, "project_id", "")),
@@ -261,7 +275,7 @@ func parseCallOptions(args map[string]any, hasSwarm bool) (callOptions, error) {
 		opts.lang = "js"
 		opts.runtime = rt
 		opts.evalFlag = "-e"
-		opts.harness = renderHarness(jsHarnessTemplate, hasSwarm)
+		opts.harness = renderHarness(jsHarnessTemplate, hasSwarm, len(initialVars) > 0)
 	case "py", "python", "python3":
 		if _, err := exec.LookPath("python3"); err != nil {
 			return callOptions{}, errors.New("python3 is required for Python codemode")
@@ -269,7 +283,7 @@ func parseCallOptions(args map[string]any, hasSwarm bool) (callOptions, error) {
 		opts.lang = "python"
 		opts.runtime = "python3"
 		opts.evalFlag = "-c"
-		opts.harness = renderHarness(pyHarnessTemplate, hasSwarm)
+		opts.harness = renderHarness(pyHarnessTemplate, hasSwarm, len(initialVars) > 0)
 	default:
 		return callOptions{}, fmt.Errorf("unsupported codemode language %q (use js or python)", rawLang)
 	}
@@ -341,7 +355,7 @@ func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *h
 			writeRPC(w, false, nil, "nested codemode calls are forbidden")
 			return
 		}
-		if int(callsUsed.Add(1)) > maxCalls {
+		if !reserveCallBudget(callsUsed, 1, maxCalls) {
 			writeRPC(w, false, nil, fmt.Sprintf("codemode max_tool_calls (%d) exceeded", maxCalls))
 			return
 		}
@@ -444,11 +458,16 @@ func exitCodeFromErr(err error) int {
 	return 1
 }
 
+const truncSuffix = "\n...[truncated]"
+
 func formatOutput(raw string, capTruncated bool, maxOut int) (string, bool) {
 	if !capTruncated && len(raw) <= maxOut {
 		return raw, false
 	}
-	return safefs.TruncateUTF8(raw, maxOut) + "\n...[truncated]", true
+	if maxOut <= len(truncSuffix) {
+		return safefs.TruncateUTF8(raw, maxOut), true
+	}
+	return safefs.TruncateUTF8(raw, maxOut-len(truncSuffix)) + truncSuffix, true
 }
 
 type spillPayload struct {
@@ -578,7 +597,7 @@ var harnessReplacer = strings.NewReplacer(
 	"__PIPELINE_PREV_HEADER__", pipelinePrevHeader,
 )
 
-func renderHarness(tmpl string, hasSwarm bool) string {
+func renderHarness(tmpl string, hasSwarm, hasInitialVars bool) string {
 	jsSwarm, jsParamNames, jsParamArgs := "", "", ""
 	pySwarm, pyNS := "", ""
 	if hasSwarm {
@@ -588,12 +607,17 @@ func renderHarness(tmpl string, hasSwarm bool) string {
 		pySwarm = pySwarmHelpers
 		pyNS = "    \"agent\": agent,\n    \"pipeline\": pipeline,\n"
 	}
+	pySeedVars := "False"
+	if hasInitialVars {
+		pySeedVars = "True"
+	}
 	expanded := strings.NewReplacer(
 		"__JS_SWARM_HELPERS__", jsSwarm,
 		"__JS_SWARM_PARAM_NAMES__", jsParamNames,
 		"__JS_SWARM_PARAM_ARGS__", jsParamArgs,
 		"__PY_SWARM_HELPERS__", pySwarm,
 		"__PY_SWARM_NS__", pyNS,
+		"__PY_SEED_VARS__", pySeedVars,
 	).Replace(tmpl)
 	return harnessReplacer.Replace(expanded)
 }
@@ -616,8 +640,24 @@ async function rpc(payload) {
 }
 
 const outputs = [];
+function _assertSerializable(val) {
+  if (val === vars) {
+    throw new Error("cannot serialize vars helper directly; use await vars.all() or await vars.get(key)");
+  }
+  if (val !== null && (typeof val === "object" || typeof val === "function") && typeof val.then === "function") {
+    throw new Error("cannot serialize an unawaited Promise/thenable; await it before passing to text() or returning");
+  }
+}
 function text(val) {
-  outputs.push(typeof val === "string" ? val : JSON.stringify(val, null, 2));
+  if (typeof val === "string") {
+    outputs.push(val);
+    return;
+  }
+  _assertSerializable(val);
+  outputs.push(JSON.stringify(val, (_, v) => {
+    _assertSerializable(v);
+    return v;
+  }, 2));
 }
 
 const tools = new Proxy({}, {
@@ -672,20 +712,68 @@ async function when(cond, fn, fallback) {
   if (ok) return typeof fn === "function" ? await fn() : fn;
   return typeof fallback === "function" ? await fallback() : fallback;
 }
-async function selectFields(value, fields) {
-  return rpc({ action: "select", value, fields: fields || [] });
+function _normalizeFields(fields) {
+  if (!Array.isArray(fields) || fields.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const f of fields) {
+    if (typeof f !== "string") continue;
+    const trimmed = f.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  out.sort();
+  return out;
 }
+function _projectObject(src, cleaned) {
+  const out = {};
+  for (const field of cleaned) {
+    const parts = field.split(".");
+    let cur = src;
+    let found = true;
+    for (const part of parts) {
+      if (cur === null || typeof cur !== "object" || Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, part)) {
+        found = false;
+        break;
+      }
+      cur = cur[part];
+    }
+    if (!found) continue;
+    let dst = out;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const key = parts[i];
+      if (!dst[key] || typeof dst[key] !== "object" || Array.isArray(dst[key])) {
+        dst[key] = {};
+      }
+      dst = dst[key];
+    }
+    dst[parts[parts.length - 1]] = cur;
+  }
+  return out;
+}
+function _projectValue(value, cleaned) {
+  if (Array.isArray(value)) return value.map((item) => _projectValue(item, cleaned));
+  if (value !== null && typeof value === "object") return _projectObject(value, cleaned);
+  return value;
+}
+function selectFields(value, fields) {
+  const cleaned = _normalizeFields(fields);
+  if (cleaned.length === 0) return value;
+  return _projectValue(value, cleaned);
+}
+const select = selectFields;
 
 (async () => {
   const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
   const fn = new AsyncFunction(
     "tools", "text", "listTools", "searchTools", "describeTool", "parallel",
-    "parallelRead", "vars", "when", "selectFields"__JS_SWARM_PARAM_NAMES__,
+    "parallelRead", "vars", "when", "selectFields", "select"__JS_SWARM_PARAM_NAMES__,
     USER_CODE
   );
   const ret = await fn(
     tools, text, listTools, searchTools, describeTool, parallel,
-    parallelRead, vars, when, selectFields__JS_SWARM_PARAM_ARGS__
+    parallelRead, vars, when, selectFields, select__JS_SWARM_PARAM_ARGS__
   );
   if (ret !== undefined) text(ret);
   if (outputs.length > 0) process.stdout.write(outputs.join("\n"));
@@ -767,15 +855,38 @@ def parallel_read(paths, max_concurrency=0, tool="file_read", start_line=None, e
     if project_id is not None: merged_args["project_id"] = project_id
     return _rpc({"action": "parallel_read", "name": tool, "paths": list(paths or []), "max_concurrency": max_concurrency, "args": merged_args})
 
-class _Vars:
-    def set(self, key, value):
-        return _rpc({"action": "var_set", "key": key, "value": value})
-    def get(self, key):
-        return _rpc({"action": "var_get", "key": key})
-    def all(self):
-        return _rpc({"action": "var_all"})
+class _Vars(dict):
+    def __init__(self, seed=False):
+        super().__init__()
+        if seed:
+            initial = _rpc({"action": "var_all"})
+            if isinstance(initial, dict):
+                super().update(initial)
 
-vars_store = _Vars()
+    def set(self, key, value):
+        res = _rpc({"action": "var_set", "key": key, "value": value})
+        super().__setitem__(str(key).strip(), value)
+        return res
+
+    def __setitem__(self, key, value):
+        self.set(key, value)
+
+    def update(self, *args, **kwargs):
+        for k, v in dict(*args, **kwargs).items():
+            self.set(k, v)
+
+    def get(self, key, default=None):
+        val = _rpc({"action": "var_get", "key": key})
+        return default if val is None else val
+
+    def all(self):
+        snap = _rpc({"action": "var_all"})
+        if isinstance(snap, dict):
+            super().clear()
+            super().update(snap)
+        return snap
+
+vars_store = _Vars(__PY_SEED_VARS__)
 
 def when(cond, fn, fallback=None):
     ok = cond() if callable(cond) else bool(cond)
@@ -797,6 +908,7 @@ ns = {
     "vars": vars_store,
     "when": when,
     "select_fields": select_fields,
+    "select": select_fields,
 __PY_SWARM_NS__
 }
 exec(compile(USER_CODE, "<codemode>", "exec"), ns)

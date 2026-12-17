@@ -485,7 +485,7 @@ func HarnessCatalog(defaultTimeout int, executionMode ...config.ExecutionMode) [
 		actions(signature("checkpoint", "checkpoint_manage", "Create, list, restore, or delete lightweight checkpoints of workspace-confined regular files for safe rollback (directories are not supported; auto-checkpoints are skipped for out-of-workspace host edits).", false,
 			d("action", "list"), s("project_id"), s("checkpoint_id"), s("label"), csvArray("paths", 0)),
 			"list", "create restore delete"),
-		signature("codemode", "codemode", "Execute a Pi-style JavaScript (Bun/Node), Python, or declarative JSON plan orchestrating harness tools via `tools.<name>(args)`, `vars`, `parallelRead()`, `select()`, `parallel()`, and `pipeline()` in one turn.", false,
+		signature("codemode", "codemode", "Execute a Pi-style JavaScript (Bun/Node), Python, or declarative JSON plan orchestrating harness tools via `tools.<name>(args)`, `vars`, `parallelRead()`/`parallel_read()`, `selectFields()`/`select_fields()` (alias `select()`), `when()`, and `parallel()` in one turn.", false,
 			s("project_id"), s("code"), optional("plan", "object"), optional("vars", "object"), csvArray("select", 0), d("language", "js"), d("timeout_sec", 60), d("max_tool_calls", 64), d("max_output_chars", 16000)),
 		actions(signature("piext", "pi_extensions", "Inspect, verify package compatibility, install/update/remove packages (npm, git, local), or invoke native Pi extension tools and commands.", false,
 			d("action", "status"), s("name"), s("source"), s("path"), optional("args", "object").withAlias("args_json", true)),

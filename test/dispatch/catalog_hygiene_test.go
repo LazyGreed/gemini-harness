@@ -144,6 +144,20 @@ func TestCatalogHygieneAndAliases(t *testing.T) {
 	if arg, ok := shfOp.Arguments["full"]; !ok || arg.Type != "boolean" || arg.Default != false {
 		t.Errorf("session_handoff full invalid: %+v", arg)
 	}
+
+	// 11. codemode description advertises real helpers (no pruned pipeline()).
+	cmodeOp, ok := d.CatalogOperation("codemode")
+	if !ok {
+		t.Fatalf("missing catalog operation %q", "codemode")
+	}
+	if strings.Contains(cmodeOp.Description, "pipeline()") {
+		t.Errorf("codemode catalog description must not advertise pruned pipeline(): %q", cmodeOp.Description)
+	}
+	for _, want := range []string{"selectFields()", "select_fields()", "select()"} {
+		if !strings.Contains(cmodeOp.Description, want) {
+			t.Errorf("codemode catalog description missing %q: %q", want, cmodeOp.Description)
+		}
+	}
 }
 
 func TestDescribeCompactTruncationAndActionSchemas(t *testing.T) {

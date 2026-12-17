@@ -311,6 +311,9 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 ### `codemode`
 - **Access:** Mutating (`act`)
 - **Purpose:** Orchestrate multi-step tool calls inside a single MCP round-trip using either a JS/Python script over an ephemeral loopback RPC bridge or a declarative JSON `plan`.
+- **Script Helpers:**
+  - **JS:** `tools.<name>(args)`, `vars` (`await vars.set/get/all()`), `parallelRead()`, `selectFields()` (alias `select()`), `when()`, `parallel()`, `text()`, `listTools()`, `searchTools()`, `describeTool()`.
+  - **Python:** `tools.<name>(args)`, `vars` (`dict` subclass with `set/get/all()`), `parallel_read()`, `select_fields()` (alias `select()`), `when()`, `parallel()`, `text()`, `list_tools()`, `search_tools()`, `describe_tool()`.
 - **Arguments:**
   - `project_id` (string): Target project ID.
   - `code` (string): Script source (`language="js"` or `"python"`).
@@ -320,7 +323,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `language` (string, default `"js"`): Script runtime.
   - `timeout_sec` (int, default `60`): Total execution budget.
   - `max_tool_calls` (int, default `64`): Maximum sub-calls permitted.
-  - `max_output_chars` (int, default `16000`): Returned output budget.
+  - `max_output_chars` (int, default `16000`, range `1`..`64000`): Returned output budget.
 
 ### `adaptive_plan`
 - **Access:** Read-only (`inspect`)

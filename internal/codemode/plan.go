@@ -119,6 +119,8 @@ type StepResult struct {
 // PlanResult captures the final outcome of Runner.RunPlan.
 type PlanResult struct {
 	OK          bool           `json:"ok"`
+	TimedOut    bool           `json:"timed_out,omitempty"`
+	Canceled    bool           `json:"canceled,omitempty"`
 	ToolCalls   int            `json:"tool_calls"`
 	DurationSec float64        `json:"duration_sec"`
 	Steps       []StepResult   `json:"steps"`
@@ -221,7 +223,7 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 			}
 			if tool == "codemode" {
 				stepErr = errors.New("nested codemode calls are forbidden")
-			} else if int(callsUsed.Add(1)) > maxCalls {
+			} else if !reserveCallBudget(&callsUsed, 1, maxCalls) {
 				stepErr = fmt.Errorf("%w (%d)", ErrBudgetExceeded, maxCalls)
 			} else {
 				resolvedArgs := vars.InterpolateMap(step.Args)
@@ -278,9 +280,22 @@ func (r *Runner) RunPlan(ctx context.Context, plan Plan) (*PlanResult, error) {
 		}
 	}
 
+	ctxErr := runCtx.Err()
+	timedOut := !planOK && errors.Is(ctxErr, context.DeadlineExceeded)
+	canceled := !planOK && !timedOut && errors.Is(ctxErr, context.Canceled)
+	if !planOK && planErrMsg == "" {
+		if timedOut {
+			planErrMsg = fmt.Sprintf("codemode plan timed out after %ds", timeoutSec)
+		} else if canceled {
+			planErrMsg = "codemode plan canceled"
+		}
+	}
+
 	finalOut := SelectFields(lastOutput, plan.Select)
 	return &PlanResult{
 		OK:          planOK,
+		TimedOut:    timedOut,
+		Canceled:    canceled,
 		ToolCalls:   int(callsUsed.Load()),
 		DurationSec: time.Since(started).Seconds(),
 		Steps:       results,
@@ -312,8 +327,7 @@ func (r *Runner) executeParallelReads(
 
 	// Reserve budget up front so parallel reads cannot overshoot max_tool_calls.
 	needed := int32(len(paths))
-	if int(callsUsed.Add(needed)) > maxCalls {
-		callsUsed.Add(-needed)
+	if !reserveCallBudget(callsUsed, needed, maxCalls) {
 		return nil, fmt.Errorf("%w (%d): parallel read of %d paths exceeds remaining budget", ErrBudgetExceeded, maxCalls, len(paths))
 	}
 
@@ -380,6 +394,21 @@ func parsePlanArg(raw any) (Plan, error) {
 		return Plan{}, fmt.Errorf("%w: decode plan: %w", ErrInvalidPlan, err)
 	}
 	return plan, nil
+}
+
+func reserveCallBudget(callsUsed *atomic.Int32, needed int32, maxCalls int) bool {
+	if needed <= 0 {
+		return true
+	}
+	for {
+		cur := callsUsed.Load()
+		if int(cur)+int(needed) > maxCalls {
+			return false
+		}
+		if callsUsed.CompareAndSwap(cur, cur+needed) {
+			return true
+		}
+	}
 }
 
 func clampBudget(val, def, lo, hi int) int {
