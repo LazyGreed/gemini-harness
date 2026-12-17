@@ -185,7 +185,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `project_id` (string): Target project ID.
   - `checkpoint_id` (string): Snapshot identifier for `restore` or `delete`.
   - `label` (string): Human label for `create`.
-  - `paths` (string[]): Specific files or directories to snapshot.
+  - `paths` (string[]): Workspace-confined regular files to snapshot (relative or in-workspace absolute paths; directories, symlinks, `.git`/`.harness`/`.wt`, and outside-workspace paths are rejected even in `host` mode; auto-checkpoints are skipped for out-of-workspace edits in `host` mode).
 
 ---
 

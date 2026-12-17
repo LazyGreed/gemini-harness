@@ -46,6 +46,7 @@ type Checkpoint = Manifest
 // Manager stores and restores workspace file snapshots under .harness/private/checkpoints.
 type Manager struct {
 	root          string
+	rawRoot       string
 	dir           string
 	mu            sync.Mutex
 	lastCreatedAt time.Time
@@ -60,11 +61,13 @@ func New(workspaceRoot string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
+	rawRoot := filepath.Clean(abs)
+	canonical := rawRoot
+	if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+		canonical = resolved
 	}
-	dir := filepath.Join(abs, ".harness", "private", "checkpoints")
-	return &Manager{root: abs, dir: dir}, nil
+	dir := filepath.Join(canonical, ".harness", "private", "checkpoints")
+	return &Manager{root: canonical, rawRoot: rawRoot, dir: dir}, nil
 }
 
 // Call dispatches checkpoint_manage tool actions.
@@ -124,8 +127,9 @@ func (m *Manager) List() ([]Manifest, error) {
 	return out, nil
 }
 
-// Create snapshots the specified workspace-relative paths into a manual checkpoint.
-// Non-existent target paths are recorded with Existed: false so Restore removes newly created files.
+// Create snapshots the specified workspace-confined file paths (relative or in-workspace absolute)
+// into a manual checkpoint. Non-existent target paths are recorded with Existed: false so Restore
+// removes newly created files.
 func (m *Manager) Create(label string, paths []string) (Checkpoint, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -160,7 +164,7 @@ func (m *Manager) create(label string, paths []string) (any, error) {
 
 func (m *Manager) createLocked(label string, paths []string, auto bool) (Checkpoint, error) {
 	if len(paths) == 0 {
-		return Checkpoint{}, errors.New("paths must contain at least one workspace-relative file")
+		return Checkpoint{}, errors.New("paths must contain at least one workspace-confined file")
 	}
 	if len(paths) > 100 {
 		return Checkpoint{}, errors.New("checkpoint supports at most 100 files")
@@ -392,8 +396,31 @@ func (m *Manager) delete(id string) (any, error) {
 }
 
 func (m *Manager) resolveFile(raw string) (string, string, error) {
-	cleaned, err := safefs.ValidateRelativePath(raw, ".wt")
+	if strings.ContainsRune(raw, 0) {
+		return "", "", fmt.Errorf("%w: NUL byte", safefs.ErrInvalidPath)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("%w: empty path", safefs.ErrInvalidPath)
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return "", "", workspaceConfinedError(raw)
+	}
+
+	relInput := trimmed
+	if filepath.IsAbs(trimmed) {
+		rel, ok := m.relInWorkspace(trimmed)
+		if !ok {
+			return "", "", workspaceConfinedError(raw)
+		}
+		relInput = rel
+	}
+
+	cleaned, err := safefs.ValidateRelativePath(relInput, ".wt")
 	if err != nil {
+		if errors.Is(err, safefs.ErrPathEscape) {
+			return "", "", workspaceConfinedError(raw)
+		}
 		return "", "", err
 	}
 	// Reject direct symlink targets before resolving symlinks.
@@ -403,13 +430,33 @@ func (m *Manager) resolveFile(raw string) (string, string, error) {
 	}
 	canonical, err := safefs.ResolveRelative(m.root, cleaned, ".wt")
 	if err != nil {
+		if errors.Is(err, safefs.ErrPathEscape) {
+			return "", "", workspaceConfinedError(raw)
+		}
 		return "", "", err
 	}
 	canonRel, err := filepath.Rel(m.root, canonical)
 	if err != nil || !filepath.IsLocal(canonRel) {
-		return "", "", fmt.Errorf("%w: %q", safefs.ErrPathEscape, raw)
+		return "", "", workspaceConfinedError(raw)
 	}
 	return canonical, canonRel, nil
+}
+
+func (m *Manager) relInWorkspace(absPath string) (string, bool) {
+	clean := filepath.Clean(absPath)
+	if rel, err := filepath.Rel(m.root, clean); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+		return rel, true
+	}
+	if m.rawRoot != "" && m.rawRoot != m.root {
+		if rel, err := filepath.Rel(m.rawRoot, clean); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+			return rel, true
+		}
+	}
+	return "", false
+}
+
+func workspaceConfinedError(raw string) error {
+	return fmt.Errorf("%w: checkpoints are strictly workspace-confined (even in host mode); %q is outside workspace root", safefs.ErrPathEscape, raw)
 }
 
 func validateID(id string) error {
