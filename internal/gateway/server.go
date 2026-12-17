@@ -97,6 +97,8 @@ func New(cfg Config) (*Server, error) {
 			"https://oauth-redirect.googleusercontent.com/r/gemini-harness",
 			"https://oauth-redirect.googleusercontent.com/a/gemini-harness",
 			"https://chatgpt.com/connector_platform_oauth_redirect",
+			"https://claude.ai/api/mcp/auth_callback",
+			"https://claude.com/api/mcp/auth_callback",
 		}
 	}
 	for _, uri := range s.cfg.StaticRedirectURIs {
@@ -191,7 +193,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.googleMetadata(w)
 	case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
 		oauth.WriteJSON(w, http.StatusOK, oauth.ProtectedResourceMetadata(s.publicURL))
-	case "/.well-known/oauth-authorization-server":
+	case "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp":
 		s.authorityMetadata(w)
 	case "/register":
 		s.register(w, r)
@@ -208,13 +210,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func routeMethods(path string) string {
 	switch path {
-	case "/mcp", "/register", "/token", "/revoke":
+	case "/mcp":
+		return "GET, POST, DELETE"
+	case "/register", "/token", "/revoke":
 		return http.MethodPost
 	case "/oauth/consent":
 		return "GET, POST"
 	case "/healthz", "/authorize", "/.well-known/google-connected-apps",
 		"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
-		"/.well-known/oauth-authorization-server":
+		"/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp":
 		return http.MethodGet
 	default:
 		return ""
@@ -243,6 +247,9 @@ func (s *Server) allowedOrigin(raw, path string) bool {
 	}
 	switch u.String() {
 	case "https://gemini.google.com", "https://aistudio.google.com", "https://chatgpt.com":
+		return true
+	}
+	if oauth.IsClaudeOrigin(u.String()) {
 		return true
 	}
 	return u.Scheme == "http" && oauth.IsPrimaryLoopbackHost(u.Hostname())

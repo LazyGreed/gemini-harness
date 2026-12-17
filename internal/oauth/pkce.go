@@ -13,13 +13,14 @@ import (
 )
 
 const (
-	ScopeMCP     = "mcp"
-	GrantCode    = "authorization_code"
-	GrantRefresh = "refresh_token"
-	GrantClient  = "client_credentials"
-	AuthPost     = "client_secret_post"
-	AuthBasic    = "client_secret_basic"
-	AuthNone     = "none"
+	ScopeMCP      = "mcp"
+	ScopeClaudeAI = "claudeai"
+	GrantCode     = "authorization_code"
+	GrantRefresh  = "refresh_token"
+	GrantClient   = "client_credentials"
+	AuthPost      = "client_secret_post"
+	AuthBasic     = "client_secret_basic"
+	AuthNone      = "none"
 
 	MaxOAuthBody = 32 << 10
 	MaxDCRBody   = 8 << 10
@@ -138,13 +139,44 @@ func ChatGPTRedirect(raw string) (*url.URL, bool) {
 	return u, err == nil
 }
 
+// IsClaudeRedirectHost reports whether host is an exact Claude OAuth callback host.
+func IsClaudeRedirectHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "claude.ai", "claude.com":
+		return true
+	default:
+		return false
+	}
+}
+
+// ClaudeRedirect validates an exact Claude connector OAuth callback URL:
+//   - https://claude.ai/api/mcp/auth_callback
+//   - https://claude.com/api/mcp/auth_callback
+func ClaudeRedirect(raw string) (*url.URL, bool) {
+	if raw == "" || len(raw) > 2048 || strings.ContainsAny(raw, "#\\ \t\r\n") {
+		return nil, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || !IsClaudeRedirectHost(u.Host) {
+		return nil, false
+	}
+	if u.EscapedPath() != "/api/mcp/auth_callback" {
+		return nil, false
+	}
+	_, err = url.ParseQuery(u.RawQuery)
+	return u, err == nil
+}
+
 // TrustedRedirect validates an exact trusted OAuth callback URL
-// (Google Connected Apps or ChatGPT connector callbacks).
+// (Google Connected Apps, ChatGPT connector, or Claude connector callbacks).
 func TrustedRedirect(raw string) (*url.URL, bool) {
 	if u, ok := GoogleRedirect(raw); ok {
 		return u, true
 	}
-	return ChatGPTRedirect(raw)
+	if u, ok := ChatGPTRedirect(raw); ok {
+		return u, true
+	}
+	return ClaudeRedirect(raw)
 }
 
 // IsGoogleOrigin reports whether origin is an allowed Google web origin for OAuth/MCP CORS.
@@ -157,9 +189,18 @@ func IsGoogleOrigin(origin string) bool {
 	return host == "gemini.google.com" || host == "aistudio.google.com" || IsGoogleRedirectHost(host)
 }
 
+// IsClaudeOrigin reports whether origin is an allowed Claude web origin for OAuth/MCP CORS.
+func IsClaudeOrigin(origin string) bool {
+	u, ok := ParseOrigin(origin)
+	if !ok || u.Scheme != "https" || u.Port() != "" {
+		return false
+	}
+	return IsClaudeRedirectHost(u.Hostname())
+}
+
 // IsTrustedOrigin reports whether origin is an allowed web client origin for OAuth/MCP CORS.
 func IsTrustedOrigin(origin string) bool {
-	if IsGoogleOrigin(origin) {
+	if IsGoogleOrigin(origin) || IsClaudeOrigin(origin) {
 		return true
 	}
 	u, ok := ParseOrigin(origin)
@@ -197,10 +238,26 @@ func IsTrustedRedirectURI(rawURI string, allowLoopback, allowGeminiHost bool) bo
 	return false
 }
 
-// RequestedScope reports whether raw is empty or specifies only the "mcp" scope.
+// RequestedScope reports whether raw is empty or specifies only supported MCP scopes
+// ("mcp" and optional client compatibility scopes such as "claudeai").
 func RequestedScope(raw string) bool {
 	fields := strings.Fields(raw)
-	return len(fields) == 0 || (len(fields) == 1 && fields[0] == ScopeMCP)
+	if len(fields) == 0 {
+		return true
+	}
+	seen := make(map[string]bool, len(fields))
+	for _, field := range fields {
+		switch field {
+		case ScopeMCP, ScopeClaudeAI:
+			if seen[field] {
+				return false
+			}
+			seen[field] = true
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ExtractClientCredentials separates HTTP Basic Auth credentials from form parameters.

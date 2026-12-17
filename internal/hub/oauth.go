@@ -232,7 +232,7 @@ func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 			w.Header().Add("Vary", "Origin")
 			if s.allowedCORSOrigin(origin) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
+				w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")
 			} else if r.Method == http.MethodOptions {
 				http.Error(w, "Origin not allowed", http.StatusForbidden)
 				return true
@@ -240,8 +240,8 @@ func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 		}
 		if r.Method == http.MethodOptions {
 			if origin != "" && s.allowedCORSOrigin(origin) {
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return true
@@ -256,7 +256,7 @@ func (s *Server) handleOAuthRoute(w http.ResponseWriter, r *http.Request) bool {
 		oauth.NoStore(w)
 		oauth.WriteJSON(w, http.StatusOK, oauth.ProtectedResourceMetadata(pub))
 		return true
-	case "/.well-known/oauth-authorization-server":
+	case "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp":
 		oauth.NoStore(w)
 		oauth.WriteJSON(w, http.StatusOK, oauth.AuthorizationServerMetadata(pub, []string{oauth.GrantCode, oauth.GrantRefresh}))
 		return true

@@ -221,12 +221,12 @@ func ApplyCORS(w http.ResponseWriter, r *http.Request, allowedMethods string, al
 	w.Header().Add("Vary", "Origin")
 	if len(origins) == 1 {
 		w.Header().Set("Access-Control-Allow-Origin", origins[0])
-		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate")
+		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")
 	}
 	if r.Method == http.MethodOptions && len(origins) == 1 &&
 		MethodAllowed(allowedMethods, r.Header.Get("Access-Control-Request-Method")) {
 		w.Header().Set("Access-Control-Allow-Methods", allowedMethods)
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	}

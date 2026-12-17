@@ -343,9 +343,13 @@ func (s *Server) reserveConsentAttempt(r *http.Request, key, ip string) (Consent
 // RenderConsent renders the OAuth operator consent HTML page with validated form-action CSP.
 func RenderConsent(w http.ResponseWriter, status int, request, csrf string, p ConsentGrantRecord, c ClientRecord, message string) {
 	policy := consentPolicy
-	if callback, ok := oauth.TrustedRedirect(p.Redirect); ok {
-		// Chromium applies form-action to the callback reached after the form POST redirects.
-		policy += " " + callback.Scheme + "://" + strings.ToLower(callback.Host)
+	if oauth.IsTrustedRedirectURI(p.Redirect, true, false) {
+		if callback, err := url.Parse(p.Redirect); err == nil && callback.Scheme != "" && callback.Host != "" {
+			if origin, ok := oauth.ParseOrigin(strings.ToLower(callback.Scheme) + "://" + strings.ToLower(callback.Host)); ok {
+				// Chromium applies form-action to the callback reached after the form POST redirects.
+				policy += " " + origin.String()
+			}
+		}
 	}
 	// Browsers send Origin: null on form POSTs from a no-referrer document.
 	w.Header().Set("Referrer-Policy", "strict-origin")

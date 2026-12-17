@@ -173,7 +173,7 @@ func (r *Registration) validate() error {
 		return oauth.BadRequest("invalid_redirect_uri", "One to eight trusted callback URLs are required")
 	}
 	for _, redirect := range r.Redirects {
-		if _, ok := oauth.TrustedRedirect(redirect); !ok {
+		if !oauth.IsTrustedRedirectURI(redirect, true, false) {
 			return oauth.BadRequest("invalid_redirect_uri", "Callback URL is outside the trusted allowlist")
 		}
 	}
@@ -181,10 +181,7 @@ func (r *Registration) validate() error {
 		r.AuthMethod = AuthBasic
 	}
 	if r.Grants == nil {
-		r.Grants = []string{GrantCode}
-		if r.AuthMethod != AuthNone {
-			r.Grants = append(r.Grants, GrantRefresh)
-		}
+		r.Grants = []string{GrantCode, GrantRefresh}
 	}
 	if r.ResponseTypes == nil {
 		r.ResponseTypes = []string{"code"}
@@ -203,8 +200,7 @@ func (r *Registration) validate() error {
 }
 
 func (c ClientRecord) allowsRedirect(uri string) bool {
-	_, ok := oauth.TrustedRedirect(uri)
-	return ok && slices.Contains(c.Redirects, uri)
+	return oauth.IsTrustedRedirectURI(uri, true, false) && slices.Contains(c.Redirects, uri)
 }
 
 func (s *Server) lookupClient(data OAuthState, id string) (ClientRecord, bool) {

@@ -412,15 +412,18 @@ func TestMCPHTTPChecksBeforeToolEffects(t *testing.T) {
 	}
 	expectStatus(t, request(s, http.MethodGet, "/healthz", "", map[string]string{"Host": "mcp-alt.example:8765"}), 200)
 
-	for _, method := range []string{http.MethodGet, http.MethodDelete, http.MethodPut} {
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
 		w := request(s, method, "/mcp", "", map[string]string{
 			"Authorization": "Bearer " + bearer, "Host": "[::1]:8765", "RemoteAddr": "[::1]:49439",
 		})
 		expectStatus(t, w, http.StatusMethodNotAllowed)
-		if w.Header().Get("Allow") != "POST" || w.Header().Get("Mcp-Session-Id") != "" {
+		if w.Header().Get("Allow") != "GET, POST, DELETE" || w.Header().Get("Mcp-Session-Id") != "" {
 			t.Fatal("invalid method response or session")
 		}
 	}
+	expectStatus(t, request(s, http.MethodDelete, "/mcp", "", map[string]string{
+		"Authorization": "Bearer " + bearer, "Host": "[::1]:8765", "RemoteAddr": "[::1]:49439",
+	}), http.StatusNoContent)
 	preflight := request(s, http.MethodOptions, "/mcp", "", map[string]string{
 		"Origin": "https://gemini.google.com", "Access-Control-Request-Method": "POST",
 	})
@@ -433,8 +436,8 @@ func TestMCPHTTPChecksBeforeToolEffects(t *testing.T) {
 		key, value string
 		status     int
 	}{
-		{"Accept", "application/json", 406},
-		{"Accept", "*/*, application/json;q=0", 406},
+		{"Accept", "*/*, application/json;q=0, text/event-stream;q=0", 406},
+		{"Accept", "text/plain", 406},
 		{"MCP-Protocol-Version", "2028-01-01", 400},
 		{"Content-Type", "text/plain", 415},
 	} {

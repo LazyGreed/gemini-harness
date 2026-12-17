@@ -400,7 +400,7 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 			}
 		}
 	}
-	for _, uri := range []string{"http://127.0.0.1:49123/callback", "https://evil.example/r/a",
+	for _, uri := range []string{"http://127.0.0.2:49123/callback", "http://127.0.0.1.evil.example/callback", "https://evil.example/r/a",
 		"https://oauth-redirect.googleusercontent.com:443/r/a", "https://oauth-redirect.googleusercontent.com/r/%2e%2e/a",
 		"https://oauth-redirect.googleusercontent.com/r/", "https://oauth-redirect.googleusercontent.com@evil.example/r/a",
 		"https://oauth-redirect.googleusercontent.com/r/a#fragment"} {
@@ -416,8 +416,8 @@ func TestOAuthRedirectAndClientRejection(t *testing.T) {
 		t.Fatal("public PKCE DCR with refresh_token failed or unexpectedly received a client secret")
 	}
 	c := registerTestClient(t, s, testCallback, gateway.AuthNone)
-	if c.Secret != "" || len(c.Grants) != 1 || c.Grants[0] != gateway.GrantCode {
-		t.Fatal("public DCR unexpectedly received credentials or refresh access")
+	if c.Secret != "" || len(c.Grants) != 2 || c.Grants[0] != gateway.GrantCode || c.Grants[1] != gateway.GrantRefresh {
+		t.Fatalf("public DCR default grants = %v, secret=%q; want [authorization_code refresh_token] with no secret", c.Grants, c.Secret)
 	}
 	creds, _ := s.Credentials()
 	for _, id := range []string{c.ID, creds["client_id"]} {

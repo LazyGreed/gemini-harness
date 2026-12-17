@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/LazyGreed/gemini-harness/internal/oauth"
@@ -403,13 +404,26 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
+	switch r.Method {
+	case http.MethodDelete:
+		versions := r.Header.Values("MCP-Protocol-Version")
+		if len(versions) > 1 || (len(versions) == 1 && !supportedProtocol(versions[0])) {
+			rpcError(w, http.StatusBadRequest, nil, -32600, "Unsupported MCP-Protocol-Version")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodGet:
+		s.serveSSEStream(w, r)
+		return
+	case http.MethodPost:
+	default:
+		w.Header().Set("Allow", "GET, POST, DELETE")
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if !acceptsMCP(r.Header.Values("Accept")) {
-		rpcError(w, http.StatusNotAcceptable, nil, -32000, "Accept must allow application/json and text/event-stream")
+		rpcError(w, http.StatusNotAcceptable, nil, -32000, "Accept must allow application/json or text/event-stream")
 		return
 	}
 	if !oauth.HasContentType(r, "application/json") {
@@ -539,14 +553,14 @@ func (s *Server) grantsChanged(before os.FileInfo, beforeErr error) bool {
 }
 
 func supportedProtocol(version string) bool {
-	return version == currentProtocol || version == "2025-06-18" || version == "2025-03-26"
+	return version == currentProtocol || version == "2025-06-18" || version == "2025-03-26" || version == "2024-11-05"
 }
 
 func acceptsMCP(values []string) bool {
 	if len(values) == 0 {
 		return true
 	}
-	return acceptsMedia(values, "application/json") && acceptsMedia(values, "text/event-stream")
+	return acceptsMedia(values, "application/json") || acceptsMedia(values, "text/event-stream")
 }
 
 func acceptsMedia(values []string, want string) bool {
@@ -1141,6 +1155,60 @@ func (s *Server) unregisterSSE(sse *sseResponder) {
 	st.mu.Lock()
 	delete(st.streams, sse)
 	st.mu.Unlock()
+}
+
+const sseKeepaliveInterval = 25 * time.Second
+
+func (s *Server) serveSSEStream(w http.ResponseWriter, r *http.Request) {
+	if !acceptsEventStream(r.Header.Values("Accept")) {
+		w.Header().Set("Allow", "GET, POST, DELETE")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	versions := r.Header.Values("MCP-Protocol-Version")
+	if len(versions) > 1 || (len(versions) == 1 && !supportedProtocol(versions[0])) {
+		rpcError(w, http.StatusBadRequest, nil, -32600, "Unsupported MCP-Protocol-Version")
+		return
+	}
+	flusher, canFlush := w.(http.Flusher)
+	if !canFlush {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	sse := newSSEResponder(w, flusher, nil)
+	s.registerSSE(sse)
+	defer func() {
+		sse.close()
+		s.unregisterSSE(sse)
+	}()
+	sse.emitComment("keepalive")
+	ticker := time.NewTicker(sseKeepaliveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			sse.emitComment("keepalive")
+		}
+	}
+}
+
+func (r *sseResponder) emitComment(comment string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.startLocked()
+	_, _ = r.w.Write([]byte(": " + comment + "\n\n"))
+	r.flusher.Flush()
+}
+
+func (r *sseResponder) close() {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
 }
 
 func (r *sseResponder) emitNotification(method string) {
