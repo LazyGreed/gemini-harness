@@ -146,6 +146,7 @@ func buildToolSpec(name string, readOnly bool, description string, schema Schema
 		return ToolSpec{}, fmt.Errorf("missing CUA properties for %s", name)
 	}
 	properties["task_id"] = map[string]any{"type": "string", "description": "Optional harness task association for desktop evidence."}
+	properties["intent"] = map[string]any{"type": "string", "description": "Optional human-readable intent explaining why this desktop action is being performed, persisted in desktop evidence."}
 	sel := SelectorFor(name)
 	for key, raw := range properties {
 		shape, ok := raw.(map[string]any)

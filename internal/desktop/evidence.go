@@ -19,6 +19,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LazyGreed/gemini-harness/internal/argutil"
 )
 
 type taskIDKey struct{}
@@ -33,6 +35,7 @@ type Evidence struct {
 	ID             string         `json:"id"`
 	TaskID         string         `json:"task_id,omitempty"`
 	StepName       string         `json:"step_name"`
+	Intent         string         `json:"intent,omitempty"`
 	WindowTitle    string         `json:"window_title,omitempty"`
 	ScreenshotPath string         `json:"screenshot_path,omitempty"`
 	SHA256         string         `json:"sha256,omitempty"`
@@ -90,8 +93,12 @@ func FindEvidenceRecords(ctx context.Context, readNames func(int) ([]string, err
 func (m *Manager) capture(ctx context.Context, name string, args map[string]any, result Result) (Result, error) {
 	payload := structuredPayload(result)
 	taskID, _ := ctx.Value(taskIDKey{}).(string)
+	intent := strings.TrimSpace(argutil.Str(args, "intent", ""))
+	if len(intent) > 512 {
+		intent = intent[:512]
+	}
 	base := evidence{
-		TaskID: taskID, StepName: name, WindowTitle: windowTitle(payload),
+		TaskID: taskID, StepName: name, Intent: intent, WindowTitle: windowTitle(payload),
 		Action:       map[string]any{"tool": name, "arguments": args},
 		Observations: observations(payload, result.Content),
 		Passed:       verdict(name, payload, result.IsError),

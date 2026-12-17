@@ -236,7 +236,17 @@ func (m *Manager) Call(ctx context.Context, name string, args map[string]any) (a
 	if _, err := m.control(ctx, controlRequest{Op: "ping"}); err != nil {
 		return nil, err
 	}
-	result, err := driverCall(ctx, m.cfg.SocketPath, m.session, base, args)
+	driverArgs := args
+	if _, hasIntent := args["intent"]; hasIntent {
+		driverArgs = make(map[string]any, len(args))
+		for k, v := range args {
+			if k == "intent" {
+				continue
+			}
+			driverArgs[k] = v
+		}
+	}
+	result, err := driverCall(ctx, m.cfg.SocketPath, m.session, base, driverArgs)
 	if err != nil {
 		return nil, err
 	}

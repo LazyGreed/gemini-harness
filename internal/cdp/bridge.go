@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // BridgeStatus summarizes the live WebExtension browser bridge state.
@@ -60,7 +62,10 @@ type BridgeHub struct {
 
 func newBridgeHub(workspaceRoot string) *BridgeHub {
 	tokenPath := filepath.Join(workspaceRoot, ".harness", "private", "browser-bridge.token")
-	tok := loadOrCreateBridgeToken(tokenPath)
+	tok, err := loadOrCreateBridgeToken(tokenPath)
+	if err != nil {
+		log.Printf("cdp: failed to load/create browser bridge token at %q (auth will fail closed): %v", tokenPath, err)
+	}
 	return &BridgeHub{
 		workspaceRoot: workspaceRoot,
 		tokenPath:     tokenPath,
@@ -69,19 +74,30 @@ func newBridgeHub(workspaceRoot string) *BridgeHub {
 	}
 }
 
-func loadOrCreateBridgeToken(path string) string {
+func loadOrCreateBridgeToken(path string) (string, error) {
 	if raw, err := os.ReadFile(path); err == nil {
 		if s := strings.TrimSpace(string(raw)); len(s) >= 16 {
-			return s
+			if chErr := os.Chmod(path, 0o600); chErr != nil {
+				log.Printf("cdp: failed to tighten permissions on %q: %v", path, chErr)
+			}
+			return s, nil
 		}
 	}
 	var b [24]byte
-	_, _ = rand.Read(b[:])
-	tok := hex.EncodeToString(b[:])
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err == nil {
-		_ = os.WriteFile(path, []byte(tok+"\n"), 0o600)
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate bridge token: %w", err)
 	}
-	return tok
+	tok := hex.EncodeToString(b[:])
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", fmt.Errorf("create bridge token dir: %w", err)
+	}
+	if err := safefs.WriteFileAtomic(path, []byte(tok+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("write bridge token: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "", fmt.Errorf("chmod bridge token: %w", err)
+	}
+	return tok, nil
 }
 
 // Token returns the loopback authentication token for the browser bridge.
@@ -166,7 +182,7 @@ func (h *BridgeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if provided == "" {
 		provided = strings.TrimSpace(r.Header.Get("X-Bridge-Token"))
 	}
-	if h.token != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(h.token)) != 1 {
+	if h.token == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(h.token)) != 1 {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -311,6 +327,21 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 	if targetID != "" {
 		params["target_id"] = targetID
 	}
+	if action == "scroll" {
+		dx, dy, err := resolveScrollDeltas(args)
+		if err != nil {
+			return nil, err
+		}
+		params["delta_x"] = dx
+		params["delta_y"] = dy
+	}
+	if action == "hotkey" {
+		keys, err := parseHotkeyList(args)
+		if err != nil {
+			return nil, err
+		}
+		params["keys"] = keys
+	}
 
 	if action == "screenshot" {
 		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
@@ -395,6 +426,9 @@ func (c *Client) callBridge(ctx context.Context, action, targetID string, args m
 	}
 	if res == nil {
 		res = map[string]any{}
+	}
+	if action == "accessibility_snapshot" {
+		res["content_trust"] = InspectUntrustedText("accessibility_snapshot", collectRawAXNodeTexts(res["nodes"])...)
 	}
 	res["ok"] = true
 	res["protocol"] = "bridge"

@@ -157,6 +157,10 @@ func (c *Client) closeInternal(markClosed bool) error {
 		browserSess.close()
 	}
 	stopManagedBrowser(cmd, dir)
+	c.closeBiDi()
+	if markClosed && c.bridge != nil {
+		c.bridge.Close()
+	}
 	c.reaperWG.Wait()
 	return nil
 }

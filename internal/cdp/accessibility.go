@@ -156,9 +156,13 @@ func (c *Client) callAccessibilitySnapshot(ctx context.Context, targetID, projec
 	if err != nil {
 		return nil, err
 	}
+	var texts []string
+	collectAXTexts(snap.Nodes, &texts)
+	notice := InspectUntrustedText("accessibility_snapshot", texts...)
 	return withProjectID(map[string]any{
-		"ok":       true,
-		"snapshot": snap,
+		"ok":            true,
+		"snapshot":      snap,
+		"content_trust": notice,
 	}, projectID), nil
 }
 

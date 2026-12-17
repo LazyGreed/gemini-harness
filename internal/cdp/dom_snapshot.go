@@ -195,10 +195,24 @@ func normalizeDOMSnapshot(raw any) PageDOMSnapshot {
 }
 
 func buildDOMSnapshotResponse(protocol, targetID, projectID string, raw any) map[string]any {
+	snap := normalizeDOMSnapshot(raw)
+	texts := make([]string, 0, 2+len(snap.Headings)+len(snap.Controls)+len(snap.Links))
+	texts = append(texts, snap.Title, snap.Text)
+	for _, h := range snap.Headings {
+		texts = append(texts, h.Text)
+	}
+	for _, c := range snap.Controls {
+		texts = append(texts, c.Text)
+	}
+	for _, l := range snap.Links {
+		texts = append(texts, l.Text)
+	}
+	notice := InspectUntrustedText("dom_snapshot", texts...)
 	return withProjectID(map[string]any{
-		"ok":        true,
-		"protocol":  protocol,
-		"target_id": targetID,
-		"snapshot":  normalizeDOMSnapshot(raw),
+		"ok":            true,
+		"protocol":      protocol,
+		"target_id":     targetID,
+		"snapshot":      snap,
+		"content_trust": notice,
 	}, projectID)
 }

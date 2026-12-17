@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
@@ -514,6 +515,15 @@ func bidiLaunchEnv(baseEnv []string) []string {
 }
 
 func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, headless bool) (map[string]any, error) {
+	c.launchMu.Lock()
+	defer c.launchMu.Unlock()
+	c.mu.RLock()
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed {
+		return nil, ErrSessionClosed
+	}
+
 	binPath, binName, err := findBiDiBinary(browserPref)
 	if err != nil {
 		return nil, err
@@ -538,6 +548,7 @@ func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, head
 		args = append(args, "--headless")
 	}
 	cmd := exec.Command(binPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = bidiLaunchEnv(os.Environ())
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(profileDir)
@@ -555,9 +566,7 @@ func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, head
 			break
 		}
 		if ctx.Err() != nil {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-			_ = os.RemoveAll(profileDir)
+			stopManagedBrowser(cmd, profileDir)
 			return nil, ctx.Err()
 		}
 		attemptTimeout := bidiConnectAttemptTimeout
@@ -580,30 +589,26 @@ func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, head
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-			_ = os.RemoveAll(profileDir)
+			stopManagedBrowser(cmd, profileDir)
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
 	}
 	if sess == nil {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-		_ = os.RemoveAll(profileDir)
-		return nil, fmt.Errorf("%s started (pid %d) but WebDriver BiDi endpoint %s did not become ready within %s: %v", binName, cmd.Process.Pid, wsEndpoint, launchTimeout, lastErr)
+		stopManagedBrowser(cmd, profileDir)
+		return nil, fmt.Errorf("%s started (pid %d) but WebDriver BiDi endpoint %s did not become ready within %s: %w", binName, cmd.Process.Pid, wsEndpoint, launchTimeout, lastErr)
 	}
 
 	c.mu.Lock()
-	if c.bidi != nil {
-		c.bidi.close()
+	if c.closed {
+		c.mu.Unlock()
+		sess.close()
+		stopManagedBrowser(cmd, profileDir)
+		return nil, ErrSessionClosed
 	}
-	if c.bidiCmd != nil && c.bidiCmd.Process != nil {
-		_ = c.bidiCmd.Process.Kill()
-	}
-	if c.bidiProfileDir != "" {
-		_ = os.RemoveAll(c.bidiProfileDir)
-	}
+	prevBiDi := c.bidi
+	prevCmd := c.bidiCmd
+	prevProf := c.bidiProfileDir
 	if c.bidiPrevURL == "" {
 		c.bidiPrevURL = c.cdpURL
 	}
@@ -612,6 +617,13 @@ func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, head
 	c.bidiProfileDir = profileDir
 	c.cdpURL = fmt.Sprintf("http://127.0.0.1:%d", port)
 	c.mu.Unlock()
+
+	if prevBiDi != nil {
+		prevBiDi.close()
+	}
+	if prevCmd != nil || prevProf != "" {
+		stopManagedBrowser(prevCmd, prevProf)
+	}
 
 	return map[string]any{
 		"ok":       true,
@@ -714,47 +726,278 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "nodes": val}, nil
+		notice := InspectUntrustedText("accessibility_snapshot", collectRawAXNodeTexts(val)...)
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "nodes": val, "content_trust": notice}, nil
 	case "click":
 		sel := strings.TrimSpace(argutil.Str(args, "selector", ""))
-		if sel == "" {
-			return nil, errors.New("selector is required for click")
+		_, _, hasXY := hasCoordArgs(args)
+		if sel == "" && !hasXY {
+			return nil, errors.New("selector or x/y coordinates are required for click")
 		}
 		ctxID, err := sess.ensureContext(ctx, targetID)
 		if err != nil {
 			return nil, err
 		}
-		selJSON, _ := json.Marshal(sel)
-		expr := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) throw new Error('selector not found: ' + %s); el.scrollIntoView({block:'center'}); el.click(); return true; })()`, string(selJSON), string(selJSON))
-		if _, err := sess.eval(ctx, ctxID, expr); err != nil {
+		if sel != "" {
+			selJSON, _ := json.Marshal(sel)
+			expr := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) throw new Error('selector not found: ' + %s); el.scrollIntoView({block:'center'}); el.click(); return true; })()`, string(selJSON), string(selJSON))
+			if _, err := sess.eval(ctx, ctxID, expr); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "selector": sel}, nil
+		}
+		px, py, err := sess.resolvePoint(ctx, ctxID, args)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "selector": sel}, nil
+		if err := sess.performPointerActions(ctx, ctxID, []map[string]any{
+			{"type": "pointerMove", "x": px, "y": py},
+			{"type": "pointerDown", "button": 0},
+			{"type": "pointerUp", "button": 0},
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "x": px, "y": py}, nil
 	case "type":
 		sel := strings.TrimSpace(argutil.Str(args, "selector", ""))
 		text := argutil.Str(args, "text", "")
-		if sel == "" {
-			return nil, errors.New("selector is required for type")
+		_, _, hasXY := hasCoordArgs(args)
+		if sel == "" && !hasXY && text == "" {
+			return nil, errors.New("selector, x/y coordinates, or text is required for type")
 		}
 		ctxID, err := sess.ensureContext(ctx, targetID)
 		if err != nil {
 			return nil, err
 		}
-		selJSON, _ := json.Marshal(sel)
-		txtJSON, _ := json.Marshal(text)
-		expr := fmt.Sprintf(`(() => {
-			const el = document.querySelector(%s);
-			if (!el) throw new Error('selector not found: ' + %s);
-			el.focus();
-			if ('value' in el) { el.value = %s; } else { el.textContent = %s; }
-			el.dispatchEvent(new Event('input', {bubbles:true}));
-			el.dispatchEvent(new Event('change', {bubbles:true}));
-			return true;
-		})()`, string(selJSON), string(selJSON), string(txtJSON), string(txtJSON))
-		if _, err := sess.eval(ctx, ctxID, expr); err != nil {
+		if sel != "" {
+			selJSON, _ := json.Marshal(sel)
+			txtJSON, _ := json.Marshal(text)
+			expr := fmt.Sprintf(`(() => {
+				const el = document.querySelector(%s);
+				if (!el) throw new Error('selector not found: ' + %s);
+				el.focus();
+				if ('value' in el) { el.value = %s; } else { el.textContent = %s; }
+				el.dispatchEvent(new Event('input', {bubbles:true}));
+				el.dispatchEvent(new Event('change', {bubbles:true}));
+				return true;
+			})()`, string(selJSON), string(selJSON), string(txtJSON), string(txtJSON))
+			if _, err := sess.eval(ctx, ctxID, expr); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "selector": sel}, nil
+		}
+		out := map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "typed": true}
+		if hasXY {
+			px, py, err := sess.resolvePoint(ctx, ctxID, args)
+			if err != nil {
+				return nil, err
+			}
+			if err := sess.performPointerActions(ctx, ctxID, []map[string]any{
+				{"type": "pointerMove", "x": px, "y": py},
+				{"type": "pointerDown", "button": 0},
+				{"type": "pointerUp", "button": 0},
+			}); err != nil {
+				return nil, err
+			}
+			out["x"] = px
+			out["y"] = py
+		}
+		keyActions := make([]map[string]any, 0, len(text)*2)
+		for _, r := range text {
+			ch := string(r)
+			keyActions = append(keyActions,
+				map[string]any{"type": "keyDown", "value": ch},
+				map[string]any{"type": "keyUp", "value": ch},
+			)
+		}
+		if len(keyActions) > 0 {
+			if err := sess.performKeyActions(ctx, ctxID, keyActions); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	case "scroll":
+		dx, dy, err := resolveScrollDeltas(args)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "selector": sel}, nil
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		sel := strings.TrimSpace(argutil.Str(args, "selector", ""))
+		if sel != "" {
+			selJSON, _ := json.Marshal(sel)
+			expr := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) throw new Error('selector not found'); el.scrollBy(%v, %v); return {scroll_x: el.scrollLeft, scroll_y: el.scrollTop}; })()`, string(selJSON), dx, dy)
+			val, err := sess.eval(ctx, ctxID, expr)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "selector": sel, "delta_x": dx, "delta_y": dy, "result": val}, nil
+		}
+		var px, py int
+		if _, _, hasXY := hasCoordArgs(args); hasXY {
+			px, py, err = sess.resolvePoint(ctx, ctxID, args)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			vw, vh := sess.viewport(ctx, ctxID)
+			px, py = int(vw/2), int(vh/2)
+		}
+		if err := sess.call(ctx, "input.performActions", map[string]any{
+			"context": ctxID,
+			"actions": []map[string]any{
+				{
+					"type": "wheel",
+					"id":   "wheel",
+					"actions": []map[string]any{
+						{"type": "scroll", "x": px, "y": py, "deltaX": int(dx), "deltaY": int(dy)},
+					},
+				},
+			},
+		}, nil); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "x": px, "y": py, "delta_x": dx, "delta_y": dy}, nil
+	case "press_key":
+		key := strings.TrimSpace(argutil.Str(args, "key", ""))
+		if key == "" {
+			return nil, errors.New("key is required for press_key")
+		}
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		val := mapBiDiKey(key)
+		if err := sess.performKeyActions(ctx, ctxID, []map[string]any{
+			{"type": "keyDown", "value": val},
+			{"type": "keyUp", "value": val},
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "key": key}, nil
+	case "hotkey":
+		keys, err := parseHotkeyList(args)
+		if err != nil {
+			return nil, err
+		}
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		actions := make([]map[string]any, 0, len(keys)*2)
+		for _, k := range keys {
+			actions = append(actions, map[string]any{"type": "keyDown", "value": mapBiDiKey(k)})
+		}
+		for i := len(keys) - 1; i >= 0; i-- {
+			actions = append(actions, map[string]any{"type": "keyUp", "value": mapBiDiKey(keys[i])})
+		}
+		if err := sess.performKeyActions(ctx, ctxID, actions); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "keys": keys}, nil
+	case "go_back", "go_forward":
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		delta := -1
+		dir := "back"
+		if action == "go_forward" {
+			delta = 1
+			dir = "forward"
+		}
+		if err := sess.call(ctx, "browsingContext.traverseHistory", map[string]any{
+			"context": ctxID,
+			"delta":   delta,
+		}, nil); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "navigated": dir}, nil
+	case "hover":
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		px, py, err := sess.resolvePoint(ctx, ctxID, args)
+		if err != nil {
+			return nil, err
+		}
+		if err := sess.performPointerActions(ctx, ctxID, []map[string]any{
+			{"type": "pointerMove", "x": px, "y": py},
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "x": px, "y": py}, nil
+	case "double_click":
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		px, py, err := sess.resolvePoint(ctx, ctxID, args)
+		if err != nil {
+			return nil, err
+		}
+		if err := sess.performPointerActions(ctx, ctxID, []map[string]any{
+			{"type": "pointerMove", "x": px, "y": py},
+			{"type": "pointerDown", "button": 0},
+			{"type": "pointerUp", "button": 0},
+			{"type": "pointerDown", "button": 0},
+			{"type": "pointerUp", "button": 0},
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "x": px, "y": py}, nil
+	case "right_click":
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		px, py, err := sess.resolvePoint(ctx, ctxID, args)
+		if err != nil {
+			return nil, err
+		}
+		if err := sess.performPointerActions(ctx, ctxID, []map[string]any{
+			{"type": "pointerMove", "x": px, "y": py},
+			{"type": "pointerDown", "button": 2},
+			{"type": "pointerUp", "button": 2},
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "x": px, "y": py}, nil
+	case "drag_and_drop":
+		rawX, rawY, okStart := hasCoordArgs(args)
+		rawEX, rawEY, okEnd := hasEndCoordArgs(args)
+		if !okStart || !okEnd {
+			return nil, errors.New("x, y, end_x, and end_y are required for drag_and_drop")
+		}
+		ctxID, err := sess.ensureContext(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		space := argutil.Str(args, "coord_space", "")
+		var vw, vh float64
+		if strings.EqualFold(strings.TrimSpace(space), "normalized") {
+			vw, vh = sess.viewport(ctx, ctxID)
+		}
+		sx, sy, _, err := ResolveCoordinate(rawX, rawY, space, vw, vh)
+		if err != nil {
+			return nil, err
+		}
+		ex, ey, _, err := ResolveCoordinate(rawEX, rawEY, space, vw, vh)
+		if err != nil {
+			return nil, err
+		}
+		if err := sess.performPointerActions(ctx, ctxID, []map[string]any{
+			{"type": "pointerMove", "x": int(sx), "y": int(sy)},
+			{"type": "pointerDown", "button": 0},
+			{"type": "pointerMove", "x": int(ex), "y": int(ey), "duration": 100},
+			{"type": "pointerUp", "button": 0},
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "x": sx, "y": sy, "end_x": ex, "end_y": ey}, nil
 	case "screenshot":
 		rawPath := strings.TrimSpace(argutil.Str(args, "path", ""))
 		inlineImage := argutil.Bool(args, "inline_image", false)
@@ -856,10 +1099,7 @@ func (c *Client) closeBiDi() {
 	if sess != nil {
 		sess.close()
 	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-	}
+	stopManagedBrowser(cmd, "")
 	if prof != "" {
 		for i := 0; i < 6; i++ {
 			if err := os.RemoveAll(prof); err == nil {

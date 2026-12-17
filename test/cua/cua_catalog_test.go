@@ -20,6 +20,12 @@ func TestCUACatalogAndValidation(t *testing.T) {
 	if err != nil || len(specs) != 42 {
 		t.Fatalf("expected 42 CUA specs, got %d, err=%v", len(specs), err)
 	}
+	for _, spec := range specs {
+		intentArg, ok := spec.Arguments["intent"]
+		if !ok || intentArg.Type != "string" || intentArg.Required {
+			t.Fatalf("expected optional string intent arg on %s, got %+v (present=%v)", spec.Name, intentArg, ok)
+		}
+	}
 
 	// Missing $defs in CheckRunSteps must fail cleanly without panicking.
 	if err := cua.CheckRunSteps(cua.SchemaFields{}, map[string]any{}); err == nil {

@@ -547,20 +547,47 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 			"hint":          "Load extensions/browser-bridge as a temporary add-on in LibreWolf (about:debugging#/runtime/this-firefox) and paste the token from token_path.",
 		}, nil
 	}
+	if action == "wait" {
+		res, err := c.callWait(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		if argutil.Bool(args, "observe", false) || argutil.Bool(args, "include_screenshot", false) {
+			return c.attachObservation(ctx, backend, targetID, projectID, res, argutil.Bool(args, "include_screenshot", false))
+		}
+		return res, nil
+	}
+	if action == "run_steps" {
+		return c.callRunSteps(ctx, targetID, projectID, backend, args)
+	}
 
+	res, resolvedBackend, err := c.dispatchAction(ctx, action, targetID, projectID, backend, args)
+	if err != nil {
+		return nil, err
+	}
+	if isMutatingAction(action) && (argutil.Bool(args, "observe", false) || argutil.Bool(args, "include_screenshot", false)) {
+		return c.attachObservation(ctx, resolvedBackend, targetID, projectID, res, argutil.Bool(args, "include_screenshot", false))
+	}
+	return res, nil
+}
+
+func (c *Client) dispatchAction(ctx context.Context, action, targetID, projectID, backend string, args map[string]any) (any, string, error) {
 	if action == "launch" {
 		browserPref := strings.ToLower(strings.TrimSpace(argutil.Str(args, "browser", "")))
 		if browserPref == "librewolf" || browserPref == "firefox" || backend == "bidi" {
 			headless := argutil.Bool(args, "headless", true)
-			return c.launchBiDiBrowser(ctx, browserPref, headless)
+			res, err := c.launchBiDiBrowser(ctx, browserPref, headless)
+			return res, "bidi", err
 		}
 	}
 
 	if backend == "bridge" || action == "close_tab" {
-		return c.callBridge(ctx, action, targetID, args)
+		res, err := c.callBridge(ctx, action, targetID, args)
+		return res, "bridge", err
 	}
 	if backend == "bidi" {
-		return c.callBiDi(ctx, action, targetID, args)
+		res, err := c.callBiDi(ctx, action, targetID, args)
+		return res, "bidi", err
 	}
 	if backend == "auto" && action != "launch" && action != "dom_diff" && action != "capture_dom_snapshot" && action != "responsive_verify" {
 		c.mu.RLock()
@@ -568,10 +595,12 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 		curURL := c.cdpURL
 		c.mu.RUnlock()
 		if activeBiDi != nil && !activeBiDi.isClosed() {
-			return c.callBiDi(ctx, action, targetID, args)
+			res, err := c.callBiDi(ctx, action, targetID, args)
+			return res, "bidi", err
 		}
 		if strings.HasSuffix(curURL, "/session") {
-			return c.callBiDi(ctx, action, targetID, args)
+			res, err := c.callBiDi(ctx, action, targetID, args)
+			return res, "bidi", err
 		}
 		if curURL != "" {
 			probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -579,67 +608,95 @@ func (c *Client) Call(ctx context.Context, name string, args map[string]any) (an
 			cancel()
 			if cdpErr != nil {
 				if c.bridge != nil && c.bridge.Connected() {
-					return c.callBridge(ctx, action, targetID, args)
+					res, err := c.callBridge(ctx, action, targetID, args)
+					return res, "bridge", err
 				}
 				bidiCtx, bCancel := context.WithTimeout(ctx, 800*time.Millisecond)
 				sess, bErr := c.ensureBiDiSession(bidiCtx)
 				bCancel()
 				if bErr == nil && sess != nil {
-					return c.callBiDi(ctx, action, targetID, args)
+					res, err := c.callBiDi(ctx, action, targetID, args)
+					return res, "bidi", err
 				}
 			}
 		} else if c.bridge != nil && c.bridge.Connected() {
-			return c.callBridge(ctx, action, targetID, args)
+			res, err := c.callBridge(ctx, action, targetID, args)
+			return res, "bridge", err
 		}
 	}
+	var (
+		res any
+		err error
+	)
 	switch action {
 	case "targets":
-		return c.callTargets(ctx, projectID)
+		res, err = c.callTargets(ctx, projectID)
 	case "console":
-		return c.callConsole(ctx, targetID, projectID, args)
+		res, err = c.callConsole(ctx, targetID, projectID, args)
 	case "console_errors":
-		return c.callConsoleErrors(ctx, targetID, projectID, args)
+		res, err = c.callConsoleErrors(ctx, targetID, projectID, args)
 	case "network":
-		return c.callNetwork(ctx, targetID, projectID, args)
+		res, err = c.callNetwork(ctx, targetID, projectID, args)
 	case "network_body":
-		return c.callNetworkBody(ctx, targetID, projectID, args)
+		res, err = c.callNetworkBody(ctx, targetID, projectID, args)
 	case "navigate":
-		return c.callNavigate(ctx, targetID, projectID, args)
+		res, err = c.callNavigate(ctx, targetID, projectID, args)
 	case "eval":
-		return c.callEval(ctx, targetID, projectID, args)
+		res, err = c.callEval(ctx, targetID, projectID, args)
 	case "dom_snapshot":
-		return c.callDOMSnapshot(ctx, targetID, projectID, args)
+		res, err = c.callDOMSnapshot(ctx, targetID, projectID, args)
 	case "capture_dom_snapshot":
-		return c.callCaptureDOMSnapshot(ctx, targetID, projectID, args)
+		res, err = c.callCaptureDOMSnapshot(ctx, targetID, projectID, args)
 	case "dom_diff":
-		return c.callDOMDiff(ctx, targetID, projectID, args)
+		res, err = c.callDOMDiff(ctx, targetID, projectID, args)
 	case "accessibility_snapshot":
-		return c.callAccessibilitySnapshot(ctx, targetID, projectID, args)
+		res, err = c.callAccessibilitySnapshot(ctx, targetID, projectID, args)
 	case "responsive_verify":
-		return c.callResponsiveVerify(ctx, targetID, projectID, args)
+		res, err = c.callResponsiveVerify(ctx, targetID, projectID, args)
 	case "click":
-		return c.callClick(ctx, targetID, projectID, args)
+		res, err = c.callClick(ctx, targetID, projectID, args)
 	case "type":
-		return c.callType(ctx, targetID, projectID, args)
+		res, err = c.callType(ctx, targetID, projectID, args)
+	case "scroll":
+		res, err = c.callScroll(ctx, targetID, projectID, args)
+	case "press_key":
+		res, err = c.callPressKey(ctx, targetID, projectID, args)
+	case "hotkey":
+		res, err = c.callHotkey(ctx, targetID, projectID, args)
+	case "go_back":
+		res, err = c.callHistoryStep(ctx, targetID, projectID, -1)
+	case "go_forward":
+		res, err = c.callHistoryStep(ctx, targetID, projectID, 1)
+	case "hover":
+		res, err = c.callHover(ctx, targetID, projectID, args)
+	case "double_click":
+		res, err = c.callDoubleClick(ctx, targetID, projectID, args)
+	case "right_click":
+		res, err = c.callRightClick(ctx, targetID, projectID, args)
+	case "drag_and_drop":
+		res, err = c.callDragAndDrop(ctx, targetID, projectID, args)
 	case "screenshot":
-		return c.callScreenshot(ctx, targetID, projectID, args)
+		res, err = c.callScreenshot(ctx, targetID, projectID, args)
 	case "resize":
-		return c.callResize(ctx, targetID, projectID, args)
+		res, err = c.callResize(ctx, targetID, projectID, args)
 	case "launch":
-		return c.launchBrowser(ctx)
+		res, err = c.launchBrowser(ctx)
 	case "close_project":
 		if projectID == "" {
-			return c.closeBrowser()
+			res, err = c.closeBrowser()
+		} else {
+			res, err = c.closeProject(ctx, projectID)
 		}
-		return c.closeProject(ctx, projectID)
 	case "close":
 		if projectID != "" {
-			return c.closeProject(ctx, projectID)
+			res, err = c.closeProject(ctx, projectID)
+		} else {
+			res, err = c.closeBrowser()
 		}
-		return c.closeBrowser()
 	default:
-		return nil, fmt.Errorf("unsupported browser_cdp action %q", action)
+		return nil, "cdp", fmt.Errorf("unsupported browser_cdp action %q", action)
 	}
+	return res, "cdp", err
 }
 
 func (c *Client) callTargets(ctx context.Context, projectID string) (any, error) {
@@ -826,9 +883,10 @@ func (c *Client) callDOMSnapshot(ctx context.Context, targetID, projectID string
 }
 
 func (c *Client) callClick(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {
-	sel := argutil.Str(args, "selector", "")
-	if strings.TrimSpace(sel) == "" {
-		return nil, errors.New("selector is required for click")
+	sel := strings.TrimSpace(argutil.Str(args, "selector", ""))
+	_, _, hasXY := hasCoordArgs(args)
+	if sel == "" && !hasXY {
+		return nil, errors.New("selector or x/y coordinates are required for click")
 	}
 	if err := c.ensureConnected(ctx); err != nil {
 		return nil, err
@@ -837,20 +895,32 @@ func (c *Client) callClick(ctx context.Context, targetID, projectID string, args
 	if err != nil {
 		return nil, err
 	}
-	selJSON, _ := json.Marshal(sel)
-	script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {clicked: false, error: 'not found'}; el.click(); return {clicked: true, tag: el.tagName}; })()`, string(selJSON))
-	res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+	if sel != "" {
+		selJSON, _ := json.Marshal(sel)
+		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {clicked: false, error: 'not found'}; el.click(); return {clicked: true, tag: el.tagName}; })()`, string(selJSON))
+		res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		if err != nil {
+			return nil, err
+		}
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, projectID), nil
+	}
+	px, py, err := c.cdpResolvePoint(ctx, tid, args)
 	if err != nil {
 		return nil, err
 	}
-	return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, projectID), nil
+	target, err := c.cdpDispatchMouseClick(ctx, tid, px, py, "left", 1)
+	if err != nil {
+		return nil, err
+	}
+	return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "x": px, "y": py}, projectID), nil
 }
 
 func (c *Client) callType(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {
-	sel := argutil.Str(args, "selector", "")
+	sel := strings.TrimSpace(argutil.Str(args, "selector", ""))
 	text := argutil.Str(args, "text", "")
-	if strings.TrimSpace(sel) == "" {
-		return nil, errors.New("selector is required for type")
+	_, _, hasXY := hasCoordArgs(args)
+	if sel == "" && !hasXY && text == "" {
+		return nil, errors.New("selector, x/y coordinates, or text is required for type")
 	}
 	if err := c.ensureConnected(ctx); err != nil {
 		return nil, err
@@ -859,14 +929,34 @@ func (c *Client) callType(ctx context.Context, targetID, projectID string, args 
 	if err != nil {
 		return nil, err
 	}
-	selJSON, _ := json.Marshal(sel)
-	txtJSON, _ := json.Marshal(text)
-	script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {typed: false, error: 'not found'}; el.focus(); el.value = %s; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return {typed: true}; })()`, string(selJSON), string(txtJSON))
-	res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+	if sel != "" {
+		selJSON, _ := json.Marshal(sel)
+		txtJSON, _ := json.Marshal(text)
+		script := fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) return {typed: false, error: 'not found'}; el.focus(); el.value = %s; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return {typed: true}; })()`, string(selJSON), string(txtJSON))
+		res, target, err := c.callSession(ctx, tid, "Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true})
+		if err != nil {
+			return nil, err
+		}
+		return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, projectID), nil
+	}
+	out := map[string]any{"ok": true, "typed": true}
+	if hasXY {
+		px, py, err := c.cdpResolvePoint(ctx, tid, args)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.cdpDispatchMouseClick(ctx, tid, px, py, "left", 1); err != nil {
+			return nil, err
+		}
+		out["x"] = px
+		out["y"] = py
+	}
+	_, target, err := c.callSession(ctx, tid, "Input.insertText", map[string]any{"text": text})
 	if err != nil {
 		return nil, err
 	}
-	return withProjectID(map[string]any{"ok": true, "target_id": target.ID, "result": extractValue(res)}, projectID), nil
+	out["target_id"] = target.ID
+	return withProjectID(out, projectID), nil
 }
 
 func (c *Client) callScreenshot(ctx context.Context, targetID, projectID string, args map[string]any) (any, error) {
