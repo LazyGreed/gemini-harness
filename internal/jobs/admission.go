@@ -131,9 +131,7 @@ func (m *Manager) ResetStop() error {
 // CheckIdle checks every job, including restored jobs, regardless of owner.
 // The caller must prevent new job admission until the idle workspace is released.
 func (m *Manager) CheckIdle() error {
-	if !m.mu.TryLock() {
-		return errors.New("workspace job tracking is busy; retry shortly")
-	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return errors.New("workspace job tracking is closed; restart the harness before retrying")

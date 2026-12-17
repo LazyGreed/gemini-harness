@@ -80,16 +80,21 @@ func TestSaveSettingsConcurrentConflict(t *testing.T) {
 	}
 	rev := first.NewRevision
 
-	// Two concurrent saves with the same expectedRevision must serialize and produce 1 success + 1 ErrRevisionConflict.
+	// Two concurrent saves with the same expectedRevision that each mutate config.toml
+	// must serialize and produce 1 success + 1 ErrRevisionConflict.
+	patches := []map[string]any{
+		{"allow_network": false},
+		{"allow_gpu": false},
+	}
 	var wg sync.WaitGroup
-	errs := make([]error, 2)
+	errs := make([]error, len(patches))
 	start := make(chan struct{})
-	for i := 0; i < 2; i++ {
+	for i := range patches {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			_, errs[idx] = app.SaveSettings(rev, map[string]any{"allow_network": idx == 0})
+			_, errs[idx] = app.SaveSettings(rev, patches[idx])
 		}(i)
 	}
 	close(start)
