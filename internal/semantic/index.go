@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -62,7 +63,8 @@ type Index struct {
 	graph      *graphIndex
 
 	writeMu   sync.Mutex // serializes statePath writes
-	saveMu    sync.Mutex // guards dirty, saveTimer, closed
+	saveMu    sync.Mutex // guards dirty, saveTimer, closed, logf
+	logf      func(format string, args ...any)
 	dirty     bool
 	saveTimer *time.Timer
 	saveWG    sync.WaitGroup
@@ -113,6 +115,11 @@ func NewIndex(opts IndexOptions) (*Index, error) {
 		saveDebounce = defaultSaveDebounce
 	}
 
+	logf := opts.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+
 	idx := &Index{
 		root:         absRoot,
 		statePath:    strings.TrimSpace(opts.StatePath),
@@ -122,6 +129,7 @@ func NewIndex(opts IndexOptions) (*Index, error) {
 		modulePath:   rootMod,
 		modules:      modules,
 		files:        make(map[string]*FileNode),
+		logf:         logf,
 	}
 	idx.graph = buildGraphIndex(idx.files, idx.modules)
 
@@ -430,6 +438,17 @@ func (idx *Index) scheduleSave() {
 	idx.saveTimer = time.AfterFunc(idx.saveDebounce, idx.runScheduledSave)
 }
 
+// WithLogger overrides the logger used to surface async persistence errors.
+func (idx *Index) WithLogger(logf func(format string, args ...any)) *Index {
+	if idx == nil || logf == nil {
+		return idx
+	}
+	idx.saveMu.Lock()
+	idx.logf = logf
+	idx.saveMu.Unlock()
+	return idx
+}
+
 func (idx *Index) runScheduledSave() {
 	idx.saveMu.Lock()
 	if idx.closed || !idx.dirty {
@@ -439,10 +458,18 @@ func (idx *Index) runScheduledSave() {
 	idx.dirty = false
 	idx.saveTimer = nil
 	idx.saveWG.Add(1)
+	logf := idx.logf
 	idx.saveMu.Unlock()
 
 	defer idx.saveWG.Done()
-	_ = idx.saveState()
+	if err := idx.saveState(); err != nil {
+		idx.saveMu.Lock()
+		idx.dirty = true
+		idx.saveMu.Unlock()
+		if logf != nil {
+			logf("semantic index async save failed (%s): %v", idx.statePath, err)
+		}
+	}
 }
 
 // Flush waits for any in-flight async save and immediately persists pending dirty state.
@@ -455,13 +482,22 @@ func (idx *Index) Flush() error {
 		idx.saveTimer.Stop()
 		idx.saveTimer = nil
 	}
+	idx.saveMu.Unlock()
+
+	idx.saveWG.Wait()
+
+	idx.saveMu.Lock()
 	needSave := idx.dirty
 	idx.dirty = false
 	idx.saveMu.Unlock()
 
-	idx.saveWG.Wait()
 	if needSave {
-		return idx.saveState()
+		if err := idx.saveState(); err != nil {
+			idx.saveMu.Lock()
+			idx.dirty = true
+			idx.saveMu.Unlock()
+			return err
+		}
 	}
 	return nil
 }
@@ -478,13 +514,22 @@ func (idx *Index) Close() error {
 		idx.saveTimer.Stop()
 		idx.saveTimer = nil
 	}
+	idx.saveMu.Unlock()
+
+	idx.saveWG.Wait()
+
+	idx.saveMu.Lock()
 	needSave := idx.dirty
 	idx.dirty = false
 	idx.saveMu.Unlock()
 
-	idx.saveWG.Wait()
 	if needSave && idx.statePath != "" {
-		return idx.saveState()
+		if err := idx.saveState(); err != nil {
+			idx.saveMu.Lock()
+			idx.dirty = true
+			idx.saveMu.Unlock()
+			return err
+		}
 	}
 	return nil
 }

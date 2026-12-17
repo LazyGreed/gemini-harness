@@ -1,4 +1,4 @@
-# Operations Catalog (`v0.3.5`)
+# Operations Catalog
 
 Complete reference for the 6 top-level MCP tools, all 35 core operations, optional gated operations, and hidden deprecated aliases exposed by `gemini-harness`.
 
@@ -72,7 +72,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 
 ### `config_reload`
 - **Access:** Mutating (`act`)
-- **Purpose:** Hot-reloads mutable runtime policy flags (`allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) from `.harness/config.toml` without restarting the daemon.
+- **Purpose:** Hot-reloads mutable runtime policy flags (`allow_git`, `allow_network`, `allow_gpu`, `allow_machine_route`, `allow_browser_cdp`, `enable_secret_masking`, `cdp_url`) from `.harness/config.toml` without restarting the daemon.
 - **Arguments:** None.
 
 ---
@@ -273,7 +273,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 
 ### `pty_session`
 - **Access:** Read-only (`list`, `read`, `attach`); Mutating (`open`, `write`, `exec`, `resize`, `close`)
-- **Purpose:** Manage persistent Linux `/dev/ptmx` pseudo-terminals for interactive CLIs, REPLs, TUI tools, or long-lived shells.
+- **Purpose:** Manage persistent Linux `/dev/ptmx` pseudo-terminals for interactive CLIs, REPLs, TUI tools, or long-lived shells. Requires `execution_mode = "host"` per RFC-0008 (hidden and rejected in default `"sandbox"` mode).
 - **Arguments:**
   - `action` (string, default `"list"`): `list | open | write | read | exec | attach | resize | close`
   - `session_id` (string): Target PTY session ID.
@@ -473,8 +473,8 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `timeout_sec` (int, default `15`): Request timeout.
 
 ### `browser_cdp`
-- **Access:** Read-only (`targets`, `dom_snapshot`, `capture_dom_snapshot`, `dom_diff`, `accessibility_snapshot`, `console`, `console_errors`, `network`, `network_body`, `bridge_status`); Mutating (`launch`, `close`, `close_project`, `close_tab`, `resize`, `navigate`, `eval`, `click`, `type`, `screenshot`, `responsive_verify`)
-- **Purpose:** Multi-backend browser automation and inspection across Chromium CDP, LibreWolf/Firefox WebDriver BiDi, and the live WebExtension Bridge.
+- **Access:** Read-only (`targets`, `dom_snapshot`, `capture_dom_snapshot`, `dom_diff`, `accessibility_snapshot`, `console`, `console_errors`, `network`, `network_body`, `bridge_status`); Mutating (`launch`, `close`, `close_project`, `close_tab`, `resize`, `navigate`, `eval`, `click`, `type`, `hover`, `double_click`, `right_click`, `drag_and_drop`, `scroll`, `press_key`, `hotkey`, `go_back`, `go_forward`, `wait`, `run_steps`, `screenshot`, `responsive_verify`)
+- **Purpose:** Multi-backend browser automation and inspection across Chromium CDP, LibreWolf/Firefox WebDriver BiDi, and the live WebExtension Bridge. Available in both `"sandbox"` and `"host"` execution modes when `allow_browser_cdp = true` (sole browser automation path in default RFC-0008 sandbox mode).
 - **Arguments:**
   - `action` (string, default `"targets"`): Any read or write action listed above.
   - `project_id`, `target_id` (string): Browser context and tab targeting.
@@ -482,6 +482,14 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `browser` (string): Browser binary preference (`chromium`, `chrome`, `librewolf`, `firefox`).
   - `headless` (bool, default `true`), `new_tab` (bool, default `false`).
   - `url`, `expression`, `selector`, `text`, `path` (string): Navigation, JS evaluation, interaction, and screenshot output path.
+  - `x`, `y`, `end_x`, `end_y` (float/int): Optional coordinate fallback for `click`, `type`, `hover`, `double_click`, `right_click`, `scroll`, and `drag_and_drop` when no CSS selector is available.
+  - `coord_space` (string, default `"pixel"`): `"normalized"` (`0–1000` scaled to viewport) or `"pixel"`.
+  - `delta_x`, `delta_y` (float/int), `direction` (string), `amount` (int): Scroll deltas or directional scroll parameters for `scroll`.
+  - `key` (string), `keys` (string[]): Key name for `press_key` or chord sequence for `hotkey`.
+  - `ms` (int): Bounded sleep duration in milliseconds for `wait`.
+  - `steps` (array): Ordered list of sub-actions for `run_steps`.
+  - `observe` (bool, default `false`), `include_screenshot` (bool, default `false`): Optionally return updated page metadata (`url`, `title`) and/or an inline screenshot on mutating actions in the same round-trip.
+  - `intent` (string): Optional human-readable explanation of the action's purpose, recorded in audit metadata.
   - `inline_image` (bool, default `false`): Return screenshot bytes inline instead of saving as file/artifact only.
   - `width` (int, default `1280`), `height` (int, default `720`), `device_scale_factor` (float), `mobile` (bool, default `false`).
   - `max_chars` (int, default `8000`), `limit` (int, default `50`), `clear` (bool, default `false`), `errors_only` (bool, default `false`), `request_id` (string), `max_bytes`, `max_depth`, `max_nodes` (int), `interactive_only` (bool, default `false`), `include_warnings` (bool, default `true`), `before`, `after` (string snapshot IDs for `dom_diff`), `viewports` (array for `responsive_verify`).
@@ -504,7 +512,7 @@ These operations appear in `describe` only when their corresponding config flag 
 
 | Operation | Config Gate | Purpose |
 | :--- | :--- | :--- |
-| `desktop_manage` | `disable_desktop = false` | Linux desktop session control (Wayland/X11 window/display helpers). Disabled by default in headless/server configs. |
+| `desktop_manage` / `cua_*` | `execution_mode = "host"` and `disable_desktop = false` | Isolated Linux desktop session control and CUA accessibility/GUI automation (Xvfb/AT-SPI2). Hard-disabled in default `"sandbox"` mode per RFC-0008; `cua_*` actions also accept optional `intent` audit/evidence metadata. |
 | `v2_stream_plan` | `enable_workflow_v2 = true` | Register a multi-stream execution plan for parallel workstreams. |
 | `v2_verify_stream` | `enable_workflow_v2 = true` | Run verification gates for a single workstream. |
 | `v2_verify_integration` | `enable_workflow_v2 = true` | Run cross-stream integration verification. |

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
@@ -949,12 +950,14 @@ type client struct {
 	pend     map[int64]chan rpcResponse
 	docs     map[string]int
 	docHash  map[string]uint64
-	diags    map[string][]any
-	diagSeq  map[string]uint64
-	diagCh   chan struct{}
-	progress map[string]bool
-	closed   bool
-	waitOnce sync.Once
+	diags      map[string][]any
+	diagSeq    map[string]uint64
+	diagCh     chan struct{}
+	diagClosed bool
+	progress   map[string]bool
+	closed     bool
+	readDone   chan struct{}
+	waitOnce   sync.Once
 }
 
 func (c *client) isIndexing() bool {
@@ -1001,24 +1004,29 @@ func startClient(ctx context.Context, spec serverSpec, binPath, root, relRoot st
 func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, relRoot string, onExit func(*client)) (*client, error) {
 	cmd := exec.Command(binPath, spec.Args...)
 	cmd.Dir = root
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		stdin.Close()
+		_ = stdin.Close()
 		return nil, err
 	}
+	cmd.Stdout = stdoutW
 	stderrBuf := newStderrRing(maxStderrRingBytes)
 	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
-		stdin.Close()
+		_ = stdin.Close()
+		_ = stdoutW.Close()
+		_ = stdoutR.Close()
 		if tail := stderrBuf.Tail(); tail != "" {
 			return nil, fmt.Errorf("start %s: %w (stderr: %s)", spec.Binary, err, tail)
 		}
 		return nil, fmt.Errorf("start %s: %w", spec.Binary, err)
 	}
+	_ = stdoutW.Close()
 	c := &client{
 		spec:      spec,
 		root:      root,
@@ -1035,8 +1043,9 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 		diagSeq:   make(map[string]uint64),
 		diagCh:    make(chan struct{}),
 		progress:  make(map[string]bool),
+		readDone:  make(chan struct{}),
 	}
-	go c.readLoop(stdout)
+	go c.readLoop(stdoutR)
 
 	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -1063,9 +1072,11 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 	return c, nil
 }
 
-func (c *client) readLoop(r io.Reader) {
+func (c *client) readLoop(r io.ReadCloser) {
 	defer func() {
+		_ = r.Close()
 		c.failAll()
+		close(c.readDone)
 		c.reap()
 		if c.onExit != nil {
 			c.onExit(c)
@@ -1135,10 +1146,15 @@ func (c *client) readLoop(r io.Reader) {
 				c.mu.Lock()
 				c.diags[p.URI] = p.Diagnostics
 				c.diagSeq[p.URI]++
-				ch := c.diagCh
-				c.diagCh = make(chan struct{})
+				var ch chan struct{}
+				if !c.diagClosed {
+					ch = c.diagCh
+					c.diagCh = make(chan struct{})
+				}
 				c.mu.Unlock()
-				close(ch)
+				if ch != nil {
+					close(ch)
+				}
 			}
 		case "$/progress":
 			var p struct {
@@ -1200,7 +1216,15 @@ func (c *client) failAll() {
 		ch <- rpcResponse{Error: &rpcError{Code: -32000, Message: msg}}
 		delete(c.pend, id)
 	}
+	var diagCh chan struct{}
+	if !c.diagClosed && c.diagCh != nil {
+		c.diagClosed = true
+		diagCh = c.diagCh
+	}
 	c.mu.Unlock()
+	if diagCh != nil {
+		close(diagCh)
+	}
 }
 
 func (c *client) send(payload any) error {
@@ -1343,12 +1367,16 @@ func (c *client) waitDiagnostics(ctx context.Context, uri string, since uint64, 
 		d, ok := c.diags[uri]
 		seq := c.diagSeq[uri]
 		ch := c.diagCh
+		closed := c.closed
 		c.mu.Unlock()
 		if ok && seq > since {
 			if d == nil {
 				return []any{}, false
 			}
 			return d, false
+		}
+		if closed {
+			return []any{}, true
 		}
 		select {
 		case <-ch:
@@ -1368,8 +1396,15 @@ func (c *client) close() {
 	if !already {
 		_ = c.stdin.Close()
 		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
+			pid := c.cmd.Process.Pid
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+				_ = c.cmd.Process.Kill()
+			}
 		}
+	}
+	c.failAll()
+	if c.readDone != nil {
+		<-c.readDone
 	}
 	c.reap()
 }

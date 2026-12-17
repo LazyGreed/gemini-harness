@@ -512,11 +512,15 @@ func sanitizePowerDraw(gpuName string, v MetricValue) MetricValue {
 	if !v.Valid {
 		return v
 	}
+	w := v.Float
+	if v.IsInt {
+		w = float64(v.Int)
+	}
 	maxW := 1200.0
 	if strings.Contains(strings.ToLower(gpuName), "laptop") {
 		maxW = 300.0
 	}
-	if v.Float < 0 || v.Float > maxW {
+	if w < 0 || w > maxW {
 		return MetricValue{}
 	}
 	return v

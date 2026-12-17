@@ -1,4 +1,4 @@
-# Features Guide (`v0.3.5`)
+# Features Guide
 
 Narrative overview of the 35 core Gemini Harness operations on the native Linux runtime (6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). For exhaustive argument tables, see [Operations Catalog](operations-catalog.md). For CLI flags, config keys, hosting, and troubleshooting, see [CLI Reference](cli-reference.md), [Configuration Reference](configuration.md), [Hosting & Networking](hosting-and-networking.md), and [FAQ & Troubleshooting](faq.md).
 
@@ -71,7 +71,7 @@ Persistent peer-to-peer collaboration plane for autonomous Gemini conversations 
 - **MCP operation (`team_board`):**
   - Read actions (`inspect`): `status`, `read` (cursor-based incremental retrieval with bounded `wait_sec <= 15s`; `wait_sec > 0` is rejected inside `batch_read` and does not hold `Dispatcher.reads`).
   - Mutating actions (`act`, supporting `idempotency_key`): `join`, `leave`, `post` (`kind`: `message`, `blocker`, `decision`), `claim` (atomic exclusive scope lease with implicit renewal on caller activity), and `release`.
-  - `v0.3.5` resilience: piggybacked unread pings on ordinary tool responses, restart-resilient re-registration, and explicit `participant_id` scoping.
+  - Resilience: piggybacked unread pings on ordinary tool responses, restart-resilient re-registration, and explicit `participant_id` scoping.
 - **Standalone CLI (`gemini-harness teamboard`):**
   - `gemini-harness teamboard serve [--listen 127.0.0.1:8767] [--ui-listen 127.0.0.1:8768] [--data-dir DIR] [--max-messages 500] [--default-lease-sec 900]` (serves `/healthz`, `/v1/teamboard/call`, and loopback UI).
   - `gemini-harness teamboard profile set <name> --url URL --token TOKEN | list | delete <name>` (stored in `.harness/private/teamboard-profiles.json`, mode `0600`).

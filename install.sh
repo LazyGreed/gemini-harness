@@ -51,20 +51,20 @@ fi
 if [ -d "$dest_dir" ]; then
 	created=0
 else
-	mkdir -p "$dest_dir" || fail "cannot create ${dest_dir}"
+	mkdir -p -- "$dest_dir" || fail "cannot create ${dest_dir}"
 	created=1
 fi
 # Resolve symlinks so the ownership and mode checks apply to the real directory.
-dest_dir=$(cd "$dest_dir" && pwd -P) || fail "cannot resolve ${dest_dir}"
+dest_dir=$(cd -- "$dest_dir" && pwd -P) || fail "cannot resolve ${dest_dir}"
 # A directory just created by mkdir -p inherits the umask (often 0775); tighten it.
-[ "$created" = 0 ] || chmod go-w "$dest_dir" || fail "cannot restrict permissions on ${dest_dir}"
+[ "$created" = 0 ] || chmod go-w -- "$dest_dir" || fail "cannot restrict permissions on ${dest_dir}"
 dest="${dest_dir}/${BIN_NAME}"
 
-dest_owner=$(ls -ld "$dest_dir" | awk '{print $3}')
+dest_owner=$(ls -ld -- "$dest_dir" | awk '{print $3}')
 [ "$dest_owner" = "$(id -un)" ] ||
 	fail "${dest_dir} must be owned by the current user; chown it or set GEMINI_HARNESS_INSTALL_DIR"
-dest_group=$(ls -ld "$dest_dir" | awk '{print $4}')
-dest_mode=$(ls -ld "$dest_dir" | awk '{print $1}')
+dest_group=$(ls -ld -- "$dest_dir" | awk '{print $4}')
+dest_mode=$(ls -ld -- "$dest_dir" | awk '{print $1}')
 case "$dest_mode" in
 ????????w*)
 	fail "${dest_dir} must not be writable by other (use chmod o-w ${dest_dir})"
@@ -93,8 +93,8 @@ tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/gemini-harness-install.XXXXXX") ||
 	fail "cannot create a temporary directory"
 staged=""
 cleanup() {
-	[ -z "$staged" ] || rm -f "$staged"
-	rm -rf "$tmp_dir"
+	[ -z "$staged" ] || rm -f -- "$staged"
+	rm -rf -- "$tmp_dir"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -135,9 +135,10 @@ case "$expected" in
 *[!0-9a-fA-F]*) fail "malformed digest for ${asset} in SHA256SUMS" ;;
 esac
 [ "${#expected}" -eq 64 ] || fail "malformed digest for ${asset} in SHA256SUMS"
+expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
 
 download "${BASE_URL}/${asset}" "${tmp_dir}/${asset}"
-actual=$(sha256_file "${tmp_dir}/${asset}")
+actual=$(sha256_file "${tmp_dir}/${asset}" | tr 'A-F' 'a-f')
 [ "$actual" = "$expected" ] ||
 	fail "checksum mismatch for ${asset} (expected ${expected}, got ${actual})"
 
@@ -145,9 +146,9 @@ actual=$(sha256_file "${tmp_dir}/${asset}")
 [ ! -d "$dest" ] || fail "refusing to replace directory ${dest}"
 staged=$(mktemp "${dest_dir}/.${BIN_NAME}.XXXXXX") ||
 	fail "cannot create a staging file in ${dest_dir}"
-cp "${tmp_dir}/${asset}" "$staged" || fail "cannot stage the executable in ${dest_dir}"
-chmod 0755 "$staged" || fail "cannot mark the staged executable as executable"
-mv -f "$staged" "$dest" || fail "cannot install ${dest}"
+cp -- "${tmp_dir}/${asset}" "$staged" || fail "cannot stage the executable in ${dest_dir}"
+chmod 0755 -- "$staged" || fail "cannot mark the staged executable as executable"
+mv -f -- "$staged" "$dest" || fail "cannot install ${dest}"
 staged=""
 
 say "Installed ${BIN_NAME} to ${dest}"

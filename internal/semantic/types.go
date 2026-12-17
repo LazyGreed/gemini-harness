@@ -110,4 +110,5 @@ type IndexOptions struct {
 	ExcludeDirs  []string
 	MaxFileBytes int64
 	SaveDebounce time.Duration
+	Logf         func(format string, args ...any)
 }

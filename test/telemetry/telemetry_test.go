@@ -5,6 +5,7 @@ package telemetry_test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/telemetry"
@@ -49,5 +50,38 @@ func TestCollectorDisabledAndUntrustedPath(t *testing.T) {
 	}
 	if snap2.GPUAvailable || snap2.GPUError == "" {
 		t.Fatalf("expected untrusted nvidia-smi path error, got %+v", snap2)
+	}
+}
+
+func TestParseGPUSanitizesIntegerAndFloatPowerDraw(t *testing.T) {
+	csvData := strings.Join([]string{
+		"0, NVIDIA GeForce RTX 4090 Laptop GPU, 15, 1024, 16384, 52, 650",
+		"1, NVIDIA GeForce RTX 4090 Laptop GPU, 20, 2048, 16384, 55, 120",
+		"2, NVIDIA GeForce RTX 4090, 40, 4096, 24576, 60, 1500",
+		"3, NVIDIA GeForce RTX 4090, 10, 512, 24576, 45, -5",
+		"4, NVIDIA GeForce RTX 4090, 50, 8192, 24576, 64, 250.5",
+	}, "\n") + "\n"
+
+	gpus, err := telemetry.ParseGPU([]byte(csvData))
+	if err != nil {
+		t.Fatalf("ParseGPU failed: %v", err)
+	}
+	if len(gpus) != 5 {
+		t.Fatalf("expected 5 GPUs, got %d", len(gpus))
+	}
+	if gpus[0].PowerDrawW.Valid {
+		t.Fatalf("expected laptop integer power spike 650W to be sanitized, got %+v", gpus[0].PowerDrawW)
+	}
+	if !gpus[1].PowerDrawW.Valid || !gpus[1].PowerDrawW.IsInt || gpus[1].PowerDrawW.Int != 120 {
+		t.Fatalf("expected valid laptop integer power 120W to be preserved, got %+v", gpus[1].PowerDrawW)
+	}
+	if gpus[2].PowerDrawW.Valid {
+		t.Fatalf("expected desktop integer power spike 1500W to be sanitized, got %+v", gpus[2].PowerDrawW)
+	}
+	if gpus[3].PowerDrawW.Valid {
+		t.Fatalf("expected negative integer power -5W to be sanitized, got %+v", gpus[3].PowerDrawW)
+	}
+	if !gpus[4].PowerDrawW.Valid || gpus[4].PowerDrawW.IsInt || gpus[4].PowerDrawW.Float != 250.5 {
+		t.Fatalf("expected valid float power 250.5W to be preserved, got %+v", gpus[4].PowerDrawW)
 	}
 }

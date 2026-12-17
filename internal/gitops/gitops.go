@@ -153,11 +153,7 @@ func (r *Repo) Status(ctx context.Context, opts StatusOptions) (StatusResult, er
 		return StatusResult{}, err
 	}
 	args := []string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"}
-	mergeInProgress := false
-	if _, _, err := r.runLine(ctx, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
-		mergeInProgress = true
-	}
-	if len(specs) > 0 && !mergeInProgress {
+	if len(specs) > 0 {
 		args = append(args, "--")
 		args = append(args, specs...)
 	}
@@ -870,7 +866,12 @@ func (r *Repo) Commit(ctx context.Context, opts CommitOptions) (CommitResult, er
 		}
 	}
 
-	if !opts.Amend && len(specs) == 0 && !opts.AllowEmpty {
+	mergeInProgress := false
+	if _, _, err := r.runLine(ctx, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+		mergeInProgress = true
+	}
+
+	if !opts.Amend && len(specs) == 0 && !opts.AllowEmpty && !mergeInProgress {
 		res, err := r.exec(ctx, "diff", "--cached", "--quiet", "--ignore-submodules=none", "--")
 		if err == nil {
 			_ = res
@@ -892,7 +893,7 @@ func (r *Repo) Commit(ctx context.Context, opts CommitOptions) (CommitResult, er
 	if opts.NoVerify {
 		args = append(args, "--no-verify")
 	}
-	if len(specs) > 0 {
+	if len(specs) > 0 && !mergeInProgress {
 		args = append(args, "--")
 		args = append(args, specs...)
 	}
