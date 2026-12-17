@@ -389,7 +389,7 @@ func HarnessCatalog(defaultTimeout int, executionMode ...config.ExecutionMode) [
 		multiEditDesc = "Apply multiple exact-text file edits with unpredictable temp files, rollback error reporting, and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
 		fileSearchDesc = "Search files and symbols relative to workspace (literal, regex, glob, extensions, case sensitivity, and Go AST symbol kinds; host mode allows paths outside workspace root)."
 		fileTreeDesc = "List files and directories in a bounded tree relative to the workspace (host mode allows paths outside workspace root)."
-		applyPatchDesc = "Apply a multi-file, multi-hunk unified diff patch atomically with execution receipt and optional inline LSP diagnostics (host mode allows paths outside workspace root)."
+		applyPatchDesc = "Apply a multi-file, multi-hunk unified diff patch atomically with execution receipt and optional inline LSP diagnostics (host mode allows paths outside workspace root; use standard diff -u headers `--- /abs/path` and `+++ /abs/path` for absolute paths)."
 	}
 	s := func(name string) arg { return optional(name, "string") }
 	i := func(name string) arg { return optional(name, "integer") }
@@ -482,7 +482,7 @@ func HarnessCatalog(defaultTimeout int, executionMode ...config.ExecutionMode) [
 			"launch close close_project close_tab resize navigate eval click double_click right_click hover drag_and_drop type scroll press_key hotkey go_back go_forward run_steps screenshot responsive_verify"),
 		signature("compute", "apply_patch", applyPatchDesc, false,
 			r("patch"), s("project_id").withAlias("project", false), d("dry_run", false), d("diagnostics", false)),
-		actions(signature("checkpoint", "checkpoint_manage", "Create, list, restore, or delete lightweight workspace file checkpoints for safe rollback.", false,
+		actions(signature("checkpoint", "checkpoint_manage", "Create, list, restore, or delete lightweight checkpoints of workspace-confined regular files for safe rollback (directories are not supported; auto-checkpoints are skipped for out-of-workspace host edits).", false,
 			d("action", "list"), s("project_id"), s("checkpoint_id"), s("label"), csvArray("paths", 0)),
 			"list", "create restore delete"),
 		signature("codemode", "codemode", "Execute a Pi-style JavaScript (Bun/Node), Python, or declarative JSON plan orchestrating harness tools via `tools.<name>(args)`, `vars`, `parallelRead()`, `select()`, `parallel()`, and `pipeline()` in one turn.", false,

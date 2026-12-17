@@ -273,11 +273,11 @@ func formatTextFileRead(displayPath string, data []byte, start, limit int) any {
 				Data:      base64.StdEncoding.EncodeToString(data),
 			}
 		}
-		return map[string]any{"path": displayPath, "type": "binary", "is_binary": true, "mime_type": mimeType, "size_bytes": len(data), "sha256": sum,
+		return map[string]any{"ok": false, "path": displayPath, "type": "binary", "is_binary": true, "mime_type": mimeType, "size_bytes": len(data), "sha256": sum,
 			"error": fmt.Sprintf("Image file exceeds %d byte inline limit", maxImageFileSize)}
 	}
 	if binary(data) {
-		return map[string]any{"path": displayPath, "type": "binary", "is_binary": true, "size_bytes": len(data), "sha256": sum,
+		return map[string]any{"ok": false, "path": displayPath, "type": "binary", "is_binary": true, "size_bytes": len(data), "sha256": sum,
 			"error": "Binary file cannot be read as UTF-8 text"}
 	}
 	text := string(data)
@@ -965,7 +965,9 @@ func unifiedDiff(path, original, updated string) string {
 	contextEnd := min(2, suffix)
 	oldCount, newCount := oldEnd-start+contextEnd, newEnd-start+contextEnd
 	var out strings.Builder
-	fmt.Fprintf(&out, "--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n", path, path,
+	fmt.Fprintf(&out, "%s\n%s\n@@ -%d,%d +%d,%d @@\n",
+		hostpath.FormatDiffHeader("--- ", path, false, ""),
+		hostpath.FormatDiffHeader("+++ ", path, false, ""),
 		diffStart(start, oldCount), oldCount, diffStart(start, newCount), newCount)
 	write := func(marker byte, lines []string) {
 		for _, line := range lines {

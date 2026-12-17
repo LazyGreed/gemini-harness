@@ -333,7 +333,9 @@ func multiEditUnifiedDiff(path, original, updated string) string {
 		return index + 1
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n", path, path,
+	fmt.Fprintf(&out, "%s\n%s\n@@ -%d,%d +%d,%d @@\n",
+		hostpath.FormatDiffHeader("--- ", path, false, ""),
+		hostpath.FormatDiffHeader("+++ ", path, false, ""),
 		diffStart(start, oldCount), oldCount, diffStart(start, newCount), newCount)
 	write := func(marker byte, lines []string) {
 		for _, line := range lines {

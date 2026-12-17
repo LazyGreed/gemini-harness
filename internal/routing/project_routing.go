@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 )
 
 // ProjectResolver resolves an explicit project_id to its registered root path.
@@ -360,12 +361,12 @@ func rewriteEditPaths(out map[string]any, projectRoot string) bool {
 func PrefixPatchPaths(patch, projectRoot string) string {
 	lines := strings.Split(patch, "\n")
 	for i, line := range lines {
-		switch {
-		case strings.HasPrefix(line, "--- a/"):
-			lines[i] = "--- a/" + filepath.ToSlash(JoinProjectPath(projectRoot, strings.TrimPrefix(line, "--- a/")))
-		case strings.HasPrefix(line, "+++ b/"):
-			lines[i] = "+++ b/" + filepath.ToSlash(JoinProjectPath(projectRoot, strings.TrimPrefix(line, "+++ b/")))
+		h, ok := hostpath.ParseDiffHeader(line)
+		if !ok || h.Path == "" || h.Path == "/dev/null" {
+			continue
 		}
+		routed := filepath.ToSlash(JoinProjectPath(projectRoot, h.Path))
+		lines[i] = hostpath.FormatDiffHeader(h.Marker, routed, h.Quoted, h.Suffix)
 	}
 	return strings.Join(lines, "\n")
 }

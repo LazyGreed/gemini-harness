@@ -273,15 +273,6 @@ func parseUnifiedDiff(raw string) ([]filePatch, error) {
 	var cur *filePatch
 	var curHunk *patchHunk
 
-	cleanHeader := func(s, prefix string) string {
-		s = strings.TrimSpace(s)
-		if tab := strings.IndexByte(s, '\t'); tab >= 0 {
-			s = s[:tab]
-		}
-		s = strings.TrimPrefix(s, prefix)
-		return s
-	}
-
 	flushHunk := func() {
 		if cur != nil && curHunk != nil {
 			cur.Hunks = append(cur.Hunks, *curHunk)
@@ -298,13 +289,21 @@ func parseUnifiedDiff(raw string) ([]filePatch, error) {
 
 	var lastLineKind byte
 	for _, line := range lines {
+		if h, ok := hostpath.ParseDiffHeader(line); ok {
+			switch h.Marker {
+			case "--- ":
+				flushFile()
+				lastLineKind = 0
+				cur = &filePatch{OldPath: h.Path}
+				continue
+			case "+++ ":
+				if cur != nil {
+					cur.NewPath = h.Path
+					continue
+				}
+			}
+		}
 		switch {
-		case strings.HasPrefix(line, "--- "):
-			flushFile()
-			lastLineKind = 0
-			cur = &filePatch{OldPath: cleanHeader(line[4:], "a/")}
-		case strings.HasPrefix(line, "+++ ") && cur != nil:
-			cur.NewPath = cleanHeader(line[4:], "b/")
 		case strings.HasPrefix(line, "@@ ") && cur != nil:
 			flushHunk()
 			lastLineKind = 0
