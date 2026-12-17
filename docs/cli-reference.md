@@ -59,7 +59,7 @@ GEMINI_HARNESS_PUBLIC_URL=http://127.0.0.1:8765 \
 
 ### `serve`
 
-Runs the MCP Streamable HTTP gateway (`POST /mcp`, OAuth 2.1 + PKCE) and the loopback Control Center dashboard directly in the foreground.
+Runs the MCP Streamable HTTP gateway (`GET`/`POST`/`DELETE /mcp`, OAuth 2.1 + PKCE) and the loopback Control Center dashboard directly in the foreground.
 
 ```sh
 gemini-harness [--workspace-root DIR] [--config FILE] serve [flags]
@@ -101,6 +101,26 @@ gemini-harness [--workspace-root DIR] [--config FILE] start [flags]
 | `--harness-binary` | string | current executable | Explicit `gemini-harness` binary path to supervise. |
 | `--workspace-root` | string | global flag | Workspace directory override. |
 | `--config` | string | global flag | TOML configuration file override. |
+
+---
+
+### `stdio`
+
+Serves the MCP server over newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` for local CLI, desktop, and IDE clients (`RFC-0009`). All diagnostics and startup logs are written strictly to `stderr` so `stdout` carries only JSON-RPC frames.
+
+```sh
+gemini-harness [--workspace-root DIR] [--config FILE] stdio [--direct | --connect URL]
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--direct` | bool | `false` | Run the harness in-process as authenticated principal `"operator"` with zero listening network ports (enforces default `execution_mode = "sandbox"` per `RFC-0008`). |
+| `--connect` | string | `""` | Proxy `stdin`/`stdout` JSON-RPC frames to an already-running loopback `/mcp` endpoint (e.g. `http://127.0.0.1:8765/mcp`) using `GEMINI_HARNESS_BEARER_TOKEN` or `.harness/private/credentials.json`. Validated via `internal/netguard` loopback/SSRF checks. |
+
+Behavior when neither `--direct` nor `--connect` is passed:
+1. Checks `.harness/private/credentials.json` and probes the local daemon's `/healthz` endpoint on loopback.
+2. If a healthy local daemon is running, proxies to it so multiple local clients share one daemon, Control Center (`:8766`), background jobs, and Team Board (`RFC-0007`).
+3. Otherwise falls back automatically to `--direct` in-process mode.
 
 ---
 
@@ -161,6 +181,40 @@ Prints the binary version string.
 ```sh
 gemini-harness version
 ```
+
+---
+
+## Client Configuration Commands (`client`)
+
+Generates, applies, and validates MCP client configurations across all supported remote web and local CLI/IDE clients (`RFC-0009`). See [docs/client-setup.md](client-setup.md) for copy-paste recipes.
+
+```sh
+gemini-harness [--workspace-root DIR] client list [--json]
+gemini-harness [--workspace-root DIR] client print <target> [--transport stdio|http] [--scope user|project] [--url URL] [--json]
+gemini-harness [--workspace-root DIR] client setup <target> [--transport stdio|http] [--scope user|project] [--url URL] [--dry-run] [--json]
+gemini-harness [--workspace-root DIR] client check <target> [--transport stdio|http] [--scope user|project] [--url URL] [--json]
+```
+
+Supported `<target>` values: `claude-web`, `claude-code`, `claude-desktop`, `antigravity`, `codex`, `pi`, `gemini-cli`, `cursor`, `windsurf`, `vscode`, `chatgpt`.
+
+| Subcommand | Mode | Description |
+| :--- | :--- | :--- |
+| `list` | Read-only | Lists all supported client targets, default transports, and config paths. Creates zero `.harness/` files. |
+| `print` | Read-only | Prints the exact JSON/TOML snippet or CLI setup command for `<target>`. Creates zero `.harness/` files. |
+| `setup` | Write (atomic) | Atomically merges the `gemini-harness` MCP entry into the client's JSON/TOML config file via `internal/safefs`. Supports `--dry-run`. |
+| `check` | Read-only | Validates local client config syntax and (when `--url` is provided or configured) probes `/mcp` and `/.well-known/oauth-authorization-server` reachability. Creates zero `.harness/` files. |
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--transport` | string | Target default (`stdio` for local, `http` for web) | Transport to render/configure: `stdio` or `http`. |
+| `--scope` | string | `user` | Configuration scope: `user` (home config) or `project` (repo-local config). |
+| `--url` | string | `http://127.0.0.1:8765/mcp` (or `public_url` for web targets) | MCP endpoint URL for `http` transport or `check`. |
+| `--dry-run` | bool | `false` | For `setup`: show planned config path and merged diff without writing to disk. |
+| `--json` | bool | `false` | Emit machine-readable JSON output. |
+
+Security & read-only invariants (`RFC-0001` Invariant #3, `RFC-0009`):
+- `client list`, `client print`, and `client check` MUST NOT create `.harness/` directories or files.
+- `client print` and `client setup` NEVER write raw `operator_bearer_token` secrets into project-scoped configs (`--scope project`); project configs use `stdio` or environment-variable references (`GEMINI_HARNESS_BEARER_TOKEN`).
 
 ---
 

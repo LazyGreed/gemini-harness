@@ -13,7 +13,7 @@
   <a href="https://m8ven.ai/mcp/lazygreed-gemini-harness-c9pwt8?s=readme"><img alt="M8ven Score" src="https://m8ven.ai/badge/mcp/lazygreed-gemini-harness-c9pwt8?v=ade3aada9d39d67bdae379414d035b26"></a>
 </p>
 
-[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Which Mode Do I Need?](#which-mode-do-i-need) · [Team Board](#team-board-collaboration) · [Documentation](#documentation)
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Multi-Client Support](#multi-client-support) · [Which Mode Do I Need?](#which-mode-do-i-need) · [Team Board](#team-board-collaboration) · [Documentation](#documentation)
 
 </div>
 
@@ -42,6 +42,23 @@ Three architectural invariants govern every call:
 1. **Deterministic actionable output (zero extra inference):** Raw outputs pass through rule-based masking (`internal/masking`: ANSI stripping, carriage-return collapse, duplicate-line folding) and local chunk indexing (`internal/contextmode`). Gemini sees bounded excerpts and SHA-256 verifiable receipts; full ground-truth logs stay on disk and are queried on demand.
 2. **Sandbox-by-default & path confinement (`RFC-0008`):** By default (`execution_mode = "sandbox"`), commands and jobs run inside Linux Bubblewrap (`bwrap`) with seccomp BPF blocking `AF_UNIX`/`io_uring`, file/patch/semantic tools are confined to `workspace_root`, and desktop/CUA is hard-disabled (`browser_cdp` is the sole browser automation path). Operators who need unconfined host access, desktop/CUA, or host `codemode` can explicitly opt into `execution_mode = "host"` (restart-required), where child processes run in isolated process groups (`Setpgid: true`, `Kill(-pgid)` on cancellation or **Emergency Stop**). In both modes, `internal/safefs` and `internal/hostpath` protect `.harness/private/` (`0600`/`0700`) and default in-memory secret masking stays active.
 3. **Explicit read/write separation:** Read-only operations route through `inspect` or parallel `batch_read` (no confirmation prompts in Gemini Web). State-changing operations route through `act` (with optional `idempotency_key`), `batch`, or `code_run`, and are logged to `.harness/go-app/tool-audit.jsonl` (`0600`).
+
+## Multi-Client Support
+
+`gemini-harness` works with both **remote web clients** over Streamable HTTP (`GET`/`POST`/`DELETE /mcp`, OAuth 2.1 + PKCE `S256` + DCR) and **local CLI/desktop/IDE clients** over native `stdio` (`gemini-harness stdio`) or loopback HTTP — exposing the exact same 6 compact tools (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) everywhere ([RFC-0009](docs/rfcs/RFC-0009-multi-client-mcp-transports-and-oauth.md)):
+
+- **Remote Web:** Gemini Web, Claude Web (`claude.ai` / `claude.com`), ChatGPT Web.
+- **Local CLI, Desktop & IDE:** Claude Code, Claude Desktop, Antigravity CLI (`agy`) & Desktop, OpenAI Codex (`codex mcp add` / `codex mcp login`), Pi (`pi-mcp-adapter` with `directTools`), Gemini CLI, Cursor, Windsurf, and VS Code / Copilot.
+
+```sh
+# Inspect, preview, configure, or verify any client
+gemini-harness client list
+gemini-harness client print claude-code --transport stdio
+gemini-harness client setup codex --transport stdio --scope user
+gemini-harness client check claude-web --url https://mcp.example.com/mcp
+```
+
+Copy-paste configs for every client (including Cloudflare Bot Fight Mode notes for Claude Web and `directTools` for Pi): **[Multi-Client Setup Guide](docs/client-setup.md)**.
 
 ## Which Mode Do I Need?
 
@@ -135,7 +152,8 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 ### Core Reference
 | Guide | Covers |
 | :--- | :--- |
-| **[CLI Reference](docs/cli-reference.md)** | Every command, subcommand, flag, default, workspace-root resolution order, and exit code (`serve`, `start`, `init`, `doctor`, `update`, `teamboard`, `hub`, `install-system`, `bench`, `ops`). |
+| **[CLI Reference](docs/cli-reference.md)** | Every command, subcommand, flag, default, workspace-root resolution order, and exit code (`serve`, `start`, `stdio`, `client`, `init`, `doctor`, `update`, `teamboard`, `hub`, `install-system`, `bench`, `ops`). |
+| **[Multi-Client Setup Guide](docs/client-setup.md)** | Copy-paste setup for Gemini Web, Claude Web/Code/Desktop, ChatGPT Web, Antigravity CLI/Desktop, OpenAI Codex, Pi (`pi-mcp-adapter`), Gemini CLI, Cursor, Windsurf, and VS Code / Copilot. |
 | **[Configuration Reference](docs/configuration.md)** | Precedence rules, all 39 canonical `.harness/config.toml` keys (33 active), `GEMINI_HARNESS_*` env vars, hot-reload vs restart table, `.harness/hooks.toml`, and workspace directory layout. |
 | **[Operations Catalog](docs/operations-catalog.md)** | All 6 top-level MCP tools, all 35 core operations with exact read/write actions and arguments, optional Workflow v2 / desktop ops, and deprecated aliases. |
 | **[Team Board Guide](docs/teamboard-guide.md)** | In-process local, standalone local (`:8767`/`:8768`), and remote cross-account topologies, `--data-dir` ownership rule, Git worktree coordination, 1-account ping caveat, and `v0.3.5` reconnect resilience. |
@@ -149,7 +167,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Step-by-step first-time setup and Gemini Web linking. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port multi-user Linux hub, systemd isolation, `hub` CLI, and uninstall steps. |
 | **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |
-| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0008`). |
+| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0009`). |
 | **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and compatibility verifier for `.pi` packages. |
 | **[v0.4.x Migration Guide](docs/migration-v0.4.md)** | Breaking change: default `execution_mode = "sandbox"` (Bubblewrap + seccomp), disabled host/desktop/codemode ops, and `execution_mode = "host"` opt-in. |
 | **[v0.3.1 Migration Guide](docs/migration-v0.3.1.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |

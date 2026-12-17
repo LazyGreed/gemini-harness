@@ -14,6 +14,7 @@ These RFCs define the architectural invariants of `gemini-harness`. Any PR, refa
 | [RFC-0006](./RFC-0006-zero-bloat-dependencies-and-reliability.md) | Zero-Bloat Dependencies & Runtime Reliability | Accepted | Stdlib-first Go runtime, process-group jobs, LSP probing, idempotency |
 | [RFC-0007](./RFC-0007-team-board-collaboration.md) | Team Board: Cross-Account & Cross-MCP Collaboration | Accepted | Peer-to-peer `team_board` op, standalone `teamboard` host subcommand, credential profiles, atomic claims, optional 7th Control Center tab |
 | [RFC-0008](./RFC-0008-sandbox-execution-mode.md) | Sandbox Execution Mode by Default | Accepted | Default `execution_mode = "sandbox"` (Bubblewrap + seccomp, workspace confinement), opt-in `"host"`, restart-only mode, desktop hard-disabled in sandbox, sibling policies (`piext`, `codemode`, `machine_route`) |
+| [RFC-0009](./RFC-0009-multi-client-mcp-transports-and-oauth.md) | Multi-Client MCP Transports, OAuth 2.1 Interoperability & Client Onboarding | Accepted | Multi-client OAuth 2.1 allowlist (Google, ChatGPT, Claude, RFC 8252 loopback DCR with PKCE `S256`, `/.well-known/oauth-authorization-server/mcp`), Streamable HTTP (`GET`/`POST`/`DELETE /mcp`) + `stdio` transport parity, `client` CLI read-only & secret-hygiene invariants |
 
 ## Governance Rules
 
