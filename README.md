@@ -2,7 +2,7 @@
 
 # Gemini Harness
 
-**Single-binary Go MCP server that turns any Linux machine into a native local coding workspace for Gemini Web.**
+**Single-binary Linux agent execution runtime — Bubblewrap + seccomp sandboxing by default, `codemode`, multi-backend `browser_cdp`/CUA, and SHA-256 extension/skill contract quarantine, exposed over 6 compact MCP tools.**
 
 <p>
   <a href="https://github.com/LazyGreed/gemini-harness/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/LazyGreed/gemini-harness?style=flat-square&color=1d5c42"></a>
@@ -19,7 +19,7 @@
 
 ---
 
-Gemini Harness connects Gemini Web (or any Streamable HTTP MCP client) directly to a Linux machine over OAuth 2.1 + PKCE, without containers, VMs, or cloud middleboxes. Instead of dumping 35+ tool schemas and raw megabyte logs into the chat context window, it exposes **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) backed by **35 core operations** and a deterministic output pipeline that masks noise, indexes oversized logs on disk, and returns bounded, verifiable excerpts.
+Gemini Harness is a local Linux execution runtime built for coding agents: commands and jobs run inside a Bubblewrap (`bwrap`) + seccomp sandbox by default (`RFC-0008`), opt-in host mode unlocks `codemode` and desktop/CUA, `browser_cdp` automates Chromium/Firefox/WebExtension browsers (`RFC-0005`), and SHA-256 contract quarantine blocks silently mutated Pi extensions and skills (`RFC-0010`). It connects to Gemini Web, Claude, ChatGPT, Codex, and local CLI/IDE clients over OAuth 2.1 + PKCE or `stdio` (`RFC-0009`) without containers, VMs, or cloud middleboxes—exposing **6 compact MCP entrypoints** (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) backed by **35 core operations** and a deterministic output pipeline that masks noise, indexes oversized logs on disk, and returns bounded, verifiable excerpts.
 
 ## How It Works
 
@@ -167,7 +167,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Step-by-step first-time setup and Gemini Web linking. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port multi-user Linux hub, systemd isolation, `hub` CLI, and uninstall steps. |
 | **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |
-| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0009`). |
+| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0010`). |
 | **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and compatibility verifier for `.pi` packages. |
 | **[v0.4.x Migration Guide](docs/migration-v0.4.md)** | Breaking change: default `execution_mode = "sandbox"` (Bubblewrap + seccomp), disabled host/desktop/codemode ops, and `execution_mode = "host"` opt-in. |
 | **[v0.3.1 Migration Guide](docs/migration-v0.3.1.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |
