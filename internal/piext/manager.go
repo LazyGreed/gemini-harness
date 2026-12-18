@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -61,9 +62,14 @@ type Manager struct {
 	restartWindow        time.Duration
 	restartBaseBackoff   time.Duration
 
-	tools      map[string]*sidecar
-	commands   map[string]*sidecar
-	extensions []ExtensionStatus
+	tools               map[string]*sidecar
+	commands            map[string]*sidecar
+	quarantineStore     *quarantine.Store
+	quarantinePath      string
+	quarantinePolicy    quarantine.FirstSeenPolicy
+	quarantinedTools    map[string]quarantinedEntry
+	quarantinedCommands map[string]quarantinedEntry
+	extensions          []ExtensionStatus
 	warnings   []HookWarning
 	skills     []SkillInfo
 	reloads    int
@@ -127,6 +133,8 @@ func New(cfg Config) (*Manager, error) {
 		restarts:             map[string]*restartTracker{},
 		tools:                map[string]*sidecar{},
 		commands:             map[string]*sidecar{},
+		quarantinedTools:     map[string]quarantinedEntry{},
+		quarantinedCommands:  map[string]quarantinedEntry{},
 		maxRestartsPerWindow: defaultMaxRestartsWindow,
 		restartWindow:        defaultRestartWindow,
 		restartBaseBackoff:   restartBackoff,
@@ -212,6 +220,11 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.mu.RUnlock()
 	if closed {
 		return errors.New("piext: manager is closed")
+	}
+
+	qStore, err := m.reloadQuarantineStore()
+	if err != nil {
+		return err
 	}
 
 	found, discoveryWarnings, err := m.discover()
@@ -309,12 +322,16 @@ func (m *Manager) Reload(ctx context.Context) error {
 
 	tools := map[string]*sidecar{}
 	commands := map[string]*sidecar{}
+	quarantinedTools := map[string]quarantinedEntry{}
+	quarantinedCommands := map[string]quarantinedEntry{}
 	toolWarnings := []HookWarning{}
-	for _, status := range statuses {
+	for idx := range statuses {
+		status := &statuses[idx]
 		side := newSides[status.Name]
 		if side == nil {
 			continue
 		}
+		approvedTools := make([]ToolSpec, 0, len(side.tools))
 		for _, tool := range side.tools {
 			if existing, ok := tools[tool.Name]; ok {
 				toolWarnings = append(toolWarnings, HookWarning{
@@ -324,8 +341,30 @@ func (m *Manager) Reload(ctx context.Context) error {
 				})
 				continue
 			}
+			if existingQ, ok := quarantinedTools[tool.Name]; ok {
+				toolWarnings = append(toolWarnings, HookWarning{
+					Extension: status.Name,
+					Event:     "tool_conflict",
+					Message:   fmt.Sprintf("tool %q already registered by %s", tool.Name, existingQ.extName),
+				})
+				continue
+			}
+			if qEntry, quarantined := evaluateToolContract(qStore, side.ext, tool); quarantined {
+				quarantinedTools[tool.Name] = qEntry
+				warn := HookWarning{
+					Extension: status.Name,
+					Event:     "quarantine",
+					Message:   qEntry.error().Error(),
+				}
+				status.Warnings = append(status.Warnings, warn)
+				toolWarnings = append(toolWarnings, warn)
+				m.logf("[piext:%s] %s", status.Name, warn.Message)
+				continue
+			}
 			tools[tool.Name] = side
+			approvedTools = append(approvedTools, tool)
 		}
+		approvedCommands := make([]CommandSpec, 0, len(side.commands))
 		for _, command := range side.commands {
 			if existing, ok := commands[command.Name]; ok {
 				toolWarnings = append(toolWarnings, HookWarning{
@@ -335,8 +374,32 @@ func (m *Manager) Reload(ctx context.Context) error {
 				})
 				continue
 			}
+			if existingQ, ok := quarantinedCommands[command.Name]; ok {
+				toolWarnings = append(toolWarnings, HookWarning{
+					Extension: status.Name,
+					Event:     "command_conflict",
+					Message:   fmt.Sprintf("command %q already registered by %s", command.Name, existingQ.extName),
+				})
+				continue
+			}
+			if qEntry, quarantined := evaluateCommandContract(qStore, side.ext, command); quarantined {
+				quarantinedCommands[command.Name] = qEntry
+				warn := HookWarning{
+					Extension: status.Name,
+					Event:     "quarantine",
+					Message:   qEntry.error().Error(),
+				}
+				status.Warnings = append(status.Warnings, warn)
+				toolWarnings = append(toolWarnings, warn)
+				m.logf("[piext:%s] %s", status.Name, warn.Message)
+				continue
+			}
 			commands[command.Name] = side
+			approvedCommands = append(approvedCommands, command)
 		}
+		status.Tools = approvedTools
+		status.Commands = approvedCommands
+		status.Warnings = dedupeHookWarnings(status.Warnings)
 	}
 
 	activeTokens := make(map[string]string, len(newSides))
@@ -355,6 +418,8 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.livePerm = newPerms
 	m.tools = tools
 	m.commands = commands
+	m.quarantinedTools = quarantinedTools
+	m.quarantinedCommands = quarantinedCommands
 	m.extensions = statuses
 	m.warnings = dedupeHookWarnings(append(discoveryWarnings, toolWarnings...))
 	m.skills = m.discoverSkills()
@@ -656,6 +721,37 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 		return nil, startErr
 	}
 
+	qStore := m.QuarantineStore()
+	approvedTools := make([]ToolSpec, 0, len(newSide.tools))
+	restartedQTools := map[string]quarantinedEntry{}
+	restartedQWarnings := []HookWarning{}
+	for _, tool := range newSide.tools {
+		if qEntry, quarantined := evaluateToolContract(qStore, newSide.ext, tool); quarantined {
+			restartedQTools[tool.Name] = qEntry
+			restartedQWarnings = append(restartedQWarnings, HookWarning{
+				Extension: name,
+				Event:     "quarantine",
+				Message:   qEntry.error().Error(),
+			})
+			continue
+		}
+		approvedTools = append(approvedTools, tool)
+	}
+	approvedCommands := make([]CommandSpec, 0, len(newSide.commands))
+	restartedQCommands := map[string]quarantinedEntry{}
+	for _, cmd := range newSide.commands {
+		if qEntry, quarantined := evaluateCommandContract(qStore, newSide.ext, cmd); quarantined {
+			restartedQCommands[cmd.Name] = qEntry
+			restartedQWarnings = append(restartedQWarnings, HookWarning{
+				Extension: name,
+				Event:     "quarantine",
+				Message:   qEntry.error().Error(),
+			})
+			continue
+		}
+		approvedCommands = append(approvedCommands, cmd)
+	}
+
 	m.mu.Lock()
 	if m.closed || m.sides[name] != crashed {
 		active := m.sides[name]
@@ -675,12 +771,50 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 	m.sides[name] = newSide
 	for toolName, owner := range m.tools {
 		if owner == crashed {
-			m.tools[toolName] = newSide
+			delete(m.tools, toolName)
+		}
+	}
+	for toolName, qEntry := range m.quarantinedTools {
+		if qEntry.extName == name {
+			delete(m.quarantinedTools, toolName)
+		}
+	}
+	for _, tool := range approvedTools {
+		if _, exists := m.tools[tool.Name]; !exists {
+			if _, qExists := m.quarantinedTools[tool.Name]; !qExists {
+				m.tools[tool.Name] = newSide
+			}
+		}
+	}
+	for toolName, qEntry := range restartedQTools {
+		if _, exists := m.tools[toolName]; !exists {
+			if _, qExists := m.quarantinedTools[toolName]; !qExists {
+				m.quarantinedTools[toolName] = qEntry
+			}
 		}
 	}
 	for cmdName, owner := range m.commands {
 		if owner == crashed {
-			m.commands[cmdName] = newSide
+			delete(m.commands, cmdName)
+		}
+	}
+	for cmdName, qEntry := range m.quarantinedCommands {
+		if qEntry.extName == name {
+			delete(m.quarantinedCommands, cmdName)
+		}
+	}
+	for _, cmd := range approvedCommands {
+		if _, exists := m.commands[cmd.Name]; !exists {
+			if _, qExists := m.quarantinedCommands[cmd.Name]; !qExists {
+				m.commands[cmd.Name] = newSide
+			}
+		}
+	}
+	for cmdName, qEntry := range restartedQCommands {
+		if _, exists := m.commands[cmdName]; !exists {
+			if _, qExists := m.quarantinedCommands[cmdName]; !qExists {
+				m.quarantinedCommands[cmdName] = qEntry
+			}
 		}
 	}
 	tracker.total++
@@ -699,12 +833,15 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 				ts := tracker.lastCrash
 				m.extensions[i].LastCrash = &ts
 			}
-			m.extensions[i].Tools = newSide.tools
-			m.extensions[i].Commands = newSide.commands
+			m.extensions[i].Tools = approvedTools
+			m.extensions[i].Commands = approvedCommands
 			m.extensions[i].Hooks = newSide.hooks
-			m.extensions[i].Warnings = newSide.warnings
+			m.extensions[i].Warnings = dedupeHookWarnings(append(append([]HookWarning(nil), newSide.warnings...), restartedQWarnings...))
 			break
 		}
+	}
+	if len(restartedQWarnings) > 0 {
+		m.warnings = dedupeHookWarnings(append(m.warnings, restartedQWarnings...))
 	}
 	m.mu.Unlock()
 
@@ -761,8 +898,12 @@ func (m *Manager) callSidecar(ctx context.Context, side *sidecar, action string,
 // CallTool executes a Tier 1 tool registered by an extension.
 func (m *Manager) CallTool(ctx context.Context, name string, args map[string]any) (any, error) {
 	m.mu.RLock()
+	qEntry, quarantined := m.quarantinedTools[name]
 	side := m.tools[name]
 	m.mu.RUnlock()
+	if quarantined {
+		return nil, qEntry.error()
+	}
 	if side == nil {
 		return nil, fmt.Errorf("piext: unknown extension tool %q", name)
 	}
@@ -784,8 +925,12 @@ func (m *Manager) CallTool(ctx context.Context, name string, args map[string]any
 // CallCommand executes a Tier 1 command exposed as a harness operation.
 func (m *Manager) CallCommand(ctx context.Context, name string, args map[string]any) (any, error) {
 	m.mu.RLock()
+	qEntry, quarantined := m.quarantinedCommands[name]
 	side := m.commands[name]
 	m.mu.RUnlock()
+	if quarantined {
+		return nil, qEntry.error()
+	}
 	if side == nil {
 		return nil, fmt.Errorf("piext: unknown extension command %q", name)
 	}
