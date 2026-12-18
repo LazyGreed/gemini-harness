@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 )
 
 // Runner executes an explicit operator command inside the server's sandbox. It
@@ -328,9 +329,10 @@ type StateStats struct {
 type Option func(*managerConfig)
 
 type managerConfig struct {
-	maxStateBytes  int
-	maxStoredBytes int
-	homeDir        string
+	maxStateBytes   int
+	maxStoredBytes  int
+	homeDir         string
+	quarantineStore *quarantine.Store
 }
 
 // WithStateLimits configures custom normal and terminal persistence capacity bounds in bytes.
@@ -349,6 +351,14 @@ func WithStateLimits(maxStateBytes, maxStoredBytes int) Option {
 func WithHomeDir(dir string) Option {
 	return func(cfg *managerConfig) {
 		cfg.homeDir = strings.TrimSpace(dir)
+	}
+}
+
+// WithQuarantineStore configures the RFC-0010 contract quarantine store used to
+// pin and enforce discovered skill contracts.
+func WithQuarantineStore(store *quarantine.Store) Option {
+	return func(cfg *managerConfig) {
+		cfg.quarantineStore = store
 	}
 }
 
@@ -568,14 +578,15 @@ type SkillFrontmatter struct {
 }
 
 type SkillSummary struct {
-	Name               string            `json:"name"`
-	DirName            string            `json:"dir_name"`
-	Description        string            `json:"description"`
-	Scope              string            `json:"scope"`
-	Source             string            `json:"source,omitempty"`
-	Path               string            `json:"path"`
-	Frontmatter        *SkillFrontmatter `json:"frontmatter,omitempty"`
-	OverridesWorkspace *bool             `json:"overrides_workspace,omitempty"`
+	Name               string                   `json:"name"`
+	DirName            string                   `json:"dir_name"`
+	Description        string                   `json:"description"`
+	Scope              string                   `json:"scope"`
+	Source             string                   `json:"source,omitempty"`
+	Path               string                   `json:"path"`
+	Frontmatter        *SkillFrontmatter        `json:"frontmatter,omitempty"`
+	OverridesWorkspace *bool                    `json:"overrides_workspace,omitempty"`
+	QuarantineState    quarantine.ApprovalState `json:"quarantine_state,omitempty"`
 }
 
 type InvalidSkill struct {
@@ -587,14 +598,23 @@ type InvalidSkill struct {
 }
 
 type SkillListReport struct {
-	Skills         []SkillSummary `json:"skills"`
-	Count          int            `json:"count"`
-	WorkspaceCount int            `json:"workspace_count"`
-	ProjectCount   int            `json:"project_count"`
-	UserCount      int            `json:"user_count"`
-	PackageCount   int            `json:"package_count"`
-	Warnings       []string       `json:"warnings,omitempty"`
-	InvalidSkills  []InvalidSkill `json:"invalid_skills,omitempty"`
+	Skills           []SkillSummary `json:"skills"`
+	Count            int            `json:"count"`
+	WorkspaceCount   int            `json:"workspace_count"`
+	ProjectCount     int            `json:"project_count"`
+	UserCount        int            `json:"user_count"`
+	PackageCount     int            `json:"package_count"`
+	QuarantinedCount int            `json:"quarantined_count,omitempty"`
+	Warnings         []string       `json:"warnings,omitempty"`
+	InvalidSkills    []InvalidSkill `json:"invalid_skills,omitempty"`
+}
+
+// SkillQuarantineStatusReport summarizes read-only skill contract pin status.
+type SkillQuarantineStatusReport struct {
+	Enabled          bool                     `json:"enabled"`
+	Count            int                      `json:"count"`
+	QuarantinedCount int                      `json:"quarantined_count"`
+	Pins             []quarantine.ContractPin `json:"pins,omitempty"`
 }
 
 type SkillDetail struct {

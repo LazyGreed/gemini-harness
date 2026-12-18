@@ -13,6 +13,7 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -871,17 +872,31 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 			continue
 		}
 		counts[item.Scope]++
-		if compact {
-			item.Description = compactSkillDescription(item.Description, maxTightCompactSkillDescriptionRunes)
-			item.Path = ""
-			item.Frontmatter = nil
-		} else if !full {
-			item.Description = compactSkillDescription(item.Description, maxCompactSkillDescriptionRunes)
-			item.Frontmatter = nil
-		}
 		rows = append(rows, item)
 	}
 	slices.SortFunc(rows, func(a, b SkillSummary) int { return strings.Compare(a.DirName, b.DirName) })
+	quarantinedCount := 0
+	for i := range rows {
+		if ws.m.quarantine != nil {
+			pin, evalErr := ws.evaluateSkillSummary(rows[i])
+			if evalErr != nil {
+				warnings = append(warnings, fmt.Sprintf("quarantine evaluation failed for skill %q (%s): %v", rows[i].DirName, rows[i].Path, evalErr))
+			} else {
+				rows[i].QuarantineState = pin.State
+				if pin.State.IsQuarantined() {
+					quarantinedCount++
+				}
+			}
+		}
+		if compact {
+			rows[i].Description = compactSkillDescription(rows[i].Description, maxTightCompactSkillDescriptionRunes)
+			rows[i].Path = ""
+			rows[i].Frontmatter = nil
+		} else if !full {
+			rows[i].Description = compactSkillDescription(rows[i].Description, maxCompactSkillDescriptionRunes)
+			rows[i].Frontmatter = nil
+		}
+	}
 	slices.SortFunc(invalid, func(a, b InvalidSkill) int {
 		if c := strings.Compare(a.DirName, b.DirName); c != 0 {
 			return c
@@ -889,18 +904,19 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 		return strings.Compare(a.Path, b.Path)
 	})
 	return SkillListReport{
-		Skills:         rows,
-		Count:          len(rows),
-		WorkspaceCount: counts["workspace"],
-		ProjectCount:   counts["project"],
-		UserCount:      counts["user"],
-		PackageCount:   counts["package"],
-		Warnings:       warnings,
-		InvalidSkills:  invalid,
+		Skills:           rows,
+		Count:            len(rows),
+		WorkspaceCount:   counts["workspace"],
+		ProjectCount:     counts["project"],
+		UserCount:        counts["user"],
+		PackageCount:     counts["package"],
+		QuarantinedCount: quarantinedCount,
+		Warnings:         warnings,
+		InvalidSkills:    invalid,
 	}, nil
 }
 
-func readExternalSkillDir(dir, dirName, scope, source, act, file string) (SkillDetail, bool, error) {
+func readExternalSkillDir(dir, dirName, scope, source, act, file string, qStore *quarantine.Store) (SkillDetail, bool, error) {
 	resolvedDir, resolveErr := resolveExternalSkillDir(dir)
 	if errors.Is(resolveErr, os.ErrNotExist) {
 		return SkillDetail{}, false, nil
@@ -918,6 +934,9 @@ func readExternalSkillDir(dir, dirName, scope, source, act, file string) (SkillD
 		return SkillDetail{}, false, nil
 	}
 	if err != nil {
+		return SkillDetail{}, true, err
+	}
+	if err := checkSkillContractInRoot(qStore, rootFS, ".", dirName, dir); err != nil {
 		return SkillDetail{}, true, err
 	}
 	b, readErr := readFileInExternalRoot(rootFS, file)
@@ -959,13 +978,16 @@ func readExternalSkillDir(dir, dirName, scope, source, act, file string) (SkillD
 func (ws workspaceService) readSkillFromRoot(sr skillRoot, name, act, file string) (SkillDetail, bool, error) {
 	dir := filepath.Join(sr.dir, name)
 	if sr.external {
-		return readExternalSkillDir(dir, name, sr.scope, sr.source, act, file)
+		return readExternalSkillDir(dir, name, sr.scope, sr.source, act, file, ws.m.quarantine)
 	}
 	meta, metaWarnings, err := ws.loadSkillMetadata(sr, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return SkillDetail{}, false, nil
 	}
 	if err != nil {
+		return SkillDetail{}, true, err
+	}
+	if err := checkSkillContractInRoot(ws.m.quarantine, ws.m.store.files, dir, name, dir); err != nil {
 		return SkillDetail{}, true, err
 	}
 	content, exists, err := ws.contextFile(filepath.Join(dir, file))
@@ -1003,8 +1025,55 @@ func (ws workspaceService) readSkillFromRoot(sr skillRoot, name, act, file strin
 
 func (ws workspaceService) manageSkill(args map[string]any) (any, error) {
 	act := actionArg(args, "read")
-	if act == "list" {
+	switch act {
+	case "list":
 		return ws.listSkills(args)
+	case "quarantine_status":
+		if ws.m.quarantine == nil {
+			return SkillQuarantineStatusReport{Enabled: false}, nil
+		}
+		if name := strings.TrimSpace(argutil.Str(args, "name", "")); name != "" {
+			if !ValidID(name) {
+				return nil, errors.New("invalid skill name")
+			}
+			pin, ok := ws.m.quarantine.Get(quarantine.KindSkill, name)
+			if !ok {
+				return nil, fmt.Errorf("%w: %s/%s", quarantine.ErrNotFound, quarantine.KindSkill, name)
+			}
+			qCount := 0
+			if pin.State.IsQuarantined() {
+				qCount = 1
+			}
+			return SkillQuarantineStatusReport{
+				Enabled:          true,
+				Count:            1,
+				QuarantinedCount: qCount,
+				Pins:             []quarantine.ContractPin{pin},
+			}, nil
+		}
+		onlyQuarantined := argutil.Bool(args, "only_quarantined", false)
+		pins := ws.m.quarantine.List(quarantine.KindSkill, onlyQuarantined)
+		qCount := 0
+		for _, pin := range pins {
+			if pin.State.IsQuarantined() {
+				qCount++
+			}
+		}
+		return SkillQuarantineStatusReport{
+			Enabled:          true,
+			Count:            len(pins),
+			QuarantinedCount: qCount,
+			Pins:             pins,
+		}, nil
+	case "quarantine_diff":
+		if ws.m.quarantine == nil {
+			return nil, errors.New("skill contract quarantine store is not configured")
+		}
+		name := strings.TrimSpace(argutil.Str(args, "name", ""))
+		if !ValidID(name) {
+			return nil, errors.New("invalid skill name")
+		}
+		return ws.m.quarantine.Diff(quarantine.KindSkill, name)
 	}
 	name := argutil.Str(args, "name", "")
 	if !ValidID(name) {
@@ -1042,7 +1111,7 @@ func (ws workspaceService) manageSkill(args map[string]any) (any, error) {
 			if pkg.DirName != name {
 				continue
 			}
-			detail, matched, readErr := readExternalSkillDir(pkg.Dir, pkg.DirName, "package", pkg.Source, act, file)
+			detail, matched, readErr := readExternalSkillDir(pkg.Dir, pkg.DirName, "package", pkg.Source, act, file, ws.m.quarantine)
 			if !matched {
 				continue
 			}

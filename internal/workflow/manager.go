@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 )
 
 // Manager coordinates persisted workflow state, Git worktrees, stream plans,
@@ -18,6 +20,7 @@ type Manager struct {
 	store            *stateStore
 	runner           Runner
 	homeDir          string
+	quarantine       *quarantine.Store
 	ctx              context.Context
 	cancel           context.CancelFunc
 	mu               sync.Mutex
@@ -54,13 +57,14 @@ func New(root string, runner Runner, opts ...Option) (*Manager, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		store:    store,
-		runner:   runner,
-		homeDir:  cfg.homeDir,
-		ctx:      ctx,
-		cancel:   cancel,
-		active:   map[string]context.CancelFunc{},
-		checking: map[string]bool{},
+		store:      store,
+		runner:     runner,
+		homeDir:    cfg.homeDir,
+		quarantine: cfg.quarantineStore,
+		ctx:        ctx,
+		cancel:     cancel,
+		active:     map[string]context.CancelFunc{},
+		checking:   map[string]bool{},
 	}
 	if err := m.reconcileOnOpen(); err != nil {
 		cancel()
@@ -169,6 +173,21 @@ func (m *Manager) SetProjectMetadataEnroller(enroll func(ctx context.Context, sl
 	m.projectMetadataEnroller = enroll
 }
 
+// SetQuarantineStore installs or clears the RFC-0010 contract quarantine store
+// used to evaluate discovered skills on list, bootstrap, and read operations.
+func (m *Manager) SetQuarantineStore(store *quarantine.Store) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.quarantine = store
+}
+
+// QuarantineStore returns the configured RFC-0010 contract quarantine store, or nil.
+func (m *Manager) QuarantineStore() *quarantine.Store {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.quarantine
+}
+
 // Stop cancels active runners, verifications, and imports, records cancellation,
 // and waits for active goroutines to finish.
 func (m *Manager) Stop() {
@@ -265,7 +284,7 @@ func readOnlyAfterStop(name string, args map[string]any) bool {
 	case "recovery_ledger":
 		return actionArg(args, "status") == "status"
 	case "skill_manage":
-		return slices.Contains([]string{"list", "read", "read_file"}, actionArg(args, "read"))
+		return slices.Contains([]string{"list", "read", "read_file", "quarantine_status", "quarantine_diff"}, actionArg(args, "read"))
 	case "workspace_bootstrap", "skill_list":
 		return true
 	default:
