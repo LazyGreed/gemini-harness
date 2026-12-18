@@ -27,6 +27,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 )
 
@@ -714,11 +715,49 @@ func (app *Application) CallPiExt(ctx context.Context, name string, args map[str
 	case "status":
 		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
 	case "reload":
+		if err := app.reloadQuarantineStore(); err != nil {
+			return nil, err
+		}
 		if err := app.piext.Reload(ctx); err != nil {
 			return nil, err
 		}
 		app.notifyToolsListChanged()
 		return map[string]any{"ok": true, "status": app.piext.Status()}, nil
+	case "quarantine_status":
+		pins := app.piext.QuarantinedContracts()
+		if pins == nil {
+			pins = []quarantine.ContractPin{}
+		}
+		return map[string]any{
+			"ok":          true,
+			"quarantined": pins,
+			"count":       len(pins),
+		}, nil
+	case "quarantine_diff":
+		key := strings.TrimSpace(argutil.Str(args, "key", ""))
+		if key == "" {
+			key = strings.TrimSpace(argutil.Str(args, "name", ""))
+		}
+		if key == "" {
+			return nil, errors.New("pi_extensions: key or name is required for quarantine_diff")
+		}
+		rawKind := strings.TrimSpace(argutil.Str(args, "kind", ""))
+		var (
+			diff quarantine.ContractDiff
+			err  error
+		)
+		if rawKind != "" {
+			diff, err = app.piext.QuarantineDiff(quarantine.ContractKind(rawKind), key)
+		} else {
+			diff, err = app.piext.QuarantineDiff(quarantine.KindPiTool, key)
+			if errors.Is(err, quarantine.ErrNotFound) {
+				diff, err = app.piext.QuarantineDiff(quarantine.KindPiCommand, key)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "diff": diff}, nil
 	case "pkg_list":
 		pkgs, err := app.piext.ListPackages()
 		if err != nil {

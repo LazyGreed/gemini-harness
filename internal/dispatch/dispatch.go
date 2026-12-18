@@ -110,7 +110,7 @@ func (d *Dispatcher) buildCatalogIndexes() {
 		}
 		compactEntry := Operation{
 			Name:        item.Name,
-			Description: truncatePiDescriptionLimit(desc, 40),
+			Description: truncatePiDescriptionLimit(desc, 36),
 			ReadOnly:    item.ReadOnly,
 			ArgsHint:    item.buildArgsHint(36),
 		}

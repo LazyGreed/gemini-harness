@@ -24,6 +24,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 )
@@ -63,6 +64,9 @@ func (app *Application) ListPrompts(ctx context.Context) ([]gateway.Prompt, erro
 	for _, item := range rawSkills {
 		m, ok := item.(map[string]any)
 		if !ok {
+			continue
+		}
+		if qState, _ := m["quarantine_state"].(string); quarantine.ApprovalState(qState).IsQuarantined() {
 			continue
 		}
 		name, _ := m["name"].(string)

@@ -34,6 +34,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/masking"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/pty"
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/receipts"
 	"github.com/LazyGreed/gemini-harness/internal/release"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
@@ -64,6 +65,9 @@ type Application struct {
 	checkpoint     *checkpoint.Manager
 	codemode       *codemode.Runner
 	piext          *piext.Manager
+	quarantineMu   sync.Mutex
+	quarantine     *quarantine.Store
+	quarantinePath string
 	contextmode    *contextmode.Store
 	masking        *masking.RuleSet
 	artifacts      *artifacts.Store
@@ -173,7 +177,11 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 	}); err != nil {
 		return err
 	}
-	if app.workflow, err = workflow.New(cfg.WorkspaceRoot, app.RunWorkflow); err != nil {
+	app.quarantinePath = filepath.Join(cfg.WorkspaceRoot, ".harness", "private", "contract-pins.json")
+	if app.quarantine, err = quarantine.OpenStore(app.quarantinePath, quarantine.PolicyAutoBaseline); err != nil {
+		return fmt.Errorf("init quarantine store: %w", err)
+	}
+	if app.workflow, err = workflow.New(cfg.WorkspaceRoot, app.RunWorkflow, workflow.WithQuarantineStore(app.quarantine)); err != nil {
 		return err
 	}
 	if app.pty, err = pty.New(cfg.WorkspaceRoot); err != nil {
@@ -236,6 +244,9 @@ func (app *Application) initPiExtensions(cfg config.Config) error {
 	})
 	if err != nil {
 		return err
+	}
+	if store := app.QuarantineStore(); store != nil {
+		app.piext.SetQuarantineStore(store)
 	}
 	reloadCtx, reloadCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer reloadCancel()
@@ -529,6 +540,33 @@ func (app *Application) CDP() *cdp.Client { return app.cdp }
 
 // PiExt returns the application's Pi extensions manager (nil if disabled).
 func (app *Application) PiExt() *piext.Manager { return app.piext }
+
+// QuarantineStore returns the shared RFC-0010 contract quarantine store.
+func (app *Application) QuarantineStore() *quarantine.Store {
+	app.quarantineMu.Lock()
+	defer app.quarantineMu.Unlock()
+	return app.quarantine
+}
+
+func (app *Application) reloadQuarantineStore() error {
+	app.quarantineMu.Lock()
+	defer app.quarantineMu.Unlock()
+	if app.quarantinePath == "" {
+		return nil
+	}
+	reloaded, err := quarantine.OpenStore(app.quarantinePath, quarantine.PolicyAutoBaseline)
+	if err != nil {
+		return fmt.Errorf("reload quarantine store: %w", err)
+	}
+	app.quarantine = reloaded
+	if app.workflow != nil {
+		app.workflow.SetQuarantineStore(reloaded)
+	}
+	if app.piext != nil {
+		app.piext.SetQuarantineStore(reloaded)
+	}
+	return nil
+}
 
 // TryLockProjectImport acquires an exclusive project-import admission lock if idle.
 func (app *Application) TryLockProjectImport() bool { return app.projectImport.TryLock() }
