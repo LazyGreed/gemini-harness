@@ -87,10 +87,40 @@ func (app *Application) lspDiagnosticsFunc() hooks.DiagnosticsFunc {
 	}
 }
 
+const codeRunSyncTimeoutCapSec = 45
+
+func explicitIntArg(args map[string]any, key string) (int, bool) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case float64:
+		return int(v), true
+	default:
+		return 0, false
+	}
+}
+
 func (app *Application) callCompute(ctx context.Context, name string, args map[string]any) (any, error) {
 	if name == "code_run" {
 		if argutil.Bool(args, "background", false) {
 			return app.callCodeRunBackground(ctx, args)
+		}
+		if explicitTimeout, hasTimeout := explicitIntArg(args, "timeout_sec"); hasTimeout && explicitTimeout > codeRunSyncTimeoutCapSec && argutil.Str(args, "stdin", "") == "" {
+			res, err := app.callCodeRunBackground(ctx, args)
+			if err != nil {
+				return nil, err
+			}
+			if m, ok := res.(map[string]any); ok {
+				m["auto_promoted"] = true
+				m["auto_promoted_reason"] = fmt.Sprintf("timeout_sec=%d exceeds %ds sync cap; promoted to background job to avoid MCP transport deadline", explicitTimeout, codeRunSyncTimeoutCapSec)
+			}
+			return res, nil
 		}
 		if _, hasBG := args["background"]; hasBG {
 			clean := make(map[string]any, len(args))
@@ -376,7 +406,12 @@ func (app *Application) callCodeRunBackground(ctx context.Context, args map[stri
 		"cwd":       argutil.Str(args, "cwd", "."),
 		"allow_gpu": cfg.AllowGPU,
 	}
-	if timeout, ok := args["timeout_sec"]; ok && timeout != nil {
+	if projectID := strings.TrimSpace(argutil.Str(args, "project_id", argutil.Str(args, "project", ""))); projectID != "" {
+		jobArgs["project_id"] = projectID
+	}
+	if timeout, ok := explicitIntArg(args, "timeout_sec"); ok {
+		jobArgs["timeout_sec"] = timeout
+	} else if timeout, ok := args["timeout_sec"]; ok && timeout != nil {
 		jobArgs["timeout_sec"] = timeout
 	}
 	res, err := app.callJobs(ctx, "job_start", jobArgs)

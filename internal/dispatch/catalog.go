@@ -29,7 +29,7 @@ type Argument struct {
 	alias        string
 	packed       bool
 	csv          bool
-	Hidden       bool     `json:"-"`
+	Hidden       bool `json:"-"`
 	items        string
 	minItems     int
 	maxItems     int
@@ -615,7 +615,7 @@ func ReadFileSignature() Operation {
 
 // CodeSignature returns the code_run published tool signature.
 func CodeSignature() Operation {
-	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed. Set background=true for long-running commands (>45s) to launch a managed background job and return job_id immediately.", false,
+	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed. Set background=true for long-running commands (>45s) to launch a managed background job and return job_id immediately; explicit timeout_sec > 45 without stdin auto-promotes to a background job.", false,
 		required("code", "string"), defaulted("language", "python"), defaulted("cwd", ".").withAlias("path", false), optional("project_id", "string").withAlias("project", false), optional("stdin", "string"), optional("max_output_chars", "integer"), optional("timeout_sec", "integer"), defaulted("background", false))
 }
 

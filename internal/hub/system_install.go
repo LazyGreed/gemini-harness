@@ -149,6 +149,7 @@ BindPaths=/home/%i
 PrivateTmp=yes
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Environment="PATH=/home/%i/.local/bin:/home/%i/.cargo/bin:/usr/local/cuda/bin:/opt/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStartPre=/bin/mkdir -p -m 700 /home/%i/gemini-workspace
 # Workers share the host network namespace for outbound access; keep --no-desktop enabled
 # unless per-user network namespace isolation is configured to avoid cross-tenant loopback CDP exposure.

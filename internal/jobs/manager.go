@@ -40,6 +40,9 @@ type Options struct {
 	DisableGPUTelemetry bool
 	// ManageNetwork applies AllowNetwork to every new and restored queued job.
 	ManageNetwork bool
+	// AutoResumeUnclean clears an unclean-shutdown pause on startup once all
+	// restored records are reconciled and zero active jobs remain (never clears emergency.stop).
+	AutoResumeUnclean bool
 	// AuthorizeTask checks a remote principal’s access to the supplied task ID.
 	AuthorizeTask func(ctx context.Context, owner, taskID string) error
 	// ReleaseCommandFiles releases builder-owned files after Start or abandonment.
@@ -334,16 +337,17 @@ type Manager struct {
 	done      chan struct{}
 	gpuSlot   chan struct{}
 
-	mu          sync.Mutex
-	hostMode    func() bool
-	closed      bool
-	stopped     bool
-	stopDurable bool
-	unclean     bool
-	jobs        map[string]*entry
-	order       []*entry
-	stopErr     error
-	saveErr     error
+	mu                   sync.Mutex
+	hostMode             func() bool
+	closed               bool
+	stopped              bool
+	stopDurable          bool
+	unclean              bool
+	uncleanAutoRecovered bool
+	jobs                 map[string]*entry
+	order                []*entry
+	stopErr              error
+	saveErr              error
 
 	launches  sync.WaitGroup
 	closeOnce sync.Once
@@ -444,9 +448,22 @@ func NewWithOptions(root string, build Builder, options Options) (*Manager, erro
 			return nil, err
 		}
 	}
+	if options.AutoResumeUnclean && m.unclean && !m.stopped && m.saveErr == nil {
+		if activeCount, _ := m.activeSummary(""); activeCount == 0 {
+			m.unclean = false
+			m.uncleanAutoRecovered = true
+		}
+	}
 	go m.loop()
 	m.notify()
 	return m, nil
+}
+
+// UncleanAutoRecovered reports whether startup automatically cleared an unclean-shutdown pause.
+func (m *Manager) UncleanAutoRecovered() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.uncleanAutoRecovered
 }
 
 // BootID returns the Linux kernel boot ID observed when the manager opened.

@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/LazyGreed/gemini-harness/internal/hostenv"
 )
 
 const (
@@ -213,6 +215,7 @@ func (e *Engine) buildSandboxArgs(ctx context.Context, request Request, rel stri
 		"--new-session", "--clearenv",
 		"--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib",
 		"--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/opt/cuda", "/opt/cuda",
+		"--ro-bind-try", "/usr/local/cuda", "/usr/local/cuda",
 		"--proc", "/proc", "--dev", "/dev",
 		"--size", "67108864", "--tmpfs", "/var/tmp",
 		"--size", "67108864", "--tmpfs", "/dev/shm",
@@ -270,14 +273,14 @@ func (e *Engine) buildSandboxArgs(ctx context.Context, request Request, rel stri
 		return nil, nil, err
 	}
 	if allowGPU && request.AllowGPU {
-		args = append(args, "--ro-bind", "/sys", "/sys")
+		args = append(args, "--ro-bind", "/sys", "/sys", "--ro-bind-try", "/usr/local/nvidia", "/usr/local/nvidia")
 		for _, dev := range []string{"/dev/nvidia0", "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset", "/dev/nvidia-caps", "/dev/dri"} {
 			args = append(args, "--dev-bind-try", dev, dev)
 		}
 	}
 	args = append(args,
 		"--setenv", "HOME", "/tmp/compute-home", "--setenv", "TMPDIR", "/tmp",
-		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin:/opt/cuda/bin", "--setenv", "TERM", "dumb",
+		"--setenv", "PATH", hostenv.SandboxPATH(allowGPU && request.AllowGPU), "--setenv", "TERM", "dumb",
 		"--setenv", "UV_CACHE_DIR", "/tmp/compute-home/.cache/uv", "--setenv", "HF_HOME", "/tmp/compute-home/.cache/hf",
 	)
 	envFD := 0
@@ -414,7 +417,7 @@ func (e *Engine) hostCommand(ctx context.Context, request Request, program []str
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = cmdDir
-	env := defaultCommandEnv(os.Environ())
+	env := hostenv.DefaultCommandEnv(os.Environ())
 	if request.EnvProfile != "" {
 		profile, err := e.loadProfile(request.EnvProfile)
 		if err != nil {
@@ -547,67 +550,6 @@ func openEnvProfileFile(profile map[string]string) (*os.File, error) {
 		return nil, err
 	}
 	return reopened, nil
-}
-
-func defaultCommandEnv(base []string) []string {
-	home, _ := os.UserHomeDir()
-	pathCandidates := []string{"/opt/cuda/bin", "/usr/local/cuda/bin"}
-	if home != "" {
-		pathCandidates = append(pathCandidates,
-			filepath.Join(home, "miniforge3", "bin"),
-			filepath.Join(home, "mambaforge", "bin"),
-			filepath.Join(home, "miniconda3", "bin"),
-			filepath.Join(home, "anaconda3", "bin"),
-		)
-	}
-	pathCandidates = append(pathCandidates, "/opt/conda/bin", "/opt/miniconda3/bin")
-	ldCandidates := []string{"/opt/cuda/lib64", "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"}
-
-	out := append([]string(nil), base...)
-	out = appendEnvDirs(out, "PATH", pathCandidates)
-	out = appendEnvDirs(out, "LD_LIBRARY_PATH", ldCandidates)
-	return out
-}
-
-func appendEnvDirs(env []string, key string, candidates []string) []string {
-	prefix := key + "="
-	idx := -1
-	current := ""
-	for i, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			idx = i
-			current = strings.TrimPrefix(entry, prefix)
-			break
-		}
-	}
-	seen := make(map[string]bool)
-	var parts []string
-	for _, p := range strings.Split(current, string(os.PathListSeparator)) {
-		if p != "" {
-			seen[p] = true
-			parts = append(parts, p)
-		}
-	}
-	added := false
-	for _, dir := range candidates {
-		if dir == "" || seen[dir] {
-			continue
-		}
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			seen[dir] = true
-			parts = append(parts, dir)
-			added = true
-		}
-	}
-	if !added {
-		return env
-	}
-	val := prefix + strings.Join(parts, string(os.PathListSeparator))
-	if idx >= 0 {
-		env[idx] = val
-		return env
-	}
-	return append(env, val)
 }
 
 func reservedEnv(key string) bool {
@@ -778,7 +720,7 @@ func (e *Engine) run(ctx context.Context, name string, a *arguments) (any, error
 		"ok": exitCode == 0, "exit_code": exitCode, "timed_out": timedOut, "canceled": canceled,
 		"duration_sec": time.Since(started).Seconds(), "stdout": clip(out, limit), "stderr": clip(errOut, limit),
 		"truncated": truncated, "spill_path": spillPath, "cwd": cwd,
-		"read_only": request.ReadOnly && !hostMode,
+		"read_only":     request.ReadOnly && !hostMode,
 		"allow_network": hostMode || allowNetwork, "allow_gpu": hostMode || (allowGPU && request.AllowGPU),
 		"used_systemd_scope": !hostMode && e.UsesSystemdScope(),
 	}, nil

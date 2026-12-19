@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"reflect"
 	"regexp"
 	"sort"
@@ -136,10 +137,11 @@ var (
 			group: 1,
 		},
 		{
-			kind:     "SECRET",
-			re:       regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|APP_SECRET|SIGNING_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
-			group:    1,
-			validate: isLikelyRealSecret,
+			kind:           "SECRET",
+			re:             regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|APP_SECRET|SIGNING_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
+			group:          1,
+			validate:       isLikelyRealSecret,
+			validateBounds: isLikelySecretAssignmentValue,
 		},
 		{
 			kind:           "CARD",
@@ -224,10 +226,74 @@ func isLikelyRealSecret(val string) bool {
 	if !isLikelyRealAPIKey(val) {
 		return false
 	}
-	if strings.ContainsAny(val, "().[") || strings.Contains(val, "=>") || strings.Contains(val, "::") {
+	if strings.ContainsAny(val, "().[<>|") || strings.HasPrefix(val, "&") || strings.Contains(val, "=>") || strings.Contains(val, "::") {
 		return false
 	}
 	return true
+}
+
+func isLikelySecretAssignmentValue(input string, start, end int) bool {
+	if start < 0 || end <= start || end > len(input) {
+		return false
+	}
+	// Quoted assignment values (e.g. password="correct-horse-battery-staple")
+	// already passed isLikelyRealSecret and are treated as explicit string literals.
+	if start > 0 && end < len(input) {
+		openQ, closeQ := input[start-1], input[end]
+		if (openQ == '"' || openQ == '\'') && openQ == closeQ {
+			return true
+		}
+	}
+	return hasUnquotedSecretEntropy(input[start:end])
+}
+
+func hasUnquotedSecretEntropy(val string) bool {
+	var hasLower, hasUpper, hasDigit, hasSymbol bool
+	for _, r := range val {
+		switch {
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		default:
+			hasSymbol = true
+		}
+	}
+	if hasDigit && (hasLower || hasUpper) {
+		return true
+	}
+	classes := 0
+	for _, present := range []bool{hasLower, hasUpper, hasDigit, hasSymbol} {
+		if present {
+			classes++
+		}
+	}
+	if classes >= 3 {
+		return true
+	}
+	return len(val) >= 24 && hasLower && hasUpper && shannonEntropy(val) >= 3.8
+}
+
+func shannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var counts [256]int
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
+	}
+	n := float64(len(s))
+	var entropy float64
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		entropy -= p * math.Log2(p)
+	}
+	return entropy
 }
 
 func isValidCardIIN(digits []int) bool {
@@ -721,6 +787,9 @@ func (v *SecretVault) MaskString(input string) (string, int) {
 				continue
 			}
 			if rule.validate != nil && !rule.validate(secret) {
+				continue
+			}
+			if rule.validateBounds != nil && !rule.validateBounds(out, gs, ge) {
 				continue
 			}
 			b.WriteString(out[last:gs])

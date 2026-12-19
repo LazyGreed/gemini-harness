@@ -81,6 +81,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/gemini-workspace
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/cuda/bin:/opt/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=%h/.local/bin/gemini-harness start --tunnel
 Restart=on-failure
 RestartSec=3

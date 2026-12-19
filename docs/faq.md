@@ -67,7 +67,7 @@ By default (`wait_for_exit = false`), `job_inspect(wait_sec=...)` returns as soo
 
 ### Why did my foreground command or script time out around 60 seconds?
 
-Gemini Web and reverse proxies enforce ~60-second per-HTTP-request timeouts. For any compile, benchmark, or training run exceeding ~40 seconds, launch it in the background with `code_run(code="...", language="bash", background=true)` or `act("job_start", ...)`, then poll with `job_inspect(..., wait_for_exit=true, wait_sec=45)`.
+Gemini Web and reverse proxies enforce ~60-second per-HTTP-request timeouts. For any compile, benchmark, or training run exceeding ~40 seconds, launch it in the background with `code_run(code="...", language="bash", background=true)` or `act("job_start", ...)`, then poll with `job_inspect(..., wait_for_exit=true, wait_sec=45)`. If you pass an explicit `timeout_sec > 45` to `code_run` without `stdin`, the harness automatically promotes it to a managed background job (`auto_promoted: true`) and returns a `job_id` immediately.
 
 ### Why does `git_ops(action="commit")` or `git_ops(action="push")` fail?
 
@@ -82,6 +82,8 @@ Emergency Stop terminates active process groups (`Kill(-pgid)`), latches mutatin
 
 1. Inspecting active state and clicking **Clear emergency stop** in the local Control Center (`http://127.0.0.1:8766/`), which calls `POST /api/emergency/clear` (loopback, same-origin `Origin`, and CSRF-protected) to clear both the mutating-tool kill switch and durable job-admission stop.
 2. Restarting `serve` with `--reset-job-stop` after inspecting stopped or interrupted jobs.
+
+If job admission paused only because of an unclean daemon shutdown (power loss or `SIGKILL`, not Emergency Stop), unattended hosts can opt into automatic recovery on boot by setting `auto_resume_unclean = true` in `.harness/config.toml` (auto-resumes only when zero recovered jobs remain running; never clears an explicit `emergency.stop`).
 
 ---
 

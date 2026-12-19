@@ -164,7 +164,8 @@ func (m *Manager) admission() map[string]any {
 	return map[string]any{
 		"accepting": !m.stopped && !m.unclean, "emergency_stop": m.stopped,
 		"emergency_stop_durable": m.stopDurable, "unclean_shutdown": m.unclean,
-		"error": stopError, "persistence_error": persistenceError,
+		"unclean_auto_recovered": m.uncleanAutoRecovered,
+		"error":                  stopError, "persistence_error": persistenceError,
 	}
 }
 
@@ -177,6 +178,7 @@ func (m *Manager) admissionView(owner string) map[string]any {
 		"emergency_stop":          m.stopped,
 		"emergency_stop_durable":  m.stopDurable,
 		"unclean_shutdown":        m.unclean,
+		"unclean_auto_recovered":  m.uncleanAutoRecovered,
 		"has_stop_error":          m.stopErr != nil,
 		"has_persistence_error":   m.saveErr != nil,
 		"local_recovery_required": m.stopped || m.unclean || m.stopErr != nil || m.saveErr != nil,

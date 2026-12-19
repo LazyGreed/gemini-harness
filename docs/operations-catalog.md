@@ -23,7 +23,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 - **`idempotency_key` on `act`:** Pass a caller-chosen string to safely deduplicate retries on network drops or client timeouts.
 - **`batch_read` output spilling:** Individual results of `>= 1024` bytes (`MinBatchSpillBytes`) are spilled automatically to `context_mode` when the combined response envelope exceeds the response budget, returning a compact excerpt and `entry_id`.
 - **`batch_read` blocking guard:** `team_board` calls with `wait_sec > 0` are rejected inside `batch_read`. Call `inspect(name="team_board", ...)` directly when long-polling.
-- **`code_run` limits:** Maximum script size is 96 KiB (`maxCommand`). Supported languages: `python`, `sh`, `bash`, `js`/`javascript`, `ruby`, `perl`, `lua` (when installed on the host). Set `background: true` for commands expected to exceed 45 seconds so the call returns a `job_id` immediately before HTTP/tunnel timeouts.
+- **`code_run` limits:** Maximum script size is 96 KiB (`maxCommand`). Supported languages: `python`, `sh`, `bash`, `js`/`javascript`, `ruby`, `perl`, `lua` (when installed on the host). Set `background: true` for commands expected to exceed 45 seconds so the call returns a `job_id` immediately before HTTP/tunnel timeouts. Passing an explicit `timeout_sec > 45` without `stdin` automatically promotes `code_run` to a background job (`auto_promoted: true`) so MCP clients do not hit the ~60s transport deadline.
 - **Multi-project routing:** Pass `project_id` (or alias `project`) on file, Git, search, test, PTY, LSP, CDP, or job calls to target a specific registered project concurrently without changing global state.
 
 ---
@@ -246,7 +246,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 
 ### `job_control`
 - **Access:** Read-only (`wait`); Mutating (`stop`, `kill`, `resume_admission`)
-- **Purpose:** Wait for, gracefully stop (`SIGTERM`), forcefully kill (`SIGKILL`), or resume job admission after an Emergency Stop.
+- **Purpose:** Wait for, gracefully stop (`SIGTERM`), forcefully kill (`SIGKILL`), or resume job admission after an Emergency Stop or unclean shutdown (for unattended hosts, set `auto_resume_unclean = true` to auto-resume on boot once zero recovered jobs remain running).
 - **Arguments:**
   - `job_id` (string): Target job ID (not required for `resume_admission`).
   - `action` (string, default `"stop"`): `wait | stop | kill | resume_admission`

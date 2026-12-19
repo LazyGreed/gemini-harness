@@ -191,6 +191,11 @@ var canonicalFieldMeta = map[string]fieldMeta{
 		Description: "Maximum pending jobs allowed in the background queue (0 uses manager default).",
 		Type:        "int", Min: intPtr(0), Max: intPtr(4096),
 	},
+	"auto_resume_unclean": {
+		Group: "compute_jobs", Label: "Auto-resume unclean shutdown",
+		Description: "Automatically clear unclean-shutdown pause on startup when no active jobs remain and no emergency stop or persistence error is present.",
+		Type:        "bool",
+	},
 
 	// Tools & extensions
 	"tool_mode": {
@@ -301,19 +306,19 @@ var canonicalFieldMeta = map[string]fieldMeta{
 		Group: "desktop", Label: "CUA image mode (legacy)",
 		Description: "Legacy desktop screenshot encoding returned to MCP clients.",
 		Type:        "enum", Options: []string{"multimodal", "text_only"},
-		Deprecated:  true,
+		Deprecated: true,
 	},
 	"cua_jpeg_quality": {
 		Group: "desktop", Label: "CUA JPEG quality (legacy)",
 		Description: "Legacy JPEG compression quality for desktop screenshots (1-100).",
 		Type:        "int", Min: intPtr(1), Max: intPtr(100),
-		Deprecated:  true,
+		Deprecated: true,
 	},
 	"cua_max_image_width": {
 		Group: "desktop", Label: "CUA max image width (legacy)",
 		Description: "Legacy maximum pixel width for scaled desktop screenshots.",
 		Type:        "int", Min: intPtr(1), Max: intPtr(7680), Unit: "px",
-		Deprecated:  true,
+		Deprecated: true,
 	},
 	"cua_socket_path": {
 		Group: "desktop", Label: "CUA socket path (legacy)",
@@ -872,14 +877,14 @@ type ChangeEntry struct {
 
 // PatchResult is returned by ApplyPatch (for both dry-run preview and atomic save).
 type PatchResult struct {
-	Valid             bool             `json:"valid"`
-	Validation        ValidationResult `json:"validation"`
-	Changes           []ChangeEntry    `json:"changes"`
-	LiveChanged       []string         `json:"live_changed,omitempty"`
-	RestartRequired   []string         `json:"restart_required,omitempty"`
-	NewRevision       string           `json:"new_revision,omitempty"`
-	Persisted         Config           `json:"-"`
-	Effective         Config           `json:"-"`
+	Valid           bool             `json:"valid"`
+	Validation      ValidationResult `json:"validation"`
+	Changes         []ChangeEntry    `json:"changes"`
+	LiveChanged     []string         `json:"live_changed,omitempty"`
+	RestartRequired []string         `json:"restart_required,omitempty"`
+	NewRevision     string           `json:"new_revision,omitempty"`
+	Persisted       Config           `json:"-"`
+	Effective       Config           `json:"-"`
 }
 
 // ApplyPatch validates and optionally persists a partial map of TOML key updates onto configPath.

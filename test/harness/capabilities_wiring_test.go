@@ -484,4 +484,100 @@ func TestCodeRunBackgroundAndSync(t *testing.T) {
 			}
 		})
 	}
+
+	// 3. Explicit timeout_sec > 45 without stdin auto-promotes to a background job.
+	t.Run("auto_promote_timeout_gt_45", func(t *testing.T) {
+		if err := os.MkdirAll(filepath.Join(app.Config().WorkspaceRoot, "subproj"), 0o755); err != nil {
+			t.Fatalf("mkdir subproj: %v", err)
+		}
+		v020Call(t, app, "act", "project_manage", map[string]any{
+			"action":     "upsert",
+			"project_id": "proj-auto",
+			"name":       "Auto Promote Project",
+			"root_path":  "subproj",
+		})
+		var res map[string]any
+		text, failed := schemaCall(t, app, "code_run", map[string]any{
+			"language":    "bash",
+			"code":        "echo auto-promoted-ok",
+			"timeout_sec": 60,
+			"project_id":  "proj-auto",
+		}, &res)
+		if failed {
+			t.Fatalf("auto-promoted code_run failed: %s", text)
+		}
+		jobID, _ := res["job_id"].(string)
+		if res["ok"] != true || res["background"] != true || res["auto_promoted"] != true || jobID == "" {
+			t.Fatalf("expected auto-promoted background job, got %+v", res)
+		}
+		if reason, _ := res["auto_promoted_reason"].(string); reason == "" {
+			t.Fatalf("expected non-empty auto_promoted_reason, got %+v", res)
+		}
+		if res["cwd"] != "subproj" {
+			t.Fatalf("expected project_id=proj-auto to resolve cwd=subproj, got %+v", res)
+		}
+		waitRes := v020Call(t, app, "act", "job_control", map[string]any{
+			"action":   "wait",
+			"job_id":   jobID,
+			"wait_sec": 30,
+		})
+		if waitRes["status"] != "completed" {
+			t.Fatalf("expected auto-promoted job to complete, got %+v", waitRes)
+		}
+	})
+
+	// 4. Boundary timeout_sec == 45 stays synchronous.
+	t.Run("sync_at_timeout_45", func(t *testing.T) {
+		var res map[string]any
+		text, failed := schemaCall(t, app, "code_run", map[string]any{
+			"language":    "bash",
+			"code":        "echo boundary-45-ok",
+			"timeout_sec": 45,
+		}, &res)
+		if failed {
+			t.Fatalf("sync code_run at 45s failed: %s", text)
+		}
+		if res["ok"] != true || res["background"] == true || res["auto_promoted"] == true {
+			t.Fatalf("expected synchronous execution at timeout_sec=45, got %+v", res)
+		}
+	})
+
+	// 5. Non-empty stdin prevents auto-promotion so stdin is never silently dropped.
+	t.Run("stdin_stays_sync_above_45", func(t *testing.T) {
+		var res map[string]any
+		text, failed := schemaCall(t, app, "code_run", map[string]any{
+			"language":    "bash",
+			"code":        "cat",
+			"stdin":       "keep-stdin\n",
+			"timeout_sec": 60,
+		}, &res)
+		if failed {
+			t.Fatalf("sync code_run with stdin failed: %s", text)
+		}
+		if res["ok"] != true || res["background"] == true || !strings.Contains(res["stdout"].(string), "keep-stdin") {
+			t.Fatalf("expected synchronous execution preserving stdin, got %+v", res)
+		}
+	})
+
+	// 6. Explicit background=true does not set auto_promoted.
+	t.Run("explicit_bg_not_auto_promoted", func(t *testing.T) {
+		var res map[string]any
+		text, failed := schemaCall(t, app, "code_run", map[string]any{
+			"language":    "bash",
+			"code":        "echo explicit-bg",
+			"background":  true,
+			"timeout_sec": 60,
+		}, &res)
+		if failed {
+			t.Fatalf("explicit background code_run failed: %s", text)
+		}
+		if res["background"] != true || res["auto_promoted"] == true {
+			t.Fatalf("expected background=true without auto_promoted, got %+v", res)
+		}
+		v020Call(t, app, "act", "job_control", map[string]any{
+			"action":   "wait",
+			"job_id":   res["job_id"],
+			"wait_sec": 30,
+		})
+	})
 }

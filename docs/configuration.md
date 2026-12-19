@@ -59,6 +59,7 @@ All 39 canonical keys accepted by `config.Config` (`internal/config/config.go`, 
 | `allow_machine_route` | `GEMINI_HARNESS_ALLOW_MACHINE_ROUTE` | bool | `false` | Fail-closed opt-in for `machine_route` local/SSH execution. Explicit host-trust opt-in because transports execute outside the sandbox. **Hot-reloadable**. |
 | `max_running_jobs` | `GEMINI_HARNESS_MAX_RUNNING_JOBS` | int | `16` | Maximum concurrently executing background jobs. |
 | `max_queued_jobs` | `GEMINI_HARNESS_MAX_QUEUED_JOBS` | int | `64` | Maximum queued background jobs waiting for a slot. |
+| `auto_resume_unclean` | `GEMINI_HARNESS_AUTO_RESUME_UNCLEAN` | bool | `false` | Opt-in: automatically clear unclean-shutdown job-admission pause on daemon boot when zero recovered jobs remain running. Never clears an explicit `emergency.stop`. **Restart-required**. |
 | `enable_workflow_v2` | `GEMINI_HARNESS_ENABLE_WORKFLOW_V2` | *bool | `nil` (`false`) | Exposes the 6 Quintet Workflow v2 operations (`v2_stream_plan`, `v2_verify_stream`, `v2_verify_integration`, `v2_record_verdict`, `recovery_ledger`, `worktree_manage`). |
 
 ### Team Board Collaboration (RFC-0007)
@@ -139,6 +140,7 @@ Detected patterns include vendor API keys (AWS `AKIA`/`ASIA`, OpenAI `sk-proj-`,
 To avoid false-positive redaction in documentation, configs, and test fixtures, API-key and secret validators (`isLikelyRealAPIKey`) intentionally skip values that:
 - Contain common placeholder substrings (case-insensitive): `example`, `changeme`, `placeholder`, `your_`, `your-`, `replace_me`, `redacted`, `dummy`, `test_secret`, `xxxxxxxx`.
 - Consist of low-entropy or repeated character runs (6+ identical consecutive characters or `<= 2` unique characters after the prefix).
+- Appear as source-code syntax rather than a real secret value on generic `KEY[:=]VALUE` assignments (e.g., generics/angle brackets `<...>`, union pipes `|`, leading references `&`, or low-entropy unquoted identifiers/types like `pub worker_secret: Option<String>`). Quoted string literals and high-entropy unquoted tokens remain masked.
 
 As a result, AWS's official documentation example key `AKIAIOSFODNN7EXAMPLE` is **intentionally not masked** (because it contains `EXAMPLE`), while non-example AWS access keys matching `(?:AKIA|ASIA)[0-9A-Z]{16}` and real-looking keys such as `ghp_...` or `sk-proj-...` are masked normally.
 

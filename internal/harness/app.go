@@ -46,42 +46,42 @@ import (
 
 // Application owns the initialized runtime subsystems and MCP dispatch/gateway pipeline.
 type Application struct {
-	cfgMu          sync.RWMutex
-	settingsMu     sync.Mutex
-	cfg            config.Config
-	configPath     string
-	cliOverrides   map[string]config.CLIOverride
-	version        string
-	compute        *compute.Engine
-	desktop        *desktop.Manager
-	jobs           *jobs.Manager
-	locks          *locks.Manager
-	teamboard      *teamboard.Manager
-	workflow       *workflow.Manager
-	pty            *pty.Manager
-	lsp            *lsp.Manager
-	search         *search.Searcher
-	cdp            *cdp.Client
-	checkpoint     *checkpoint.Manager
-	codemode       *codemode.Runner
-	piext          *piext.Manager
-	quarantineMu   sync.Mutex
-	quarantine     *quarantine.Store
-	quarantinePath string
-	contextmode    *contextmode.Store
-	masking        *masking.RuleSet
-	artifacts      *artifacts.Store
-	semantic         *semantic.Index
-	externalSemantic map[string]*semantic.Index
-	semanticMu       sync.Mutex
-	semanticReady    bool
-	machines       *routing.MachineRegistry
-	machineExec    *routing.MachineExecutor
-	adaptive       *adaptive.Planner
-	receipts       *receipts.Builder
-	idempotency    *idempotency.Store
-	secretVault    *masking.SecretVault
-	secretMasking  atomic.Bool
+	cfgMu             sync.RWMutex
+	settingsMu        sync.Mutex
+	cfg               config.Config
+	configPath        string
+	cliOverrides      map[string]config.CLIOverride
+	version           string
+	compute           *compute.Engine
+	desktop           *desktop.Manager
+	jobs              *jobs.Manager
+	locks             *locks.Manager
+	teamboard         *teamboard.Manager
+	workflow          *workflow.Manager
+	pty               *pty.Manager
+	lsp               *lsp.Manager
+	search            *search.Searcher
+	cdp               *cdp.Client
+	checkpoint        *checkpoint.Manager
+	codemode          *codemode.Runner
+	piext             *piext.Manager
+	quarantineMu      sync.Mutex
+	quarantine        *quarantine.Store
+	quarantinePath    string
+	contextmode       *contextmode.Store
+	masking           *masking.RuleSet
+	artifacts         *artifacts.Store
+	semantic          *semantic.Index
+	externalSemantic  map[string]*semantic.Index
+	semanticMu        sync.Mutex
+	semanticReady     bool
+	machines          *routing.MachineRegistry
+	machineExec       *routing.MachineExecutor
+	adaptive          *adaptive.Planner
+	receipts          *receipts.Builder
+	idempotency       *idempotency.Store
+	secretVault       *masking.SecretVault
+	secretMasking     atomic.Bool
 	dispatch          atomic.Pointer[dispatch.Dispatcher]
 	estopMu           sync.Mutex
 	estopEpoch        uint64
@@ -161,11 +161,15 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 	}
 	app.jobs, err = jobs.NewWithOptions(cfg.WorkspaceRoot, app.jobCommand, jobs.Options{
 		AllowGPU: cfg.AllowGPU, AllowNetwork: cfg.AllowNetwork, ManageNetwork: true,
-		MaxRunning: cfg.MaxRunningJobs, MaxQueued: cfg.MaxQueuedJobs,
+		AutoResumeUnclean: cfg.AutoResumeUnclean,
+		MaxRunning:        cfg.MaxRunningJobs, MaxQueued: cfg.MaxQueuedJobs,
 		ReleaseCommandFiles: compute.ReleaseCommandFiles,
 	})
 	if err != nil {
 		return err
+	}
+	if app.jobs.UncleanAutoRecovered() {
+		log.Printf("jobs: auto-resumed unclean shutdown (0 active jobs remaining)")
 	}
 	if app.locks, err = locks.New(cfg.WorkspaceRoot); err != nil {
 		return err

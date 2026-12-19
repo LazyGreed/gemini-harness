@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
+	"github.com/LazyGreed/gemini-harness/internal/hostenv"
 )
 
 const gateProgram = `IFS= read -r job_ready && [ "$job_ready" = go ] || exit 125
@@ -175,7 +176,7 @@ func (m *Manager) prepareLaunch(r Record) (*launchResources, error) {
 		exitFD := 3 + len(cmd.ExtraFiles)
 		cmd.ExtraFiles = append(cmd.ExtraFiles, res.exitFile)
 		if cmd.Env == nil {
-			cmd.Env = os.Environ()
+			cmd.Env = hostenv.DefaultCommandEnv(os.Environ())
 		}
 		cmd.Env = append(cmd.Env,
 			"GEMINI_JOB_EXIT_FD="+strconv.Itoa(exitFD),

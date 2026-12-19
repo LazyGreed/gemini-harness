@@ -21,8 +21,8 @@ func TestCanonicalSchemaCoversAll35TOMLKeys(t *testing.T) {
 		}
 		tomlKeys[key] = true
 	}
-	if len(tomlKeys) != 39 {
-		t.Fatalf("expected 39 TOML keys on config.Config, got %d", len(tomlKeys))
+	if len(tomlKeys) != 40 {
+		t.Fatalf("expected 40 TOML keys on config.Config, got %d", len(tomlKeys))
 	}
 
 	schema := config.Schema()
@@ -57,6 +57,10 @@ func TestCanonicalSchemaCoversAll35TOMLKeys(t *testing.T) {
 		execMode.Default != "sandbox" || execMode.EnvVar != "GEMINI_HARNESS_EXECUTION_MODE" ||
 		len(execMode.Options) != 2 || execMode.Options[0] != "sandbox" || execMode.Options[1] != "host" {
 		t.Errorf("unexpected execution_mode spec: %+v", execMode)
+	}
+	autoResume := byKey["auto_resume_unclean"]
+	if autoResume.Group != "compute_jobs" || autoResume.Type != "bool" || autoResume.LiveReloadable || autoResume.Default != false {
+		t.Errorf("unexpected auto_resume_unclean spec: %+v", autoResume)
 	}
 	tbEnable := byKey["enable_team_board"]
 	if tbEnable.Group != "teamboard" || tbEnable.EnvVar != "GEMINI_HARNESS_ENABLE_TEAM_BOARD" || tbEnable.Default != false {
@@ -99,26 +103,26 @@ func TestSettingsProvenanceEnvCLINeverPersistedAndTriState(t *testing.T) {
 		t.Fatalf("LoadWithProvenance: %v", err)
 	}
 	snap := config.BuildSnapshot(prov, prov.Effective, nil)
-	if snap.KeyCount != 33 {
-		t.Fatalf("expected 33 active fields in snapshot (6 legacy desktop keys hidden), got %d", snap.KeyCount)
+	if snap.KeyCount != 34 {
+		t.Fatalf("expected 34 active fields in snapshot (6 legacy desktop keys hidden), got %d", snap.KeyCount)
 	}
 	// In sandbox mode, legacy desktop keys remain hidden even if disable_desktop=false.
 	provSandboxDesktop := prov
 	provSandboxDesktop.Persisted.DisableDesktop = false
 	provSandboxDesktop.Effective.DisableDesktop = false
 	sandboxDesktopSnap := config.BuildSnapshot(provSandboxDesktop, provSandboxDesktop.Effective, nil)
-	if sandboxDesktopSnap.KeyCount != 33 {
-		t.Fatalf("expected 33 fields in sandbox mode even with disable_desktop=false, got %d", sandboxDesktopSnap.KeyCount)
+	if sandboxDesktopSnap.KeyCount != 34 {
+		t.Fatalf("expected 34 fields in sandbox mode even with disable_desktop=false, got %d", sandboxDesktopSnap.KeyCount)
 	}
-	// Enabling desktop mode in host mode should reveal all 39 keys.
+	// Enabling desktop mode in host mode should reveal all 40 keys.
 	provDesktop := prov
 	provDesktop.Persisted.ExecutionMode = config.ModeHost
 	provDesktop.Effective.ExecutionMode = config.ModeHost
 	provDesktop.Persisted.DisableDesktop = false
 	provDesktop.Effective.DisableDesktop = false
 	desktopSnap := config.BuildSnapshot(provDesktop, provDesktop.Effective, nil)
-	if desktopSnap.KeyCount != 39 {
-		t.Fatalf("expected 39 fields when desktop mode is enabled in host mode, got %d", desktopSnap.KeyCount)
+	if desktopSnap.KeyCount != 40 {
+		t.Fatalf("expected 40 fields when desktop mode is enabled in host mode, got %d", desktopSnap.KeyCount)
 	}
 
 	byKey := map[string]config.FieldView{}

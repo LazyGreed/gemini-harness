@@ -495,11 +495,13 @@ func (op Operation) OutputSchema() json.RawMessage {
 		}, {
 			"type": "object",
 			"properties": SchemaFields{
-				"ok":         SchemaFields{"type": "boolean"},
-				"background": SchemaFields{"const": true},
-				"id":         SchemaFields{"type": "string"},
-				"job_id":     SchemaFields{"type": "string"},
-				"status":     SchemaFields{"type": "string"},
+				"ok":                   SchemaFields{"type": "boolean"},
+				"background":           SchemaFields{"const": true},
+				"id":                   SchemaFields{"type": "string"},
+				"job_id":               SchemaFields{"type": "string"},
+				"status":               SchemaFields{"type": "string"},
+				"auto_promoted":        SchemaFields{"type": "boolean"},
+				"auto_promoted_reason": SchemaFields{"type": "string"},
 			},
 			"required":             []string{"ok", "background", "id", "job_id", "status"},
 			"additionalProperties": true,

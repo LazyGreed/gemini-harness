@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/LazyGreed/gemini-harness/internal/argutil"
+	"github.com/LazyGreed/gemini-harness/internal/hostenv"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"golang.org/x/sys/unix"
 )
@@ -298,7 +299,7 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 		cmd = exec.Command(command)
 	}
 	cmd.Dir = cwdFull
-	env := defaultPTYEnv(os.Environ())
+	env := hostenv.DefaultCommandEnv(os.Environ())
 	env = append(env, "TERM=xterm-256color", fmt.Sprintf("COLUMNS=%d", cols), fmt.Sprintf("LINES=%d", rows))
 	if len(customEnv) > 0 {
 		env = mergePTYEnv(env, customEnv)
@@ -465,67 +466,6 @@ func (m *Manager) exec(ctx context.Context, args map[string]any) (any, error) {
 		"running":       info.Running,
 		"exit_code":     info.ExitCode,
 	}, nil
-}
-
-func defaultPTYEnv(base []string) []string {
-	home, _ := os.UserHomeDir()
-	pathCandidates := []string{"/opt/cuda/bin", "/usr/local/cuda/bin"}
-	if home != "" {
-		pathCandidates = append(pathCandidates,
-			filepath.Join(home, "miniforge3", "bin"),
-			filepath.Join(home, "mambaforge", "bin"),
-			filepath.Join(home, "miniconda3", "bin"),
-			filepath.Join(home, "anaconda3", "bin"),
-		)
-	}
-	pathCandidates = append(pathCandidates, "/opt/conda/bin", "/opt/miniconda3/bin")
-	ldCandidates := []string{"/opt/cuda/lib64", "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"}
-
-	out := append([]string(nil), base...)
-	out = appendPTYEnvDirs(out, "PATH", pathCandidates)
-	out = appendPTYEnvDirs(out, "LD_LIBRARY_PATH", ldCandidates)
-	return out
-}
-
-func appendPTYEnvDirs(env []string, key string, candidates []string) []string {
-	prefix := key + "="
-	idx := -1
-	current := ""
-	for i, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			idx = i
-			current = strings.TrimPrefix(entry, prefix)
-			break
-		}
-	}
-	seen := make(map[string]bool)
-	var parts []string
-	for _, p := range strings.Split(current, string(os.PathListSeparator)) {
-		if p != "" {
-			seen[p] = true
-			parts = append(parts, p)
-		}
-	}
-	added := false
-	for _, dir := range candidates {
-		if dir == "" || seen[dir] {
-			continue
-		}
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			seen[dir] = true
-			parts = append(parts, dir)
-			added = true
-		}
-	}
-	if !added {
-		return env
-	}
-	val := prefix + strings.Join(parts, string(os.PathListSeparator))
-	if idx >= 0 {
-		env[idx] = val
-		return env
-	}
-	return append(env, val)
 }
 
 func parsePTYEnvArg(raw any) (map[string]string, error) {

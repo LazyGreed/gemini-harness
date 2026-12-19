@@ -21,6 +21,7 @@ allow_git = true
 
 default_timeout_sec = 60
 max_timeout_sec = 14400
+auto_resume_unclean = false
 max_output_chars = 12000
 audit_max_bytes = 10485760
 

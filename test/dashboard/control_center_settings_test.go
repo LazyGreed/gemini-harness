@@ -93,14 +93,14 @@ func TestControlCenterV031EndpointsSettingsJobLogsAndSecurity(t *testing.T) {
 		}
 	}
 
-	// 3. Settings exposes all 39 keys (33 active when desktop is hidden), previews, saves live & restart-required, rejects invalid & stale revision.
+	// 3. Settings exposes all 40 keys (34 active when desktop is hidden), previews, saves live & restart-required, rejects invalid & stale revision.
 	setResp := doJSON(http.MethodGet, "/api/settings", nil, "", "", "")
 	var snap map[string]any
 	if err := json.Unmarshal(setResp.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if int(snap["key_count"].(float64)) != 33 {
-		t.Fatalf("expected 33 active keys in /api/settings, got %v", snap["key_count"])
+	if int(snap["key_count"].(float64)) != 34 {
+		t.Fatalf("expected 34 active keys in /api/settings, got %v", snap["key_count"])
 	}
 	rev := snap["revision"].(string)
 
