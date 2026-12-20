@@ -27,7 +27,7 @@ import (
 )
 
 // Version is the harness release version.
-const Version = "0.4.7"
+const Version = "0.4.8"
 
 const (
 	repository  = "LazyGreed/gemini-harness"
