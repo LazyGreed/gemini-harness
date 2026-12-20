@@ -99,6 +99,8 @@ func New(cfg Config) (*Server, error) {
 			"https://chatgpt.com/connector_platform_oauth_redirect",
 			"https://claude.ai/api/mcp/auth_callback",
 			"https://claude.com/api/mcp/auth_callback",
+			"https://antigravity.google/oauth-callback",
+			"https://antigravity.google.com/oauth/callback",
 		}
 	}
 	for _, uri := range s.cfg.StaticRedirectURIs {
@@ -249,7 +251,7 @@ func (s *Server) allowedOrigin(raw, path string) bool {
 	case "https://gemini.google.com", "https://aistudio.google.com", "https://chatgpt.com":
 		return true
 	}
-	if oauth.IsClaudeOrigin(u.String()) {
+	if oauth.IsClaudeOrigin(u.String()) || oauth.IsAntigravityOrigin(u.String()) {
 		return true
 	}
 	return u.Scheme == "http" && oauth.IsPrimaryLoopbackHost(u.Hostname())

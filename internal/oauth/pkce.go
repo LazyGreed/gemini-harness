@@ -167,8 +167,47 @@ func ClaudeRedirect(raw string) (*url.URL, bool) {
 	return u, err == nil
 }
 
+// IsAntigravityRedirectHost reports whether host is an exact Antigravity OAuth callback host.
+func IsAntigravityRedirectHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "antigravity.google", "antigravity.google.com":
+		return true
+	default:
+		return false
+	}
+}
+
+// AntigravityRedirect validates an exact Antigravity OAuth callback URL:
+//   - https://antigravity.google/oauth-callback (App, CLI, IDE)
+//   - https://antigravity.google.com/oauth/callback (Remote Agents)
+func AntigravityRedirect(raw string) (*url.URL, bool) {
+	if raw == "" || len(raw) > 2048 || strings.ContainsAny(raw, "#\\ \t\r\n") {
+		return nil, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return nil, false
+	}
+	host := strings.ToLower(u.Host)
+	path := u.EscapedPath()
+	switch host {
+	case "antigravity.google":
+		if path != "/oauth-callback" {
+			return nil, false
+		}
+	case "antigravity.google.com":
+		if path != "/oauth/callback" {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	_, err = url.ParseQuery(u.RawQuery)
+	return u, err == nil
+}
+
 // TrustedRedirect validates an exact trusted OAuth callback URL
-// (Google Connected Apps, ChatGPT connector, or Claude connector callbacks).
+// (Google Connected Apps, ChatGPT connector, Claude connector, or Antigravity callbacks).
 func TrustedRedirect(raw string) (*url.URL, bool) {
 	if u, ok := GoogleRedirect(raw); ok {
 		return u, true
@@ -176,7 +215,10 @@ func TrustedRedirect(raw string) (*url.URL, bool) {
 	if u, ok := ChatGPTRedirect(raw); ok {
 		return u, true
 	}
-	return ClaudeRedirect(raw)
+	if u, ok := ClaudeRedirect(raw); ok {
+		return u, true
+	}
+	return AntigravityRedirect(raw)
 }
 
 // IsGoogleOrigin reports whether origin is an allowed Google web origin for OAuth/MCP CORS.
@@ -198,9 +240,18 @@ func IsClaudeOrigin(origin string) bool {
 	return IsClaudeRedirectHost(u.Hostname())
 }
 
+// IsAntigravityOrigin reports whether origin is an allowed Antigravity web origin for OAuth/MCP CORS.
+func IsAntigravityOrigin(origin string) bool {
+	u, ok := ParseOrigin(origin)
+	if !ok || u.Scheme != "https" || u.Port() != "" {
+		return false
+	}
+	return IsAntigravityRedirectHost(u.Hostname())
+}
+
 // IsTrustedOrigin reports whether origin is an allowed web client origin for OAuth/MCP CORS.
 func IsTrustedOrigin(origin string) bool {
-	if IsGoogleOrigin(origin) || IsClaudeOrigin(origin) {
+	if IsGoogleOrigin(origin) || IsClaudeOrigin(origin) || IsAntigravityOrigin(origin) {
 		return true
 	}
 	u, ok := ParseOrigin(origin)
