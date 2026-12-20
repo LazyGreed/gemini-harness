@@ -42,6 +42,11 @@ func TestSecretVaultIgnoresCodeSyntaxAndMasksRealAssignments(t *testing.T) {
 		{"mixed alphanumeric env", "api_key=ProdLiveSecretValue98765", "ProdLiveSecretValue98765"},
 		{"hex token assignment", "auth_token=9f86d081884c7d659a2feaa0c55ad015", "9f86d081884c7d659a2feaa0c55ad015"},
 		{"quoted passphrase assignment", `password="correct-horse-battery-staple"`, "correct-horse-battery-staple"},
+		{"quoted secret with angle brackets and pipe", `password="my|pass<word>"`, "my|pass<word>"},
+		{"single-quoted secret with leading ampersand", `api_secret='&lead_secret_val'`, "&lead_secret_val"},
+		{"unquoted lowercase hyphen passphrase", "password=correct-horse-battery-staple", "correct-horse-battery-staple"},
+		{"unquoted lowercase hyphen webhook secret", "WEBHOOK_SECRET=whsec-prod-secret-value", "whsec-prod-secret-value"},
+		{"unquoted lowercase non-underscore symbol secret", "password=alpha!beta@gamma", "alpha!beta@gamma"},
 		{"webhook secret assignment", "WEBHOOK_SECRET=whsec_1234567890abcdef12345678", "whsec_1234567890abcdef12345678"},
 	}
 	for _, tc := range mustMask {

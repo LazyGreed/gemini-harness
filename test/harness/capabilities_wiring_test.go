@@ -3,6 +3,7 @@ package harness_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -579,5 +580,62 @@ func TestCodeRunBackgroundAndSync(t *testing.T) {
 			"job_id":   res["job_id"],
 			"wait_sec": 30,
 		})
+	})
+
+	// 7. Explicit background=false overrides auto-promotion even when timeout_sec > 45.
+	t.Run("explicit_bg_false_stays_sync", func(t *testing.T) {
+		var res map[string]any
+		text, failed := schemaCall(t, app, "code_run", map[string]any{
+			"language":    "bash",
+			"code":        "echo explicit-sync-ok",
+			"background":  false,
+			"timeout_sec": 60,
+		}, &res)
+		if failed {
+			t.Fatalf("explicit background=false code_run failed: %s", text)
+		}
+		if res["ok"] != true || res["background"] == true || res["auto_promoted"] == true {
+			t.Fatalf("expected synchronous execution when background=false is explicit, got %+v", res)
+		}
+		if !strings.Contains(res["stdout"].(string), "explicit-sync-ok") {
+			t.Fatalf("expected stdout to contain explicit-sync-ok, got %+v", res)
+		}
+	})
+
+	// 8. json.Number timeout_sec > 45 triggers auto-promotion.
+	t.Run("json_number_auto_promotes", func(t *testing.T) {
+		var res map[string]any
+		text, failed := schemaCall(t, app, "code_run", map[string]any{
+			"language":    "bash",
+			"code":        "echo json-number-ok",
+			"timeout_sec": json.Number("60"),
+		}, &res)
+		if failed {
+			t.Fatalf("json.Number code_run failed: %s", text)
+		}
+		jobID, _ := res["job_id"].(string)
+		if res["ok"] != true || res["background"] != true || res["auto_promoted"] != true || jobID == "" {
+			t.Fatalf("expected auto-promoted background job for json.Number timeout, got %+v", res)
+		}
+		v020Call(t, app, "act", "job_control", map[string]any{
+			"action":   "wait",
+			"job_id":   jobID,
+			"wait_sec": 30,
+		})
+	})
+
+	// 9. Out-of-bounds integer timeout_sec still auto-promotes and hits job_start max timeout validation.
+	t.Run("excessive_timeout_rejected_on_auto_promote", func(t *testing.T) {
+		text, failed := schemaCall(t, app, "code_run", map[string]any{
+			"language":    "bash",
+			"code":        "echo excessive-timeout",
+			"timeout_sec": 999999,
+		}, nil)
+		if !failed {
+			t.Fatalf("expected excessive timeout_sec to fail validation after auto-promotion, got %s", text)
+		}
+		if !strings.Contains(text, "timeout_sec") {
+			t.Fatalf("expected timeout_sec error, got %q", text)
+		}
 	})
 }

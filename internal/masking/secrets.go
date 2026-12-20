@@ -226,7 +226,7 @@ func isLikelyRealSecret(val string) bool {
 	if !isLikelyRealAPIKey(val) {
 		return false
 	}
-	if strings.ContainsAny(val, "().[<>|") || strings.HasPrefix(val, "&") || strings.Contains(val, "=>") || strings.Contains(val, "::") {
+	if strings.ContainsAny(val, "().[") || strings.Contains(val, "=>") || strings.Contains(val, "::") {
 		return false
 	}
 	return true
@@ -236,7 +236,7 @@ func isLikelySecretAssignmentValue(input string, start, end int) bool {
 	if start < 0 || end <= start || end > len(input) {
 		return false
 	}
-	// Quoted assignment values (e.g. password="correct-horse-battery-staple")
+	// Quoted assignment values (e.g. password="my|pass<word>")
 	// already passed isLikelyRealSecret and are treated as explicit string literals.
 	if start > 0 && end < len(input) {
 		openQ, closeQ := input[start-1], input[end]
@@ -244,11 +244,15 @@ func isLikelySecretAssignmentValue(input string, start, end int) bool {
 			return true
 		}
 	}
-	return hasUnquotedSecretEntropy(input[start:end])
+	val := input[start:end]
+	if strings.ContainsAny(val, "<>|") || strings.HasPrefix(val, "&") {
+		return false
+	}
+	return hasUnquotedSecretEntropy(val)
 }
 
 func hasUnquotedSecretEntropy(val string) bool {
-	var hasLower, hasUpper, hasDigit, hasSymbol bool
+	var hasLower, hasUpper, hasDigit, hasSymbol, hasHyphen, hasOtherSymbol bool
 	for _, r := range val {
 		switch {
 		case r >= 'a' && r <= 'z':
@@ -257,8 +261,14 @@ func hasUnquotedSecretEntropy(val string) bool {
 			hasUpper = true
 		case r >= '0' && r <= '9':
 			hasDigit = true
+		case r == '_':
+			hasSymbol = true
+		case r == '-':
+			hasSymbol = true
+			hasHyphen = true
 		default:
 			hasSymbol = true
+			hasOtherSymbol = true
 		}
 	}
 	if hasDigit && (hasLower || hasUpper) {
@@ -271,6 +281,12 @@ func hasUnquotedSecretEntropy(val string) bool {
 		}
 	}
 	if classes >= 3 {
+		return true
+	}
+	if hasOtherSymbol && (hasLower || hasUpper) {
+		return true
+	}
+	if hasHyphen && (hasLower || hasUpper) && len(val) >= 16 && shannonEntropy(val) >= 3.2 {
 		return true
 	}
 	return len(val) >= 24 && hasLower && hasUpper && shannonEntropy(val) >= 3.8

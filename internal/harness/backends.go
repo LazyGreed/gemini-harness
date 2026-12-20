@@ -90,37 +90,27 @@ func (app *Application) lspDiagnosticsFunc() hooks.DiagnosticsFunc {
 const codeRunSyncTimeoutCapSec = 45
 
 func explicitIntArg(args map[string]any, key string) (int, bool) {
-	raw, ok := args[key]
-	if !ok || raw == nil {
-		return 0, false
-	}
-	switch v := raw.(type) {
-	case int:
-		return v, true
-	case int64:
-		return int(v), true
-	case float64:
-		return int(v), true
-	default:
-		return 0, false
-	}
+	return argutil.OptionalInt(args, key, math.MinInt, math.MaxInt)
 }
 
 func (app *Application) callCompute(ctx context.Context, name string, args map[string]any) (any, error) {
 	if name == "code_run" {
-		if argutil.Bool(args, "background", false) {
+		explicitBG, hasExplicitBG := args["background"].(bool)
+		if explicitBG {
 			return app.callCodeRunBackground(ctx, args)
 		}
-		if explicitTimeout, hasTimeout := explicitIntArg(args, "timeout_sec"); hasTimeout && explicitTimeout > codeRunSyncTimeoutCapSec && argutil.Str(args, "stdin", "") == "" {
-			res, err := app.callCodeRunBackground(ctx, args)
-			if err != nil {
-				return nil, err
+		if !hasExplicitBG {
+			if explicitTimeout, hasTimeout := explicitIntArg(args, "timeout_sec"); hasTimeout && explicitTimeout > codeRunSyncTimeoutCapSec && argutil.Str(args, "stdin", "") == "" {
+				res, err := app.callCodeRunBackground(ctx, args)
+				if err != nil {
+					return nil, err
+				}
+				if m, ok := res.(map[string]any); ok {
+					m["auto_promoted"] = true
+					m["auto_promoted_reason"] = fmt.Sprintf("timeout_sec=%d exceeds %ds sync cap; promoted to background job to avoid MCP transport deadline", explicitTimeout, codeRunSyncTimeoutCapSec)
+				}
+				return res, nil
 			}
-			if m, ok := res.(map[string]any); ok {
-				m["auto_promoted"] = true
-				m["auto_promoted_reason"] = fmt.Sprintf("timeout_sec=%d exceeds %ds sync cap; promoted to background job to avoid MCP transport deadline", explicitTimeout, codeRunSyncTimeoutCapSec)
-			}
-			return res, nil
 		}
 		if _, hasBG := args["background"]; hasBG {
 			clean := make(map[string]any, len(args))

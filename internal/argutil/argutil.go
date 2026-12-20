@@ -57,6 +57,20 @@ func Int(args map[string]any, key string, def, lo, hi int) int {
 	return int(Int64(args, key, int64(def), int64(lo), int64(hi)))
 }
 
+// OptionalInt extracts a clamped integer argument if present and numeric, returning (0, false) otherwise.
+// Supports int, int64, int32, float64, float32, and json.Number.
+func OptionalInt(args map[string]any, key string, lo, hi int) (int, bool) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	n, ok := decodeInt64Lenient(raw, int64(lo), int64(hi))
+	if !ok {
+		return 0, false
+	}
+	return int(clampInt64(n, int64(lo), int64(hi))), true
+}
+
 // Int64 extracts a clamped int64 argument with a default fallback.
 // Supports int, int64, float64, float32, and json.Number.
 func Int64(args map[string]any, key string, def, lo, hi int64) int64 {

@@ -17,7 +17,7 @@ Boolean environment variables accept `1`, `true`, `yes`, `on` (true) and `0`, `f
 
 ## Complete Configuration Key Table
 
-All 39 canonical keys accepted by `config.Config` (`internal/config/config.go`, `internal/config/schema.go`). **33 keys** are active in Control Center Settings by default; the 6 legacy desktop keys (`desktop_display`, `desktop_resolution`, `cua_image_mode`, `cua_jpeg_quality`, `cua_max_image_width`, `cua_socket_path`) are hidden whenever `disable_desktop = true` or `execution_mode = "sandbox"` (unless customized/overridden).
+All 40 canonical keys accepted by `config.Config` (`internal/config/config.go`, `internal/config/schema.go`). **34 keys** are active in Control Center Settings by default; the 6 legacy desktop keys (`desktop_display`, `desktop_resolution`, `cua_image_mode`, `cua_jpeg_quality`, `cua_max_image_width`, `cua_socket_path`) are hidden whenever `disable_desktop = true` or `execution_mode = "sandbox"` (unless customized/overridden).
 
 ### Gateway, Network, and OAuth
 

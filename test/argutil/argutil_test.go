@@ -116,6 +116,35 @@ func TestIntAndJSONNumber(t *testing.T) {
 	}
 }
 
+func TestOptionalIntBoundsAndJSONNumber(t *testing.T) {
+	cases := []struct {
+		name   string
+		args   map[string]any
+		want   int
+		wantOK bool
+	}{
+		{"missing key", map[string]any{}, 0, false},
+		{"nil value", map[string]any{"k": nil}, 0, false},
+		{"string value", map[string]any{"k": "60"}, 0, false},
+		{"int value", map[string]any{"k": 60}, 60, true},
+		{"int64 value", map[string]any{"k": int64(90)}, 90, true},
+		{"json.Number int", map[string]any{"k": json.Number("60")}, 60, true},
+		{"json.Number huge positive clamps", map[string]any{"k": json.Number("1e20")}, math.MaxInt, true},
+		{"float64 huge positive clamps", map[string]any{"k": float64(1e20)}, math.MaxInt, true},
+		{"float64 huge negative clamps", map[string]any{"k": float64(-1e20)}, math.MinInt, true},
+		{"float64 NaN rejected", map[string]any{"k": math.NaN()}, 0, false},
+		{"float64 +Inf rejected", map[string]any{"k": math.Inf(1)}, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := argutil.OptionalInt(tc.args, "k", math.MinInt, math.MaxInt)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("OptionalInt = (%d, %v), want (%d, %v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
 func TestInt64PrecisionAndUseNumberRoundTrip(t *testing.T) {
 	payload := `{"limit": 25, "big": 9007199254740993, "ratio": 0.75}`
 	dec := json.NewDecoder(strings.NewReader(payload))

@@ -615,7 +615,7 @@ func ReadFileSignature() Operation {
 
 // CodeSignature returns the code_run published tool signature.
 func CodeSignature() Operation {
-	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed. Set background=true for long-running commands (>45s) to launch a managed background job and return job_id immediately; explicit timeout_sec > 45 without stdin auto-promotes to a background job.", false,
+	return signature("code", "code_run", "Run code directly on the native Linux host. Supports Python, shell, Bash, JavaScript, Ruby, Perl and Lua when installed. Set background=true for long-running commands (>45s) to launch a managed background job and return job_id immediately; explicit timeout_sec > 45 without stdin auto-promotes to a background job unless background=false is explicitly passed.", false,
 		required("code", "string"), defaulted("language", "python"), defaulted("cwd", ".").withAlias("path", false), optional("project_id", "string").withAlias("project", false), optional("stdin", "string"), optional("max_output_chars", "integer"), optional("timeout_sec", "integer"), defaulted("background", false))
 }
 
@@ -881,6 +881,9 @@ func (op Operation) Bind(raw map[string]any) (map[string]any, bool, error) {
 				if _, hasEndLine := args["end_line"]; hasEndLine {
 					continue
 				}
+			}
+			if op.Name == "code_run" && name == "background" {
+				continue
 			}
 			args[name] = spec.Default
 		}

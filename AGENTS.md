@@ -28,7 +28,7 @@
 - All changes MUST comply with the accepted RFCs in `docs/rfcs/README.md` (`RFC-0001` through `RFC-0008`):
   - **RFC-0001** *(partially superseded by RFC-0008)*: `.harness/private` (`0600`/`0700`), read-only `auth show`, default rule-based in-memory secret masking (`enable_secret_masking`), and loopback-only discipline remain active; Invariant #1 (pure host default) is superseded by `RFC-0008`.
   - **RFC-0002**: 6 top-level MCP tools, 35-op core catalog (including `team_board`), strict `project_id` scoping (`file_edit(edits[])`, `codemode`, `semantic_nav`), `MERGE_HEAD` commit handling, no re-adding `account_continuation`.
-  - **RFC-0003** *(amended by RFC-0007, RFC-0008)*: 39-key canonical Go config schema (33 active keys; legacy desktop keys hidden when desktop disabled or in sandbox mode) in `internal/config/schema.go` driving the embedded Control Center (6 core pages + optional 7th `Team Board` tab; no UI drift, no env/CLI persistence, no silent restarts).
+  - **RFC-0003** *(amended by RFC-0007, RFC-0008)*: 40-key canonical Go config schema (34 active keys; legacy desktop keys hidden when desktop disabled or in sandbox mode) in `internal/config/schema.go` driving the embedded Control Center (6 core pages + optional 7th `Team Board` tab; no UI drift, no env/CLI persistence, no silent restarts).
   - **RFC-0004**: General Pi SDK shim (no package-specific hacks) and unified skills discovery in `workspace_bootstrap`.
   - **RFC-0005**: Unified `browser_cdp` across Chromium CDP, LibreWolf/Firefox WebDriver BiDi, and loopback WebExtension Bridge (`extensions/browser-bridge/`).
   - **RFC-0006**: Stdlib-first single binary, `Setpgid` job teardown, `--version` LSP probing.

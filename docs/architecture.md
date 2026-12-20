@@ -58,7 +58,7 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
   - `internal/cli`: CLI argument/flag parsing, build info injection, and subcommand execution.
   - `internal/harness`: application lifecycle, runtime assembly, output post-processing middleware, doctor checks, and subsystem orchestration.
   - `internal/dispatch`: MCP tool catalog, schema binding, and request dispatch.
-  - `internal/config`: 39-key canonical TOML + environment configuration schema (33 active keys; legacy desktop keys hidden when desktop is disabled or in sandbox mode) and strict undecoded-key validation (`RFC-0003`, `RFC-0007`, `RFC-0008`).
+  - `internal/config`: 40-key canonical TOML + environment configuration schema (34 active keys; legacy desktop keys hidden when desktop is disabled or in sandbox mode) and strict undecoded-key validation (`RFC-0003`, `RFC-0007`, `RFC-0008`).
   - `internal/routing`: multi-project `project_id` path routing, compact tool receipts, and typed multi-machine execution routing (`MachineRegistry`, `MachineExecutor` over `local` and non-interactive `ssh`).
   - `internal/hooks` & `internal/audit`: `.harness/hooks.toml` edit/commit middleware (backup, rollback, LSP diagnostics) and `0600` JSONL audit logging with `resp_bytes` telemetry.
   - `internal/dashboard`: loopback Control Center HTTP/SSE UI (`127.0.0.1:8766`).
