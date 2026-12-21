@@ -285,34 +285,43 @@ func (s *Store) ReadRange(ctx context.Context, id EntryID, startLine, endLine in
 
 // ReadRangeWithOptions retrieves exact lines [startLine, endLine] (1-based inclusive) from the stored raw output.
 func (s *Store) ReadRangeWithOptions(ctx context.Context, id EntryID, startLine, endLine int, opts ReadRangeOptions) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("contextmode: read range canceled: %w", err)
-	}
-	if err := id.Validate(); err != nil {
+	res, err := s.ReadRangeBounded(ctx, id, startLine, endLine, opts)
+	if err != nil {
 		return "", err
 	}
+	return res.Content, nil
+}
+
+// ReadRangeBounded retrieves lines [startLine, endLine] (1-based inclusive), respecting opts.MaxBytes when > 0.
+func (s *Store) ReadRangeBounded(ctx context.Context, id EntryID, startLine, endLine int, opts ReadRangeOptions) (ReadRangeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ReadRangeResult{}, fmt.Errorf("contextmode: read range canceled: %w", err)
+	}
+	if err := id.Validate(); err != nil {
+		return ReadRangeResult{}, err
+	}
 	if startLine < 1 || endLine < startLine {
-		return "", fmt.Errorf("%w: start_line=%d end_line=%d", ErrInvalidRange, startLine, endLine)
+		return ReadRangeResult{}, fmt.Errorf("%w: start_line=%d end_line=%d", ErrInvalidRange, startLine, endLine)
 	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.root == nil {
-		return "", fmt.Errorf("%w: store is closed", ErrInvalidRequest)
+		return ReadRangeResult{}, fmt.Errorf("%w: store is closed", ErrInvalidRequest)
 	}
 
 	idx, err := s.loadIndexLocked(id)
 	if err != nil {
-		return "", err
+		return ReadRangeResult{}, err
 	}
 	if !allowedForPrincipal(idx.Entry, principalFromContext(ctx)) {
-		return "", fmt.Errorf("%w: %s", ErrNotFound, id)
+		return ReadRangeResult{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	if idx.Entry.LineCount == 0 {
-		return "", nil
+		return ReadRangeResult{StartLine: startLine, EndLine: startLine, TotalLines: 0}, nil
 	}
 	if startLine > idx.Entry.LineCount {
-		return "", fmt.Errorf("%w: start_line %d exceeds line_count %d", ErrInvalidRange, startLine, idx.Entry.LineCount)
+		return ReadRangeResult{}, fmt.Errorf("%w: start_line %d exceeds line_count %d", ErrInvalidRange, startLine, idx.Entry.LineCount)
 	}
 	if endLine > idx.Entry.LineCount {
 		endLine = idx.Entry.LineCount
@@ -320,12 +329,20 @@ func (s *Store) ReadRangeWithOptions(ctx context.Context, id EntryID, startLine,
 
 	raw, err := s.readRawLocked(id)
 	if err != nil {
-		return "", err
+		return ReadRangeResult{}, err
 	}
-	if opts.ShowLineNumbers() {
-		return formatNumberedLines(raw, idx.LineOffsets, startLine, endLine), nil
+	content, actualEnd, truncated := formatBoundedLines(raw, idx.LineOffsets, startLine, endLine, opts.ShowLineNumbers(), opts.MaxBytes)
+	res := ReadRangeResult{
+		Content:    content,
+		StartLine:  startLine,
+		EndLine:    actualEnd,
+		TotalLines: idx.Entry.LineCount,
+		Truncated:  truncated,
 	}
-	return sliceLines(raw, idx.LineOffsets, startLine, endLine), nil
+	if truncated && actualEnd < idx.Entry.LineCount {
+		res.NextStartLine = actualEnd + 1
+	}
+	return res, nil
 }
 
 // Query executes a deterministic BM25 + exact-phrase search across matching entries
@@ -643,6 +660,39 @@ func formatNumberedLines(raw string, lineOffsets []int, startLine, endLine int) 
 		fmt.Fprintf(&b, "%d: %s", ln, sliceLines(raw, lineOffsets, ln, ln))
 	}
 	return b.String()
+}
+
+func formatBoundedLines(raw string, lineOffsets []int, startLine, endLine int, numbered bool, maxBytes int) (string, int, bool) {
+	if len(lineOffsets) == 0 || startLine < 1 || endLine < startLine || startLine > len(lineOffsets) {
+		return "", startLine, false
+	}
+	if endLine > len(lineOffsets) {
+		endLine = len(lineOffsets)
+	}
+	if maxBytes <= 0 {
+		if numbered {
+			return formatNumberedLines(raw, lineOffsets, startLine, endLine), endLine, false
+		}
+		return sliceLines(raw, lineOffsets, startLine, endLine), endLine, false
+	}
+	var b strings.Builder
+	lastIncluded := startLine - 1
+	for ln := startLine; ln <= endLine; ln++ {
+		line := sliceLines(raw, lineOffsets, ln, ln)
+		if numbered {
+			line = fmt.Sprintf("%d: %s", ln, line)
+		}
+		if b.Len()+len(line) > maxBytes {
+			if b.Len() == 0 {
+				b.WriteString(safefs.TruncateUTF8(line, maxBytes))
+				return b.String(), ln, true
+			}
+			return b.String(), lastIncluded, true
+		}
+		b.WriteString(line)
+		lastIncluded = ln
+	}
+	return b.String(), endLine, false
 }
 
 type lineWindow struct {

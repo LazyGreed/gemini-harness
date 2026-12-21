@@ -59,7 +59,7 @@ func TestCanonicalSchemaCoversAll35TOMLKeys(t *testing.T) {
 		t.Errorf("unexpected execution_mode spec: %+v", execMode)
 	}
 	autoResume := byKey["auto_resume_unclean"]
-	if autoResume.Group != "compute_jobs" || autoResume.Type != "bool" || autoResume.LiveReloadable || autoResume.Default != false {
+	if autoResume.Group != "compute_jobs" || autoResume.Type != "bool" || autoResume.LiveReloadable || autoResume.Default != true {
 		t.Errorf("unexpected auto_resume_unclean spec: %+v", autoResume)
 	}
 	tbEnable := byKey["enable_team_board"]

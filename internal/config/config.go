@@ -100,7 +100,7 @@ func Default() Config {
 		AllowGPU: true, AllowNetwork: true, AllowGit: true, AllowMachineRoute: false, AllowBrowserCDP: false, EnableSecretMasking: true,
 		DesktopDisplay: ":99", DesktopResolution: "1280x800", CuaImageMode: "multimodal",
 		CuaJPEGQuality: 75, CuaMaxImageWidth: 1280, CDPURL: "http://127.0.0.1:9222", AuditMaxBytes: 10 << 20,
-		MaxRunningJobs: 16, MaxQueuedJobs: 64,
+		MaxRunningJobs: 16, MaxQueuedJobs: 64, AutoResumeUnclean: true,
 		EnableTeamBoard: false, TeamBoardMaxMessages: 500, TeamBoardDefaultLeaseSec: 900,
 	}
 }

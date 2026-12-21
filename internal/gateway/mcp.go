@@ -884,6 +884,20 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 	isError := false
 	if callErr != nil {
 		result = map[string]any{"ok": false, "error": callErr.Error()}
+		var structuredErr interface{ ErrorPayload() map[string]any }
+		if errors.As(callErr, &structuredErr) {
+			if payload := structuredErr.ErrorPayload(); payload != nil {
+				cp := make(map[string]any, len(payload)+2)
+				for k, v := range payload {
+					cp[k] = v
+				}
+				cp["ok"] = false
+				if _, hasErr := cp["error"]; !hasErr {
+					cp["error"] = callErr.Error()
+				}
+				result = cp
+			}
+		}
 		isError = true
 	} else if reply, ok := asToolResponse(result); ok {
 		if len(spec.OutputSchema) != 0 {

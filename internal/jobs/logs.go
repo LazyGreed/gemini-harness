@@ -679,13 +679,27 @@ func (m *Manager) progress(ctx context.Context, owner string, args map[string]an
 	}
 	out := map[string]any{
 		"id":          r.ID,
+		"job_id":      r.ID,
 		"name":        r.Name,
 		"status":      string(r.Status),
+		"queued":      r.Status == StatusQueued,
+		"started":     r.StartedAt != nil,
+		"completed":   !r.active(),
 		"elapsed_sec": elapsedSec(r, now),
 		"tail_lines":  progLines,
 		"log_size":    log.size,
 		"cursor":      log.cursor,
 		"next_cursor": log.nextCursor,
+	}
+	if !r.active() {
+		out["ok"] = r.Status == StatusCompleted && (r.ExitCode == nil || *r.ExitCode == 0)
+	}
+	if r.StartedAt != nil {
+		out["started_at"] = *r.StartedAt
+	}
+	if r.FinishedAt != nil {
+		out["finished_at"] = *r.FinishedAt
+		out["completed_at"] = *r.FinishedAt
 	}
 	if log.truncated {
 		out["log_truncated"] = true

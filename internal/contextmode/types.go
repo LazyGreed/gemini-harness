@@ -175,9 +175,20 @@ func (o IndexOptions) Normalize() (IndexOptions, error) {
 	return out, nil
 }
 
-// ReadRangeOptions configures formatting for Store.ReadRangeWithOptions.
+// ReadRangeOptions configures formatting and output budgeting for Store.ReadRangeWithOptions / ReadRangeBounded.
 type ReadRangeOptions struct {
 	LineNumbers *bool `json:"line_numbers,omitempty"`
+	MaxBytes    int   `json:"max_bytes,omitempty"`
+}
+
+// ReadRangeResult holds a line-bounded and optionally byte-budgeted range slice.
+type ReadRangeResult struct {
+	Content       string
+	StartLine     int
+	EndLine       int
+	TotalLines    int
+	Truncated     bool
+	NextStartLine int
 }
 
 // ShowLineNumbers reports whether 1-based line number prefixes ("N: ") are enabled (default true).

@@ -580,9 +580,9 @@ func headTailExcerpt(s string, maxBytes int) string {
 }
 
 func formatContextHint(truncated, multiField, compact bool) string {
-	how := `context_mode(action=query|read_range, entry_id=...)`
+	how := `context_mode(action=query|read_range, entry_id=..., start_line=1, end_line=60, max_output_chars=8000)`
 	if compact {
-		how = `inspect(name="context_mode", args={"action":"query"|"read_range", "entry_id":"..."})`
+		how = `inspect(name="context_mode", args={"action":"query"|"read_range", "entry_id":"...", "start_line":1, "end_line":60, "max_output_chars":8000})`
 	}
 	if truncated {
 		if multiField {

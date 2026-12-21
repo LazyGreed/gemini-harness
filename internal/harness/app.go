@@ -330,6 +330,9 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	app.dispatchOps = ops
 	app.dispatchPublished = published
 	app.dispatchAudit = audit.NewForConfig(cfg)
+	if app.jobs != nil && app.jobs.UncleanAutoRecovered() {
+		_ = app.dispatchAudit.Write("jobs_unclean_auto_recovered", "jobs", true, time.Now(), 0)
+	}
 	app.initCodeMode(cfg)
 	app.dispatch.Store(app.buildDispatcher(ops, published, app.dispatchAudit))
 	app.gateway, err = gateway.New(gateway.Config{

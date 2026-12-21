@@ -246,7 +246,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 
 ### `job_control`
 - **Access:** Read-only (`wait`); Mutating (`stop`, `kill`, `resume_admission`)
-- **Purpose:** Wait for, gracefully stop (`SIGTERM`), forcefully kill (`SIGKILL`), or resume job admission after an Emergency Stop or unclean shutdown (for unattended hosts, set `auto_resume_unclean = true` to auto-resume on boot once zero recovered jobs remain running).
+- **Purpose:** Wait for, gracefully stop (`SIGTERM`), forcefully kill (`SIGKILL`), or resume job admission after an Emergency Stop or unclean shutdown (unclean shutdowns with zero surviving jobs auto-recover by default when `auto_resume_unclean = true`).
 - **Arguments:**
   - `job_id` (string): Target job ID (not required for `resume_admission`).
   - `action` (string, default `"stop"`): `wait | stop | kill | resume_admission`
@@ -449,7 +449,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `source` (string), `content` (string), `metadata` (object): Inputs for `index`.
   - `query` (string): Search string or regex for `query`.
   - `entry_ids` (string[]), `source_prefix` (string): Scope filters for `query`.
-  - `max_hits` (int), `max_bytes` (int), `context_lines` (int): Result bounds.
+  - `max_hits` (int), `max_bytes` (int), `max_output_chars` (int), `context_lines` (int): Result bounds (`read_range` and `query` default to `max_output_chars` from config; `read_range` truncates cleanly at line boundaries and returns `next_start_line`).
   - `regex` (bool, default `false`): Regex mode for `query`.
   - `line_numbers` (bool, default `true`): Prefix lines with 1-based numbers.
   - `start_line`, `end_line` (int): Exact slice for `read_range`.

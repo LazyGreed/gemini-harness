@@ -181,9 +181,15 @@ func (r *Record) view() map[string]any {
 		"command":       r.Command,
 		"cwd":           r.CWD,
 		"status":        string(r.Status),
+		"queued":        r.Status == StatusQueued,
+		"started":       r.StartedAt != nil,
+		"completed":     !r.active(),
 		"allow_gpu":     r.AllowGPU,
 		"allow_network": r.AllowNetwork,
 		"created_at":    r.CreatedAt,
+	}
+	if !r.active() {
+		out["ok"] = r.Status == StatusCompleted && (r.ExitCode == nil || *r.ExitCode == 0)
 	}
 	if r.PendingSignal != 0 {
 		out["pending_signal"] = r.PendingSignal
@@ -245,6 +251,7 @@ func (r *Record) view() map[string]any {
 	}
 	if r.FinishedAt != nil {
 		out["finished_at"] = *r.FinishedAt
+		out["completed_at"] = *r.FinishedAt
 	}
 	if r.StopReason != "" {
 		out["stop_reason"] = r.StopReason

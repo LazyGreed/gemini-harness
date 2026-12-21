@@ -70,12 +70,22 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 			seenIDs[id] = struct{}{}
 			entryIDs = append(entryIDs, contextmode.EntryID(id))
 		}
+		maxBytes := argutil.Int(args, "max_bytes", 0, 0, 1<<20)
+		maxOut := argutil.Int(args, "max_output_chars", 0, 0, 1<<20)
+		if maxOut > 0 && (maxBytes == 0 || maxOut < maxBytes) {
+			maxBytes = maxOut
+		}
+		if maxBytes == 0 {
+			if cfgCap := app.Config().MaxOutputChars; cfgCap > 0 && cfgCap < 1<<20 {
+				maxBytes = cfgCap
+			}
+		}
 		req := contextmode.QueryRequest{
 			Query:        argutil.Str(args, "query", ""),
 			EntryIDs:     entryIDs,
 			SourcePrefix: argutil.Str(args, "source_prefix", ""),
 			MaxHits:      argutil.Int(args, "max_hits", 0, 0, 100),
-			MaxBytes:     argutil.Int(args, "max_bytes", 0, 0, 1<<20),
+			MaxBytes:     maxBytes,
 			ContextLines: argutil.Int(args, "context_lines", 0, 0, 50),
 			Regex:        argutil.Bool(args, "regex", false),
 			LineNumbers:  contextmode.BoolPtr(argutil.Bool(args, "line_numbers", true)),
@@ -89,19 +99,43 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 		id := contextmode.EntryID(strings.TrimSpace(argutil.Str(args, "entry_id", "")))
 		startLine := argutil.Int(args, "start_line", 1, 1, math.MaxInt)
 		endLine := argutil.Int(args, "end_line", startLine+99, startLine, math.MaxInt)
-		content, err := app.contextmode.ReadRangeWithOptions(ctx, id, startLine, endLine, contextmode.ReadRangeOptions{
+		budget := 0
+		if v, ok := argutil.OptionalInt(args, "max_output_chars", 256, 1<<20); ok {
+			budget = v
+		}
+		if v, ok := argutil.OptionalInt(args, "max_bytes", 256, 1<<20); ok && (budget == 0 || v < budget) {
+			budget = v
+		}
+		if budget == 0 {
+			budget = app.Config().MaxOutputChars
+			if budget <= 0 {
+				budget = 12000
+			}
+			budget = max(256, min(budget, 1<<20))
+		}
+		res, err := app.contextmode.ReadRangeBounded(ctx, id, startLine, endLine, contextmode.ReadRangeOptions{
 			LineNumbers: contextmode.BoolPtr(argutil.Bool(args, "line_numbers", true)),
+			MaxBytes:    budget,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("context_mode read_range: %w", err)
 		}
-		return map[string]any{
-			"ok":         true,
-			"entry_id":   id.String(),
-			"start_line": startLine,
-			"end_line":   endLine,
-			"content":    content,
-		}, nil
+		out := map[string]any{
+			"ok":          true,
+			"entry_id":    id.String(),
+			"start_line":  res.StartLine,
+			"end_line":    res.EndLine,
+			"total_lines": res.TotalLines,
+			"content":     res.Content,
+		}
+		if res.Truncated {
+			out["truncated"] = true
+			out["max_output_chars"] = budget
+			if res.NextStartLine > 0 {
+				out["next_start_line"] = res.NextStartLine
+			}
+		}
+		return out, nil
 	case "list":
 		entries, err := app.contextmode.List(ctx)
 		if err != nil {

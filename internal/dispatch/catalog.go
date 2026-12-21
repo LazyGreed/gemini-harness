@@ -493,7 +493,7 @@ func HarnessCatalog(defaultTimeout int, executionMode ...config.ExecutionMode) [
 		deprecatedAlias(signature("pi_compat", "pi_compat", "Verify Pi extension package compatibility against the native Linux runtime without launching sidecars.", true,
 			r("path")), "pi_extensions(action=compat)"),
 		actions(signature("contextmode", "context_mode", "Index, query (deterministic BM25 + exact-match), read line ranges, list, get, or delete large local tool outputs without model calls.", false,
-			d("action", "list"), s("entry_id"), s("source"), s("content"), optional("metadata", "object"), s("query"), csvArray("entry_ids", 0), s("source_prefix"), i("max_hits"), i("max_bytes"), i("context_lines"), d("regex", false), d("line_numbers", true), i("start_line"), i("end_line")),
+			d("action", "list"), s("entry_id"), s("source"), s("content"), optional("metadata", "object"), s("query"), csvArray("entry_ids", 0), s("source_prefix"), i("max_hits"), i("max_bytes"), i("max_output_chars"), i("context_lines"), d("regex", false), d("line_numbers", true), i("start_line"), i("end_line")),
 			"query read_range list get", "index delete"),
 		actions(signature("artifacts", "artifact_manage", "Store, inspect, read, list, or delete typed binary/text artifacts (reports, screenshots, logs, diffs) under confined workspace state.", false,
 			d("action", "list"), s("artifact_id"), s("name"), s("kind").choices("", "report", "screenshot", "binary", "log", "diff", "other"), s("mime_type"), s("content"), s("content_base64"), optional("labels", "object"), s("session_id"), s("name_prefix"), i("max_bytes"), i("limit")),

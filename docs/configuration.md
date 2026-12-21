@@ -59,7 +59,7 @@ All 40 canonical keys accepted by `config.Config` (`internal/config/config.go`, 
 | `allow_machine_route` | `GEMINI_HARNESS_ALLOW_MACHINE_ROUTE` | bool | `false` | Fail-closed opt-in for `machine_route` local/SSH execution. Explicit host-trust opt-in because transports execute outside the sandbox. **Hot-reloadable**. |
 | `max_running_jobs` | `GEMINI_HARNESS_MAX_RUNNING_JOBS` | int | `16` | Maximum concurrently executing background jobs. |
 | `max_queued_jobs` | `GEMINI_HARNESS_MAX_QUEUED_JOBS` | int | `64` | Maximum queued background jobs waiting for a slot. |
-| `auto_resume_unclean` | `GEMINI_HARNESS_AUTO_RESUME_UNCLEAN` | bool | `false` | Opt-in: automatically clear unclean-shutdown job-admission pause on daemon boot when zero recovered jobs remain running. Never clears an explicit `emergency.stop`. **Restart-required**. |
+| `auto_resume_unclean` | `GEMINI_HARNESS_AUTO_RESUME_UNCLEAN` | bool | `true` | Automatically clear unclean-shutdown job-admission pause on daemon boot (with a `jobs_unclean_auto_recovered` audit log entry) when zero recovered jobs remain running. Never clears an explicit `emergency.stop` or persistence error. Set `false` to fail closed. **Restart-required**. |
 | `enable_workflow_v2` | `GEMINI_HARNESS_ENABLE_WORKFLOW_V2` | *bool | `nil` (`false`) | Exposes the 6 Quintet Workflow v2 operations (`v2_stream_plan`, `v2_verify_stream`, `v2_verify_integration`, `v2_record_verdict`, `recovery_ledger`, `worktree_manage`). |
 
 ### Team Board Collaboration (RFC-0007)

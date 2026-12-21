@@ -101,8 +101,8 @@ var actionSchemasByOp = map[string]map[string]actionFieldSpec{
 		"list":       {"", "source_prefix"},
 		"get":        {"entry_id", ""},
 		"index":      {"source content", "metadata"},
-		"query":      {"query", "entry_id entry_ids source_prefix max_hits max_bytes context_lines regex line_numbers"},
-		"read_range": {"entry_id", "start_line end_line max_bytes line_numbers"},
+		"query":      {"query", "entry_id entry_ids source_prefix max_hits max_bytes max_output_chars context_lines regex line_numbers"},
+		"read_range": {"entry_id", "start_line end_line max_bytes max_output_chars line_numbers"},
 		"delete":     {"entry_id", ""},
 	},
 	"git_ops": {

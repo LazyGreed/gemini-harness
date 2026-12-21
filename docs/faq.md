@@ -83,7 +83,7 @@ Emergency Stop terminates active process groups (`Kill(-pgid)`), latches mutatin
 1. Inspecting active state and clicking **Clear emergency stop** in the local Control Center (`http://127.0.0.1:8766/`), which calls `POST /api/emergency/clear` (loopback, same-origin `Origin`, and CSRF-protected) to clear both the mutating-tool kill switch and durable job-admission stop.
 2. Restarting `serve` with `--reset-job-stop` after inspecting stopped or interrupted jobs.
 
-If job admission paused only because of an unclean daemon shutdown (power loss or `SIGKILL`, not Emergency Stop), unattended hosts can opt into automatic recovery on boot by setting `auto_resume_unclean = true` in `.harness/config.toml` (auto-resumes only when zero recovered jobs remain running; never clears an explicit `emergency.stop`).
+If job admission paused only because of an unclean daemon shutdown (power loss or `SIGKILL`, not Emergency Stop), `auto_resume_unclean` defaults to `true` so the daemon automatically recovers on boot (recording a `jobs_unclean_auto_recovered` audit log entry) whenever zero recovered jobs remain running—it never clears an explicit `emergency.stop` or persistence error. Set `auto_resume_unclean = false` in `.harness/config.toml` to keep strict fail-closed behavior.
 
 ---
 

@@ -89,6 +89,48 @@ func (app *Application) lspDiagnosticsFunc() hooks.DiagnosticsFunc {
 
 const codeRunSyncTimeoutCapSec = 45
 
+type codeRunAsyncError struct {
+	cause               error
+	autoPromoted        bool
+	requestedTimeoutSec int
+}
+
+func (e *codeRunAsyncError) Error() string {
+	if e.autoPromoted {
+		return fmt.Sprintf("%v (auto-promoted because timeout_sec=%d exceeds max_sync_timeout_sec=%d; retry synchronously with timeout_sec <= %d or background=false)",
+			e.cause, e.requestedTimeoutSec, codeRunSyncTimeoutCapSec, codeRunSyncTimeoutCapSec)
+	}
+	return e.cause.Error()
+}
+
+func (e *codeRunAsyncError) Unwrap() error {
+	return e.cause
+}
+
+func (e *codeRunAsyncError) ErrorPayload() map[string]any {
+	payload := map[string]any{
+		"ok":                   false,
+		"error":                e.Error(),
+		"max_sync_timeout_sec": codeRunSyncTimeoutCapSec,
+	}
+	if e.autoPromoted {
+		payload["auto_promoted"] = true
+		payload["requested_timeout_sec"] = e.requestedTimeoutSec
+		payload["retry_hint"] = fmt.Sprintf("Retry synchronously with timeout_sec <= %d or pass background=false.", codeRunSyncTimeoutCapSec)
+	} else {
+		payload["background"] = true
+		payload["retry_hint"] = fmt.Sprintf("Retry synchronously with timeout_sec <= %d and background=false, or inspect job_inspect for admission status.", codeRunSyncTimeoutCapSec)
+	}
+	return payload
+}
+
+func formatJobHint(jobID string, compact bool) string {
+	if compact {
+		return fmt.Sprintf(`Use inspect(name="job_inspect", args={"job_id":%q, "mode":"progress", "wait_for_exit":true, "wait_sec":30}) to wait and check status/exit_code/tail_lines, or act(name="job_control", args={"job_id":%q, "action":"stop"}) to stop.`, jobID, jobID)
+	}
+	return fmt.Sprintf(`Use job_inspect(job_id=%q, mode="progress", wait_for_exit=true, wait_sec=30) to wait and check status/exit_code/tail_lines, or job_control(job_id=%q, action="stop") to stop.`, jobID, jobID)
+}
+
 func explicitIntArg(args map[string]any, key string) (int, bool) {
 	return argutil.OptionalInt(args, key, math.MinInt, math.MaxInt)
 }
@@ -97,13 +139,21 @@ func (app *Application) callCompute(ctx context.Context, name string, args map[s
 	if name == "code_run" {
 		explicitBG, hasExplicitBG := args["background"].(bool)
 		if explicitBG {
-			return app.callCodeRunBackground(ctx, args)
+			res, err := app.callCodeRunBackground(ctx, args)
+			if err != nil {
+				return nil, &codeRunAsyncError{cause: err}
+			}
+			return res, nil
 		}
 		if !hasExplicitBG {
 			if explicitTimeout, hasTimeout := explicitIntArg(args, "timeout_sec"); hasTimeout && explicitTimeout > codeRunSyncTimeoutCapSec && argutil.Str(args, "stdin", "") == "" {
 				res, err := app.callCodeRunBackground(ctx, args)
 				if err != nil {
-					return nil, err
+					return nil, &codeRunAsyncError{
+						cause:               err,
+						autoPromoted:        true,
+						requestedTimeoutSec: explicitTimeout,
+					}
 				}
 				if m, ok := res.(map[string]any); ok {
 					m["auto_promoted"] = true
@@ -442,7 +492,18 @@ func (app *Application) callJobs(ctx context.Context, name string, args map[stri
 			return nil, fmt.Errorf("job timeout_sec must be between 0 and %d", cfg.MaxTimeoutSec)
 		}
 	}
-	return app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
+	res, err := app.jobs.Call(jobs.WithOwner(ctx, gateway.Principal(ctx)), name, args)
+	if err != nil {
+		return nil, err
+	}
+	if name == "job_start" {
+		if m, ok := res.(map[string]any); ok {
+			if jobID, _ := m["job_id"].(string); jobID != "" {
+				m["job_hint"] = formatJobHint(jobID, app.Config().ToolMode != "legacy")
+			}
+		}
+	}
+	return res, nil
 }
 
 func (app *Application) callTeamBoard(ctx context.Context, name string, args map[string]any) (any, error) {

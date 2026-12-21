@@ -193,7 +193,7 @@ var canonicalFieldMeta = map[string]fieldMeta{
 	},
 	"auto_resume_unclean": {
 		Group: "compute_jobs", Label: "Auto-resume unclean shutdown",
-		Description: "Automatically clear unclean-shutdown pause on startup when no active jobs remain and no emergency stop or persistence error is present.",
+		Description: "Automatically clear unclean-shutdown pause on startup (with audit log) when no active jobs remain and no emergency stop or persistence error is present (default true; set false to fail closed).",
 		Type:        "bool",
 	},
 
