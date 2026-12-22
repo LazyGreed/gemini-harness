@@ -48,11 +48,12 @@ type Outcome struct {
 
 // FileBackup stores the pre-edit state of a file for rollback on blocking hook failure.
 type FileBackup struct {
-	Rel     string
-	Abs     string
-	Existed bool
-	Mode    os.FileMode
-	Data    []byte
+	Rel           string
+	Abs           string
+	Existed       bool
+	Mode          os.FileMode
+	Data          []byte
+	PostEditStamp *safefs.FileStamp
 }
 
 // CommandRunner executes a shell command inside the active compute boundary.
@@ -179,16 +180,29 @@ func SnapshotEditBackups(workspaceRoot string, paths []string, hostMode bool) ([
 }
 
 // RestoreEditBackups rolls back files from their pre-edit snapshots.
+// When PostEditStamp is populated, rollback refuses to clobber concurrent external
+// modifications that occurred while on_edit hooks were running.
 func RestoreEditBackups(backups []FileBackup) error {
 	var errs []error
 	for _, b := range backups {
 		if !b.Existed {
+			if b.PostEditStamp != nil {
+				cur, err := safefs.StampFile(b.absPath(), MaxEditBackupBytes)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("verify %s before rollback remove: %w", b.Rel, err))
+					continue
+				}
+				if !b.PostEditStamp.Matches(cur) {
+					errs = append(errs, fmt.Errorf("rollback %s: %w", b.Rel, safefs.ErrConcurrentModification))
+					continue
+				}
+			}
 			if err := os.Remove(b.absPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, fmt.Errorf("remove %s: %w", b.Rel, err))
 			}
 			continue
 		}
-		if err := safefs.WriteFileAtomic(b.absPath(), b.Data, b.Mode); err != nil {
+		if err := safefs.WriteFileAtomicCAS(b.absPath(), b.Data, b.Mode, b.PostEditStamp); err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", b.Rel, err))
 		}
 	}
@@ -355,6 +369,11 @@ func RunWithEditMiddleware(
 	}
 
 	if hasHooks && len(editedPaths) > 0 {
+		for i := range backups {
+			if st, sErr := safefs.StampFile(backups[i].absPath(), MaxEditBackupBytes); sErr == nil {
+				backups[i].PostEditStamp = &st
+			}
+		}
 		hookRes, hookErr := runOnEditWithConfig(ctx, hcfg, editedPaths, opts.RunCommand)
 		if hookErr != nil {
 			if len(backups) > 0 {

@@ -128,6 +128,28 @@ func ReadFileNoFollow(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+func fileDevIno(info os.FileInfo) (dev, ino, nlink uint64, ok bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, 0, 0, false
+	}
+	return uint64(st.Dev), uint64(st.Ino), uint64(st.Nlink), true
+}
+
+func openNoFollowRO(path string) (*os.File, error) {
+	cleaned := filepath.Clean(path)
+	base := filepath.Base(cleaned)
+	if !isSingleComponent(base) {
+		return nil, fmt.Errorf("%w: invalid file name %q", ErrInvalidPath, path)
+	}
+	dir, err := os.Open(filepath.Dir(cleaned))
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return OpenAtNoFollow(dir, base, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+}
+
 func isSingleComponent(name string) bool {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, 0) {
 		return false

@@ -144,7 +144,7 @@ func (e *Engine) writeMetadataInventory(paths []string, original os.FileInfo) er
 		return err
 	}
 	defer dir.Close()
-	if err := e.atomicWrite(dir, ".harness", filepath.Base(metadataInventory), string(data)+"\n", 0600, original); err != nil {
+	if err := e.atomicWrite(dir, ".harness", filepath.Base(metadataInventory), string(data)+"\n", 0600, original, ""); err != nil {
 		return err
 	}
 	return dir.Sync()

@@ -330,8 +330,13 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 	app.dispatchOps = ops
 	app.dispatchPublished = published
 	app.dispatchAudit = audit.NewForConfig(cfg)
+	if truncated, recErr := app.dispatchAudit.Recover(); recErr != nil {
+		log.Printf("audit: recovery warning: %v", recErr)
+	} else if truncated > 0 {
+		log.Printf("audit: truncated %d corrupt/torn tail bytes during recovery", truncated)
+	}
 	if app.jobs != nil && app.jobs.UncleanAutoRecovered() {
-		_ = app.dispatchAudit.Write("jobs_unclean_auto_recovered", "jobs", true, time.Now(), 0)
+		_ = app.dispatchAudit.WriteDurable("jobs_unclean_auto_recovered", "jobs", true, time.Now(), 0)
 	}
 	app.initCodeMode(cfg)
 	app.dispatch.Store(app.buildDispatcher(ops, published, app.dispatchAudit))

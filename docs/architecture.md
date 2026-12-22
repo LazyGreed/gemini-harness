@@ -60,7 +60,7 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
   - `internal/dispatch`: MCP tool catalog, schema binding, and request dispatch.
   - `internal/config`: 40-key canonical TOML + environment configuration schema (34 active keys; legacy desktop keys hidden when desktop is disabled or in sandbox mode) and strict undecoded-key validation (`RFC-0003`, `RFC-0007`, `RFC-0008`).
   - `internal/routing`: multi-project `project_id` path routing, compact tool receipts, and typed multi-machine execution routing (`MachineRegistry`, `MachineExecutor` over `local` and non-interactive `ssh`).
-  - `internal/hooks` & `internal/audit`: `.harness/hooks.toml` edit/commit middleware (backup, rollback, LSP diagnostics) and `0600` JSONL audit logging with `resp_bytes` telemetry.
+  - `internal/hooks` & `internal/audit`: `.harness/hooks.toml` edit/commit middleware (backup, CAS-guarded rollback, LSP diagnostics) and `0600` JSONL audit logging with `resp_bytes` telemetry, length+CRC32C framing, commit-gated `WriteDurable` fsyncs, and idempotent startup torn-tail `Recover()`.
   - `internal/dashboard`: loopback Control Center HTTP/SSE UI (`127.0.0.1:8766`).
 - **Core Domain Contexts:**
   - `internal/contextmode`: deterministic local output indexer, chunking, BM25/term-frequency search, and bounded line-range retrieval (`EntryID`).
@@ -70,10 +70,10 @@ The repository follows inward-pointing Domain-Driven Design boundaries with a se
   - `internal/adaptive`: deterministic execution strategy planner (`Sync`, `Background`, `Batched`) driven by typed `Policy`, `Hint`, and `RequestProfile`.
   - `internal/codemode`: loopback JS/Python runner plus structured `Plan`/`RunPlan` execution with `$var`/`${var.path}` variable store, `When` conditions, bounded `ParallelReads`, and deterministic `SelectFields`.
   - `internal/semantic`: incremental repository symbol index (`Go` AST + TS/JS/Python extractors), reference tracking, forward/reverse dependency graphs, and affected-file analysis.
-  - `internal/workflow`, `internal/jobs`, `internal/checkpoint`, `internal/idempotency`, `internal/locks`, `internal/teamboard`: projects, worktrees, tasks/streams, verification verdicts, recovery ledgers, job scheduling/telemetry, SHA-256 file rollback checkpoints, bounded WAL/LRU deduplication, advisory leases, and persistent peer-to-peer Team Board collaboration.
+  - `internal/workflow`, `internal/jobs`, `internal/checkpoint`, `internal/idempotency`, `internal/locks`, `internal/teamboard`: projects, worktrees, tasks/streams, verification verdicts, recovery ledgers, job scheduling/telemetry with durable monotonic epoch fencing (`admission.epoch`, `birth_epoch`), SHA-256 file rollback checkpoints, bounded WAL/LRU deduplication, advisory leases, and persistent peer-to-peer Team Board collaboration.
 - **Infrastructure ACLs & Shared Leaf Primitives:**
   - External-system ACLs: `internal/compute` (native Linux process-group execution & confined file/patch ops), `internal/desktop` & `internal/cua` (native Xvfb/WM/AT-SPI2 & CUA schema/step validation), `internal/cdp` (loopback Chrome CDP + WebSocket + browser intelligence), `internal/gateway` / `internal/hub` / `internal/oauth` (Streamable HTTP MCP, OAuth 2.1 + PKCE, multi-user admin router), `internal/piext` (native Node/Bun Pi sidecar & universal compatibility verifier), `internal/gitops` (Git), `internal/devtools`, `internal/lsp`, `internal/pty`, `internal/search`, `internal/ops`, `internal/release`, and `internal/bench`.
-  - Shared leaf primitives: `internal/argutil` (typed argument decoding including `json.Number`), `internal/safefs` (confined path checks, atomic writes, UTF-8/bounded output helpers), `internal/hostpath` (path resolution and `.harness` confinement), and `internal/netguard` (loopback and SSRF validation).
+  - Shared leaf primitives: `internal/argutil` (typed argument decoding including `json.Number`), `internal/safefs` (confined path checks, inode+SHA-256 CAS atomic writes with `SyncDir`, UTF-8/bounded output helpers), `internal/hostpath` (path resolution and `.harness` confinement), and `internal/netguard` (loopback and SSRF validation).
 - **Test Layout (`test/`):** All Go tests live under top-level `test/<package>/` as black-box `package <pkg>_test` suites exercising exported contracts, sharing fixtures and polling helpers via `test/testutil/` (no colocated `*_test.go` files in `cmd/` or `internal/`).
 
 ## Execution boundaries
@@ -118,7 +118,7 @@ All paths are relative to the workspace root:
 | :--- | :--- |
 | Operator configuration | `.harness/config.toml` |
 | OAuth credentials and grants | `.harness/private/go-oauth/` |
-| Job records, exit receipts, and logs | `.harness/private/jobs-go/` |
+| Job records, epoch fence (`admission.epoch`), exit receipts, and logs | `.harness/private/jobs-go/` |
 | Context-mode local output index | `.harness/private/contextmode/` |
 | Typed artifact store | `.harness/private/artifacts/` |
 | Execution receipt log store | `.harness/private/receipts/` |
@@ -127,7 +127,7 @@ All paths are relative to the workspace root:
 | File rollback checkpoints | `.harness/private/checkpoints/` |
 | Team Board state & remote credential profiles (`0600`) | `.harness/private/teamboard/`, `.harness/private/teamboard-profiles.json` |
 | Workflow, tasks, V2 evidence, and recovery ledger | `.harness/state/workflow-go-v1/state.json` |
-| Tool audit log (`0600` JSONL with `resp_bytes`) | `.harness/go-app/tool-audit.jsonl` |
+| Tool audit log (`0600` CRC32C-framed JSONL with `resp_bytes` and torn-tail recovery) | `.harness/go-app/tool-audit.jsonl` |
 | Desktop evidence & screenshots | `.harness/private/desktop-evidence/`, `.harness/evidence/screenshots/` |
 
 > [!WARNING]

@@ -118,6 +118,7 @@ func (m *Manager) claimLaunchRecord(j *entry) (Record, bool) {
 	if j.Status != StatusStarting || m.stopped || m.closed {
 		return Record{}, false
 	}
+	j.BirthEpoch = m.epoch
 	return j.Record, true
 }
 
@@ -221,7 +222,7 @@ func (m *Manager) attachSandboxStatus(r *Record, res *launchResources) error {
 
 func (m *Manager) startAndAwaitSandbox(j *entry, r Record, res *launchResources) (ProcessIdentity, ProcessIdentity, *waitState, error) {
 	m.mu.Lock()
-	if m.closed || m.stopped || j.Status != StatusStarting {
+	if m.closed || m.stopped || j.Status != StatusStarting || (r.BirthEpoch != 0 && r.BirthEpoch != m.epoch) {
 		m.mu.Unlock()
 		return ProcessIdentity{}, ProcessIdentity{}, nil, errors.New("launch aborted before starting the job")
 	}
@@ -253,8 +254,8 @@ func (m *Manager) releaseLaunchGate(j *entry, r Record, leader, target ProcessId
 	if j.Status != StatusStarting {
 		return false
 	}
-	if m.closed || m.stopped {
-		m.saveLaunchError(j, errors.New("admission closed before releasing job payload"))
+	if m.closed || m.stopped || (r.BirthEpoch != 0 && r.BirthEpoch != m.epoch) {
+		m.saveLaunchError(j, errors.New("admission closed or fenced by epoch advance before releasing job payload"))
 		return false
 	}
 	now := time.Now().UTC()

@@ -850,6 +850,7 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 	}
 	mode := os.FileMode(0644)
 	var original string
+	var origDigest string
 	if !created {
 		defer current.Close()
 		if !info.Mode().IsRegular() {
@@ -865,13 +866,20 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 		if err != nil {
 			return nil, err
 		}
-		if cfg.hasExpected && cfg.expected != digest(data) {
+		origDigest = digest(data)
+		if cfg.hasExpected && cfg.expected != origDigest {
 			return nil, errors.New("optimistic lock failed: file SHA-256 changed")
 		}
 		if cfg.editing && binary(data) {
 			return nil, errors.New("cannot edit a binary file")
 		}
 		original = string(data)
+	} else if !created && info.Size() <= maxFileSize {
+		data, err := readBounded(current, maxFileSize)
+		if err != nil {
+			return nil, err
+		}
+		origDigest = digest(data)
 	}
 	text := cfg.text
 	var count int
@@ -884,13 +892,13 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := e.atomicWrite(parent, parentPath, base, text, mode, info); err != nil {
+	if err := e.atomicWrite(parent, parentPath, base, text, mode, info, origDigest); err != nil {
 		return nil, err
 	}
 	return buildFileChangeResult(rel, original, text, cfg.editing, created, count), nil
 }
 
-func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mode os.FileMode, original os.FileInfo) error {
+func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mode os.FileMode, original os.FileInfo, expectedSHA256 string) error {
 	// Stage in the control-plane directory so partial writes are never visible
 	// in the workspace before the atomic rename or link.
 	staging, err := e.openDir(".harness", false)
@@ -919,10 +927,13 @@ func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mod
 	}
 	if original == nil {
 		// Link installs a complete file only if the destination is absent.
-		return os.Link(filepath.Join(fmt.Sprintf("/proc/self/fd/%d", staging.Fd()), name),
-			filepath.Join(fmt.Sprintf("/proc/self/fd/%d", parent.Fd()), base))
+		if err := os.Link(filepath.Join(fmt.Sprintf("/proc/self/fd/%d", staging.Fd()), name),
+			filepath.Join(fmt.Sprintf("/proc/self/fd/%d", parent.Fd()), base)); err != nil {
+			return err
+		}
+		return parent.Sync()
 	}
-	ref, err := openAt(parent, base, oPath, 0)
+	ref, err := openAt(parent, base, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
@@ -932,10 +943,19 @@ func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mod
 		return err
 	}
 	if !os.SameFile(original, current) || original.Size() != current.Size() ||
-		original.ModTime() != current.ModTime() || current.Sys().(*syscall.Stat_t).Nlink != 1 {
-		return errors.New("destination changed before replacement")
+		!current.Mode().IsRegular() || current.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return safefs.ErrConcurrentModification
 	}
-	return syscall.Renameat(int(staging.Fd()), name, int(parent.Fd()), base)
+	if expectedSHA256 != "" {
+		curData, err := readBounded(ref, maxFileSize)
+		if err != nil || digest(curData) != expectedSHA256 {
+			return safefs.ErrConcurrentModification
+		}
+	}
+	if err := syscall.Renameat(int(staging.Fd()), name, int(parent.Fd()), base); err != nil {
+		return err
+	}
+	return parent.Sync()
 }
 
 func diffLines(text string) []string {
@@ -1256,11 +1276,15 @@ func (e *Engine) externalFileChange(ctx context.Context, name, abs string, a *ar
 	}
 	mode := os.FileMode(0644)
 	var original string
+	var stamp *safefs.FileStamp
 	if !created {
 		if info.IsDir() {
 			return nil, errors.New("target path is a directory")
 		}
 		mode = info.Mode().Perm()
+	} else {
+		s := safefs.FileStamp{Existed: false}
+		stamp = &s
 	}
 	if cfg.editing || cfg.hasExpected {
 		if created {
@@ -1276,7 +1300,13 @@ func (e *Engine) externalFileChange(ctx context.Context, name, abs string, a *ar
 		if cfg.editing && binary(data) {
 			return nil, errors.New("cannot edit a binary file")
 		}
+		s := safefs.StampFromData(info, data)
+		stamp = &s
 		original = string(data)
+	} else if !created && info.Size() <= maxFileSize {
+		if s, sErr := safefs.StampFile(abs, maxFileSize); sErr == nil {
+			stamp = &s
+		}
 	}
 	text := cfg.text
 	var count int
@@ -1291,7 +1321,7 @@ func (e *Engine) externalFileChange(ctx context.Context, name, abs string, a *ar
 			return nil, err
 		}
 	}
-	if err := safefs.WriteFileAtomic(abs, []byte(text), mode); err != nil {
+	if err := safefs.WriteFileAtomicCAS(abs, []byte(text), mode, stamp); err != nil {
 		return nil, err
 	}
 	return buildFileChangeResult(abs, original, text, cfg.editing, created, count), nil

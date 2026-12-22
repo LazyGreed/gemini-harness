@@ -5,7 +5,10 @@ package jobs
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -14,7 +17,59 @@ const (
 	AdmissionGuardFile = "admission.open"
 	// EmergencyStopFile persists an operator emergency stop across restarts.
 	EmergencyStopFile = "emergency.stop"
+	// EpochFile persists the monotonic control epoch across restarts, stops, and recoveries.
+	EpochFile = "admission.epoch"
 )
+
+func (s *Store) readEpoch() (uint64, error) {
+	data, err := s.read(EpochFile, 64)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return 0, nil
+	}
+	epoch, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid admission epoch %q: %w", text, err)
+	}
+	return epoch, nil
+}
+
+func (s *Store) writeEpoch(epoch uint64) error {
+	payload := []byte(strconv.FormatUint(epoch, 10) + "\n")
+	tmp, err := NewID()
+	if err != nil {
+		return err
+	}
+	tmp += ".epoch.tmp"
+	file, err := s.file(tmp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL)
+	if err != nil {
+		return err
+	}
+	defer syscall.Unlinkat(int(s.dir.Fd()), tmp)
+	n, err := file.Write(payload)
+	if err == nil && n != len(payload) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := syscall.Renameat(int(s.dir.Fd()), tmp, int(s.dir.Fd()), EpochFile); err != nil {
+		return err
+	}
+	return s.syncDir()
+}
 
 func (s *Store) hasMarker(name string) (bool, error) {
 	file, err := s.file(name, syscall.O_RDONLY)
@@ -59,6 +114,14 @@ func (m *Manager) restoreAdmission() error {
 	if err := m.store.setMarker(AdmissionGuardFile); err != nil {
 		return fmt.Errorf("persist admission guard: %w", err)
 	}
+	prevEpoch, err := m.store.readEpoch()
+	if err != nil {
+		return fmt.Errorf("read admission epoch: %w", err)
+	}
+	m.epoch = prevEpoch + 1
+	if err := m.store.writeEpoch(m.epoch); err != nil {
+		return fmt.Errorf("persist admission epoch: %w", err)
+	}
 	m.unclean, m.stopped, m.stopDurable = guard && !stopped, stopped, stopped
 	return nil
 }
@@ -90,7 +153,9 @@ func (m *Manager) Stop() error {
 		return errors.New("job manager is closed")
 	}
 	m.stopped = true
-	m.stopErr = m.enforceStop()
+	m.epoch++
+	epochErr := m.store.writeEpoch(m.epoch)
+	m.stopErr = errors.Join(epochErr, m.enforceStop())
 	m.notify()
 	return m.stopErr
 }
@@ -122,6 +187,10 @@ func (m *Manager) ResetStop() error {
 		// guard on Close so restart still requires operator recovery.
 		m.unclean, m.stopDurable = true, false
 		return fmt.Errorf("clear emergency stop: %w", err)
+	}
+	m.epoch++
+	if err := m.store.writeEpoch(m.epoch); err != nil {
+		return fmt.Errorf("persist admission epoch: %w", err)
 	}
 	m.stopped, m.stopDurable, m.unclean = false, false, false
 	m.notify()
@@ -164,8 +233,8 @@ func (m *Manager) admission() map[string]any {
 	return map[string]any{
 		"accepting": !m.stopped && !m.unclean, "emergency_stop": m.stopped,
 		"emergency_stop_durable": m.stopDurable, "unclean_shutdown": m.unclean,
-		"unclean_auto_recovered": m.uncleanAutoRecovered,
-		"error":                  stopError, "persistence_error": persistenceError,
+		"unclean_auto_recovered": m.uncleanAutoRecovered, "epoch": m.epoch,
+		"error": stopError, "persistence_error": persistenceError,
 	}
 }
 
@@ -179,6 +248,7 @@ func (m *Manager) admissionView(owner string) map[string]any {
 		"emergency_stop_durable":  m.stopDurable,
 		"unclean_shutdown":        m.unclean,
 		"unclean_auto_recovered":  m.uncleanAutoRecovered,
+		"epoch":                   m.epoch,
 		"has_stop_error":          m.stopErr != nil,
 		"has_persistence_error":   m.saveErr != nil,
 		"local_recovery_required": m.stopped || m.unclean || m.stopErr != nil || m.saveErr != nil,

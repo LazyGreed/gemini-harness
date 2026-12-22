@@ -50,3 +50,19 @@ func ReadFileNoFollow(path string, maxBytes int64) ([]byte, error) {
 	}
 	return data, nil
 }
+
+func fileDevIno(_ os.FileInfo) (dev, ino, nlink uint64, ok bool) {
+	return 0, 0, 1, false
+}
+
+func openNoFollowRO(path string) (*os.File, error) {
+	cleaned := filepath.Clean(path)
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", ErrInvalidPath, path)
+	}
+	return os.Open(cleaned)
+}

@@ -39,6 +39,7 @@ type pendingPatchWrite struct {
 	deleted bool
 	created bool
 	hunks   int
+	stamp   safefs.FileStamp
 }
 
 func (e *Engine) applyPatch(a *arguments) (any, error) {
@@ -157,6 +158,7 @@ func (e *Engine) planFilePatch(fp filePatch) (pendingPatchWrite, error) {
 	}
 
 	var orig string
+	var stamp safefs.FileStamp
 	mode := os.FileMode(0o644)
 	created := fp.OldPath == "/dev/null"
 	if !created {
@@ -169,6 +171,7 @@ func (e *Engine) planFilePatch(fp filePatch) (pendingPatchWrite, error) {
 		if err != nil {
 			return pendingPatchWrite{}, fmt.Errorf("read %s: %w", rel, err)
 		}
+		stamp = safefs.StampFromData(info, data)
 		orig = string(data)
 	} else if _, err := inspectPatchTarget(abs, true); err != nil {
 		return pendingPatchWrite{}, fmt.Errorf("read %s: %w", rel, err)
@@ -188,6 +191,7 @@ func (e *Engine) planFilePatch(fp filePatch) (pendingPatchWrite, error) {
 		mode:    mode,
 		created: created,
 		hunks:   len(fp.Hunks),
+		stamp:   stamp,
 	}, nil
 }
 
@@ -214,7 +218,7 @@ func commitPatches(pending []pendingPatchWrite) error {
 			_ = backups.Restore()
 			return err
 		}
-		if err := safefs.WriteFileAtomic(pw.abs, pw.content, pw.mode); err != nil {
+		if err := safefs.WriteFileAtomicCAS(pw.abs, pw.content, pw.mode, &pw.stamp); err != nil {
 			_ = backups.Restore()
 			return err
 		}

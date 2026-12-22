@@ -118,6 +118,7 @@ func (e *Engine) excludeWorktreeDir(repo string) error {
 		return err
 	}
 	text := ""
+	origDigest := ""
 	mode := os.FileMode(0644)
 	if file != nil {
 		defer file.Close()
@@ -128,7 +129,7 @@ func (e *Engine) excludeWorktreeDir(repo string) error {
 		if err != nil {
 			return err
 		}
-		text, mode = string(data), current.Mode().Perm()
+		text, origDigest, mode = string(data), digest(data), current.Mode().Perm()
 	}
 	exclusions := "/.wt/\n"
 	if repo == "." {
@@ -141,5 +142,5 @@ func (e *Engine) excludeWorktreeDir(repo string) error {
 	if text != "" && !strings.HasSuffix(text, "\n") {
 		text += "\n"
 	}
-	return e.atomicWrite(dir, path, "exclude", text+exclusions, mode, current)
+	return e.atomicWrite(dir, path, "exclude", text+exclusions, mode, current, origDigest)
 }

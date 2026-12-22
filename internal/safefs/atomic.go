@@ -1,6 +1,7 @@
 package safefs
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -9,9 +10,111 @@ import (
 	"strings"
 )
 
+// ErrConcurrentModification indicates the destination file changed (inode, link count,
+// existence, or SHA-256 digest) between read and atomic replacement.
+var ErrConcurrentModification = errors.New("destination changed before replacement")
+
+// FileStamp captures a file's identity (device, inode) and SHA-256 digest for
+// compare-and-swap (CAS) atomic replacements.
+type FileStamp struct {
+	Existed  bool
+	HasInode bool
+	Dev      uint64
+	Ino      uint64
+	SHA256   [32]byte
+}
+
+// StampFromData builds a FileStamp from already-loaded file metadata and bytes.
+func StampFromData(info os.FileInfo, data []byte) FileStamp {
+	if info == nil {
+		return FileStamp{Existed: false}
+	}
+	dev, ino, _, hasInode := fileDevIno(info)
+	return FileStamp{
+		Existed:  true,
+		HasInode: hasInode,
+		Dev:      dev,
+		Ino:      ino,
+		SHA256:   sha256.Sum256(data),
+	}
+}
+
+// StampFile inspects path without following symlinks and computes its FileStamp.
+// A missing path returns FileStamp{Existed: false}, nil.
+func StampFile(path string, maxBytes int64) (FileStamp, error) {
+	if strings.ContainsRune(path, 0) || strings.TrimSpace(path) == "" {
+		return FileStamp{}, fmt.Errorf("%w: empty path", ErrInvalidPath)
+	}
+	f, err := openNoFollowRO(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return FileStamp{Existed: false}, nil
+		}
+		return FileStamp{}, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return FileStamp{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return FileStamp{}, fmt.Errorf("%w: %q is not a regular file", ErrInvalidPath, path)
+	}
+	dev, ino, nlink, hasInode := fileDevIno(info)
+	if hasInode && nlink != 1 {
+		return FileStamp{}, fmt.Errorf("%w: %q is hardlinked", ErrConcurrentModification, path)
+	}
+
+	h := sha256.New()
+	if maxBytes > 0 {
+		n, copyErr := io.Copy(h, io.LimitReader(f, maxBytes+1))
+		if copyErr != nil {
+			return FileStamp{}, copyErr
+		}
+		if n > maxBytes {
+			return FileStamp{}, fmt.Errorf("safefs: file %q exceeds %d bytes", path, maxBytes)
+		}
+	} else {
+		if _, copyErr := io.Copy(h, f); copyErr != nil {
+			return FileStamp{}, copyErr
+		}
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return FileStamp{
+		Existed:  true,
+		HasInode: hasInode,
+		Dev:      dev,
+		Ino:      ino,
+		SHA256:   sum,
+	}, nil
+}
+
+// Matches reports whether current satisfies expected's identity and digest.
+func (s FileStamp) Matches(current FileStamp) bool {
+	if s.Existed != current.Existed {
+		return false
+	}
+	if !s.Existed {
+		return true
+	}
+	if s.HasInode && current.HasInode && (s.Dev != current.Dev || s.Ino != current.Ino) {
+		return false
+	}
+	return s.SHA256 == current.SHA256
+}
+
 // WriteFileAtomic writes data to path atomically via a temporary file in the same
 // directory, setting mode, syncing file contents, renaming, and syncing the parent directory.
 func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return WriteFileAtomicCAS(path, data, mode, nil)
+}
+
+// WriteFileAtomicCAS writes data to path atomically only if the current target matches
+// expected (inode + SHA-256 for existing files, or exclusive link creation for absent files).
+// When expected is nil, it performs an unconditional atomic write.
+func WriteFileAtomicCAS(path string, data []byte, mode os.FileMode, expected *FileStamp) error {
 	if strings.ContainsRune(path, 0) || strings.TrimSpace(path) == "" {
 		return fmt.Errorf("%w: empty path", ErrInvalidPath)
 	}
@@ -48,6 +151,31 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+
+	if expected != nil {
+		if !expected.Existed {
+			if err := os.Link(tmpPath, cleaned); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					return ErrConcurrentModification
+				}
+				return err
+			}
+			_ = os.Remove(tmpPath)
+			cleanup = false
+			return SyncDir(dir)
+		}
+		current, err := StampFile(cleaned, 0)
+		if err != nil {
+			if errors.Is(err, ErrConcurrentModification) {
+				return err
+			}
+			return fmt.Errorf("%w: %v", ErrConcurrentModification, err)
+		}
+		if !expected.Matches(current) {
+			return ErrConcurrentModification
+		}
+	}
+
 	if err := os.Rename(tmpPath, cleaned); err != nil {
 		return err
 	}

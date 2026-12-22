@@ -107,6 +107,7 @@ type Record struct {
 	ObservedExitCode *int            `json:"observed_exit_code,omitempty"`
 	PendingSignal    int             `json:"pending_signal,omitempty"`
 	Signal           int             `json:"signal,omitempty"`
+	BirthEpoch       uint64          `json:"birth_epoch,omitempty"`
 }
 
 type entry struct {
@@ -196,6 +197,9 @@ func (r *Record) view() map[string]any {
 	}
 	if r.Signal != 0 {
 		out["delivered_signal"] = r.Signal
+	}
+	if r.BirthEpoch != 0 {
+		out["birth_epoch"] = r.BirthEpoch
 	}
 	if r.Owner != "" {
 		out["owner"] = r.Owner
@@ -351,6 +355,7 @@ type Manager struct {
 	stopDurable          bool
 	unclean              bool
 	uncleanAutoRecovered bool
+	epoch                uint64
 	jobs                 map[string]*entry
 	order                []*entry
 	stopErr              error
@@ -471,6 +476,13 @@ func (m *Manager) UncleanAutoRecovered() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.uncleanAutoRecovered
+}
+
+// Epoch returns the manager's current monotonic control epoch.
+func (m *Manager) Epoch() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.epoch
 }
 
 // BootID returns the Linux kernel boot ID observed when the manager opened.
@@ -869,6 +881,7 @@ func (m *Manager) start(ctx context.Context, owner string, args map[string]any) 
 		}
 	}
 	r.CreatedAt = time.Now().UTC()
+	r.BirthEpoch = m.epoch
 	j := &entry{}
 	if err := m.persist(j, *r); err != nil {
 		return nil, err

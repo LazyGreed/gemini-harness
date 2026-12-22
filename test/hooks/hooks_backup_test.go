@@ -119,3 +119,42 @@ func TestEditMiddlewareRollbackOnBlockingHookFailure(t *testing.T) {
 		t.Fatalf("expected rollback to restore %q, got %q (err=%v)", "before\n", string(got), readErr)
 	}
 }
+
+func TestEditMiddlewareRollbackRefusesExternalModification(t *testing.T) {
+	root := t.TempDir()
+	hdir := filepath.Join(root, ".harness")
+	if err := os.MkdirAll(hdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hdir, "hooks.toml"), []byte("[[on_edit]]\nname = \"lint\"\nglob = \"*.txt\"\ncommand = \"false\"\nblock_on_fail = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "doc.txt")
+	if err := os.WriteFile(target, []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := hooks.RunWithEditMiddleware(context.Background(), hooks.EditMiddlewareOptions{
+		WorkspaceRoot: root,
+		PreEditPaths:  []string{"doc.txt"},
+		RunCommand: func(context.Context, string, string, int) (int, string, error) {
+			// External process edits the file while on_edit hook is running.
+			if writeErr := os.WriteFile(target, []byte("external-edit\n"), 0o644); writeErr != nil {
+				t.Fatalf("external write: %v", writeErr)
+			}
+			return 1, "lint failed", errors.New("exit status 1")
+		},
+	}, func() (map[string]any, []string, error) {
+		if writeErr := os.WriteFile(target, []byte("after\n"), 0o644); writeErr != nil {
+			return nil, nil, writeErr
+		}
+		return map[string]any{"ok": true}, []string{"doc.txt"}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "rollback failed") {
+		t.Fatalf("expected rollback failure on concurrent modification, got %v", err)
+	}
+	got, readErr := os.ReadFile(target)
+	if readErr != nil || string(got) != "external-edit\n" {
+		t.Fatalf("rollback clobbered external modification: got %q (err=%v)", string(got), readErr)
+	}
+}
