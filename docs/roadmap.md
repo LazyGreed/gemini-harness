@@ -13,40 +13,47 @@ Architectural roadmap and completed milestones for Gemini Harness.
 
 ---
 
-## 2. Desktop / CUA Build-Tag Quarantine (Planned)
+## 2. v0.5.x — Durability, Storage & Protocol Hardening (Planned)
 
-- Gate `internal/desktop` and CUA handlers behind `//go:build desktop` with a small `!desktop` stub so headless release binaries ship minimal footprints by default.
-- Publish an optional `gemini-harness-desktop` build artifact alongside the default headless binary.
-
----
-
-## 3. Audit Cost CLI & Schema Budget CI Gate (Planned)
-
-- **Audit cost CLI:** Add `gemini-harness audit-stats` reading `tool-audit.jsonl` to report top tools by cumulative `resp_bytes`, p50/p95 `duration_ms`, and error/retry rate.
-- **Schema budget CI gate:** Assert total `describe(compact=true)` byte size stays under a strict ceiling so new tools cannot silently re-introduce MCP schema bloat.
-
----
-
-## 4. Concurrency & Soak Testing (Planned)
-
-- **Pi packages (`internal/piext`):** Record resolved Git commit SHA or npm tarball integrity hash in `.manifest.json`.
-- **CDP lifecycle (`internal/cdp`):** Stress-test concurrent `CloseProject` + idle reaper fire + immediate re-launch under `-race`.
-- **Advisory locks (`internal/locks`):** Concurrent acquire/renew/release contention tests and atomic `O_EXCL` lockfile guards.
-- **OAuth 2.1 / Hub (`internal/gateway`, `internal/hub`):** Soak tests covering token rotation, revocation mid-session, PKCE replay rejection, and expired refresh cleanup.
+- [ ] **Durability policy split (`internal/safefs`, `internal/contextmode`, `internal/semantic`):** Separate crash-critical metadata/credential stores (full `fsync` + parent `dirsync`, preserving `RFC-0001`) from rebuildable local caches (`fdatasync` or `NoSync` writes, optional `XDG_RUNTIME_DIR` cache placement without changing the `RFC-0003` 40-key schema).
+- [ ] **CAS locking & cross-mount atomicity (`internal/safefs`, `internal/compute`):** Serialize check-then-rename CAS writes with advisory file locks and handle cross-mount staging (`EXDEV`) cleanly without relaxing symlink confinement.
+- [ ] **Streaming & forward-compatible audit recovery (`internal/audit`):** Replace unbounded `io.ReadAll` in `Recover()` with bounded streaming scans and verify CRC32C against original raw JSON payload bytes so unknown future fields survive recovery.
+- [ ] **Indexed `read_range` I/O (`internal/contextmode`):** Use `LineOffsets` with `ReadAt` / `io.SectionReader` to read only requested byte slices instead of loading entire raw artifacts.
+- [ ] **HTTP timeout parity & SSE safety (`internal/hub`, `internal/piext`):** Align header/read/idle limits with `internal/harness/server.go` while keeping SSE/streaming endpoints exempt from premature `ReadTimeout`.
+- [ ] **Audit cost CLI & lane control exposure (`internal/cli`, `internal/dispatch`):** Implement `gemini-harness audit-stats` (`tool-audit.jsonl` summary: top tools by `resp_bytes`, p50/p95 `duration_ms`, error/retry rate, building on `internal/devtools/self_telemetry.go`) and expose `Dispatcher.PreemptLane`/`LaneEpoch` via explicit operator/control surfaces.
+- [x] **Schema budget CI gate (Implemented in `v0.5.0`):** `test/dispatch/catalog_budget_test.go` asserts `describe(compact=true) <= 16384` bytes so new tools cannot silently re-introduce MCP schema bloat.
+- [ ] **CI & static analysis (`.github/workflows/ci.yml`, `go.mod`):** Add lightweight `govulncheck` (and optional `staticcheck`) checks and evaluate bumping `go.mod` / CI from Go 1.25 to Go 1.26+ after compatibility verification.
 
 ---
 
-## 5. Immutable Blind Verifier & Trace-Driven Eval Loop (Planned)
+## 3. v0.6 — Concurrency, Performance & Desktop Quarantine (Planned)
 
-- **Strict isolation:** Keep the benchmark suite, held-out tasks, and grading scripts outside `gemini-harness` (read-only mount or separate OS user).
-- **Raw trace filesystem (zero lossy summaries):** Capture full per-run artifacts (`tool-audit.jsonl` including `resp_bytes`, raw MCP JSON-RPC transcripts, exit codes, and `git diff`) in an append-only archive.
-- **Multi-objective acceptance gate:** Score candidate harness patches on `(pass_rate, median_resp_bytes, tool_call_count, wall_time)` and reject bloat or retry-spam regressions.
+- [ ] **Bounded parallel semantic indexing (`internal/semantic`):** Parallelize file parsing behind a bounded worker pool with deterministic graph merging; benchmark wall time and RSS across worker counts before enabling by default.
+- [ ] **Toolchain, PGO & JSONv2 benchmarks:** Maintain repeatable `benchstat` baselines comparing Go 1.25 vs 1.26/1.27 (Green Tea GC and modern vector paths), release-build `-pgo=default.pgo`, `GOEXPERIMENT=jsonv2`, and runtime `GOMEMLIMIT` behavior under sustained workloads.
+- [ ] **Optional stdlib HTTP compression (`internal/gateway`):** Benchmark opt-in `compress/gzip` (stdlib-only per `RFC-0006`) on non-SSE Streamable HTTP JSON responses; preserve unflushed SSE semantics (`RFC-0009`).
+- [ ] **Dynamic-dispatch boundaries & worktree reuse (`internal/semantic`):** Report unresolved dynamic dispatch honestly (preserving byte offsets with comment/string blanking) and reuse existing linked-worktree `git-common-dir` detection where applicable.
+- [ ] **Desktop / CUA build-tag quarantine & Wayland (`RFC-0011`, `Proposed`):** Gate `internal/desktop` and CUA handlers behind `//go:build desktop` with a minimal headless default, `DisplayBackend` abstraction (X11 / Wayland / Portal), safe `wl-copy` handling, and optional `gemini-harness-desktop` artifact while keeping desktop hard-disabled in sandbox mode (`RFC-0008`).
 
 ---
 
-## 6. v0.3.0 Implementation Plan: Implemented in `v0.3.0`
+## 4. v0.7 — Blind Verifier, Retrieval Evals & Soak Testing (Planned)
 
-All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Context Discipline plan are implemented and verified with black-box `test/` suites:
+- [ ] **Immutable blind verifier & retrieval eval loop:** Keep the benchmark suite, held-out tasks, and grading scripts outside `gemini-harness` (read-only mount or separate OS user). Capture raw per-run traces (`tool-audit.jsonl` with `resp_bytes`, raw MCP JSON-RPC transcripts, exit codes, `git diff`) and score `(pass_rate, median_resp_bytes, tool_call_count, wall_time)` alongside retrieval metrics (`recall`, `MRR`, `edgeDensity`).
+- [ ] **Concurrency & supply-chain soak suites (`internal/piext`, `internal/cdp`, `internal/locks`, `internal/hub`):**
+  - Record resolved Git commit SHA or npm tarball integrity hash in Pi `.manifest.json`.
+  - Stress-test concurrent `CloseProject` + idle reaper fire + immediate re-launch under `-race`.
+  - Run concurrent acquire/renew/release lock contention tests and atomic `O_EXCL` lockfile guards.
+  - Run OAuth 2.1 / Hub soak tests covering token rotation, revocation mid-session, PKCE replay rejection, and expired refresh cleanup.
+- [ ] **Recoverable discovery error contract & preflight hints:** Scope opt-in `isError: false` guidance for pure discovery misses (keeping `isError: true` strict for security refusals/failures) and concise one-line preflight remediation hints in `doctor` / sandbox startup.
+
+---
+
+## 5. v0.3.0 Implementation Plan (Historical Snapshot — Partially Superseded by `RFC-0008`)
+
+> [!NOTE]
+> Historical record of the `v0.3.0` release. The Bubblewrap/seccomp removal bullet below was **superseded in `v0.4.3+` by [`RFC-0008`](rfcs/RFC-0008-sandbox-execution-mode.md)**, which restored `execution_mode = "sandbox"` (Bubblewrap + seccomp) as the default with explicit opt-in `"host"`.
+
+All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Context Discipline plan were implemented and verified with black-box `test/` suites:
 
 ### Core Runtime & Output Invariant
 
@@ -75,21 +82,32 @@ All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Co
 - [x] **Universal package compatibility (`internal/piext`):** `VerifyPackageCompat` / `CompatReport` auditing Pi packages against supported runtime APIs and reporting unsupported capabilities explicitly instead of failing silently.
 - [x] **Multi-machine execution (`internal/routing`):** Typed `MachineRegistry` and `MachineExecutor` routing to registered local (`TransportLocal`) or remote Linux machines over non-interactive SSH (`TransportSSH`, `BatchMode=yes`, `ConnectTimeout`).
 
-## 7. v0.3.1 Release: Implemented in `v0.3.1`
+## 6. v0.3.1 Release: Implemented in `v0.3.1`
 
 - [x] **Control Center 6-page redesign & schema-driven Settings (`internal/dashboard`, `internal/config`):** Schema-driven `config.toml` editor with provenance badges, diff preview, live vs. restart indicators, and cursor-based job log streaming.
 - [x] **Multi-backend browser automation (`internal/cdp`, `extensions/browser-bridge`):** Added pure-Go WebDriver BiDi backend (LibreWolf/Firefox with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), loopback WebExtension Bridge, and unified cross-backend `dom_snapshot`.
 - [x] **Default secret masking & catalog consolidation (`internal/masking`, `internal/dispatch`):** Rule-based + Luhn secret masking enabled by default (`enable_secret_masking = true`), `account_continuation` removed, and overlapping ops consolidated behind hidden deprecated aliases.
 - [x] **Architecture RFCs (`docs/rfcs/`):** Formalized `RFC-0001` through `RFC-0006` architectural invariants.
 
-## 8. Team Board Collaboration (RFC-0007) & Context Refinements (Implemented)
+## 7. Team Board Collaboration (`RFC-0007`) & Context Refinements (Historical Snapshot)
+
+> [!NOTE]
+> Historical record. The "35 total keys (29 active)" count below was **superseded by [`RFC-0008`](rfcs/RFC-0008-sandbox-execution-mode.md) and [`RFC-0009`](rfcs/RFC-0009-multi-client-mcp-transports-and-oauth.md)**; the current canonical schema has **40 keys (34 active, 7 live-reloadable)**.
 
 - [x] **Peer-to-peer Team Board (`internal/teamboard`, `internal/cli`, `internal/dispatch`):** Added the `team_board` operation (35 core ops total, preserving the 6 top-level MCP tools), standalone `gemini-harness teamboard <serve|profile|member>` CLI, `.harness/private/teamboard-profiles.json` (`0600`) credential profiles, `/healthz` and `/v1/teamboard/call` HTTP endpoints, atomic scope leases, and bounded `wait_sec <= 15s` polling isolated from `Dispatcher.reads`.
-- [x] **Canonical config & Control Center tab (`internal/config`, `internal/dashboard`):** Expanded canonical schema to 35 total keys (29 active in host mode) with `enable_team_board`, `team_board_max_messages`, and `team_board_default_lease_sec`, plus the optional 7th `Team Board` Control Center tab (`RFC-0007` accepted).
+- [x] **Canonical config & Control Center tab (`internal/config`, `internal/dashboard`):** Expanded canonical schema to 35 total keys (29 active in host mode at the time; now 40 total / 34 active) with `enable_team_board`, `team_board_max_messages`, and `team_board_default_lease_sec`, plus the optional 7th `Team Board` Control Center tab (`RFC-0007` accepted).
 - [x] **Context efficiency refinements (`internal/compute`, `internal/devtools`, `internal/dispatch`, `internal/workflow`):** Defaulted `file_tree` to `format="tree"`, added 3-tier source priority and dynamic signature caps to `repo_map`, added `MinBatchSpillBytes = 1024` envelope spilling in `batch_read`, and added `omitempty` on `ContextDocument.Content`.
+
+## 8. v0.4.x Hardening, Sandbox Default & Multi-Client Parity (Implemented)
+
+- [x] **Sandbox default (`RFC-0008`, `v0.4.3+`):** Defaulted `execution_mode = "sandbox"` (Bubblewrap `bwrap` + seccomp BPF blocking `AF_UNIX`/`io_uring`, workspace-root path confinement), hard-disabled desktop/CUA in sandbox (`browser_cdp` sole browser path), kept `piext` as unsandboxed host sidecar (`sandboxed: false`), `codemode` host-only, and `machine_route` fail-closed.
+- [x] **Multi-client transports & OAuth 2.1 (`RFC-0009`):** Added `gemini-harness stdio`, `gemini-harness client <list|print|setup|check>`, Streamable HTTP `GET`/`POST`/`DELETE /mcp`, and multi-client OAuth 2.1 allowlist (Google, ChatGPT, Claude, RFC 8252 loopback DCR with PKCE `S256`).
+- [x] **Contract quarantine (`RFC-0010`):** Added stdlib SHA-256 pinning (`.harness/private/contract-pins.json`, `0600`), rug-pull quarantine across `internal/piext` and `internal/workflow`, read-only MCP `quarantine_status`/`quarantine_diff`, and host-only `gemini-harness quarantine <list|diff|approve>`.
+- [x] **Crash safety & audit WAL durability:** Added inode+SHA-256 CAS writes (`safefs.WriteFileAtomicCAS`), durable monotonic job epoch fencing (`admission.epoch`, `birth_epoch`), and CRC32C length-framed `tool-audit.jsonl` with `WriteDurable` and torn-tail `Recover()`.
 
 ## 9. v0.5.0 Temporal Context, Preemptive Lanes & Foundations (Implemented)
 
 - [x] **Temporal & deterministic context discipline (`internal/contextmode`, `internal/harness`):** Added inclusive `since`/`until` temporal filtering to `context_mode` `query`, evenly-spaced temporal window sampling (`recall` with `since_expr`, `max_samples`, `max_excerpt_bytes`), and zero-LLM deterministic rolling digest compaction (`compact` preserving immutable raw `.raw`/`.idx.json` artifacts).
 - [x] **Preemptive per-lane cancellation & ephemeral monitors (`internal/dispatch`, `internal/devtools`, `internal/harness`):** Added `LaneRegistry` monotonic preemption epochs (`PreemptLane`, `LaneEpoch`) with lossless partial `batch` commit (`interrupted`, `interrupted_at`, `lane_epoch`) isolated from global `ErrEmergencyStop`, plus `monitor` `ephemeral = true` to bypass `context_mode` indexing while retaining secret masking.
 - [x] **Config SSOT, schema budget gate & Wayland RFC (`internal/config`, `internal/dispatch`, `docs/rfcs`):** Derived `config_reload` catalog description directly from `config.LiveReloadableSummary()`, added a `describe(compact=true) <= 16384` byte schema budget CI test, and authored `RFC-0011` (`Proposed`) specifying Wayland display backend interfaces and `//go:build desktop` quarantine.
+- [ ] **Open follow-ups:** See §2 (`v0.5.x`), §3 (`v0.6`), and §4 (`v0.7`) above.

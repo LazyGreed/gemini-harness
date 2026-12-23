@@ -1,5 +1,8 @@
 # Gemini Harness v0.3.1 Migration Guide
 
+> [!NOTE]
+> Historical guide for `v0.3.1`. In `v0.5.0`, the canonical schema has **40 keys (34 active, 7 live-reloadable)**, core operations are **35** (including `team_board` per `RFC-0007`), and `execution_mode` defaults to **`"sandbox"`** per `RFC-0008` (see [Sandbox Mode Migration Guide](migration-sandbox-mode.md)).
+
 Gemini Harness v0.3.1 refines the Control Center UI, introduces schema-driven configuration management for all 29 TOML keys, and consolidates overlapping internal operations while preserving backward compatibility via hidden deprecated aliases.
 
 ## 1. Control Center Redesign (6-Page Layout)

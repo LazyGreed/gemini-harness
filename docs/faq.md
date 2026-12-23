@@ -6,9 +6,9 @@ Every entry below reflects an actual failure mode, protocol boundary, or deploym
 
 ## Team Board
 
-### Why does `team_board` say it is disabled even after updating to `v0.3.5`?
+### Why does `team_board` say it is disabled by default?
 
-Local in-process Team Board defaults to `enable_team_board = false`. Even if you installed `v0.3.5`, two steps are required:
+Local in-process Team Board defaults to `enable_team_board = false`. Two steps are required to enable it:
 
 1. Append `enable_team_board = true` to `<workspace>/.harness/config.toml` (not inside a TOML `[section]` header).
 2. Restart the running service (`systemctl --user restart gemini-harness.service` or restart `gemini-harness serve`). `config_reload` does not hot-reload `enable_team_board`.
@@ -71,7 +71,7 @@ Gemini Web and reverse proxies enforce ~60-second per-HTTP-request timeouts. For
 
 ### Why does `git_ops(action="commit")` or `git_ops(action="push")` fail?
 
-- `allow_git` is `false` in `.harness/config.toml` (enable it and run `config_reload`).
+- `allow_git` is `false` in `.harness/config.toml` (enable it and run `config_reload`; `config_reload` refreshes all 7 live-reloadable policy flags: `allow_browser_cdp`, `allow_git`, `allow_gpu`, `allow_machine_route`, `allow_network`, `cdp_url`, `enable_secret_masking`).
 - `git_ops(action="push")` refuses force-pushes by policy.
 - `git_ops(action="commit")` refuses amending commits that already exist on a remote, and requires Git `user.name` and `user.email` to be configured in the repo or global `~/.gitconfig`.
 - A failing `[[on_commit]]` hook with `block_on_fail = true` in `.harness/hooks.toml` aborts the commit.

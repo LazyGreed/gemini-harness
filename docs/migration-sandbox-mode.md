@@ -2,7 +2,7 @@
 
 ## Breaking Change: Default `execution_mode` Changed to `"sandbox"` (RFC-0008)
 
-Starting in **v0.4.3** (`4c69ae1`, `166fc36`, `a553c8a`), `config.Default()` and `ExecutionMode.Normalize()` default `execution_mode` to **`"sandbox"`** (Bubblewrap `bwrap` + seccomp BPF) instead of `"host"`.
+Starting in **v0.4.3** (`4c69ae1`, `166fc36`, `a553c8a`) — and continuing as the default in **v0.5.0** — `config.Default()` and `ExecutionMode.Normalize()` default `execution_mode` to **`"sandbox"`** (Bubblewrap `bwrap` + seccomp BPF) instead of `"host"`.
 
 ### What Breaks Without Action
 

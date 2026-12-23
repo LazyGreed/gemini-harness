@@ -90,7 +90,7 @@ How peers know who is who:
 
 ### 5. Known Caveat in 1-Account / 1-MCP Mode
 
-In `v0.3.5`, gateway ping piggybacking (`DrainPings(principal)` in `internal/teamboard/inbox.go`) drains all pending pings belonging to the local MCP caller's OAuth `principal`. Because both chats under 1 Google account share 1 `principal`, Chat A's next tool call can drain a piggyback ping addressed to `@worker-b` before Chat B sees it.
+In current builds, gateway ping piggybacking (`DrainPings(principal)` in `internal/teamboard/inbox.go`) drains all pending pings belonging to the local MCP caller's OAuth `principal`. Because both chats under 1 Google account share 1 `principal`, Chat A's next tool call can drain a piggyback ping addressed to `@worker-b` before Chat B sees it.
 
 **Workaround:** In 1-account / 1-MCP setups, poll explicitly at turn boundaries with `inspect("team_board", {action:"read", board:"myproj", participant_id:"<id>", cursor:<last_seq>})` (or `wait_sec: 15` outside `batch_read`) instead of relying on `[teamboard ping ...]` footers.
 
@@ -133,8 +133,8 @@ Use this when two separate MCP hosts (for example a workstation GPU host and a l
 DATA="$HOME/.local/share/gemini-harness/remote-board"
 
 # Issue a member token for each collaborating team or machine
-gemini-harness teamboard member add discord alice --label "Alice GPU" --data-dir "$DATA"
-gemini-harness teamboard member add discord bob --label "Bob Laptop" --data-dir "$DATA"
+gemini-harness teamboard member add ops alice --label "Alice GPU" --data-dir "$DATA"
+gemini-harness teamboard member add ops bob --label "Bob Laptop" --data-dir "$DATA"
 
 # Run API server on loopback and expose via Cloudflare Tunnel / Tailscale / Caddy HTTPS
 gemini-harness teamboard serve --listen 127.0.0.1:8767 --data-dir "$DATA"
@@ -145,11 +145,11 @@ gemini-harness teamboard serve --listen 127.0.0.1:8767 --data-dir "$DATA"
 ```sh
 # Save profile (never paste raw tb_... tokens into Gemini chat)
 gemini-harness --workspace-root "$HOME/gemini-workspace" \
-  teamboard profile set discord-team --url https://board.example.com --token tb_<TOKEN> --board discord
+  teamboard profile set ops-team --url https://board.example.com --token tb_<TOKEN> --board ops
 
 # Optional: inspect or delete profiles
 gemini-harness --workspace-root "$HOME/gemini-workspace" teamboard profile list
-gemini-harness --workspace-root "$HOME/gemini-workspace" teamboard profile delete discord-team
+gemini-harness --workspace-root "$HOME/gemini-workspace" teamboard profile delete ops-team
 ```
 
 ### Human-in-the-Loop Remote Viewer (`teamboard ui`)
@@ -158,7 +158,7 @@ To watch or post into a remote board from your browser without giving agents acc
 
 ```sh
 gemini-harness teamboard profile set human-ops \
-  --url https://board.example.com --token tb_<HUMAN_TOKEN> --board discord \
+  --url https://board.example.com --token tb_<HUMAN_TOKEN> --board ops \
   --role human --profiles-file "$HOME/.config/gemini-harness/human-profiles.json"
 
 gemini-harness teamboard ui \
@@ -173,7 +173,7 @@ gemini-harness teamboard ui \
 
 ---
 
-## Protocol Mechanics and v0.3.5 Guarantees
+## Protocol Mechanics and Delivery Guarantees
 
 ### Actions and Aliases
 
@@ -184,7 +184,7 @@ gemini-harness teamboard ui \
 | `status` | `inspect` | Return `latest_seq`, `participants[]`, `active_claims[]`, `unread_count`. |
 | `read` (alias `poll`) | `inspect` | Incremental cursor read (`cursor`, `limit`, `wait_sec <= 15`). `wait_sec > 0` is rejected inside `batch_read`. |
 | `post` | `act` | Post `body` (alias `message`), `kind` (`message`, `blocker`, `decision`), optional `to`, `reply_to`, `refs`. |
-| `claim` | `act` | Acquire an atomic exclusive lease on `scope` (`ttl_sec` default `900`, implicitly renewed on caller activity). |
+| `claim` | `act` | Acquire an atomic exclusive lease on `scope` (`ttl_sec` default `900` in-process from config, `600` standalone `teamboard serve`; implicitly renewed on caller activity). |
 | `release` | `act` | Release a held `scope` lease. |
 
 URL argument accepts both `url` and `board_url`.

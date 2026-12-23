@@ -18,9 +18,9 @@ Use Linux on an x86-64 (`amd64`) or ARM64 (`arm64`) computer. Install Git, curl,
 sudo apt update && sudo apt install git curl bash
 ```
 
-Gemini Harness runs directly on the native Linux runtime with process-group lifecycle management, path confinement, emergency stop, and audit logging. Install any interpreters or toolchains your project uses. NVIDIA jobs and metrics need the host NVIDIA driver. [Workspace and compute policy](../SECURITY.md#workspace-and-compute)
+Gemini Harness defaults to **`execution_mode = "sandbox"`** (Bubblewrap `bwrap` + seccomp BPF blocking `AF_UNIX`/`io_uring`, workspace-root path confinement), with explicit opt-in **`execution_mode = "host"`** (restart-required) for unconfined native Linux execution. Install `bwrap` for sandbox mode, plus any interpreters or toolchains your project uses. NVIDIA jobs and metrics need the host NVIDIA driver. [Trust model and compute policy](../SECURITY.md#native-linux-trust-model)
 
-<a name="install-v011"></a>
+<a name="install-the-release"></a>
 
 ## Install the release
 
@@ -52,7 +52,7 @@ gh release download --repo LazyGreed/gemini-harness \
 
 ## Initialize a workspace
 
-A workspace is the folder you share. Pick a new folder with no personal files or secrets. A linked client can read files, make changes, and run commands there. Give each group of users you trust separately its own workspace. [What clients can access](../SECURITY.md#workspace-and-compute)
+A workspace is the folder you share. Pick a new folder with no personal files or secrets. A linked client can read files, make changes, and run commands there. Give each group of users you trust separately its own workspace. [What clients can access](../SECURITY.md#native-linux-trust-model)
 
 In the Linux terminal, create the workspace and its settings. This example uses `gemini-workspace` in your home directory.
 
@@ -175,7 +175,7 @@ port = 8765
 public_url = "https://mcp.example.com"
 ```
 
-Forward port `8765` only. The entire origin needs to reach the harness so Gemini can discover it and open the approval page. Keep dashboard port `8766` local and keep the files under `.harness/private/` private. Leave `trust_cloudflare = false` unless your tunnel is the only remote route and only trusted processes can reach the local listener. [When to trust Cloudflare headers](../SECURITY.md#limit-public-exposure)
+Forward port `8765` only. The entire origin needs to reach the harness so Gemini can discover it and open the approval page. Keep dashboard port `8766` local and keep the files under `.harness/private/` private. Leave `trust_cloudflare = false` unless your tunnel is the only remote route and only trusted processes can reach the local listener. [When to trust Cloudflare headers](../SECURITY.md#limit-public-exposure--control-center-hardening)
 
 ### Start the gateway and tunnel
 
@@ -249,7 +249,7 @@ Use this for an existing harness when the workspace and MCP URL stay the same. Y
 
 ## Workspace network access
 
-Shell commands, code runs, background jobs, and workflow checks share the `allow_network` policy setting in `.harness/config.toml` (overridable via `GEMINI_HARNESS_ALLOW_NETWORK` and live-reloadable via `SIGHUP` or `config_reload`). Queued jobs use the setting active when they launch. [Workspace policy](../SECURITY.md#workspace-and-compute)
+Shell commands, code runs, background jobs, and workflow checks share the `allow_network` policy setting in `.harness/config.toml` (overridable via `GEMINI_HARNESS_ALLOW_NETWORK` and live-reloadable via `SIGHUP` or `config_reload`, alongside `allow_browser_cdp`, `allow_git`, `allow_gpu`, `allow_machine_route`, `cdp_url`, and `enable_secret_masking`). Queued jobs use the setting active when they launch. [Trust model and compute policy](../SECURITY.md#native-linux-trust-model)
 
 ## Register a public GitHub project
 
@@ -278,7 +278,7 @@ For cross-account or multi-MCP collaboration, run a standalone Team Board server
 gemini-harness teamboard serve --listen 127.0.0.1:8767 --max-messages 500 --default-lease-sec 900
 
 # 2. Issue a bearer token for a participant on a board
-gemini-harness teamboard member add fintech-ocr alice --label "Alice"
+gemini-harness teamboard member add demo-board alice --label "Alice"
 
 # 3. Save the remote credential profile on each participating harness host
 gemini-harness teamboard profile set research-team --url https://board.example.com --token tb_...
@@ -286,7 +286,7 @@ gemini-harness teamboard profile set research-team --url https://board.example.c
 
 In Gemini Web, reference only the saved profile name:
 
-> Join Team Board at `https://board.example.com`, board `fintech-ocr`, credential profile `research-team`. Identify yourself as Denia.
+> Join Team Board at `https://board.example.com`, board `demo-board`, credential profile `research-team`. Identify yourself as WorkerA.
 
 ## Build from source
 
@@ -301,7 +301,7 @@ git clone https://github.com/LazyGreed/gemini-harness.git &&
 
 ## Desktop dependencies
 
-The optional desktop opens a separate browser for test pages. On Linux, install Xvfb, xkbcomp, a D-Bus session daemon, `gdbus`, AT-SPI2, and a supported browser. Desktop end-to-end testing currently covers Linux x86-64. The driver looks for Chromium at `/usr/lib/chromium/chromium` or `/usr/lib64/chromium-browser/chromium-browser`, and Chrome at `/opt/google/chrome/chrome`.
+Desktop/CUA is **hard-disabled in default `execution_mode = "sandbox"`** (`RFC-0008`); use `browser_cdp` (`RFC-0005`) for browser automation in sandbox mode. To enable the optional native desktop, set `execution_mode = "host"` and `disable_desktop = false` and restart. The optional desktop opens a separate browser for test pages. On Linux, install Xvfb, xkbcomp, a D-Bus session daemon, `gdbus`, AT-SPI2, and a supported browser. Desktop end-to-end testing currently covers Linux x86-64. The driver looks for Chromium at `/usr/lib/chromium/chromium` or `/usr/lib64/chromium-browser/chromium-browser`, and Chrome at `/opt/google/chrome/chrome`.
 
 Install Cua Driver for your Linux architecture on your `PATH`, or put it at `.harness/bin/cua-driver` in the workspace to give it precedence. Protect the executable and its parent directories from group and world writes. Launcher symlinks can resolve to a protected install on `PATH` or to the protected `.harness/cua-driver/` workspace tree. The harness has been tested with Cua Driver 0.73.1. A driver with different embedded CLI schemas or Unix socket protocol can fail when first called. [Cua Driver releases](https://github.com/trycua/cua/releases)
 

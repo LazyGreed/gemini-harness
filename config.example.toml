@@ -1,3 +1,4 @@
+# Starter .harness/config.toml (40 canonical keys; see docs/configuration.md)
 workspace_root = "/home/user/gemini-workspace"
 host = "127.0.0.1"
 port = 8765
@@ -11,6 +12,7 @@ execution_mode = "sandbox"
 tool_mode = "compact"
 disable_desktop = true
 enable_pi_extensions = true
+enable_secret_masking = true
 allow_browser_cdp = false
 allow_machine_route = false
 cdp_url = "http://127.0.0.1:9222"

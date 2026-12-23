@@ -80,7 +80,7 @@ gemini-harness [--workspace-root DIR] [--config FILE] serve [flags]
 
 Signals:
 - `SIGINT` / `SIGTERM`: Graceful HTTP shutdown and process-group cleanup.
-- `SIGHUP`: Hot-reloads mutable policy flags (`allow_git`, `allow_network`, `allow_gpu`, `cdp_url`) from `.harness/config.toml`.
+- `SIGHUP`: Hot-reloads all 7 live-reloadable policy flags (`allow_browser_cdp`, `allow_git`, `allow_gpu`, `allow_machine_route`, `allow_network`, `cdp_url`, `enable_secret_masking`) from `.harness/config.toml`. `execution_mode` is strictly restart-required (`RFC-0008`).
 
 ---
 
@@ -164,7 +164,7 @@ Downloads the latest Linux release from GitHub Releases, verifies SHA-256 integr
 gemini-harness update
 ```
 
-Execution pipeline (v0.3.5+):
+Current execution pipeline:
 1. Validates that the running executable is a regular file (not a symlink) owned by the current user, and that neither the file nor any ancestor directory is group-writable (outside a single-user private group) or world-writable.
 2. Downloads `SHA256SUMS` (`<= 1 MiB`) over HTTPS.
 3. Computes the local executable's SHA-256 **before** downloading any binary. If it matches `SHA256SUMS`, prints `already up to date` and exits immediately.
@@ -215,6 +215,32 @@ Supported `<target>` values: `claude-web`, `claude-code`, `claude-desktop`, `ant
 Security & read-only invariants (`RFC-0001` Invariant #3, `RFC-0009`):
 - `client list`, `client print`, and `client check` MUST NOT create `.harness/` directories or files.
 - `client print` and `client setup` NEVER write raw `operator_bearer_token` secrets into project-scoped configs (`--scope project`); project configs use `stdio` or environment-variable references (`GEMINI_HARNESS_BEARER_TOKEN`).
+
+---
+
+## Contract Quarantine Commands (`quarantine`)
+
+Inspects, diffs, and approves SHA-256 pinned contracts for Pi extensions (`pi_tool`, `pi_command`) and discovered skills (`skill`) stored in `.harness/private/contract-pins.json` (`0600`) per [`RFC-0010`](rfcs/RFC-0010-extension-and-skill-contract-quarantine.md). Contract approval is restricted strictly to this host CLI and is never exposed over MCP.
+
+```sh
+gemini-harness [--workspace-root DIR] [--config FILE] quarantine list [--kind pi_tool|pi_command|skill] [--all] [--json] [--store PATH]
+gemini-harness [--workspace-root DIR] [--config FILE] quarantine diff [--json] [--store PATH] (--kind KIND --key KEY | <kind> <key>)
+gemini-harness [--workspace-root DIR] [--config FILE] quarantine approve [--json] [--store PATH] (--kind KIND --key KEY | <kind> <key> | --all [--kind KIND])
+```
+
+| Subcommand | Mode | Description |
+| :--- | :--- | :--- |
+| `list` | Read-only | Lists quarantined contracts (or all pinned contracts with `--all`). |
+| `diff` | Read-only | Prints field-level diffs between the approved and current contract snapshots. |
+| `approve` | Write (atomic) | Approves a single contract (`--kind`/`--key` or positional `<kind> <key>`) or all pending/changed contracts (`--all`, optionally scoped by `--kind`). |
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--kind` | string | `""` | Contract kind: `pi_tool`, `pi_command`, or `skill`. |
+| `--key` | string | `""` | Contract key (required for `diff`, and for `approve` without `--all`). |
+| `--all` | bool | `false` | For `list`: include approved contracts. For `approve`: approve all quarantined contracts (cannot combine with `--key`). |
+| `--store` | string | `<workspace>/.harness/private/contract-pins.json` | Optional custom pin store path. |
+| `--json` | bool | `false` | Emit machine-readable JSON output. |
 
 ---
 

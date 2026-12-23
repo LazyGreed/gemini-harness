@@ -24,8 +24,10 @@ Gemini Harness defaults to **`execution_mode = "sandbox"`** (Bubblewrap `bwrap` 
 ## Local agent tools and SSRF protection
 
 - **SSRF protection (`internal/netguard` & `web_fetch`):** `web_fetch` and `netguard` HTTP clients block cloud metadata hosts/IPs (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`, `instance-data`), CGNAT (`100.64.0.0/10`), link-local, multicast, and unspecified addresses at both URL validation and `net.Dialer.Control` (`connect()` time, defending against DNS rebinding), and reject redirects to disallowed schemes or targets. `DefaultFetchPolicy` permits loopback dev servers while blocking harness loopback ports (`8765` MCP gateway, `8766` Control Center, and live ports registered via `netguard.RegisterBlockedLoopbackPort`).
-- **Pi Extensions (`pi_extensions`, enabled by default via `enable_pi_extensions = true`):** Native Node/Bun sidecar processes run with an allowlisted environment (no inherited harness secrets), per-extension server-mapped bearer tokens (preventing cross-extension permission spoofing), `O_NOFOLLOW` single-fd read/write confinement that also blocks writes into the extension's own directory, and SHA-256 contract pinning/quarantine (`RFC-0010`).
+- **Pi Extensions (`pi_extensions`, enabled by default via `enable_pi_extensions = true`):** Native Node/Bun sidecar processes run with an allowlisted environment (no inherited harness secrets), per-extension server-mapped bearer tokens (preventing cross-extension permission spoofing), `O_NOFOLLOW` single-fd read/write confinement that also blocks writes into the extension's own directory, and SHA-256 contract pinning/quarantine (`RFC-0010`). Allowed in `sandbox` mode as an unsandboxed host sidecar reporting `sandboxed: false` telemetry.
+- **Contract pinning & rug-pull quarantine (`RFC-0010`):** Discovered Pi tools/commands (`internal/piext`) and skills (`internal/workflow`) are SHA-256 pinned in `.harness/private/contract-pins.json` (`0600`). Mutated contracts are quarantined automatically; MCP callers have read-only `quarantine_status` and `quarantine_diff` inspection only. Re-approval is restricted strictly to the host CLI (`gemini-harness quarantine approve`).
 - **Codemode (`codemode`, host mode only):** Each invocation starts an ephemeral `127.0.0.1:0` HTTP RPC bridge authenticated by a fresh 256-bit random `X-Codemode-Token`, strips sensitive secret/loader environment variables before spawning the child process, blocks nested `codemode` calls, caps tool invocations (`max_tool_calls`), and routes every RPC call through the main dispatcher with audit logging and emergency stop.
+- **Multi-machine routing (`machine_route`):** Fail-closed (`allow_machine_route = false` by default). Enabling it is an explicit host-trust opt-in because local and non-interactive SSH transports execute outside the Bubblewrap sandbox.
 - **Interactive PTY (`pty_session`):** Confines `cwd` while protecting `.harness`, bounds output buffers, and terminates all active sessions on emergency stop.
 - **LSP (`lsp_query`):** Confines document sync, `rename`, and `format` edits inside the workspace root.
 - **Browser automation (`browser_cdp` — CDP, BiDi, Bridge):** Enforces loopback-only `cdp_url` and WebSocket endpoints (`127.0.0.1` / `::1` / `localhost`) via `netguard` to prevent SSRF to remote hosts; WebExtension Bridge (`/ws/browser-bridge`) requires a `0600` per-workspace token. Attach only to a browser profile intended for development.
@@ -33,11 +35,14 @@ Gemini Harness defaults to **`execution_mode = "sandbox"`** (Bubblewrap `bwrap` 
 
 ## Credentials, OAuth and Control Center
 
-### OAuth 2.1 + PKCE and operator credentials
+### OAuth 2.1 + PKCE, transports, and secret hygiene (`RFC-0009`)
 
-- Streamable HTTP MCP (`POST /mcp`) is authenticated via **OAuth 2.1 + PKCE**.
-- Keep `.harness/private/` owned by the operator with mode `0700`. It stores OAuth grants (SHA-256 digests of tokens/codes, PBKDF2-HMAC-SHA-256 passphrase hashes), local credentials, Cloudflare Tunnel config, and checkpoints.
-- `gemini-harness update` verifies release `SHA256SUMS` before replacing the binary and refuses group- or world-writable install directories.
+- Streamable HTTP MCP (`GET`/`POST`/`DELETE /mcp`) is authenticated via **OAuth 2.1 + PKCE (`S256`)** with a multi-client redirect allowlist (Google/Gemini Web, ChatGPT Web, Claude Web, and RFC 8252 loopback DCR).
+- Local `stdio` transport (`gemini-harness stdio`) provides identical 6-tool parity over `stdin`/`stdout` (proxying to a running loopback daemon or running in-process via `--direct`).
+- Read-only `client` subcommands (`list`, `print`, `check`) create zero `.harness/` files, and project-scoped configs (`--scope project`) never embed raw `operator_bearer_token` secrets.
+- **Default rule-based secret masking (`RFC-0001`):** `enable_secret_masking = true` by default (live-reloadable). Outbound tool outputs mask high-confidence secrets (vendor API keys, PEM keys, JWTs, bearer tokens, DB URL passwords, Luhn-validated payment cards) with deterministic in-memory `{{KIND_hash}}` placeholders using a per-process random HMAC salt; mappings are never written to disk.
+- Keep `.harness/private/` owned by the operator with mode `0700`. Private `0600` files include OAuth grants and credentials (`.harness/private/go-oauth/`, SHA-256 digests of tokens/codes, PBKDF2-HMAC-SHA-256 passphrase hashes), `contract-pins.json` (`RFC-0010`), `teamboard-profiles.json` (`RFC-0007`), Cloudflare Tunnel config, and checkpoints.
+- `gemini-harness update` verifies release `SHA256SUMS` before replacing the binary and refuses symlinks or group-/world-writable install directories.
 
 ### Limit public exposure & Control Center hardening
 

@@ -1,4 +1,4 @@
-# Pi Compatibility Matrix (v0.3.1)
+# Pi Compatibility Matrix
 
 The Gemini Harness Pi compatibility layer consumes Pi packages, extensions, and
 skills without requiring the Pi CLI, Pi inference, or provider credentials. This
@@ -97,7 +97,8 @@ manifest permissions, which take precedence over the defaults.
 
 ## Runtime & Isolation Model
 
-- **Native Linux sidecar:** Extension processes run natively with the workspace as their working directory, an allowlisted environment, `O_NOFOLLOW` file confinement, and authenticated loopback JSON-RPC (per-extension bearer token, per-request extension identity).
+- **Native Linux sidecar (`RFC-0008`):** Extension processes run natively with the workspace as their working directory, an allowlisted environment, `O_NOFOLLOW` file confinement, and authenticated loopback JSON-RPC (per-extension bearer token, per-request extension identity). Allowed in `sandbox` mode as an unsandboxed host sidecar reporting `sandboxed: false` telemetry.
+- **Contract pinning & quarantine (`RFC-0010`):** Discovered Pi tools/commands (`internal/piext`) and skills (`internal/workflow`) are SHA-256 pinned in `.harness/private/contract-pins.json` (`0600`). Mutated contracts are quarantined automatically; MCP callers have read-only `quarantine_status` and `quarantine_diff` inspection only, and re-approval is restricted to the host CLI (`gemini-harness quarantine approve`).
 - **Universal compatibility verification (`VerifyPackageCompat`):** `internal/piext` audits package manifests and runtime APIs against supported Tier 1/2/3 surfaces and returns a typed `CompatReport` (`CapabilityStatus`, `CapabilityCheck`) reporting unsupported capabilities explicitly rather than failing silently.
 
 ## Extension API shim

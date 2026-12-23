@@ -127,8 +127,6 @@ block_on_fail = true
 
 ---
 
----
-
 ## Secret Masking
 
 When `enable_secret_masking = true` (default; live-reloadable via Settings or `GEMINI_HARNESS_ENABLE_SECRET_MASKING`), `internal/masking` replaces high-confidence secrets in outbound tool results with deterministic per-process `{{KIND_xxxxxxxx}}` placeholders and transparently unmasks those placeholders on inbound tool arguments. Mappings live strictly in process memory with a per-process random HMAC salt and are never persisted to disk.
@@ -152,8 +150,10 @@ As a result, AWS's official documentation example key `AKIAIOSFODNN7EXAMPLE` is 
 
 | Path | Mode | Purpose |
 | :--- | :--- | :--- |
-| `<workspace>/.harness/config.toml` | `0600` | Workspace configuration. |
+| `<workspace>/.harness/config.toml` | `0600` | Workspace configuration (40 canonical keys). |
 | `<workspace>/.harness/hooks.toml` | `0600` | Optional declarative edit/commit hooks. |
-| `<workspace>/.harness/go-app/` | `0700` | OAuth state, jobs metadata/logs, receipts, checkpoints, `tool-audit.jsonl` (`0600`), semantic index, context_mode chunks, artifacts. |
+| `<workspace>/.harness/go-app/` | `0700` | Runtime audit directory containing `tool-audit.jsonl` (`0600`, CRC32C-framed JSONL with `resp_bytes` and torn-tail recovery). |
+| `<workspace>/.harness/private/` | `0700` | Private state root: `go-oauth/` (credentials and grants), `jobs-go/` (`admission.epoch`, job records, logs), `contextmode/`, `artifacts/`, `receipts/`, `routing/`, `semantic/`, `checkpoints/`. |
+| `<workspace>/.harness/private/contract-pins.json` | `0600` | SHA-256 extension and skill contract pins (`RFC-0010`). |
 | `<workspace>/.harness/private/teamboard/` | `0700` | Local in-process Team Board JSON state and member token hashes. |
 | `<workspace>/.harness/private/teamboard-profiles.json` | `0600` | Named remote Team Board credential profiles (`url`, `token`, `board`, `role`). |

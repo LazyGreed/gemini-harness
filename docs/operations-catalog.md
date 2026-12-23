@@ -15,7 +15,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 | `act` | Mutating | Invoke any mutating operation or mutating action | `name`*, `args?` or `args_json?`, `idempotency_key?` |
 | `batch_read` | Read-only | Run 1 to 16 independent read-only calls in parallel | `calls[]` or `calls_json?` |
 | `batch` | Mutating | Run 1 to 16 calls in order (or parallel if all read-only) | `calls[]`*, `parallel=false`, `stop_on_error=true` |
-| `code_run` | Mutating | Run a standalone script or launch a background job directly on Linux | `code`*, `language="python"`, `cwd="."`, `project_id?`, `stdin?`, `timeout_sec?`, `max_output_chars?`, `background=false` |
+| `code_run` | Mutating | Run a standalone script or launch a background job (sandboxed via `bwrap` by default; `host` when opted in) | `code`*, `language="python"`, `cwd="."`, `project_id?`, `stdin?`, `timeout_sec?`, `max_output_chars?`, `background=false` |
 
 ### Dispatch Rules and Limits
 
@@ -58,10 +58,10 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `description` (string): Optional project description.
 
 ### `skill_manage`
-- **Access:** Read-only (`list`, `read`, `read_file`); Mutating (`install_local`, `remove`)
-- **Purpose:** Discover, read, install, or remove local agent skills (`SKILL.md` bundles) under workspace and user skill directories.
+- **Access:** Read-only (`list`, `read`, `read_file`, `quarantine_status`, `quarantine_diff`); Mutating (`install_local`, `remove`)
+- **Purpose:** Discover, read, inspect contract quarantine status/diffs (`RFC-0010`), install, or remove local agent skills (`SKILL.md` bundles) under workspace and user skill directories.
 - **Arguments:**
-  - `action` (string, default `"read"`): `list | read | read_file | install_local | remove`
+  - `action` (string, default `"read"`): `list | read | read_file | quarantine_status | quarantine_diff | install_local | remove`
   - `name` (string): Skill name.
   - `source` (string): Local path for `install_local`.
   - `project_id` (string): Optional project scope.
@@ -69,6 +69,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `query` (string): Filter string for `list`.
   - `scope` (string): Optional scope filter.
   - `compact` (bool, default `false`): Return compact listing.
+  - `only_quarantined` (bool, default `false`): Filter `quarantine_status` to quarantined skills only.
 
 ### `config_reload`
 - **Access:** Mutating (`act`)
@@ -193,7 +194,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 
 ### `shell_exec`
 - **Access:** Mutating (`act`)
-- **Purpose:** Execute a shell command synchronously on the native Linux host under process-group lifecycle control (`Setpgid: true`).
+- **Purpose:** Execute a shell command synchronously inside the Bubblewrap + seccomp sandbox (`execution_mode = "sandbox"`, default) or directly on the native Linux host (`execution_mode = "host"`, opt-in) under process-group lifecycle control (`Setpgid: true`).
 - **Arguments:**
   - `command`* (string, required): Shell command string.
   - `cwd` (alias `path`, string, default `"."`): Working directory.
@@ -310,7 +311,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 
 ### `codemode`
 - **Access:** Mutating (`act`)
-- **Purpose:** Orchestrate multi-step tool calls inside a single MCP round-trip using either a JS/Python script over an ephemeral loopback RPC bridge or a declarative JSON `plan`.
+- **Purpose:** Orchestrate multi-step tool calls inside a single MCP round-trip using either a JS/Python script over an ephemeral loopback RPC bridge or a declarative JSON `plan`. Host-only: requires `execution_mode = "host"` per `RFC-0008`.
 - **Script Helpers:**
   - **JS:** `tools.<name>(args)`, `vars` (`await vars.set/get/all()`), `parallelRead()`, `selectFields()` (alias `select()`), `when()`, `parallel()`, `text()`, `listTools()`, `searchTools()`, `describeTool()`.
   - **Python:** `tools.<name>(args)`, `vars` (`dict` subclass with `set/get/all()`), `parallel_read()`, `select_fields()` (alias `select()`), `when()`, `parallel()`, `text()`, `list_tools()`, `search_tools()`, `describe_tool()`.
@@ -340,7 +341,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 
 ### `machine_route`
 - **Access:** Read-only (`list`); Mutating (`register`, `unregister`, `exec`)
-- **Purpose:** Register and execute commands on named local or remote Linux machines via native local execution or non-interactive SSH (`BatchMode=yes`).
+- **Purpose:** Register and execute commands on named local or remote Linux machines via native local execution or non-interactive SSH (`BatchMode=yes`). Fail-closed by default (`allow_machine_route = false`); executes outside the Bubblewrap sandbox (`RFC-0008`).
 - **Arguments:**
   - `action` (string, default `"list"`): `list | register | unregister | exec`
   - `machine_id` (string): Machine identifier.
@@ -408,7 +409,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `action` (string, default `"status"`): `status | read | poll | join | leave | post | claim | release`
   - `board` (string, default `"default"`): Board slug.
   - `participant_id` (string): Stable identity returned by `join`. Pass on every subsequent call so claims, mentions, and cursor state stay scoped to the calling conversation.
-  - `handle` (alias `name`, string): Display name on `join` (for example `Denia`, `Worker-A`).
+  - `handle` (alias `name`, string): Display name on `join` (for example `Worker-A`, `Worker-B`).
   - `url` (alias `board_url`, string): Remote or standalone board URL (for example `http://127.0.0.1:8767` or `https://board.example.com`). Omit for in-process local board.
   - `credential_profile` (string): Named profile from `.harness/private/teamboard-profiles.json` (never pass raw bearer tokens in chat).
   - `body` (alias `message`, string): Message text for `post`. Supports `@handle` mentions.
@@ -417,7 +418,8 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `kind` (string, default `"message"`): `message | blocker | decision`
   - `refs` (string[]): Optional file paths, commit SHAs, or URLs attached to a post.
   - `scope` (string): Exclusive lease scope for `claim` or `release` (for example `internal/cli/` or `task:docs`).
-  - `ttl_sec` (int): Lease duration override (default from `team_board_default_lease_sec`, 900s).
+  - `scopes` (string[], 0 to 32 items): Multiple exclusive lease scopes for batch `claim` or `release`.
+  - `ttl_sec` (int): Lease duration override (default `900s` in-process from `team_board_default_lease_sec`, `600s` standalone `teamboard serve`).
   - `note` (string): Human-readable claim note.
   - `cursor` (int): Message sequence cursor for incremental `read`.
   - `limit` (int, default `50`): Maximum messages returned per `read`.
@@ -481,8 +483,8 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `timeout_sec` (int, default `15`): Request timeout.
 
 ### `browser_cdp`
-- **Access:** Read-only (`targets`, `dom_snapshot`, `capture_dom_snapshot`, `dom_diff`, `accessibility_snapshot`, `console`, `console_errors`, `network`, `network_body`, `bridge_status`); Mutating (`launch`, `close`, `close_project`, `close_tab`, `resize`, `navigate`, `eval`, `click`, `type`, `hover`, `double_click`, `right_click`, `drag_and_drop`, `scroll`, `press_key`, `hotkey`, `go_back`, `go_forward`, `wait`, `run_steps`, `screenshot`, `responsive_verify`)
-- **Purpose:** Multi-backend browser automation and inspection across Chromium CDP, LibreWolf/Firefox WebDriver BiDi, and the live WebExtension Bridge. Available in both `"sandbox"` and `"host"` execution modes when `allow_browser_cdp = true` (sole browser automation path in default RFC-0008 sandbox mode).
+- **Access:** Read-only (`targets`, `dom_snapshot`, `capture_dom_snapshot`, `dom_diff`, `accessibility_snapshot`, `console`, `console_errors`, `network`, `network_body`, `bridge_status`, `wait`); Mutating (`launch`, `close`, `close_project`, `close_tab`, `resize`, `navigate`, `eval`, `click`, `double_click`, `right_click`, `hover`, `drag_and_drop`, `type`, `scroll`, `press_key`, `hotkey`, `go_back`, `go_forward`, `run_steps`, `screenshot`, `responsive_verify`)
+- **Purpose:** Multi-backend browser automation and inspection across Chromium CDP, LibreWolf/Firefox WebDriver BiDi, and the live WebExtension Bridge. Available in both `"sandbox"` and `"host"` execution modes when `allow_browser_cdp = true` (default `false`; sole browser automation path in default RFC-0008 sandbox mode).
 - **Arguments:**
   - `action` (string, default `"targets"`): Any read or write action listed above.
   - `project_id`, `target_id` (string): Browser context and tab targeting.
@@ -492,22 +494,24 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `url`, `expression`, `selector`, `text`, `path` (string): Navigation, JS evaluation, interaction, and screenshot output path.
   - `x`, `y`, `end_x`, `end_y` (float/int): Optional coordinate fallback for `click`, `type`, `hover`, `double_click`, `right_click`, `scroll`, and `drag_and_drop` when no CSS selector is available.
   - `coord_space` (string, default `"pixel"`): `"normalized"` (`0–1000` scaled to viewport) or `"pixel"`.
-  - `delta_x`, `delta_y` (float/int), `direction` (string), `amount` (int): Scroll deltas or directional scroll parameters for `scroll`.
+  - `delta_x`, `delta_y` (float/int): Scroll deltas for `scroll`.
   - `key` (string), `keys` (string[]): Key name for `press_key` or chord sequence for `hotkey`.
-  - `ms` (int): Bounded sleep duration in milliseconds for `wait`.
+  - `wait_ms` (int): Bounded sleep duration in milliseconds for `wait`.
   - `steps` (array): Ordered list of sub-actions for `run_steps`.
   - `observe` (bool, default `false`), `include_screenshot` (bool, default `false`): Optionally return updated page metadata (`url`, `title`) and/or an inline screenshot on mutating actions in the same round-trip.
   - `intent` (string): Optional human-readable explanation of the action's purpose, recorded in audit metadata.
   - `inline_image` (bool, default `false`): Return screenshot bytes inline instead of saving as file/artifact only.
   - `width` (int, default `1280`), `height` (int, default `720`), `device_scale_factor` (float), `mobile` (bool, default `false`).
-  - `max_chars` (int, default `8000`), `limit` (int, default `50`), `clear` (bool, default `false`), `errors_only` (bool, default `false`), `request_id` (string), `max_bytes`, `max_depth`, `max_nodes` (int), `interactive_only` (bool, default `false`), `include_warnings` (bool, default `true`), `before`, `after` (string snapshot IDs for `dom_diff`), `viewports` (array for `responsive_verify`).
+  - `max_chars` (int, default `8000`), `limit` (int, default `50`), `clear` (bool, default `false`), `errors_only` (bool, default `false`), `request_id` (string), `max_bytes`, `max_depth`, `max_nodes` (int), `interactive_only` (bool, default `false`), `include_warnings` (bool, default `true`), `before`, `after` (objects for `dom_diff`), `viewports` (array for `responsive_verify`).
 
 ### `pi_extensions`
-- **Access:** Read-only (`status`, `pkg_list`, `compat`); Mutating (`reload`, `call_tool`, `call_command`, `pkg_install`, `pkg_remove`, `pkg_update`)
-- **Purpose:** Manage and invoke `.pi` packages and extensions inside native Node or Bun sidecars. Enabled when `enable_pi_extensions = true` (default). Loaded Pi tools are also directly callable via `act(name="pi:<tool>", args={...})` and inspectable via `describe(name="pi:<tool>")`. See [Pi Compatibility Matrix](pi-compatibility-matrix.md).
+- **Access:** Read-only (`status`, `pkg_list`, `compat`, `quarantine_status`, `quarantine_diff`); Mutating (`reload`, `call_tool`, `call_command`, `pkg_install`, `pkg_remove`, `pkg_update`)
+- **Purpose:** Manage and invoke `.pi` packages and extensions inside native Node or Bun sidecars (unsandboxed host sidecar reporting `sandboxed: false` telemetry per `RFC-0008`), and inspect SHA-256 contract quarantine status/diffs (`RFC-0010`). Enabled when `enable_pi_extensions = true` (default). Loaded Pi tools are also directly callable via `act(name="pi:<tool>", args={...})` and inspectable via `describe(name="pi:<tool>")`. See [Pi Compatibility Matrix](pi-compatibility-matrix.md).
 - **Arguments:**
   - `action` (string, default `"status"`): Read and write actions listed above.
   - `name` (string): Tool, command, or package name.
+  - `kind` (string): Optional contract kind for `quarantine_diff`: `pi_tool | pi_command`.
+  - `key` (string): Optional contract key for `quarantine_diff` (falls back to `name`).
   - `source` (string): npm spec, Git URL, or local directory for `pkg_install`.
   - `path` (string): Optional path filter.
   - `args` / `args_json`: Arguments forwarded to `call_tool` or `call_command`.

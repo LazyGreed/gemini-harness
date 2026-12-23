@@ -19,7 +19,7 @@ Put each server's local token in its own private file, for example with permissi
 
 ## Run a matched comparison
 
-Use the same `gemini-harness` executable to drive both benchmarks. Run the first command in a separate terminal while the first server is running. It saves the report as `legacy-bench.json`. [Install the release](gemini-setup.md#install-v011) · [Build from source](gemini-setup.md#build-from-source)
+Use the same `gemini-harness` executable to drive both benchmarks. Run the first command in a separate terminal while the first server is running. It saves the report as `legacy-bench.json`. [Install the release](gemini-setup.md#install-the-release) · [Build from source](gemini-setup.md#build-from-source)
 
 ```sh
 gemini-harness bench -url http://127.0.0.1:8765/mcp \
