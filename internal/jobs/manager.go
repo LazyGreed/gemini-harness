@@ -450,9 +450,19 @@ func NewWithOptions(root string, build Builder, options Options) (*Manager, erro
 			err = s.Save(&j.Record)
 		} else if j.monitoring() {
 			_, err = m.refresh(j, time.Now().UTC())
-		} else if j.Status == StatusQueued && options.ManageNetwork && j.AllowNetwork != options.AllowNetwork {
-			j.AllowNetwork = options.AllowNetwork
-			err = s.Save(&j.Record)
+		} else if j.Status == StatusQueued {
+			dirty := false
+			if !m.stopped && !m.unclean && j.BirthEpoch != m.epoch {
+				j.BirthEpoch = m.epoch
+				dirty = true
+			}
+			if options.ManageNetwork && j.AllowNetwork != options.AllowNetwork {
+				j.AllowNetwork = options.AllowNetwork
+				dirty = true
+			}
+			if dirty {
+				err = s.Save(&j.Record)
+			}
 		}
 		if err != nil {
 			cancel()

@@ -759,6 +759,7 @@ func (s *Searcher) textSearch(ctx context.Context, q Query, re *regexp.Regexp, s
 
 func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, _ *regexp.Regexp, relPath string, limit int) (Result, error) {
 	args := []string{
+		"--no-config",
 		"--color", "never",
 		"--no-messages",
 		"--max-filesize", fmt.Sprintf("%d", s.maxFileBytes),
@@ -798,7 +799,15 @@ func (s *Searcher) ripgrepSearch(ctx context.Context, q Query, _ *regexp.Regexp,
 
 	cmd := exec.CommandContext(runCtx, s.rgPath, args...)
 	cmd.Dir = s.root
-	cmd.Env = os.Environ()
+	baseEnv := os.Environ()
+	filteredEnv := make([]string, 0, len(baseEnv))
+	for _, entry := range baseEnv {
+		if strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
+			continue
+		}
+		filteredEnv = append(filteredEnv, entry)
+	}
+	cmd.Env = filteredEnv
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return Result{}, fmt.Errorf("ripgrep stdout pipe: %w", err)
@@ -974,16 +983,12 @@ func (s *Searcher) loadCachedLines(cache map[string][]string, rawPath string) []
 	if lines, ok := cache[rawPath]; ok {
 		return lines
 	}
-	full := rawPath
-	if !filepath.IsAbs(full) {
-		full = filepath.Join(s.root, rawPath)
-	}
-	info, err := os.Stat(full)
-	if err != nil || info.Size() > s.maxFileBytes {
+	full, err := safefs.ResolveConfined(s.root, rawPath)
+	if err != nil {
 		cache[rawPath] = nil
 		return nil
 	}
-	data, err := os.ReadFile(full)
+	data, err := safefs.ReadFileNoFollow(full, s.maxFileBytes)
 	if err != nil {
 		cache[rawPath] = nil
 		return nil
@@ -1003,8 +1008,15 @@ func (s *Searcher) formatResultPath(raw string) (string, bool) {
 		abs = filepath.Join(s.root, cleaned)
 	}
 	abs = filepath.Clean(abs)
+	checkAbs := abs
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		checkAbs = filepath.Clean(resolved)
+	}
 	harnessDir := filepath.Join(s.root, ".harness")
-	if abs == harnessDir || strings.HasPrefix(abs, harnessDir+string(filepath.Separator)) {
+	if resolvedHarness, err := filepath.EvalSymlinks(harnessDir); err == nil {
+		harnessDir = filepath.Clean(resolvedHarness)
+	}
+	if checkAbs == harnessDir || strings.HasPrefix(checkAbs, harnessDir+string(filepath.Separator)) {
 		return "", false
 	}
 	if rel, err := filepath.Rel(s.root, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -1027,6 +1039,10 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 	}
 	files := 0
 	lowerNeedle := strings.ToLower(q.Text)
+	var ciFallbackRe *regexp.Regexp
+	if !q.Regex && !q.CaseSensitive {
+		ciFallbackRe, _ = regexp.Compile("(?i)" + regexp.QuoteMeta(q.Text))
+	}
 	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path == searchRoot {
@@ -1082,23 +1098,32 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 					}
 				}
 			} else {
-				searchIn := line
-				needle := q.Text
-				if !q.CaseSensitive {
-					searchIn = strings.ToLower(line)
-					needle = lowerNeedle
-				}
-				offset := 0
-				for {
-					idx := strings.Index(searchIn[offset:], needle)
-					if idx < 0 {
-						break
+				if !q.CaseSensitive && ciFallbackRe != nil && len(strings.ToLower(line)) != len(line) {
+					for _, loc := range ciFallbackRe.FindAllStringIndex(line, -1) {
+						starts = append(starts, loc[0])
+						if q.OutputMode == OutputModeMatches && len(starts) >= limit {
+							break
+						}
 					}
-					idx += offset
-					starts = append(starts, idx)
-					offset = idx + max(1, len(needle))
-					if q.OutputMode == OutputModeMatches && len(starts) >= limit {
-						break
+				} else {
+					searchIn := line
+					needle := q.Text
+					if !q.CaseSensitive {
+						searchIn = strings.ToLower(line)
+						needle = lowerNeedle
+					}
+					offset := 0
+					for {
+						idx := strings.Index(searchIn[offset:], needle)
+						if idx < 0 {
+							break
+						}
+						idx += offset
+						starts = append(starts, idx)
+						offset = idx + max(1, len(needle))
+						if q.OutputMode == OutputModeMatches && len(starts) >= limit {
+							break
+						}
 					}
 				}
 			}
@@ -1117,7 +1142,7 @@ func (s *Searcher) nativeSearch(ctx context.Context, q Query, re *regexp.Regexp,
 				fileMatchCount += len(starts)
 			default:
 				for _, start := range starts {
-					if start < 0 || start > len(line) {
+					if start < 0 || start > len(line) || (start < len(line) && !utf8.RuneStart(line[start])) {
 						continue
 					}
 					if len(res.Matches) >= limit {

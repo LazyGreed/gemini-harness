@@ -4,6 +4,7 @@ package jobs_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,5 +113,24 @@ func TestEpochFencesInFlightLaunchAcrossStopReset(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("fenced job payload executed despite epoch advance")
+	}
+}
+
+func TestEpochDoesNotDivergeOnFailedStopPersistence(t *testing.T) {
+	root := t.TempDir()
+	m := manager(t, root, mockBuilder(root), jobs.Options{})
+	before := m.Epoch()
+
+	injected := errors.New("injected epoch sync failure")
+	m.SetSyncDirHook(func(next func() error) error {
+		return injected
+	})
+	stopErr := m.Stop()
+	m.SetSyncDirHook(nil)
+	if !errors.Is(stopErr, injected) {
+		t.Fatalf("expected injected error from Stop(), got %v", stopErr)
+	}
+	if got := m.Epoch(); got != before {
+		t.Fatalf("in-memory epoch diverged on failed Stop persistence: got %d, want %d", got, before)
 	}
 }

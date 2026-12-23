@@ -340,7 +340,10 @@ func (m *Manager) Restore(id string) ([]string, error) {
 			continue
 		}
 
-		blob, err := os.ReadFile(filepath.Join(cpDir, f.Blob))
+		if f.Blob == "" || filepath.Base(f.Blob) != f.Blob || !filepath.IsLocal(f.Blob) {
+			return nil, rollback(fmt.Errorf("invalid checkpoint blob name %q", f.Blob))
+		}
+		blob, err := safefs.ReadFileNoFollow(filepath.Join(cpDir, f.Blob), 0)
 		if err != nil {
 			return nil, rollback(fmt.Errorf("read checkpoint blob %q: %w", f.Blob, err))
 		}

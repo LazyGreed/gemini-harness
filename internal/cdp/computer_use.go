@@ -147,6 +147,9 @@ func resolveScrollDeltas(args map[string]any) (float64, float64, error) {
 	if hasDX || hasDY {
 		dx := argutil.Float64(args, "delta_x", 0)
 		dy := argutil.Float64(args, "delta_y", 0)
+		if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
+			return 0, 0, errors.New("scroll delta_x/delta_y must be finite numbers")
+		}
 		if dx == 0 && dy == 0 {
 			return 0, 0, errors.New("scroll requires non-zero delta_x/delta_y or direction")
 		}

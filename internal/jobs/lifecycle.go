@@ -118,7 +118,11 @@ func (m *Manager) claimLaunchRecord(j *entry) (Record, bool) {
 	if j.Status != StatusStarting || m.stopped || m.closed {
 		return Record{}, false
 	}
-	j.BirthEpoch = m.epoch
+	if j.BirthEpoch == 0 {
+		j.BirthEpoch = m.epoch
+	} else if j.BirthEpoch != m.epoch {
+		return Record{}, false
+	}
 	return j.Record, true
 }
 

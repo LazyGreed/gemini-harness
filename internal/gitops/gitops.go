@@ -51,10 +51,7 @@ type CommandError struct {
 }
 
 func (e *CommandError) Error() string {
-	msg := strings.TrimSpace(e.Stderr)
-	if len(msg) > 1024 {
-		msg = msg[:1024]
-	}
+	msg := safefs.TruncateUTF8(strings.TrimSpace(e.Stderr), 1024)
 	if msg == "" {
 		return fmt.Sprintf("git %s: exit %d", strings.Join(e.Args, " "), e.Code)
 	}
@@ -190,7 +187,7 @@ func parseStatus(raw string) []StatusEntry {
 	parts := strings.Split(raw, "\x00")
 	for i := 0; i < len(parts); i++ {
 		rec := parts[i]
-		if rec == "" || len(rec) < 3 {
+		if rec == "" || len(rec) < 4 {
 			continue
 		}
 		xy := rec[:2]
@@ -1484,6 +1481,9 @@ func (r *Repo) execRemote(ctx context.Context, args ...string) (execResult, erro
 		"GIT_ALLOW_PROTOCOL=https:ssh",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_PAGER=cat",
 		"PAGER=cat",
 		"GIT_EDITOR=true",

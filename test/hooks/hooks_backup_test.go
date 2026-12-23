@@ -158,3 +158,40 @@ func TestEditMiddlewareRollbackRefusesExternalModification(t *testing.T) {
 		t.Fatalf("rollback clobbered external modification: got %q (err=%v)", string(got), readErr)
 	}
 }
+
+func TestEditMiddlewareRollbackAlreadyDeletedNewFileIsNoOp(t *testing.T) {
+	root := t.TempDir()
+	hdir := filepath.Join(root, ".harness")
+	if err := os.MkdirAll(hdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hdir, "hooks.toml"), []byte("[[on_edit]]\nname = \"lint\"\nglob = \"*.txt\"\ncommand = \"false\"\nblock_on_fail = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "new.txt")
+
+	_, err := hooks.RunWithEditMiddleware(context.Background(), hooks.EditMiddlewareOptions{
+		WorkspaceRoot: root,
+		PreEditPaths:  []string{"new.txt"},
+		RunCommand: func(context.Context, string, string, int) (int, string, error) {
+			if rmErr := os.Remove(target); rmErr != nil {
+				t.Fatalf("external remove: %v", rmErr)
+			}
+			return 1, "lint failed", errors.New("exit status 1")
+		},
+	}, func() (map[string]any, []string, error) {
+		if writeErr := os.WriteFile(target, []byte("created\n"), 0o644); writeErr != nil {
+			return nil, nil, writeErr
+		}
+		return map[string]any{"ok": true}, []string{"new.txt"}, nil
+	})
+	if err == nil {
+		t.Fatal("expected blocking hook error")
+	}
+	if strings.Contains(err.Error(), "rollback failed") {
+		t.Fatalf("expected rollback of already-absent new file to succeed as no-op, got %v", err)
+	}
+	if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected target to remain absent, got stat err=%v", statErr)
+	}
+}

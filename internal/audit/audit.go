@@ -127,6 +127,7 @@ func (a *Log) writeEntry(event, tool string, ok bool, started time.Time, respByt
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	rotated := false
+	created := false
 	if info, err := os.Lstat(a.path); err == nil {
 		if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
 			return errors.New("tool audit file must be a private regular file")
@@ -137,7 +138,9 @@ func (a *Log) writeEntry(event, tool string, ok bool, started time.Time, respByt
 			}
 			rotated = true
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if errors.Is(err, os.ErrNotExist) {
+		created = true
+	} else {
 		return err
 	}
 	file, err := os.OpenFile(a.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
@@ -153,7 +156,7 @@ func (a *Log) writeEntry(event, tool string, ok bool, started time.Time, respByt
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return err
 	}
-	if durable && rotated {
+	if durable && (rotated || created) {
 		return safefs.SyncDir(filepath.Dir(a.path))
 	}
 	return nil
@@ -189,6 +192,11 @@ func (a *Log) Recover() (int64, error) {
 			break
 		}
 		line := data[offset : offset+int64(nl)]
+		if len(bytes.TrimSpace(line)) == 0 {
+			offset += int64(nl) + 1
+			validEnd = offset
+			continue
+		}
 		if _, ok := VerifyLine(line); !ok {
 			break
 		}

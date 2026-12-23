@@ -72,11 +72,13 @@ func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request, sa
 
 	var writeMu sync.Mutex
 
-	// Reader goroutine handles client ping/pong and close frames.
+	// Reader goroutine handles client ping/pong and close frames with read deadline.
+	const wsReadTimeout = 60 * time.Second
 	incoming := make(chan string, 4)
 	go func() {
 		defer close(incoming)
 		for {
+			_ = conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
 			op, payload, err := readWSFrame(rw.Reader)
 			if err != nil {
 				cancel()
@@ -88,6 +90,7 @@ func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request, sa
 				return
 			case 0x9: // ping -> pong
 				_ = writeWSFrame(&writeMu, conn, 0xA, payload)
+			case 0xA: // pong refreshes read deadline
 			case 0x1: // text (e.g. {"type":"ping"})
 				select {
 				case incoming <- string(payload):
@@ -133,6 +136,9 @@ func (d *Dashboard) handleUIWebSocket(w http.ResponseWriter, r *http.Request, sa
 				}
 			}
 		case <-ticker.C:
+			if err := writeWSFrame(&writeMu, conn, 0x9, nil); err != nil {
+				return
+			}
 			if err := pushState(); err != nil {
 				return
 			}

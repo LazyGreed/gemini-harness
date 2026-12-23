@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 )
 
 // IsFakeIP reports whether ip falls inside the RFC 2544 benchmark/proxy FakeIP range (198.18.0.0/15).
@@ -51,12 +53,44 @@ func ResolveDoH(ctx context.Context, endpoint, host string, client *http.Client)
 	if strings.TrimSpace(endpoint) == "" {
 		endpoint = "https://cloudflare-dns.com/dns-query"
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
+	const maxDoHBodyBytes = 64 << 10
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("parse DoH endpoint: %w", err)
+	}
+	isLoopback := netguard.IsLoopbackHost(u.Host)
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback) {
+		return nil, fmt.Errorf("DoH endpoint must use https (got %q)", u.Scheme)
+	}
+	if !isLoopback {
+		if err := netguard.ValidateFetchURL(ctx, u); err != nil {
+			return nil, fmt.Errorf("validate DoH endpoint: %w", err)
+		}
+	}
+	var httpClient http.Client
+	if client == nil {
+		httpClient = *netguard.NewSafeHTTPClient(5*time.Second, 5*time.Second)
+	} else {
+		httpClient = *client
+	}
+	origCheckRedirect := httpClient.CheckRedirect
+	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return errors.New("DoH too many redirects")
+		}
+		redirLoopback := netguard.IsLoopbackHost(req.URL.Host)
+		if req.URL.Scheme != "https" && !(req.URL.Scheme == "http" && redirLoopback) {
+			return fmt.Errorf("DoH redirect must use https (got %q)", req.URL.Scheme)
+		}
+		if !redirLoopback {
+			if err := netguard.ValidateFetchURL(req.Context(), req.URL); err != nil {
+				return fmt.Errorf("validate DoH redirect: %w", err)
+			}
+		}
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+		return nil
 	}
 	q := u.Query()
 	q.Set("name", host)
@@ -68,7 +102,7 @@ func ResolveDoH(ctx context.Context, endpoint, host string, client *http.Client)
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/dns-json")
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +116,7 @@ func ResolveDoH(ctx context.Context, endpoint, host string, client *http.Client)
 			Data string `json:"data"`
 		} `json:"Answer"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDoHBodyBytes)).Decode(&parsed); err != nil {
 		return nil, err
 	}
 	ips := make([]net.IP, 0, len(parsed.Answer))

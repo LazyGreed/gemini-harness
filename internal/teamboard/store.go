@@ -262,18 +262,46 @@ func (s *stateStore) mergeExternalMembersLocked(diskBoards map[string]*Board) {
 			}
 		}
 		for pid, diskP := range diskBoard.Participants {
-			if diskP.Status != ParticipantStatusRevoked {
+			if diskP.Status == ParticipantStatusRevoked {
+				if memP, ok := memBoard.Participants[pid]; ok && memP.Status != ParticipantStatusRevoked {
+					memP.Status = ParticipantStatusRevoked
+					memP.RevokedAt = diskP.RevokedAt
+					memBoard.Participants[pid] = memP
+				} else if !ok {
+					memBoard.Participants[pid] = diskP
+				}
+				for scope, c := range memBoard.Claims {
+					if c.ParticipantID == pid {
+						delete(memBoard.Claims, scope)
+					}
+				}
 				continue
 			}
-			if memP, ok := memBoard.Participants[pid]; ok && memP.Status != ParticipantStatusRevoked {
-				memP.Status = ParticipantStatusRevoked
-				memP.RevokedAt = diskP.RevokedAt
-				memBoard.Participants[pid] = memP
+			if _, ok := memBoard.Participants[pid]; !ok {
+				memBoard.Participants[pid] = diskP
 			}
-			for scope, c := range memBoard.Claims {
-				if c.ParticipantID == pid {
-					delete(memBoard.Claims, scope)
+		}
+		if len(diskBoard.Messages) > 0 {
+			seenSeq := make(map[int64]struct{}, len(memBoard.Messages))
+			for _, msg := range memBoard.Messages {
+				seenSeq[msg.Seq] = struct{}{}
+			}
+			for _, msg := range diskBoard.Messages {
+				if _, exists := seenSeq[msg.Seq]; !exists {
+					memBoard.Messages = append(memBoard.Messages, msg)
+					seenSeq[msg.Seq] = struct{}{}
 				}
+			}
+			if diskBoard.NextSeq > memBoard.NextSeq {
+				memBoard.NextSeq = diskBoard.NextSeq
+			}
+		}
+		for scope, diskClaim := range diskBoard.Claims {
+			if _, exists := memBoard.Claims[scope]; !exists {
+				if memBoard.Claims == nil {
+					memBoard.Claims = make(map[string]Claim)
+				}
+				memBoard.Claims[scope] = diskClaim
 			}
 		}
 	}

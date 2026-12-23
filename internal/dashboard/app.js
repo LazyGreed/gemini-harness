@@ -1305,7 +1305,7 @@
       '</div>';
     toast.querySelector("[data-toast-jump]").addEventListener("click", () => {
       setPage("teamboard");
-      const el = document.querySelector('[data-tb-seq="' + (msg.seq || 0) + '"]');
+      const el = document.querySelector('[data-tb-seq="' + (Number(msg.seq) || 0) + '"]');
       if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
       toast.remove();
     });

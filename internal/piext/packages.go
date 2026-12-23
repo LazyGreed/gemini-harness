@@ -141,6 +141,7 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 
 	pkgName := name
 	var destDir string
+	var existed bool
 	if pkgName != "" {
 		if err := validatePackageName(pkgName); err != nil {
 			return PackageInfo{}, err
@@ -149,6 +150,8 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 		if err != nil {
 			return PackageInfo{}, err
 		}
+		_, statErr := os.Lstat(destDir)
+		existed = statErr == nil
 		if err := installByKind(ctx, kind, normalizedSource, destDir, root); err != nil {
 			return PackageInfo{}, err
 		}
@@ -175,13 +178,22 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 				return PackageInfo{}, fmt.Errorf("piext: cannot install local package into itself: %s", srcAbs)
 			}
 		}
+		_, statErr := os.Lstat(destDir)
+		existed = statErr == nil
 		if err := swapStagingDir(stagingDir, destDir); err != nil {
 			return PackageInfo{}, err
 		}
 	}
 
+	rollback := func() {
+		if !existed && destDir != "" {
+			_ = os.RemoveAll(destDir)
+		}
+	}
+
 	manifest, err := readPackageManifest(root)
 	if err != nil {
+		rollback()
 		return PackageInfo{}, err
 	}
 	now := time.Now().UTC()
@@ -210,6 +222,7 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 		return manifest.Packages[i].Name < manifest.Packages[j].Name
 	})
 	if err := writePackageManifest(root, manifest); err != nil {
+		rollback()
 		return PackageInfo{}, err
 	}
 
@@ -527,11 +540,12 @@ func (m *Manager) detectPackageSource(source string) (kind string, normalized st
 		return PackageKindNPM, spec, nil
 	}
 
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "git://") {
+		return "", "", errors.New("piext: insecure git transport scheme not allowed; use https://, ssh://, or git@")
+	}
 	if strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "http://") ||
 		strings.HasPrefix(lower, "git@") ||
 		strings.HasPrefix(lower, "ssh://") ||
-		strings.HasPrefix(lower, "git://") ||
 		strings.HasSuffix(lower, ".git") {
 		return PackageKindGit, raw, nil
 	}

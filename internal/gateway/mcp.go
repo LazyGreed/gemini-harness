@@ -794,7 +794,10 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, call RPCMessag
 	if token, ok := extractProgressToken(params); ok && acceptsEventStream(r.Header.Values("Accept")) {
 		if flusher, canFlush := w.(http.Flusher); canFlush {
 			sse = newSSEResponder(w, flusher, token)
-			s.registerSSE(sse)
+			if !s.registerSSE(sse) {
+				rpcError(w, http.StatusTooManyRequests, call.ID, -32000, "Too many SSE streams")
+				return
+			}
 			defer s.unregisterSSE(sse)
 			ctx = WithProgressReporter(ctx, sse.emitProgress)
 		}
@@ -1018,7 +1021,7 @@ func (s *Server) readResource(w http.ResponseWriter, r *http.Request, call RPCMe
 			rpcError(w, http.StatusOK, call.ID, -32002, "Resource not found")
 			return
 		}
-		rpcError(w, http.StatusOK, call.ID, -32603, "Resource could not be read: "+err.Error())
+		rpcError(w, http.StatusOK, call.ID, -32603, err.Error())
 		return
 	}
 	rpcResult(w, call.ID, map[string]any{"contents": []map[string]string{
@@ -1080,7 +1083,7 @@ func (s *Server) listPrompts(w http.ResponseWriter, r *http.Request, call RPCMes
 	ctx := context.WithValue(r.Context(), principalKey{}, principal)
 	prompts, err := s.cfg.ListPrompts(ctx)
 	if err != nil {
-		rpcError(w, http.StatusOK, call.ID, -32603, "Prompts could not be listed: "+err.Error())
+		rpcError(w, http.StatusOK, call.ID, -32603, err.Error())
 		return
 	}
 	if prompts == nil {
@@ -1111,7 +1114,7 @@ func (s *Server) getPrompt(w http.ResponseWriter, r *http.Request, call RPCMessa
 			rpcError(w, http.StatusOK, call.ID, -32602, "Prompt not found: "+params.Name)
 			return
 		}
-		rpcError(w, http.StatusOK, call.ID, -32603, "Prompt could not be read: "+err.Error())
+		rpcError(w, http.StatusOK, call.ID, -32603, err.Error())
 		return
 	}
 	if res == nil {
@@ -1130,42 +1133,34 @@ type mcpNotifyState struct {
 	seq     uint64
 }
 
-var (
-	mcpNotifyMu    sync.Mutex
-	mcpNotifyBySrv = make(map[*Server]*mcpNotifyState)
-)
+const maxConcurrentSSEStreams = 64
 
 func (s *Server) notifyState() *mcpNotifyState {
-	mcpNotifyMu.Lock()
-	defer mcpNotifyMu.Unlock()
-	st := mcpNotifyBySrv[s]
-	if st == nil {
-		st = &mcpNotifyState{streams: make(map[*sseResponder]struct{})}
-		mcpNotifyBySrv[s] = st
-	}
-	return st
+	s.notifyOnce.Do(func() {
+		s.notify = &mcpNotifyState{streams: make(map[*sseResponder]struct{})}
+	})
+	return s.notify
 }
 
-func (s *Server) registerSSE(sse *sseResponder) {
+func (s *Server) registerSSE(sse *sseResponder) bool {
 	if s == nil || sse == nil {
-		return
+		return false
 	}
 	st := s.notifyState()
 	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.streams) >= maxConcurrentSSEStreams {
+		return false
+	}
 	st.streams[sse] = struct{}{}
-	st.mu.Unlock()
+	return true
 }
 
 func (s *Server) unregisterSSE(sse *sseResponder) {
 	if s == nil || sse == nil {
 		return
 	}
-	mcpNotifyMu.Lock()
-	st := mcpNotifyBySrv[s]
-	mcpNotifyMu.Unlock()
-	if st == nil {
-		return
-	}
+	st := s.notifyState()
 	st.mu.Lock()
 	delete(st.streams, sse)
 	st.mu.Unlock()
@@ -1190,7 +1185,10 @@ func (s *Server) serveSSEStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sse := newSSEResponder(w, flusher, nil)
-	s.registerSSE(sse)
+	if !s.registerSSE(sse) {
+		http.Error(w, "Too many SSE streams", http.StatusTooManyRequests)
+		return
+	}
 	defer func() {
 		sse.close()
 		s.unregisterSSE(sse)
@@ -1269,12 +1267,7 @@ func (s *Server) ToolsListChangedCount() uint64 {
 	if s == nil {
 		return 0
 	}
-	mcpNotifyMu.Lock()
-	st := mcpNotifyBySrv[s]
-	mcpNotifyMu.Unlock()
-	if st == nil {
-		return 0
-	}
+	st := s.notifyState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.seq

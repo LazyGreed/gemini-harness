@@ -468,7 +468,10 @@ func (c *Client) ensureBiDiSession(ctx context.Context) (*bidiSession, error) {
 	}
 	c.mu.Lock()
 	if c.bidi != nil && !c.bidi.isClosed() {
-		c.bidi.close()
+		existing = c.bidi
+		c.mu.Unlock()
+		sess.close()
+		return existing, nil
 	}
 	c.bidi = sess
 	c.mu.Unlock()
@@ -511,20 +514,20 @@ func bidiLaunchTimeout() time.Duration {
 	return d
 }
 
-// BiDiLaunchEnv returns a copy of baseEnv with MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 set once.
+// BiDiLaunchEnv returns a copy of baseEnv without forcing MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1.
 func BiDiLaunchEnv(baseEnv []string) []string {
 	return bidiLaunchEnv(baseEnv)
 }
 
 func bidiLaunchEnv(baseEnv []string) []string {
-	out := make([]string, 0, len(baseEnv)+1)
+	out := make([]string, 0, len(baseEnv))
 	for _, kv := range baseEnv {
 		if strings.HasPrefix(kv, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=") {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1")
+	return out
 }
 
 func (c *Client) launchBiDiBrowser(ctx context.Context, browserPref string, headless bool) (map[string]any, error) {
@@ -671,6 +674,12 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		rawURL := strings.TrimSpace(argutil.Str(args, "url", ""))
 		if rawURL == "" {
 			return nil, errors.New("url is required for navigate")
+		}
+		if rawURL != "about:blank" {
+			u, err := url.Parse(rawURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+				return nil, fmt.Errorf("unsupported navigate URL scheme %q (allowed: http, https, about:blank)", rawURL)
+			}
 		}
 		ctxID, err := sess.ensureContext(ctx, targetID)
 		if err != nil {
@@ -1039,6 +1048,9 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		if err != nil {
 			return nil, fmt.Errorf("decode screenshot: %w", err)
 		}
+		if len(rawBytes) == 0 {
+			return nil, errors.New("screenshot capture returned empty data")
+		}
 		if err := c.writeScreenshotFile(outPath, rawBytes); err != nil {
 			return nil, err
 		}
@@ -1069,8 +1081,13 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 		}
 		return map[string]any{"ok": true, "protocol": "bidi", "target_id": ctxID, "width": w, "height": h}, nil
 	case "console", "console_errors":
+		limit := argutil.Int(args, "limit", 0, 0, 1000)
+		clear := argutil.Bool(args, "clear", false)
 		sess.mu.Lock()
 		events := append([]ConsoleEvent(nil), sess.console...)
+		if clear {
+			sess.console = nil
+		}
 		sess.mu.Unlock()
 		if action == "console_errors" {
 			filtered := make([]ConsoleEvent, 0, len(events))
@@ -1080,6 +1097,9 @@ func (c *Client) callBiDi(ctx context.Context, action, targetID string, args map
 				}
 			}
 			events = filtered
+		}
+		if limit > 0 && len(events) > limit {
+			events = events[len(events)-limit:]
 		}
 		return map[string]any{"ok": true, "protocol": "bidi", "events": events, "count": len(events)}, nil
 	case "network":

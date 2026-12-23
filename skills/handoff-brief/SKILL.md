@@ -19,7 +19,7 @@ Forbidden:
 - <out-of-scope paths, schema breaks, or disallowed actions>
 
 Acceptance Commands:
-- <exact deterministic command, e.g. go test -race ./internal/workflow/...>
+- <exact deterministic command, e.g. go test -race ./test/workflow/...>
 ```
 
 ## Using with `task_manage/handoff`
@@ -37,7 +37,7 @@ Pass the structured fields directly; `gemini-harness` stores `session.brief` and
     "goal": "<concrete outcome>",
     "scope": ["internal/workflow/**"],
     "forbidden": ["do not modify go.mod", "do not change public MCP tool names"],
-    "acceptance_commands": ["go vet ./...", "go test -race ./internal/workflow/..."]
+    "acceptance_commands": ["go vet ./...", "go test -race ./test/workflow/..."]
   }
 }
 ```

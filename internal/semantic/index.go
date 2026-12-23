@@ -63,6 +63,7 @@ type Index struct {
 	graph      *graphIndex
 	symIdx     *symbolIndex
 
+	refreshMu sync.Mutex // serializes concurrent Refresh/RefreshPaths calls
 	writeMu   sync.Mutex // serializes statePath writes
 	saveMu    sync.Mutex // guards dirty, saveTimer, closed, logf
 	logf      func(format string, args ...any)
@@ -153,6 +154,8 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 	if err := ctx.Err(); err != nil {
 		return IndexStats{}, err
 	}
+	idx.refreshMu.Lock()
+	defer idx.refreshMu.Unlock()
 	start := time.Now()
 
 	idx.mu.RLock()
@@ -218,7 +221,7 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 			return nil
 		}
 
-		data, err := os.ReadFile(fullPath)
+		data, err := safefs.ReadFileNoFollow(fullPath, idx.maxFileBytes)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", rel, err)
 		}
@@ -294,6 +297,8 @@ func (idx *Index) RefreshPaths(ctx context.Context, paths []string) error {
 	if len(paths) == 0 {
 		return nil
 	}
+	idx.refreshMu.Lock()
+	defer idx.refreshMu.Unlock()
 
 	idx.mu.RLock()
 	nextFiles := make(map[string]*FileNode, len(idx.files))
@@ -311,12 +316,10 @@ func (idx *Index) RefreshPaths(ctx context.Context, paths []string) error {
 		if trimmed == "" {
 			continue
 		}
-		fullPath := trimmed
-		if !filepath.IsAbs(fullPath) {
-			fullPath = filepath.Join(idx.root, filepath.FromSlash(trimmed))
+		fullPath, err := safefs.ResolveConfined(idx.root, trimmed)
+		if err != nil {
+			continue
 		}
-		fullPath = filepath.Clean(fullPath)
-
 		relOS, err := filepath.Rel(idx.root, fullPath)
 		if err != nil || relOS == ".." || strings.HasPrefix(relOS, ".."+string(filepath.Separator)) || relOS == "." {
 			continue
@@ -369,7 +372,7 @@ func (idx *Index) RefreshPaths(ctx context.Context, paths []string) error {
 			continue
 		}
 
-		data, err := os.ReadFile(fullPath)
+		data, err := safefs.ReadFileNoFollow(fullPath, idx.maxFileBytes)
 		if err != nil {
 			return fmt.Errorf("semantic index read %s: %w", rel, err)
 		}

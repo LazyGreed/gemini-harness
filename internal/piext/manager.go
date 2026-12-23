@@ -142,10 +142,12 @@ func New(cfg Config) (*Manager, error) {
 
 	runtimeDir, err := os.MkdirTemp("", "piext-")
 	if err != nil {
+		closeCancel()
 		return nil, fmt.Errorf("piext: runtime directory: %w", err)
 	}
 	m.runtimeDir = runtimeDir
 	if err := m.writeHarness(); err != nil {
+		closeCancel()
 		_ = os.RemoveAll(runtimeDir)
 		return nil, err
 	}
@@ -156,6 +158,7 @@ func New(cfg Config) (*Manager, error) {
 
 	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		closeCancel()
 		_ = os.RemoveAll(runtimeDir)
 		return nil, fmt.Errorf("piext: loopback listener: %w", err)
 	}
@@ -243,12 +246,6 @@ func (m *Manager) Reload(ctx context.Context) error {
 			}
 		}
 		newPerms[ext.Name] = perms
-		m.mu.Lock()
-		if m.livePerm == nil {
-			m.livePerm = map[string]Permissions{}
-		}
-		m.livePerm[ext.Name] = perms
-		m.mu.Unlock()
 
 		status := ExtensionStatus{
 			Name:        ext.Name,
@@ -314,10 +311,6 @@ func (m *Manager) Reload(ctx context.Context) error {
 		status.SocketPath = side.socketPath
 		newSides[ext.Name] = side
 		statuses = append(statuses, status)
-	}
-
-	for _, side := range old {
-		side.shutdown()
 	}
 
 	tools := map[string]*sidecar{}
@@ -423,6 +416,11 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.extensions = statuses
 	m.warnings = dedupeHookWarnings(append(discoveryWarnings, toolWarnings...))
 	m.skills = m.discoverSkills()
+	for extName := range m.extMu {
+		if _, active := newSides[extName]; !active {
+			delete(m.extMu, extName)
+		}
+	}
 	m.restarts = map[string]*restartTracker{}
 	m.reloads++
 	reloadNum := m.reloads
@@ -430,6 +428,9 @@ func (m *Manager) Reload(ctx context.Context) error {
 	warningCount := len(m.warnings)
 	m.mu.Unlock()
 
+	for _, side := range old {
+		side.shutdown()
+	}
 	for _, side := range newSides {
 		m.watchSidecar(side)
 	}
@@ -721,7 +722,12 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 		return nil, startErr
 	}
 
-	qStore := m.QuarantineStore()
+	qStore, err := m.reloadQuarantineStore()
+	if err != nil {
+		newSide.shutdown()
+		m.unbindToken(newSide.token)
+		return nil, err
+	}
 	approvedTools := make([]ToolSpec, 0, len(newSide.tools))
 	restartedQTools := map[string]quarantinedEntry{}
 	restartedQWarnings := []HookWarning{}

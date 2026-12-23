@@ -139,11 +139,13 @@ func validateFetchTarget(ctx context.Context, u *url.URL, loopbackOnly bool) err
 	}
 	host := strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
 	if _, err := netip.ParseAddr(host); err != nil {
-		if ips, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host); lookupErr == nil {
-			for _, addr := range ips {
-				if !netguard.IsLoopbackIP(addr) {
-					return fmt.Errorf("web_fetch: host %q resolved to non-loopback address %q: %w", host, addr.String(), netguard.ErrNonLoopback)
-				}
+		ips, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if lookupErr != nil {
+			return fmt.Errorf("web_fetch: resolve loopback host %q: %w", host, lookupErr)
+		}
+		for _, addr := range ips {
+			if !netguard.IsLoopbackIP(addr) {
+				return fmt.Errorf("web_fetch: host %q resolved to non-loopback address %q: %w", host, addr.String(), netguard.ErrNonLoopback)
 			}
 		}
 	}

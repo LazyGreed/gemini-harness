@@ -153,8 +153,11 @@ func (m *Manager) Stop() error {
 		return errors.New("job manager is closed")
 	}
 	m.stopped = true
-	m.epoch++
-	epochErr := m.store.writeEpoch(m.epoch)
+	next := m.epoch + 1
+	epochErr := m.store.writeEpoch(next)
+	if epochErr == nil {
+		m.epoch = next
+	}
 	m.stopErr = errors.Join(epochErr, m.enforceStop())
 	m.notify()
 	return m.stopErr
@@ -188,10 +191,12 @@ func (m *Manager) ResetStop() error {
 		m.unclean, m.stopDurable = true, false
 		return fmt.Errorf("clear emergency stop: %w", err)
 	}
-	m.epoch++
-	if err := m.store.writeEpoch(m.epoch); err != nil {
+	next := m.epoch + 1
+	if err := m.store.writeEpoch(next); err != nil {
+		m.unclean, m.stopDurable = true, false
 		return fmt.Errorf("persist admission epoch: %w", err)
 	}
+	m.epoch = next
 	m.stopped, m.stopDurable, m.unclean = false, false, false
 	m.notify()
 	return nil

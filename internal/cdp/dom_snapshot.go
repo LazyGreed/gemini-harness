@@ -300,15 +300,19 @@ func buildDOMSnapshotResponse(protocol, targetID, projectID string, raw any) map
 	snap := normalizeDOMSnapshot(raw)
 	var scanner untrustedTextScanner
 	scanner.scan(snap.Title)
+	scanner.scan(snap.URL)
 	scanner.scan(snap.Text)
 	for i := range snap.Headings {
 		scanner.scan(snap.Headings[i].Text)
 	}
 	for i := range snap.Controls {
 		scanner.scan(snap.Controls[i].Text)
+		scanner.scan(snap.Controls[i].Name)
+		scanner.scan(snap.Controls[i].ID)
 	}
 	for i := range snap.Links {
 		scanner.scan(snap.Links[i].Text)
+		scanner.scan(snap.Links[i].Href)
 	}
 	notice := scanner.finish("dom_snapshot")
 	return withProjectID(map[string]any{

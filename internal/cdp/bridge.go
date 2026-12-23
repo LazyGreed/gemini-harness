@@ -199,6 +199,10 @@ func (h *BridgeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	if h.ws != nil {
+		for id, ch := range h.pending {
+			ch <- bridgeResponse{Err: errors.New("browser extension reconnected")}
+			delete(h.pending, id)
+		}
 		h.ws.close()
 	}
 	h.ws = ws

@@ -403,6 +403,7 @@ func validateClickValues(args map[string]any, clickShapes map[string]ArgumentSha
 			allowed, _ := shape["enum"].([]any)
 			if key == "button" || key == "delivery_mode" {
 				value = strings.ToLower(value)
+				args[key] = value
 			}
 			if value != "" && !slices.Contains(allowed, any(value)) {
 				return fmt.Errorf("invalid %s %q, expected one of %v", key, args[key], allowed)

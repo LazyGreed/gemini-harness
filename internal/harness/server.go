@@ -163,7 +163,7 @@ func (app *Application) readResourceRaw(ctx context.Context, uri string) (string
 	if strings.HasPrefix(uri, "harness://skill/") {
 		rawName := strings.TrimPrefix(uri, "harness://skill/")
 		name, err := url.PathUnescape(rawName)
-		if err != nil || name == "" || strings.Contains(name, "/") {
+		if err != nil || name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
 			return "", fmt.Errorf("invalid skill resource %q: %w", uri, os.ErrNotExist)
 		}
 		res, err := app.workflow.Call(ctx, "skill_manage", map[string]any{"action": "read", "name": name})

@@ -11,6 +11,10 @@ on:
       - internal/cua/cua_catalog.json
       - internal/workflow/adaptive_workflow.md
       - 'extensions/browser-bridge/**'
+      - 'skills/**'
+      - 'docs/**'
+      - config.example.toml
+      - install.sh
       - go.mod
       - go.sum
       - .github/workflows/ci.yml
@@ -23,6 +27,10 @@ on:
       - internal/cua/cua_catalog.json
       - internal/workflow/adaptive_workflow.md
       - 'extensions/browser-bridge/**'
+      - 'skills/**'
+      - 'docs/**'
+      - config.example.toml
+      - install.sh
       - go.mod
       - go.sum
       - .github/workflows/ci.yml

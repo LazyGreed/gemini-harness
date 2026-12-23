@@ -260,6 +260,9 @@ func handleStdioPayload(ctx context.Context, srv *Server, trimmed []byte) ([]byt
 		if err := json.Unmarshal(trimmed, &rawBatch); err != nil || len(rawBatch) == 0 {
 			return marshalRPCError(nil, -32600, "Invalid JSON-RPC request"), true
 		}
+		if len(rawBatch) > 64 {
+			return marshalRPCError(nil, -32600, "Batch request exceeds limit of 64"), true
+		}
 		responses := make([]json.RawMessage, 0, len(rawBatch))
 		for _, item := range rawBatch {
 			if resp, ok := dispatchStdioMessage(ctx, srv, item); ok {
@@ -351,6 +354,9 @@ func proxyStdioPayload(ctx context.Context, client *http.Client, endpoint, beare
 		var rawBatch []json.RawMessage
 		if err := json.Unmarshal(trimmed, &rawBatch); err != nil || len(rawBatch) == 0 {
 			return writeStdioLine(w, marshalRPCError(nil, -32600, "Invalid JSON-RPC request"))
+		}
+		if len(rawBatch) > 64 {
+			return writeStdioLine(w, marshalRPCError(nil, -32600, "Batch request exceeds limit of 64"))
 		}
 		responses := make([]json.RawMessage, 0, len(rawBatch))
 		for _, item := range rawBatch {

@@ -9,6 +9,8 @@ import (
 	"go/token"
 	"strconv"
 	"strings"
+
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 type extractedFile struct {
@@ -221,9 +223,5 @@ func sourceLine(lines []string, line int) string {
 	if line < 1 || line > len(lines) {
 		return ""
 	}
-	s := strings.TrimSpace(lines[line-1])
-	if len(s) > 160 {
-		return s[:160]
-	}
-	return s
+	return safefs.TruncateUTF8(strings.TrimSpace(lines[line-1]), 160)
 }

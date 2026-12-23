@@ -19,6 +19,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/lsp"
 	"github.com/LazyGreed/gemini-harness/internal/piext"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // RunWorkflow executes a workflow command inside a confined checkout.
@@ -591,7 +592,7 @@ func (app *Application) handoffRuntimeSubsystems(ctx context.Context, full bool,
 				for _, t := range st.Tools {
 					desc := t.Description
 					if len(desc) > 120 {
-						desc = desc[:117] + "..."
+						desc = safefs.TruncateUTF8(desc, 117) + "..."
 					}
 					compactTools = append(compactTools, piext.ToolSpec{
 						Name:        t.Name,

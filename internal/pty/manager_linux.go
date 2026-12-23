@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -328,7 +329,13 @@ func (m *Manager) open(ctx context.Context, args map[string]any) (any, error) {
 		return nil, err
 	}
 
-	id := newID()
+	id, err := newID()
+	if err != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = master.Close()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("generate pty session id: %w", err)
+	}
 	s := &session{
 		id:        id,
 		name:      name,
@@ -537,7 +544,24 @@ func (m *Manager) read(ctx context.Context, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	cursor := int64(argutil.Int(args, "cursor", 0, 0, 1<<30))
+	var cursor int64
+	if raw, ok := args["cursor"]; ok {
+		switch v := raw.(type) {
+		case int:
+			cursor = int64(v)
+		case int64:
+			cursor = v
+		case float64:
+			cursor = int64(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				cursor = n
+			}
+		}
+		if cursor < 0 {
+			cursor = 0
+		}
+	}
 	maxBytes := argutil.Int(args, "max_bytes", defaultReadBytes, 256, maxReadBytes)
 	stripANSI := argutil.Bool(args, "strip_ansi", true)
 	waitMS := argutil.Int(args, "wait_ms", 200, 0, 10000)
@@ -1066,8 +1090,10 @@ func openPTY(cols, rows int) (*os.File, *os.File, error) {
 	return master, slave, nil
 }
 
-func newID() string {
+func newID() (string, error) {
 	var b [6]byte
-	_, _ = rand.Read(b[:])
-	return "pty_" + hex.EncodeToString(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "pty_" + hex.EncodeToString(b[:]), nil
 }

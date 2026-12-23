@@ -332,6 +332,9 @@ func readTaskEvidence(dir *os.File, name string) (evidence, error) {
 }
 
 func (m *Manager) listEvidence(taskID string, limit int) ([]evidence, error) {
+	if limit <= 0 {
+		return []evidence{}, nil
+	}
 	rows := make([]evidence, 0, limit)
 	dir, err := privateDir(filepath.Join(m.private, evidenceDirName), false)
 	if os.IsNotExist(err) {
@@ -354,10 +357,16 @@ func (m *Manager) listEvidence(taskID string, limit int) ([]evidence, error) {
 		if err != nil {
 			return nil, err
 		}
-		var row evidence
-		err = json.NewDecoder(io.LimitReader(f, maxEvidenceBytes)).Decode(&row)
+		raw, err := io.ReadAll(io.LimitReader(f, maxEvidenceBytes+1))
 		f.Close()
 		if err != nil {
+			return nil, fmt.Errorf("read desktop evidence %s: %w", name, err)
+		}
+		if len(raw) > maxEvidenceBytes {
+			return nil, fmt.Errorf("read desktop evidence %s: exceeds size limit", name)
+		}
+		var row evidence
+		if err := json.Unmarshal(raw, &row); err != nil {
 			return nil, fmt.Errorf("read desktop evidence %s: %w", name, err)
 		}
 		if taskID == "" || row.TaskID == taskID {
@@ -420,7 +429,7 @@ func screenshot(data string, maxWidth, quality int) ([]byte, int, int, error) {
 		return nil, 0, 0, err
 	}
 	width, height := config.Width, config.Height
-	if width > maxWidth {
+	if maxWidth > 0 && width > maxWidth {
 		height = max(1, (height*maxWidth+width/2)/width)
 		width = maxWidth
 		scaled := image.NewRGBA(image.Rect(0, 0, width, height))

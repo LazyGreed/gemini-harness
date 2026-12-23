@@ -169,8 +169,8 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |
 | **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0010`). |
 | **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and compatibility verifier for `.pi` packages. |
-| **[v0.4.x Migration Guide](docs/migration-v0.4.md)** | Breaking change: default `execution_mode = "sandbox"` (Bubblewrap + seccomp), disabled host/desktop/codemode ops, and `execution_mode = "host"` opt-in. |
-| **[v0.3.1 Migration Guide](docs/migration-v0.3.1.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |
+| **[v0.4.x Migration Guide](docs/migration-sandbox-mode.md)** | Breaking change: default `execution_mode = "sandbox"` (Bubblewrap + seccomp), disabled host/desktop/codemode ops, and `execution_mode = "host"` opt-in. |
+| **[v0.3.1 Migration Guide](docs/migration-control-center.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |
 | **[Local Benchmarks](docs/bench.md)** | Local MCP latency, payload-size, and throughput benchmark driver (`gemini-harness bench`). |
 | **[Roadmap](docs/roadmap.md)** | Completed milestones and planned engineering priorities. |
 | **[Configuration Template](config.example.toml)** | Starter `.harness/config.toml` template. |

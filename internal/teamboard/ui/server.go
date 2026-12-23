@@ -311,7 +311,7 @@ func (s *Server) handleMeta(w http.ResponseWriter) {
 		"default_board":   s.provider.DefaultBoard(),
 		"profiles":        s.provider.Profiles(),
 		"capabilities": Capabilities{
-			Post:         hasOp,
+			Post:         s.poster != nil,
 			RevokeClaim:  hasOp,
 			RevokeMember: hasOp,
 			AddMember:    hasOp,

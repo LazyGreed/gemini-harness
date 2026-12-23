@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -236,7 +237,7 @@ func (c *Client) writeScreenshotFile(fullPath string, data []byte) error {
 			return err
 		}
 		var err error
-		dirFD, err = os.Open(dirPath)
+		dirFD, err = os.OpenFile(dirPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
 		}
@@ -453,18 +454,21 @@ func (c *Client) SetURL(cdpURL string) error {
 	if err := ValidateLoopbackURL(cdpURL); err != nil {
 		return err
 	}
+	normalized := strings.TrimRight(cdpURL, "/")
 	var toClose map[string]*targetSession
 	var browserToClose *targetSession
 	c.mu.Lock()
-	if c.cdpURL != strings.TrimRight(cdpURL, "/") {
-		toClose = c.sessions
-		c.sessions = make(map[string]*targetSession)
-		browserToClose = c.browserSess
-		c.browserSess = nil
-		c.projectContexts = make(map[string]string)
-		c.projectTargets = make(map[string]string)
+	if c.cdpURL == normalized {
+		c.mu.Unlock()
+		return nil
 	}
-	c.cdpURL = strings.TrimRight(cdpURL, "/")
+	toClose = c.sessions
+	c.sessions = make(map[string]*targetSession)
+	browserToClose = c.browserSess
+	c.browserSess = nil
+	c.projectContexts = make(map[string]string)
+	c.projectTargets = make(map[string]string)
+	c.cdpURL = normalized
 	c.mu.Unlock()
 	for _, s := range toClose {
 		s.close()
@@ -840,6 +844,12 @@ func (c *Client) callNavigate(ctx context.Context, targetID, projectID string, a
 	if targetURL == "" {
 		return nil, errors.New("url is required for navigate")
 	}
+	if targetURL != "about:blank" {
+		u, err := url.Parse(targetURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("unsupported navigate URL scheme %q (allowed: http, https, about:blank)", targetURL)
+		}
+	}
 	if err := c.ensureConnected(ctx); err != nil {
 		return nil, err
 	}
@@ -973,7 +983,10 @@ func (c *Client) callScreenshot(ctx context.Context, targetID, projectID string,
 	outPath := strings.TrimSpace(argutil.Str(args, "path", ""))
 	inlineImage := argutil.Bool(args, "inline_image", false)
 	var fullPath, displayPath string
-	if outPath != "" && c.root != "" {
+	if outPath != "" {
+		if c.root == "" {
+			return nil, errors.New("screenshot output path requires a configured workspace root")
+		}
 		var err error
 		fullPath, displayPath, err = c.resolveScreenshotPath(outPath)
 		if err != nil {

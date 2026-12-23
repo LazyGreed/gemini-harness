@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -141,6 +143,27 @@ func emptyState() OAuthState {
 		Limits:  make(map[string]AttemptWindow),
 		DCRPeer: make(map[string]AttemptWindow),
 	}
+}
+
+func (s OAuthState) clone() OAuthState {
+	out := s
+	if s.Clients != nil {
+		out.Clients = make(map[string]ClientRecord, len(s.Clients))
+		for k, v := range s.Clients {
+			v.Redirects = slices.Clone(v.Redirects)
+			v.Grants = slices.Clone(v.Grants)
+			out.Clients[k] = v
+		}
+	}
+	out.Pending = maps.Clone(s.Pending)
+	out.Codes = maps.Clone(s.Codes)
+	out.Access = maps.Clone(s.Access)
+	out.Refresh = maps.Clone(s.Refresh)
+	out.RotatedRefresh = maps.Clone(s.RotatedRefresh)
+	out.Limits = maps.Clone(s.Limits)
+	out.DCRPeer = maps.Clone(s.DCRPeer)
+	out.RevocationRetries = maps.Clone(s.RevocationRetries)
+	return out
 }
 
 func (s *OAuthState) prune(now int64) {
@@ -380,7 +403,7 @@ func (s *store) load() (OAuthState, error) {
 			s.cacheInfo.ModTime().Equal(info.ModTime()) &&
 			s.cacheInfo.Size() == info.Size() &&
 			s.cacheInfo.Mode() == info.Mode() {
-			cached := s.cached
+			cached := s.cached.clone()
 			s.cacheMu.Unlock()
 			return cached, nil
 		}
@@ -392,7 +415,7 @@ func (s *store) load() (OAuthState, error) {
 		return OAuthState{}, err
 	}
 	s.cacheMu.Lock()
-	s.cached = data
+	s.cached = data.clone()
 	s.cacheInfo = fileInfo
 	s.hasCache = true
 	s.cacheMu.Unlock()

@@ -433,11 +433,65 @@ func (r *Runner) searchTools(query string) []ToolSpec {
 	return matches
 }
 
+func filterBaseEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	hasPath := false
+	for _, entry := range base {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq || key == "" {
+			continue
+		}
+		if isSensitiveCodemodeEnvKey(key) {
+			continue
+		}
+		if key == "PATH" {
+			hasPath = true
+		}
+		out = append(out, entry)
+	}
+	if !hasPath {
+		out = append(out, "PATH=/usr/local/bin:/usr/bin:/bin")
+	}
+	return out
+}
+
+func isSensitiveCodemodeEnvKey(key string) bool {
+	k := strings.ToUpper(strings.TrimSpace(key))
+	switch k {
+	case "", "LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "PROMPT_COMMAND",
+		"SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO":
+		return true
+	}
+	for _, prefix := range []string{
+		"GEMINI_", "MCP_", "HARNESS_", "NIGHTCORD_", "CUA_",
+		"AWS_", "AZURE_", "GCP_", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_",
+		"OPENAI_", "ANTHROPIC_", "HUGGING_FACE_", "HF_TOKEN",
+		"GITHUB_", "GH_TOKEN", "GITLAB_", "BITBUCKET_",
+		"NPM_TOKEN", "PYPI_", "CARGO_REGISTRY_TOKEN", "DOCKER_", "KUBECONFIG",
+		"STRIPE_", "TWILIO_", "SLACK_", "DISCORD_", "TELEGRAM_",
+	} {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	for _, sub := range []string{
+		"SECRET", "TOKEN", "PASSWORD", "PASSWD",
+		"API_KEY", "APIKEY", "PRIVATE_KEY", "CREDENTIAL",
+		"AUTH", "COOKIE", "SESSION", "SIGNING", "ENCRYPTION",
+		"BEARER", "OAUTH", "ACCESS_KEY", "DATABASE_URL", "DSN",
+	} {
+		if strings.Contains(k, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runner) buildCommand(runCtx context.Context, opts callOptions, rpcURL, token string) *exec.Cmd {
 	cmd := exec.CommandContext(runCtx, opts.runtime, opts.evalFlag, opts.harness)
 	cmd.Dir = r.root
 	cmd.Stdin = strings.NewReader(opts.code)
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(filterBaseEnv(os.Environ()),
 		rpcURLEnv+"="+rpcURL,
 		rpcTokenEnv+"="+token,
 	)

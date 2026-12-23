@@ -23,7 +23,9 @@
   };
 
   // Per-page secret channel token so arbitrary frames cannot spoof console events.
-  const token = "gh-console-" + Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+  const tokenBytes = new Uint8Array(16);
+  crypto.getRandomValues(tokenBytes);
+  const token = "gh-console-" + Array.from(tokenBytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
   window.addEventListener("message", (ev) => {
     if (ev.source !== window) return;

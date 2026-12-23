@@ -15,6 +15,8 @@ import (
 // without CDP calls before being automatically reaped. A non-positive duration
 // disables idle reaping.
 func (c *Client) SetIdleTimeout(d time.Duration) {
+	c.launchMu.Lock()
+	defer c.launchMu.Unlock()
 	c.stopReaper()
 	c.mu.Lock()
 	c.idleTimeout = d
@@ -127,6 +129,12 @@ func (c *Client) stopReaper() {
 }
 
 func (c *Client) closeInternal(markClosed bool) error {
+	c.launchMu.Lock()
+	defer c.launchMu.Unlock()
+	return c.closeInternalLocked(markClosed)
+}
+
+func (c *Client) closeInternalLocked(markClosed bool) error {
 	c.mu.Lock()
 	if markClosed {
 		c.closed = true
@@ -278,7 +286,7 @@ func (c *Client) launchBrowser(ctx context.Context) (any, error) {
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
-			_ = c.closeInternal(false)
+			_ = c.closeInternalLocked(false)
 			return nil, ctx.Err()
 		}
 		if snap := c.Snapshot(ctx); snap.Connected {
@@ -296,12 +304,12 @@ func (c *Client) launchBrowser(ctx context.Context) (any, error) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			_ = c.closeInternal(false)
+			_ = c.closeInternalLocked(false)
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	_ = c.closeInternal(false)
+	_ = c.closeInternalLocked(false)
 	return nil, fmt.Errorf("cdp: browser did not become ready on %s within 8s", base)
 }
 

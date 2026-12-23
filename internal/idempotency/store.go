@@ -506,6 +506,8 @@ func (s *Store) persistLocked(key string, res any, reqHash string, expiresAt, no
 	if err != nil {
 		return fmt.Errorf("marshal wal record: %w", err)
 	}
+	_, lstatErr := os.Lstat(s.walPath)
+	created := errors.Is(lstatErr, os.ErrNotExist)
 	f, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open wal for append: %w", err)
@@ -515,6 +517,11 @@ func (s *Store) persistLocked(key string, res any, reqHash string, expiresAt, no
 	closeErr := f.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return fmt.Errorf("write wal record: %w", err)
+	}
+	if created {
+		if err := safefs.SyncDir(filepath.Dir(s.walPath)); err != nil {
+			return fmt.Errorf("sync wal dir: %w", err)
+		}
 	}
 	s.walLines++
 	if s.walLines > 2*s.maxEntries {

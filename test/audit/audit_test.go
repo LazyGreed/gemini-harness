@@ -121,3 +121,40 @@ func TestAuditRecoverTruncatesTornTailIdempotently(t *testing.T) {
 		t.Fatalf("unexpected entries after Recover: %+v", entries)
 	}
 }
+
+func TestAuditRecoverSkipsBlankLinesWithoutTruncating(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	log := audit.New(path, 1<<20)
+	if err := log.WriteDurable("event_one", "tool_a", true, time.Now(), 10); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\n   \t\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.WriteDurable("event_two", "tool_b", true, time.Now(), 20); err != nil {
+		t.Fatal(err)
+	}
+
+	truncated, err := log.Recover()
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if truncated != 0 {
+		t.Fatalf("Recover truncated %d bytes on stray blank lines, want 0", truncated)
+	}
+	entries, err := log.Recent(10)
+	if err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Event != "event_two" || entries[1].Event != "event_one" {
+		t.Fatalf("blank line caused Recover to drop valid entries: %+v", entries)
+	}
+}

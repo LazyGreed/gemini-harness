@@ -236,7 +236,12 @@ ready:
 		})
 	}
 	s.warnings = dedupeHookWarnings(s.warnings)
-	if ready.Port > 0 {
+	if ready.Port != 0 {
+		if ready.Port < 1 || ready.Port > 65535 {
+			s.shutdown()
+			m.unbindToken(s.token)
+			return nil, fmt.Errorf("invalid extension sidecar port: %d", ready.Port)
+		}
 		s.baseURL = fmt.Sprintf("http://127.0.0.1:%d/rpc", ready.Port)
 	}
 	return s, nil
@@ -823,7 +828,6 @@ func entrySize(entry os.DirEntry) int64 {
 // ResolvePath confines extension filesystem access to the workspace and the
 // extension's own directory. Relative paths resolve against the workspace.
 func (m *Manager) ResolvePath(extName, raw string, forWrite bool) (string, error) {
-	_ = forWrite
 	if strings.TrimSpace(raw) == "" {
 		raw = "."
 	}
@@ -838,6 +842,9 @@ func (m *Manager) ResolvePath(extName, raw string, forWrite bool) (string, error
 		m.mu.RUnlock()
 		if ok {
 			if resolved, err := safefs.ResolveConfined(filepath.Dir(s.ext.Path), raw); err == nil {
+				if forWrite {
+					return "", errors.New("extension directory is read-only")
+				}
 				return resolved, nil
 			}
 		}

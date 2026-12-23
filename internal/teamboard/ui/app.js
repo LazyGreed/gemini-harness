@@ -363,7 +363,10 @@
 
   function scrollToMessage(seq) {
     if (!seq) return;
-    const el = document.querySelector(`.msg-row[data-seq="${seq}"]`);
+    const escaped = (window.CSS && typeof window.CSS.escape === "function")
+      ? window.CSS.escape(String(seq))
+      : String(seq).replace(/["\\]/g, "\\$&");
+    const el = document.querySelector(`.msg-row[data-seq="${escaped}"]`);
     if (!el) return;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     el.classList.add("highlight-flash");

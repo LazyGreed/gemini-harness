@@ -59,6 +59,9 @@ type Server struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]map[*inflightRequest]struct{}
+
+	notifyOnce sync.Once
+	notify     *mcpNotifyState
 }
 
 func New(cfg Config) (*Server, error) {

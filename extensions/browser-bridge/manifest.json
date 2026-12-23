@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Gemini Harness Browser Bridge",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Loopback WebSocket bridge letting Gemini Harness inspect and control open LibreWolf/Firefox tabs without relaunching.",
   "permissions": [
     "tabs",

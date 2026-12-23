@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // EnvPrefix is the environment variable prefix for configuration overrides.
@@ -335,16 +336,26 @@ func Write(cfg Config, path string, overwrite bool) error {
 	}
 	defer os.Remove(file.Name())
 	encodeErr := toml.NewEncoder(file).Encode(cfg)
-	if err := errors.Join(encodeErr, file.Close()); err != nil {
+	var syncErr error
+	if encodeErr == nil {
+		syncErr = file.Sync()
+	}
+	if err := errors.Join(encodeErr, syncErr, file.Close()); err != nil {
 		return err
 	}
 	if overwrite {
-		return os.Rename(file.Name(), path)
+		if err := os.Rename(file.Name(), path); err != nil {
+			return err
+		}
+		return safefs.SyncDir(filepath.Dir(path))
 	}
-	if err := os.Link(file.Name(), path); !errors.Is(err, os.ErrExist) {
+	if err := os.Link(file.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
 		return err
 	}
-	return nil
+	return safefs.SyncDir(filepath.Dir(path))
 }
 
 // RenderDefaultTOML formats the lean default config.toml using the resolved user workspace_root.
@@ -403,14 +414,24 @@ func WriteDefault(cfg Config, path string, overwrite bool) error {
 	}
 	defer os.Remove(file.Name())
 	_, writeErr := file.WriteString(RenderDefaultTOML(cfg))
-	if err := errors.Join(writeErr, file.Close()); err != nil {
+	var syncErr error
+	if writeErr == nil {
+		syncErr = file.Sync()
+	}
+	if err := errors.Join(writeErr, syncErr, file.Close()); err != nil {
 		return err
 	}
 	if overwrite {
-		return os.Rename(file.Name(), path)
+		if err := os.Rename(file.Name(), path); err != nil {
+			return err
+		}
+		return safefs.SyncDir(filepath.Dir(path))
 	}
-	if err := os.Link(file.Name(), path); !errors.Is(err, os.ErrExist) {
+	if err := os.Link(file.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
 		return err
 	}
-	return nil
+	return safefs.SyncDir(filepath.Dir(path))
 }

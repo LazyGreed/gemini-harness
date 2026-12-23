@@ -951,6 +951,8 @@ func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mod
 		if err != nil || digest(curData) != expectedSHA256 {
 			return safefs.ErrConcurrentModification
 		}
+	} else if !original.ModTime().Equal(current.ModTime()) {
+		return safefs.ErrConcurrentModification
 	}
 	if err := syscall.Renameat(int(staging.Fd()), name, int(parent.Fd()), base); err != nil {
 		return err
@@ -1269,7 +1271,7 @@ func (e *Engine) externalFileChange(ctx context.Context, name, abs string, a *ar
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	info, statErr := os.Stat(abs)
+	info, statErr := os.Lstat(abs)
 	created := errors.Is(statErr, os.ErrNotExist)
 	if statErr != nil && (!created || cfg.editing) {
 		return nil, statErr
@@ -1281,6 +1283,9 @@ func (e *Engine) externalFileChange(ctx context.Context, name, abs string, a *ar
 		if info.IsDir() {
 			return nil, errors.New("target path is a directory")
 		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, errors.New("target path must be a regular file")
+		}
 		mode = info.Mode().Perm()
 	} else {
 		s := safefs.FileStamp{Existed: false}
@@ -1290,7 +1295,7 @@ func (e *Engine) externalFileChange(ctx context.Context, name, abs string, a *ar
 		if created {
 			return nil, errors.New("optimistic lock failed: file does not exist")
 		}
-		data, err := os.ReadFile(abs)
+		data, err := safefs.ReadFileNoFollow(abs, maxFileSize)
 		if err != nil {
 			return nil, err
 		}
@@ -1304,9 +1309,11 @@ func (e *Engine) externalFileChange(ctx context.Context, name, abs string, a *ar
 		stamp = &s
 		original = string(data)
 	} else if !created && info.Size() <= maxFileSize {
-		if s, sErr := safefs.StampFile(abs, maxFileSize); sErr == nil {
-			stamp = &s
+		s, sErr := safefs.StampFile(abs, maxFileSize)
+		if sErr != nil {
+			return nil, sErr
 		}
+		stamp = &s
 	}
 	text := cfg.text
 	var count int

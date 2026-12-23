@@ -25,7 +25,7 @@
 
 # Architectural RFC Governance
 
-- All changes MUST comply with the accepted RFCs in `docs/rfcs/README.md` (`RFC-0001` through `RFC-0008`):
+- All changes MUST comply with the accepted RFCs in `docs/rfcs/README.md` (`RFC-0001` through `RFC-0010`):
   - **RFC-0001** *(partially superseded by RFC-0008)*: `.harness/private` (`0600`/`0700`), read-only `auth show`, default rule-based in-memory secret masking (`enable_secret_masking`), and loopback-only discipline remain active; Invariant #1 (pure host default) is superseded by `RFC-0008`.
   - **RFC-0002**: 6 top-level MCP tools, 35-op core catalog (including `team_board`), strict `project_id` scoping (`file_edit(edits[])`, `codemode`, `semantic_nav`), `MERGE_HEAD` commit handling, no re-adding `account_continuation`.
   - **RFC-0003** *(amended by RFC-0007, RFC-0008)*: 40-key canonical Go config schema (34 active keys; legacy desktop keys hidden when desktop disabled or in sandbox mode) in `internal/config/schema.go` driving the embedded Control Center (6 core pages + optional 7th `Team Board` tab; no UI drift, no env/CLI persistence, no silent restarts).
@@ -34,4 +34,6 @@
   - **RFC-0006**: Stdlib-first single binary, `Setpgid` job teardown, `--version` LSP probing.
   - **RFC-0007**: Peer-to-peer `team_board` op (preserving the 6-tool MCP surface), standalone `gemini-harness teamboard` host subcommand, `.harness/private/teamboard-profiles.json` (`0600`) credential profiles, atomic claims/leases, bounded `wait_sec <= 15s` outside `Dispatcher.reads`, and optional 7th Control Center tab.
   - **RFC-0008**: Default `execution_mode = "sandbox"` (Bubblewrap `bwrap` + seccomp BPF blocking `AF_UNIX`/`io_uring`, workspace-root path confinement), explicit opt-in `"host"`, restart-required `execution_mode` (`GEMINI_HARNESS_EXECUTION_MODE`), desktop/CUA hard-disabled in sandbox mode (`browser_cdp` sole browser path), `piext` allowed as unsandboxed host sidecar (`sandboxed: false`), `codemode` host-only, `machine_route` fail-closed (`allow_machine_route = false`).
+  - **RFC-0009**: Multi-client OAuth 2.1 allowlist (Google, ChatGPT, Claude, RFC 8252 loopback DCR with PKCE `S256`), Streamable HTTP (`GET`/`POST`/`DELETE /mcp`) + `stdio` transport parity, and read-only `client` CLI secret hygiene.
+  - **RFC-0010**: Stdlib-only SHA-256 contract pinning (`.harness/private/contract-pins.json`, `0600`) and rug-pull quarantine for Pi extensions (`internal/piext`) and discovered skills (`internal/workflow`), with host-CLI approval only.
 - Any change that intentionally reverses an accepted RFC invariant MUST add a superseding RFC in `docs/rfcs/` first.

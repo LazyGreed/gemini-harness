@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,18 +153,12 @@ func SnapshotEditBackups(workspaceRoot string, paths []string, hostMode bool) ([
 		if info.Size() > MaxEditBackupBytes {
 			continue
 		}
-		f, err := os.Open(abs)
+		raw, err := safefs.ReadFileNoFollow(abs, MaxEditBackupBytes)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("backup open %s: %w", p, err))
-			continue
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(f, MaxEditBackupBytes+1))
-		closeErr := f.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
+			if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "exceeds ") {
+				continue
+			}
 			errs = append(errs, fmt.Errorf("backup read %s: %w", p, err))
-			continue
-		}
-		if len(raw) > MaxEditBackupBytes {
 			continue
 		}
 		backups = append(backups, FileBackup{
@@ -190,6 +183,9 @@ func RestoreEditBackups(backups []FileBackup) error {
 				cur, err := safefs.StampFile(b.absPath(), MaxEditBackupBytes)
 				if err != nil {
 					errs = append(errs, fmt.Errorf("verify %s before rollback remove: %w", b.Rel, err))
+					continue
+				}
+				if !cur.Existed {
 					continue
 				}
 				if !b.PostEditStamp.Matches(cur) {
@@ -370,9 +366,11 @@ func RunWithEditMiddleware(
 
 	if hasHooks && len(editedPaths) > 0 {
 		for i := range backups {
-			if st, sErr := safefs.StampFile(backups[i].absPath(), MaxEditBackupBytes); sErr == nil {
-				backups[i].PostEditStamp = &st
+			st, sErr := safefs.StampFile(backups[i].absPath(), MaxEditBackupBytes)
+			if sErr != nil {
+				return nil, fmt.Errorf("post-edit stamp %s: %w", backups[i].Rel, sErr)
 			}
+			backups[i].PostEditStamp = &st
 		}
 		hookRes, hookErr := runOnEditWithConfig(ctx, hcfg, editedPaths, opts.RunCommand)
 		if hookErr != nil {

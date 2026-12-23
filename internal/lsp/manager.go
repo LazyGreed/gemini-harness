@@ -532,6 +532,16 @@ func (m *Manager) query(ctx context.Context, action string, args map[string]any)
 		if len(edits) == 0 {
 			return map[string]any{"ok": true, "language": c.spec.Language, "edits": 0, "changed": false}, nil
 		}
+		m.mu.Lock()
+		isHost := m.hostMode != nil && m.hostMode()
+		m.mu.Unlock()
+		if !isHost {
+			confined, err := safefs.ResolveConfined(m.root, absFile)
+			if err != nil {
+				return nil, fmt.Errorf("format rejected for %s: %w", absFile, err)
+			}
+			absFile = confined
+		}
 		if err := applyFileTextEdits(absFile, edits); err != nil {
 			return nil, err
 		}
@@ -582,7 +592,12 @@ func (m *Manager) applyWorkspaceEdit(edit lspWorkspaceEdit) ([]string, error) {
 	isHost := m.hostMode != nil && m.hostMode()
 	m.mu.Unlock()
 
-	var changed []string
+	type resolvedEdit struct {
+		abs   string
+		edits []lspTextEdit
+	}
+	var plans []resolvedEdit
+	var snapshotPaths []string
 	for u, edits := range byURI {
 		parsed, err := url.Parse(u)
 		if err != nil || parsed.Scheme != "file" {
@@ -600,15 +615,27 @@ func (m *Manager) applyWorkspaceEdit(edit lspWorkspaceEdit) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("workspace edit rejected for %s: %w", u, err)
 		}
-		if err := applyFileTextEdits(resolved, edits); err != nil {
+		plans = append(plans, resolvedEdit{abs: resolved, edits: edits})
+		snapshotPaths = append(snapshotPaths, resolved)
+	}
+	backups := safefs.NewBackupSet()
+	if err := backups.Snapshot(snapshotPaths...); err != nil {
+		return nil, fmt.Errorf("workspace edit snapshot failed: %w", err)
+	}
+	var changed []string
+	for _, p := range plans {
+		if err := applyFileTextEdits(p.abs, p.edits); err != nil {
+			if rbErr := backups.Restore(); rbErr != nil {
+				return nil, fmt.Errorf("workspace edit failed (%w); rollback failed: %w", err, rbErr)
+			}
 			return nil, err
 		}
 		if isHost {
-			changed = append(changed, resolved)
+			changed = append(changed, p.abs)
 		} else {
-			rel, err := filepath.Rel(m.root, resolved)
+			rel, err := filepath.Rel(m.root, p.abs)
 			if err != nil {
-				rel = resolved
+				rel = p.abs
 			}
 			changed = append(changed, rel)
 		}
@@ -635,12 +662,25 @@ func utf16ColToByteOffset(line string, utf16Col int) int {
 	return len(line)
 }
 
+const maxLSPFileBytes int64 = 16 << 20
+
 func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
-	perm := os.FileMode(0o644)
-	if st, err := os.Stat(absPath); err == nil {
-		perm = st.Mode().Perm()
+	info, err := os.Lstat(absPath)
+	if err != nil {
+		return err
 	}
-	raw, err := os.ReadFile(absPath)
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to edit non-regular file %q", absPath)
+	}
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	stamp, err := safefs.StampFile(absPath, maxLSPFileBytes)
+	if err != nil {
+		return err
+	}
+	raw, err := safefs.ReadFileNoFollow(absPath, maxLSPFileBytes)
 	if err != nil {
 		return err
 	}
@@ -681,7 +721,7 @@ func applyFileTextEdits(absPath string, edits []lspTextEdit) error {
 		}
 		text = text[:s] + e.NewText + text[en:]
 	}
-	return safefs.WriteFileAtomic(absPath, []byte(text), perm)
+	return safefs.WriteFileAtomicCAS(absPath, []byte(text), perm, &stamp)
 }
 
 func (m *Manager) resolveFile(rel string) (string, string, error) {
@@ -943,6 +983,7 @@ type client struct {
 	stdin     io.WriteCloser
 	stderr    *stderrRing
 	writeMu   sync.Mutex
+	syncMu    sync.Mutex
 	onExit    func(*client)
 
 	nextID   atomic.Int64
@@ -1002,7 +1043,7 @@ func startClient(ctx context.Context, spec serverSpec, binPath, root, relRoot st
 }
 
 func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, relRoot string, onExit func(*client)) (*client, error) {
-	cmd := exec.Command(binPath, spec.Args...)
+	cmd := exec.CommandContext(ctx, binPath, spec.Args...)
 	cmd.Dir = root
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
@@ -1101,7 +1142,13 @@ func (c *client) readLoop(r io.ReadCloser) {
 				}
 			}
 		}
-		if length <= 0 || length > 32<<20 {
+		if length <= 0 {
+			continue
+		}
+		if length > 32<<20 {
+			if _, err := io.CopyN(io.Discard, br, int64(length)); err != nil {
+				return
+			}
 			continue
 		}
 		body := make([]byte, length)
@@ -1300,7 +1347,10 @@ type docSync struct {
 }
 
 func (c *client) syncDocument(absPath string) (docSync, error) {
-	data, err := os.ReadFile(absPath)
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+
+	data, err := safefs.ReadFileNoFollow(absPath, maxLSPFileBytes)
 	if err != nil {
 		return docSync{}, err
 	}

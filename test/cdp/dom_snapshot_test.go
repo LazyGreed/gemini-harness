@@ -469,14 +469,11 @@ func TestBiDiLaunchEnv(t *testing.T) {
 			count := 0
 			for _, kv := range got {
 				if strings.HasPrefix(kv, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=") {
-					if kv != "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1" {
-						t.Fatalf("unexpected value: %q", kv)
-					}
 					count++
 				}
 			}
-			if count != 1 {
-				t.Fatalf("expected exactly 1 MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 entry, got %d in %v", count, got)
+			if count != 0 {
+				t.Fatalf("expected 0 MOZ_REMOTE_ALLOW_SYSTEM_ACCESS entries, got %d in %v", count, got)
 			}
 		})
 	}

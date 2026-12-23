@@ -38,6 +38,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/receipts"
 	"github.com/LazyGreed/gemini-harness/internal/release"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 	"github.com/LazyGreed/gemini-harness/internal/search"
 	"github.com/LazyGreed/gemini-harness/internal/semantic"
 	"github.com/LazyGreed/gemini-harness/internal/teamboard"
@@ -1004,7 +1005,7 @@ func (app *Application) SaveSettings(expectedRevision string, patch map[string]a
 		eff := res.Effective
 		if applyErr := app.updatePolicy(eff.AllowNetwork, eff.AllowGPU, eff.AllowGit, &eff.AllowMachineRoute, &eff.AllowBrowserCDP, &eff.EnableSecretMasking, eff.CDPURL, false); applyErr != nil {
 			if prevExisted {
-				_ = os.WriteFile(cfgPath, prevBytes, prevMode)
+				_ = safefs.WriteFileAtomic(cfgPath, prevBytes, prevMode)
 			} else {
 				_ = os.Remove(cfgPath)
 			}

@@ -20,6 +20,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/idempotency"
 	"github.com/LazyGreed/gemini-harness/internal/routing"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 const (
@@ -1175,10 +1176,7 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 			if !parallel && stopOnError {
 				return BatchResponse{}, err
 			}
-			msg := err.Error()
-			if len(msg) > 2048 {
-				msg = msg[:2048]
-			}
+			msg := safefs.TruncateUTF8(err.Error(), 2048)
 			results[i] = BatchItem{Name: name, OK: false, Error: msg}
 			continue
 		}
@@ -1314,10 +1312,7 @@ func (d *Dispatcher) batchResultWithValue(ctx context.Context, call PreparedCall
 	}
 	if err != nil {
 		item.OK = false
-		item.Error = err.Error()
-		if len(item.Error) > 2048 {
-			item.Error = item.Error[:2048]
-		}
+		item.Error = safefs.TruncateUTF8(err.Error(), 2048)
 	}
 	return item, value, spilled
 }

@@ -227,12 +227,11 @@ func (o InstallOptions) Run(ws Workspace, self string, signals <-chan os.Signal)
 	if sig := pendingSignal(signals); sig != nil {
 		return signalResult(sig)
 	}
-	binary, err := safefs.ReadFileNoFollow(stagedPath, 0)
-	if err != nil {
-		return 1, fmt.Errorf("read staged executable: %w", err)
-	}
-	if err := safefs.WriteFileAtomic(dst, binary, 0o700); err != nil {
+	if err := os.Rename(stagedPath, dst); err != nil {
 		return 1, fmt.Errorf("publish %s: %w", dst, err)
+	}
+	if err := safefs.SyncDir(filepath.Dir(dst)); err != nil {
+		return 1, fmt.Errorf("sync %s: %w", filepath.Dir(dst), err)
 	}
 	fmt.Fprintln(ws.out, "Installed", dst)
 	return 0, nil

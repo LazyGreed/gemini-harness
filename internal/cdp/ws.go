@@ -91,10 +91,14 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 		}
 		return nil, fmt.Errorf("websocket handshake failed: %w", err)
 	}
-	if !strings.Contains(status, "101") {
+	statusFields := strings.Fields(status)
+	if len(statusFields) < 2 || statusFields[1] != "101" {
 		_ = conn.Close()
 		return nil, fmt.Errorf("websocket handshake failed: %s", strings.TrimSpace(status))
 	}
+	wantSum := sha1.Sum([]byte(key + wsGUID))
+	wantAccept := base64.StdEncoding.EncodeToString(wantSum[:])
+	var gotAccept string
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
@@ -104,9 +108,17 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 			}
 			return nil, err
 		}
-		if strings.TrimSpace(line) == "" {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			break
 		}
+		if k, v, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Sec-WebSocket-Accept") {
+			gotAccept = strings.TrimSpace(v)
+		}
+	}
+	if gotAccept != wantAccept {
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket handshake failed: invalid Sec-WebSocket-Accept")
 	}
 	stop()
 	if err := ctx.Err(); err != nil {
@@ -179,8 +191,16 @@ func (w *wsConn) readText() ([]byte, error) {
 		if _, err := io.ReadFull(w.br, hdr[:]); err != nil {
 			return nil, err
 		}
+		if hdr[0]&0x70 != 0 {
+			return nil, errors.New("invalid websocket frame: reserved bits set")
+		}
 		fin := hdr[0]&0x80 != 0
 		opcode := hdr[0] & 0x0F
+		switch opcode {
+		case 0x0, 0x1, 0x2, 0x8, 0x9, 0xA:
+		default:
+			return nil, fmt.Errorf("invalid websocket opcode: 0x%x", opcode)
+		}
 		masked := hdr[1]&0x80 != 0
 		length := uint64(hdr[1] & 0x7F)
 		if length == 126 {
@@ -253,6 +273,11 @@ func acceptWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		http.Error(w, "Expected WebSocket upgrade", http.StatusUpgradeRequired)
 		return nil, errors.New("missing websocket upgrade headers")
 	}
+	if ver := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")); ver != "13" {
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		http.Error(w, "Unsupported WebSocket version", http.StatusUpgradeRequired)
+		return nil, errors.New("unsupported Sec-WebSocket-Version")
+	}
 	secKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if secKey == "" {
 		http.Error(w, "Missing Sec-WebSocket-Key", http.StatusBadRequest)
@@ -270,6 +295,7 @@ func acceptWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 	sum := sha1.Sum([]byte(secKey + wsGUID))
 	accept := base64.StdEncoding.EncodeToString(sum[:])
 	resp := fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := rw.WriteString(resp); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -278,5 +304,6 @@ func acceptWS(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
 	return &wsConn{conn: conn, br: rw.Reader, serverMode: true}, nil
 }

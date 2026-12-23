@@ -206,7 +206,13 @@ func runStart(ws Workspace, self string, mode startMode, signals <-chan os.Signa
 	case modeTailscaleFunnel:
 		lockMode = "tailscale-funnel"
 	}
-	port, _ := ws.mcpPort()
+	port, err := ws.mcpPort()
+	if err != nil {
+		if mode != modeLocal {
+			return 1, err
+		}
+		port = defaultMCPPort
+	}
 	instLock, err := AcquireInstanceLock(ws.private, lockMode, port)
 	if err != nil {
 		return 1, err

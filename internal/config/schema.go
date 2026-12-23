@@ -18,6 +18,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/LazyGreed/gemini-harness/internal/cdp"
+	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
 // ErrRevisionConflict is returned when config.toml changed on disk since it was read.
@@ -1043,7 +1044,10 @@ func WritePreservingMode(cfg Config, path string) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	return safefs.SyncDir(filepath.Dir(path))
 }
 
 func setFieldValue(cfg *Config, key string, raw any) error {
