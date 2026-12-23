@@ -76,9 +76,3 @@ Exit status `0` means all requested checks passed. `1` means a benchmark or repo
 
 > [!WARNING]
 > A benchmark that stopped early may leave jobs running or job launches unresolved. Check the same server for these jobs before rerunning.
-
-## Check the driver from source
-
-```sh
-go test -race ./test/bench/...
-```

@@ -527,6 +527,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	if dErr != nil {
 		return dErr
 	}
+	// ReadTimeout is intentionally omitted because this server reverse-proxies
+	// long-lived SSE/streaming MCP connections (proxy.FlushInterval = -1).
 	srv := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 5 * time.Second,

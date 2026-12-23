@@ -290,7 +290,7 @@ In Gemini Web, reference only the saved profile name:
 
 ## Build from source
 
-Install Go 1.25 or later. From a Linux terminal, run these commands in a directory where you want to keep the source copy.
+Install Go 1.26 or later. From a Linux terminal, run these commands in a directory where you want to keep the source copy.
 
 ```sh
 git clone https://github.com/LazyGreed/gemini-harness.git &&

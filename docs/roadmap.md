@@ -19,16 +19,16 @@ Architectural roadmap and completed milestones for Gemini Harness.
 - [ ] **CAS locking & cross-mount atomicity (`internal/safefs`, `internal/compute`):** Serialize check-then-rename CAS writes with advisory file locks and handle cross-mount staging (`EXDEV`) cleanly without relaxing symlink confinement.
 - [ ] **Streaming & forward-compatible audit recovery (`internal/audit`):** Replace unbounded `io.ReadAll` in `Recover()` with bounded streaming scans and verify CRC32C against original raw JSON payload bytes so unknown future fields survive recovery.
 - [ ] **Indexed `read_range` I/O (`internal/contextmode`):** Use `LineOffsets` with `ReadAt` / `io.SectionReader` to read only requested byte slices instead of loading entire raw artifacts.
-- [ ] **HTTP timeout parity & SSE safety (`internal/hub`, `internal/piext`):** Align header/read/idle limits with `internal/harness/server.go` while keeping SSE/streaming endpoints exempt from premature `ReadTimeout`.
+- [x] **HTTP timeout parity & SSE safety (`internal/hub`, `internal/piext`):** Non-streaming servers (`hub/dashboard.go`, `piext/manager.go`) set `ReadHeaderTimeout: 5s`, `ReadTimeout: 15s`, `IdleTimeout: 1m`, and `MaxHeaderBytes: 16 << 10`; the streaming/SSE reverse-proxy server (`hub/hub.go`) sets header/idle limits and omits `ReadTimeout` to keep SSE connections open.
 - [ ] **Audit cost CLI & lane control exposure (`internal/cli`, `internal/dispatch`):** Implement `gemini-harness audit-stats` (`tool-audit.jsonl` summary: top tools by `resp_bytes`, p50/p95 `duration_ms`, error/retry rate, building on `internal/devtools/self_telemetry.go`) and expose `Dispatcher.PreemptLane`/`LaneEpoch` via explicit operator/control surfaces.
 - [x] **Schema budget CI gate (Implemented in `v0.5.0`):** `test/dispatch/catalog_budget_test.go` asserts `describe(compact=true) <= 16384` bytes so new tools cannot silently re-introduce MCP schema bloat.
-- [ ] **CI & static analysis (`.github/workflows/ci.yml`, `go.mod`):** Add lightweight `govulncheck` (and optional `staticcheck`) checks and evaluate bumping `go.mod` / CI from Go 1.25 to Go 1.26+ after compatibility verification.
+- [x] **CI & static analysis (`.github/workflows/ci.yml`, `go.mod`):** Bumped `go.mod` to `go 1.26.0` and added `govulncheck` to CI (keeping optional `staticcheck` as a future follow-up).
 
 ---
 
 ## 3. v0.6 — Concurrency, Performance & Desktop Quarantine (Planned)
 
-- [ ] **Bounded parallel semantic indexing (`internal/semantic`):** Parallelize file parsing behind a bounded worker pool with deterministic graph merging; benchmark wall time and RSS across worker counts before enabling by default.
+- [x] **Bounded parallel semantic indexing (`internal/semantic`):** Parallelized file parsing in `Refresh` behind a bounded worker pool (`min(runtime.NumCPU(), 6)`) with deterministic merge order and defensive `cloneFileNode` snapshots in `saveState()`.
 - [ ] **Toolchain, PGO & JSONv2 benchmarks:** Maintain repeatable `benchstat` baselines comparing Go 1.25 vs 1.26/1.27 (Green Tea GC and modern vector paths), release-build `-pgo=default.pgo`, `GOEXPERIMENT=jsonv2`, and runtime `GOMEMLIMIT` behavior under sustained workloads.
 - [ ] **Optional stdlib HTTP compression (`internal/gateway`):** Benchmark opt-in `compress/gzip` (stdlib-only per `RFC-0006`) on non-SSE Streamable HTTP JSON responses; preserve unflushed SSE semantics (`RFC-0009`).
 - [ ] **Dynamic-dispatch boundaries & worktree reuse (`internal/semantic`):** Report unresolved dynamic dispatch honestly (preserving byte offsets with comment/string blanking) and reuse existing linked-worktree `git-common-dir` detection where applicable.

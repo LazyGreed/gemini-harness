@@ -294,6 +294,7 @@ func (s *Server) startDashboard(ctx context.Context) (*http.Server, <-chan error
 	srv := &http.Server{
 		Handler:           s.DashboardHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       time.Minute,
 		MaxHeaderBytes:    16 << 10,
 	}

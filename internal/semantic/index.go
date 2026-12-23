@@ -13,9 +13,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
@@ -149,6 +151,114 @@ func (idx *Index) isExcludedDir(name string) bool {
 	return idx.excludedDirs[name] || strings.HasPrefix(name, ".venv")
 }
 
+type fileCandidate struct {
+	fullPath string
+	rel      string
+	lang     Language
+	modNano  int64
+	size     int64
+}
+
+type parseResult struct {
+	rel     string
+	node    *FileNode
+	skipped bool
+	err     error
+}
+
+func semanticWorkers(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	workers := min(runtime.NumCPU(), 6)
+	if workers < 1 {
+		return 1
+	}
+	return min(workers, n)
+}
+
+func (idx *Index) parseCandidate(existing map[string]*FileNode, cand fileCandidate) parseResult {
+	data, err := safefs.ReadFileNoFollow(cand.fullPath, idx.maxFileBytes)
+	if err != nil {
+		return parseResult{rel: cand.rel, err: fmt.Errorf("read %s: %w", cand.rel, err)}
+	}
+	sum := sha256.Sum256(data)
+	hashHex := hex.EncodeToString(sum[:])
+
+	if prev, ok := existing[cand.rel]; ok && prev.SHA256 == hashHex {
+		cloned := cloneFileNode(prev)
+		cloned.ModTimeUnixNano = cand.modNano
+		cloned.Size = cand.size
+		return parseResult{rel: cand.rel, node: cloned, skipped: true}
+	}
+
+	node, err := parseFileNode(cand.rel, cand.lang, cand.modNano, cand.size, hashHex, data)
+	if err != nil {
+		return parseResult{rel: cand.rel, err: err}
+	}
+	return parseResult{rel: cand.rel, node: node}
+}
+
+func (idx *Index) parseCandidates(ctx context.Context, existing map[string]*FileNode, toParse []fileCandidate) ([]parseResult, error) {
+	results := make([]parseResult, len(toParse))
+	if len(toParse) == 0 {
+		return results, nil
+	}
+
+	workers := semanticWorkers(len(toParse))
+	if workers == 1 {
+		for i, cand := range toParse {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			res := idx.parseCandidate(existing, cand)
+			if res.err != nil {
+				return nil, res.err
+			}
+			results[i] = res
+		}
+		return results, nil
+	}
+
+	parseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if parseCtx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(toParse) {
+					return
+				}
+				res := idx.parseCandidate(existing, toParse[i])
+				results[i] = res
+				if res.err != nil {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i := range results {
+		if results[i].err != nil {
+			return nil, results[i].err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
 // Refresh incrementally scans the repository, re-indexing only changed or new files
 // and pruning removed files. If a StatePath was configured, the updated index is persisted atomically.
 func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
@@ -169,6 +279,7 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 	modPath := detectGoModulePath(idx.root)
 	nextFiles := make(map[string]*FileNode, len(existing))
 	var stats IndexStats
+	var toParse []fileCandidate
 
 	walkErr := filepath.WalkDir(idx.root, func(fullPath string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -222,32 +333,33 @@ func (idx *Index) Refresh(ctx context.Context) (IndexStats, error) {
 			return nil
 		}
 
-		data, err := safefs.ReadFileNoFollow(fullPath, idx.maxFileBytes)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", rel, err)
-		}
-		sum := sha256.Sum256(data)
-		hashHex := hex.EncodeToString(sum[:])
-
-		if prev, ok := existing[rel]; ok && prev.SHA256 == hashHex {
-			cloned := cloneFileNode(prev)
-			cloned.ModTimeUnixNano = modNano
-			cloned.Size = size
-			nextFiles[rel] = cloned
-			stats.SkippedFiles++
-			return nil
-		}
-
-		node, err := parseFileNode(rel, lang, modNano, size, hashHex, data)
-		if err != nil {
-			return err
-		}
-		nextFiles[rel] = node
-		stats.IndexedFiles++
+		toParse = append(toParse, fileCandidate{
+			fullPath: fullPath,
+			rel:      rel,
+			lang:     lang,
+			modNano:  modNano,
+			size:     size,
+		})
 		return nil
 	})
 	if walkErr != nil {
 		return IndexStats{}, fmt.Errorf("semantic index refresh: %w", walkErr)
+	}
+
+	slices.SortFunc(toParse, func(a, b fileCandidate) int {
+		return strings.Compare(a.rel, b.rel)
+	})
+	results, parseErr := idx.parseCandidates(ctx, existing, toParse)
+	if parseErr != nil {
+		return IndexStats{}, fmt.Errorf("semantic index refresh: %w", parseErr)
+	}
+	for _, res := range results {
+		nextFiles[res.rel] = res.node
+		if res.skipped {
+			stats.SkippedFiles++
+		} else {
+			stats.IndexedFiles++
+		}
 	}
 
 	for rel := range existing {
@@ -863,7 +975,7 @@ func (idx *Index) saveState() error {
 	}
 	filesCopy := make(map[string]*FileNode, len(idx.files))
 	for k, v := range idx.files {
-		filesCopy[k] = v
+		filesCopy[k] = cloneFileNode(v)
 	}
 	state := persistedState{
 		Version:    stateSchemaVersion,

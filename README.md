@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/LazyGreed/gemini-harness/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/LazyGreed/gemini-harness?style=flat-square&color=1d5c42"></a>
-  <a href="go.mod"><img alt="Go 1.25+" src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&logo=go&logoColor=white"></a>
+  <a href="go.mod"><img alt="Go 1.26+" src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white"></a>
   <a href="docs/architecture.md"><img alt="MCP 2025-11-25" src="https://img.shields.io/badge/MCP-2025--11--25-5b46e5?style=flat-square"></a>
   <a href="docs/gemini-setup.md"><img alt="Linux amd64 | arm64" src="https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-333?style=flat-square&logo=linux"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/LazyGreed/gemini-harness?style=flat-square"></a>
@@ -142,7 +142,7 @@ Full setup, `hub` CLI commands (`add-user`, `rotate-token`, `revoke-user`), and 
 # Self-update from GitHub Releases (checks SHA-256 first, downloads .gz with parallel ranges)
 gemini-harness update
 
-# Or build locally (Go 1.25+, zero CGO)
+# Or build locally (Go 1.26+, zero CGO)
 git clone https://github.com/LazyGreed/gemini-harness.git && cd gemini-harness
 go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 ```
