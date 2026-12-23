@@ -8,7 +8,57 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+type pathLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	pathLocksMu sync.Mutex
+	pathLocks   = make(map[string]*pathLockEntry)
+)
+
+// LockPath serializes concurrent in-process writers targeting the same canonical
+// path without creating stray .lock files inside user repositories or workspaces.
+// Cross-process coordination remains the caller's responsibility (for example,
+// dedicated advisory locks on harness-owned state stores).
+func LockPath(path string) func() {
+	key := canonicalLockKey(path)
+	pathLocksMu.Lock()
+	entry, ok := pathLocks[key]
+	if !ok {
+		entry = &pathLockEntry{}
+		pathLocks[key] = entry
+	}
+	entry.refs++
+	pathLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		pathLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(pathLocks, key)
+		}
+		pathLocksMu.Unlock()
+	}
+}
+
+func canonicalLockKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	dir := filepath.Dir(cleaned)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(cleaned))
+	}
+	return cleaned
+}
 
 // ErrConcurrentModification indicates the destination file changed (inode, link count,
 // existence, or SHA-256 digest) between read and atomic replacement.
@@ -111,10 +161,23 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return WriteFileAtomicCAS(path, data, mode, nil)
 }
 
+// WriteFileAtomicNoSync writes data to path atomically via a temporary file in the same
+// directory and atomic rename, skipping f.Sync() and SyncDir(dir). Use only for
+// rebuildable local caches; credentials, config, and audit state must use WriteFileAtomic.
+func WriteFileAtomicNoSync(path string, data []byte, mode os.FileMode) error {
+	return writeFileAtomic(path, data, mode, nil, false)
+}
+
 // WriteFileAtomicCAS writes data to path atomically only if the current target matches
 // expected (inode + SHA-256 for existing files, or exclusive link creation for absent files).
-// When expected is nil, it performs an unconditional atomic write.
+// When expected is nil, it performs an unconditional durable atomic write.
+// Concurrent in-process CAS writes to the same canonical path are serialized via LockPath
+// without creating stray .lock files inside user repositories.
 func WriteFileAtomicCAS(path string, data []byte, mode os.FileMode, expected *FileStamp) error {
+	return writeFileAtomic(path, data, mode, expected, true)
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode, expected *FileStamp, sync bool) error {
 	if strings.ContainsRune(path, 0) || strings.TrimSpace(path) == "" {
 		return fmt.Errorf("%w: empty path", ErrInvalidPath)
 	}
@@ -144,12 +207,19 @@ func WriteFileAtomicCAS(path string, data []byte, mode os.FileMode, expected *Fi
 		_ = f.Close()
 		return io.ErrShortWrite
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
+	if sync {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+
+	if sync || expected != nil {
+		unlock := LockPath(cleaned)
+		defer unlock()
 	}
 
 	if expected != nil {
@@ -162,7 +232,10 @@ func WriteFileAtomicCAS(path string, data []byte, mode os.FileMode, expected *Fi
 			}
 			_ = os.Remove(tmpPath)
 			cleanup = false
-			return SyncDir(dir)
+			if sync {
+				return SyncDir(dir)
+			}
+			return nil
 		}
 		current, err := StampFile(cleaned, 0)
 		if err != nil {
@@ -180,7 +253,10 @@ func WriteFileAtomicCAS(path string, data []byte, mode os.FileMode, expected *Fi
 		return err
 	}
 	cleanup = false
-	return SyncDir(dir)
+	if sync {
+		return SyncDir(dir)
+	}
+	return nil
 }
 
 // SyncDir flushes directory metadata changes to disk.

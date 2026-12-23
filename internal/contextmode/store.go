@@ -1,6 +1,7 @@
 package contextmode
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,8 +22,10 @@ import (
 )
 
 const (
-	rawSuffix = ".raw"
-	idxSuffix = ".idx.json"
+	rawSuffix            = ".raw"
+	idxSuffix            = ".idx.json"
+	maxReadRangeBytes    = int64(8 << 20)
+	rangeScanBufferBytes = 64 << 10
 )
 
 // Store persists raw tool outputs and deterministic inverted indexes under a confined state directory.
@@ -156,10 +159,10 @@ func (s *Store) Index(ctx context.Context, source string, content string, meta m
 	rawPath := filepath.Join(s.stateDir, string(id)+rawSuffix)
 	idxPath := filepath.Join(s.stateDir, string(id)+idxSuffix)
 
-	if err := safefs.WriteFileAtomic(rawPath, []byte(content), 0o600); err != nil {
+	if err := safefs.WriteFileAtomicNoSync(rawPath, []byte(content), 0o600); err != nil {
 		return Entry{}, fmt.Errorf("contextmode: write raw content: %w", err)
 	}
-	if err := safefs.WriteFileAtomic(idxPath, idxJSON, 0o600); err != nil {
+	if err := safefs.WriteFileAtomicNoSync(idxPath, idxJSON, 0o600); err != nil {
 		_ = s.root.Remove(string(id) + rawSuffix)
 		return Entry{}, fmt.Errorf("contextmode: write index: %w", err)
 	}
@@ -327,11 +330,10 @@ func (s *Store) ReadRangeBounded(ctx context.Context, id EntryID, startLine, end
 		endLine = idx.Entry.LineCount
 	}
 
-	raw, err := s.readRawLocked(id)
+	content, actualEnd, truncated, err := s.readRangeSliceLocked(id, idx.LineOffsets, startLine, endLine, opts.ShowLineNumbers(), opts.MaxBytes)
 	if err != nil {
 		return ReadRangeResult{}, err
 	}
-	content, actualEnd, truncated := formatBoundedLines(raw, idx.LineOffsets, startLine, endLine, opts.ShowLineNumbers(), opts.MaxBytes)
 	res := ReadRangeResult{
 		Content:    content,
 		StartLine:  startLine,
@@ -668,6 +670,150 @@ func formatNumberedLines(raw string, lineOffsets []int, startLine, endLine int) 
 	return b.String()
 }
 
+func (s *Store) readRangeSliceLocked(id EntryID, lineOffsets []int, startLine, endLine int, numbered bool, maxBytes int) (string, int, bool, error) {
+	f, err := s.root.Open(string(id) + rawSuffix)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", startLine, false, fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		return "", startLine, false, fmt.Errorf("contextmode: open raw %s: %w", id, err)
+	}
+	defer f.Close()
+
+	if len(lineOffsets) >= endLine {
+		info, err := f.Stat()
+		if err != nil {
+			return "", startLine, false, fmt.Errorf("contextmode: stat raw %s: %w", id, err)
+		}
+		fileSize := info.Size()
+		startByte := int64(lineOffsets[startLine-1])
+		if startByte < 0 || startByte > fileSize {
+			return "", startLine, false, fmt.Errorf("contextmode: invalid line offset for %s at line %d", id, startLine)
+		}
+		endByte := fileSize
+		if endLine < len(lineOffsets) {
+			endByte = int64(lineOffsets[endLine])
+		}
+		if endByte < startByte || endByte > fileSize {
+			return "", startLine, false, fmt.Errorf("contextmode: invalid line range offsets for %s lines %d-%d", id, startLine, endLine)
+		}
+		rangeLen := endByte - startByte
+		readLen := rangeLen
+		effectiveMax := maxBytes
+		cappedByLimit := false
+		if maxBytes > 0 {
+			if limit := int64(maxBytes) + 1; readLen > limit {
+				readLen = limit
+			}
+		} else if readLen > maxReadRangeBytes {
+			readLen = maxReadRangeBytes
+			effectiveMax = int(maxReadRangeBytes)
+			cappedByLimit = true
+		}
+
+		data, err := io.ReadAll(io.NewSectionReader(f, startByte, readLen))
+		if err != nil {
+			return "", startLine, false, fmt.Errorf("contextmode: read range %s: %w", id, err)
+		}
+		relOffsets := make([]int, 0, endLine-startLine+1)
+		for ln := startLine; ln <= endLine; ln++ {
+			rel := lineOffsets[ln-1] - int(startByte)
+			if rel < 0 || rel > len(data) {
+				break
+			}
+			relOffsets = append(relOffsets, rel)
+		}
+		lastLine := startLine + len(relOffsets) - 1
+		if lastLine < startLine {
+			return "", startLine, cappedByLimit, nil
+		}
+		content, actualEnd, truncated := formatBoundedLinesFrom(string(data), relOffsets, startLine, lastLine, numbered, effectiveMax)
+		if cappedByLimit {
+			truncated = true
+		}
+		return content, actualEnd, truncated, nil
+	}
+
+	return readRangeSequentialBounded(f, startLine, endLine, numbered, maxBytes)
+}
+
+func readRangeSequentialBounded(r io.Reader, startLine, endLine int, numbered bool, maxBytes int) (string, int, bool, error) {
+	effectiveMax := maxBytes
+	if effectiveMax <= 0 {
+		effectiveMax = int(maxReadRangeBytes)
+	}
+	br := bufio.NewReaderSize(r, rangeScanBufferBytes)
+	var b strings.Builder
+	lastIncluded := startLine - 1
+	truncated := false
+	lineNo := 1
+	for lineNo <= endLine {
+		var lineBuf strings.Builder
+		hitEOF := false
+		for {
+			frag, err := br.ReadSlice('\n')
+			if errors.Is(err, bufio.ErrBufferFull) {
+				if lineNo >= startLine {
+					remaining := effectiveMax - b.Len() - lineBuf.Len()
+					if remaining <= 0 {
+						truncated = true
+						break
+					}
+					if len(frag) > remaining {
+						lineBuf.Write(frag[:remaining])
+						truncated = true
+						break
+					}
+					lineBuf.Write(frag)
+				}
+				continue
+			}
+			if lineNo >= startLine && len(frag) > 0 {
+				lineBuf.Write(frag)
+			}
+			if err == nil {
+				break
+			}
+			if errors.Is(err, io.EOF) {
+				hitEOF = true
+				break
+			}
+			return "", startLine, false, fmt.Errorf("contextmode: scan raw range: %w", err)
+		}
+		if lineNo < startLine {
+			if hitEOF {
+				return "", startLine, false, nil
+			}
+			lineNo++
+			continue
+		}
+		if lineBuf.Len() == 0 && hitEOF {
+			break
+		}
+		line := lineBuf.String()
+		if numbered {
+			line = fmt.Sprintf("%d: %s", lineNo, line)
+		}
+		if truncated || b.Len()+len(line) > effectiveMax {
+			if b.Len() == 0 {
+				b.WriteString(safefs.TruncateUTF8(line, effectiveMax))
+				return b.String(), lineNo, true, nil
+			}
+			return b.String(), lastIncluded, true, nil
+		}
+		b.WriteString(line)
+		lastIncluded = lineNo
+		if hitEOF {
+			break
+		}
+		lineNo++
+	}
+	if lastIncluded < startLine {
+		return "", startLine, truncated, nil
+	}
+	return b.String(), lastIncluded, truncated, nil
+}
+
 func formatBoundedLines(raw string, lineOffsets []int, startLine, endLine int, numbered bool, maxBytes int) (string, int, bool) {
 	if len(lineOffsets) == 0 || startLine < 1 || endLine < startLine || startLine > len(lineOffsets) {
 		return "", startLine, false
@@ -681,10 +827,41 @@ func formatBoundedLines(raw string, lineOffsets []int, startLine, endLine int, n
 		}
 		return sliceLines(raw, lineOffsets, startLine, endLine), endLine, false
 	}
+	return formatBoundedLinesFrom(raw, lineOffsets[startLine-1:endLine], startLine, endLine, numbered, maxBytes)
+}
+
+func formatBoundedLinesFrom(raw string, relOffsets []int, baseLine, endLine int, numbered bool, maxBytes int) (string, int, bool) {
+	if len(relOffsets) == 0 || baseLine < 1 || endLine < baseLine {
+		return "", baseLine, false
+	}
+	maxLine := baseLine + len(relOffsets) - 1
+	if endLine > maxLine {
+		endLine = maxLine
+	}
+	sliceAt := func(ln int) string {
+		idx := ln - baseLine
+		start := relOffsets[idx]
+		end := len(raw)
+		if idx+1 < len(relOffsets) {
+			end = relOffsets[idx+1]
+		}
+		return raw[start:end]
+	}
+	if maxBytes <= 0 {
+		var b strings.Builder
+		for ln := baseLine; ln <= endLine; ln++ {
+			if numbered {
+				fmt.Fprintf(&b, "%d: %s", ln, sliceAt(ln))
+			} else {
+				b.WriteString(sliceAt(ln))
+			}
+		}
+		return b.String(), endLine, false
+	}
 	var b strings.Builder
-	lastIncluded := startLine - 1
-	for ln := startLine; ln <= endLine; ln++ {
-		line := sliceLines(raw, lineOffsets, ln, ln)
+	lastIncluded := baseLine - 1
+	for ln := baseLine; ln <= endLine; ln++ {
+		line := sliceAt(ln)
 		if numbered {
 			line = fmt.Sprintf("%d: %s", ln, line)
 		}

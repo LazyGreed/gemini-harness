@@ -3,6 +3,7 @@
 package audit
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,11 @@ import (
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
+)
+
+const (
+	maxAuditLineBytes   = 1 << 20
+	auditScanBufferSize = 64 << 10
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
@@ -48,34 +54,214 @@ func frameEntry(entry Entry) ([]byte, error) {
 }
 
 // VerifyLine parses and validates a single audit JSONL line.
-// Framed lines (with frame_len or crc32c) must match both payload length and CRC32C;
-// legacy unframed JSONL lines remain readable for backward compatibility.
+// Framed lines (with frame_len or crc32c) verify both payload length and CRC32C
+// against the original raw JSON bytes with only top-level frame_len/crc32c removed,
+// so unknown future fields survive verification without re-marshaling.
+// Legacy unframed JSONL lines remain readable for backward compatibility.
 func VerifyLine(raw []byte) (Entry, bool) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return Entry{}, false
 	}
 	var entry Entry
 	if err := json.Unmarshal(trimmed, &entry); err != nil {
 		return Entry{}, false
 	}
-	if entry.FrameLen == 0 && entry.CRC32C == "" {
-		return entry, true
-	}
-	base := entry
-	base.FrameLen = 0
-	base.CRC32C = ""
-	payload, err := json.Marshal(base)
-	if err != nil {
+	payload, hasFrame, ok := stripFrameFields(trimmed)
+	if !ok {
 		return Entry{}, false
 	}
-	if len(payload) != entry.FrameLen {
+	if !hasFrame {
+		return entry, true
+	}
+	if entry.FrameLen <= 0 || len(payload) != entry.FrameLen {
 		return Entry{}, false
 	}
 	if fmt.Sprintf("%08x", crc32.Checksum(payload, crc32cTable)) != entry.CRC32C {
 		return Entry{}, false
 	}
 	return entry, true
+}
+
+type jsonMember struct {
+	key       string
+	start     int
+	end       int
+	prevComma int
+}
+
+// stripFrameFields removes top-level "frame_len" and "crc32c" members from a
+// validated JSON object while preserving every other byte verbatim.
+func stripFrameFields(obj []byte) (payload []byte, hasFrame bool, ok bool) {
+	n := len(obj)
+	i := 1
+	var members []jsonMember
+	seenFrameLen := false
+	seenCRC32C := false
+
+	for {
+		i = skipJSONSpace(obj, i)
+		if i >= n {
+			return nil, false, false
+		}
+		if obj[i] == '}' {
+			if len(members) > 0 {
+				return nil, false, false
+			}
+			return obj, false, true
+		}
+		prevComma := -1
+		if len(members) > 0 {
+			if obj[i] != ',' {
+				return nil, false, false
+			}
+			prevComma = i
+			i = skipJSONSpace(obj, i+1)
+		}
+		if i >= n || obj[i] != '"' {
+			return nil, false, false
+		}
+		keyStart := i
+		keyEnd, ok := skipJSONString(obj, i)
+		if !ok {
+			return nil, false, false
+		}
+		var key string
+		if err := json.Unmarshal(obj[keyStart:keyEnd], &key); err != nil {
+			return nil, false, false
+		}
+		i = skipJSONSpace(obj, keyEnd)
+		if i >= n || obj[i] != ':' {
+			return nil, false, false
+		}
+		valStart := skipJSONSpace(obj, i+1)
+		valEnd, ok := skipJSONValue(obj, valStart)
+		if !ok {
+			return nil, false, false
+		}
+		if key == "frame_len" {
+			if seenFrameLen {
+				return nil, false, false
+			}
+			seenFrameLen = true
+		} else if key == "crc32c" {
+			if seenCRC32C {
+				return nil, false, false
+			}
+			seenCRC32C = true
+		}
+		members = append(members, jsonMember{
+			key:       key,
+			start:     keyStart,
+			end:       valEnd,
+			prevComma: prevComma,
+		})
+		i = skipJSONSpace(obj, valEnd)
+		if i >= n {
+			return nil, false, false
+		}
+		if obj[i] == '}' {
+			break
+		}
+	}
+
+	hasFrame = seenFrameLen || seenCRC32C
+	if !hasFrame {
+		return obj, false, true
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(len(obj))
+	buf.WriteByte('{')
+	keptCount := 0
+	for _, m := range members {
+		if m.key == "frame_len" || m.key == "crc32c" {
+			continue
+		}
+		if keptCount > 0 {
+			if m.prevComma >= 0 {
+				buf.Write(obj[m.prevComma:m.start])
+			} else {
+				buf.WriteByte(',')
+			}
+		}
+		buf.Write(obj[m.start:m.end])
+		keptCount++
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), true, true
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func skipJSONString(data []byte, i int) (int, bool) {
+	if i >= len(data) || data[i] != '"' {
+		return 0, false
+	}
+	i++
+	for i < len(data) {
+		switch data[i] {
+		case '\\':
+			i += 2
+		case '"':
+			return i + 1, true
+		default:
+			i++
+		}
+	}
+	return 0, false
+}
+
+func skipJSONValue(data []byte, i int) (int, bool) {
+	if i >= len(data) {
+		return 0, false
+	}
+	switch data[i] {
+	case '"':
+		return skipJSONString(data, i)
+	case '{', '[':
+		depth := 0
+		for i < len(data) {
+			switch data[i] {
+			case '"':
+				next, ok := skipJSONString(data, i)
+				if !ok {
+					return 0, false
+				}
+				i = next
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		for i < len(data) {
+			switch data[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return i, true
+			default:
+				i++
+			}
+		}
+		return i, true
+	}
 }
 
 // Log writes and rotates a 0600 JSONL audit log safely.
@@ -162,8 +348,9 @@ func (a *Log) writeEntry(event, tool string, ok bool, started time.Time, respByt
 	return nil
 }
 
-// Recover scans the active audit log and truncates any torn or checksum-corrupted
-// tail frames back to the last intact newline-terminated record. It is idempotent.
+// Recover streams the active audit log with a bounded line reader and truncates
+// any torn, oversized, or checksum-corrupted tail frames back to the last intact
+// newline-terminated record. It is idempotent.
 func (a *Log) Recover() (int64, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -180,40 +367,69 @@ func (a *Log) Recover() (int64, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
 		return 0, errors.New("tool audit file must be a private regular file")
 	}
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return 0, err
-	}
+	totalSize := info.Size()
+	reader := bufio.NewReaderSize(file, auditScanBufferSize)
 	var validEnd int64
-	offset := int64(0)
-	for offset < int64(len(data)) {
-		nl := bytes.IndexByte(data[offset:], '\n')
-		if nl < 0 {
+	for {
+		line, hasNewline, tooLong, readErr := readBoundedAuditLine(reader, maxAuditLineBytes)
+		if tooLong {
 			break
 		}
-		line := data[offset : offset+int64(nl)]
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return 0, fmt.Errorf("audit: read log for recovery: %w", readErr)
+		}
+		if !hasNewline {
+			break
+		}
 		if len(bytes.TrimSpace(line)) == 0 {
-			offset += int64(nl) + 1
-			validEnd = offset
+			validEnd += int64(len(line))
 			continue
 		}
 		if _, ok := VerifyLine(line); !ok {
 			break
 		}
-		offset += int64(nl) + 1
-		validEnd = offset
+		validEnd += int64(len(line))
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
-	truncated := int64(len(data)) - validEnd
+	truncated := totalSize - validEnd
 	if truncated <= 0 {
 		return 0, nil
 	}
 	if err := file.Truncate(validEnd); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("audit: truncate log: %w", err)
 	}
 	if err := file.Sync(); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("audit: sync truncated log: %w", err)
 	}
 	return truncated, nil
+}
+
+func readBoundedAuditLine(r *bufio.Reader, maxBytes int) (line []byte, hasNewline bool, tooLong bool, err error) {
+	for {
+		frag, readErr := r.ReadSlice('\n')
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			if len(line)+len(frag) > maxBytes {
+				return nil, false, true, nil
+			}
+			line = append(line, frag...)
+			continue
+		}
+		if len(line)+len(frag) > maxBytes {
+			return nil, false, true, nil
+		}
+		if len(frag) > 0 {
+			line = append(line, frag...)
+		}
+		if readErr == nil {
+			return line, true, false, nil
+		}
+		if errors.Is(readErr, io.EOF) {
+			return line, false, false, io.EOF
+		}
+		return nil, false, false, readErr
+	}
 }
 
 // Recent returns up to limit recent verified audit entries in reverse chronological order.

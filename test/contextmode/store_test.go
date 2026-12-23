@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -716,6 +717,90 @@ func TestStorePerPrincipalEvictionStartupTTLSweepAndLazyRawLoad(t *testing.T) {
 		}
 		if len(res.Hits) != 1 || res.Hits[0].EntryID != matchEntry.ID {
 			t.Fatalf("expected 1 hit for matchEntry, got %+v", res.Hits)
+		}
+	})
+
+	t.Run("indexed_read_range_and_missing_offsets_fallback", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		store, err := contextmode.NewStore(dir, contextmode.IndexOptions{})
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer store.Close()
+
+		ctx := context.Background()
+		prefix := strings.Repeat("a", 128<<10)
+		suffix := strings.Repeat("z", 128<<10)
+		content := prefix + "\nline-two\nline-three\n" + suffix + "\n"
+		entry, err := store.Index(ctx, "indexed/large", content, nil)
+		if err != nil {
+			t.Fatalf("Index: %v", err)
+		}
+
+		res, err := store.ReadRangeBounded(ctx, entry.ID, 2, 3, contextmode.ReadRangeOptions{})
+		if err != nil {
+			t.Fatalf("ReadRangeBounded indexed: %v", err)
+		}
+		if res.Content != "2: line-two\n3: line-three\n" || res.Truncated || res.StartLine != 2 || res.EndLine != 3 {
+			t.Fatalf("unexpected indexed ReadRangeBounded result: %+v", res)
+		}
+
+		// MaxBytes cap triggers exact truncation and NextStartLine.
+		capped, err := store.ReadRangeBounded(ctx, entry.ID, 2, 3, contextmode.ReadRangeOptions{MaxBytes: 12})
+		if err != nil {
+			t.Fatalf("ReadRangeBounded capped: %v", err)
+		}
+		if !capped.Truncated || capped.Content != "2: line-two\n" || capped.EndLine != 2 || capped.NextStartLine != 3 {
+			t.Fatalf("unexpected capped ReadRangeBounded result: %+v", capped)
+		}
+
+		// Clear line_offsets in persisted index to exercise bounded sequential fallback.
+		idxPath := filepath.Join(dir, string(entry.ID)+".idx.json")
+		rawIdx, err := os.ReadFile(idxPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rawIdx, &doc); err != nil {
+			t.Fatal(err)
+		}
+		delete(doc, "line_offsets")
+		updatedIdx, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(idxPath, updatedIdx, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		fallback, err := store.ReadRangeBounded(ctx, entry.ID, 2, 3, contextmode.ReadRangeOptions{})
+		if err != nil {
+			t.Fatalf("ReadRangeBounded fallback: %v", err)
+		}
+		if fallback.Content != "2: line-two\n3: line-three\n" || fallback.Truncated || fallback.EndLine != 3 {
+			t.Fatalf("unexpected fallback ReadRangeBounded result: %+v", fallback)
+		}
+
+		fallbackCapped, err := store.ReadRangeBounded(ctx, entry.ID, 2, 3, contextmode.ReadRangeOptions{MaxBytes: 12})
+		if err != nil {
+			t.Fatalf("ReadRangeBounded fallback capped: %v", err)
+		}
+		if !fallbackCapped.Truncated || fallbackCapped.Content != "2: line-two\n" || fallbackCapped.NextStartLine != 3 {
+			t.Fatalf("unexpected fallbackCapped result: %+v", fallbackCapped)
+		}
+
+		// Corrupt offset out of file bounds fails explicitly.
+		doc["line_offsets"] = []int{0, len(content) + 100, len(content) + 200, len(content) + 300}
+		badIdx, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(idxPath, badIdx, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ReadRangeBounded(ctx, entry.ID, 2, 3, contextmode.ReadRangeOptions{}); err == nil {
+			t.Fatal("expected error for out-of-bounds line_offsets")
 		}
 	})
 }

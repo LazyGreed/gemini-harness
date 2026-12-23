@@ -2,8 +2,11 @@ package safefs_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
@@ -112,5 +115,86 @@ func TestWriteFileAtomicCASAbsentTargetExclusive(t *testing.T) {
 	got, err := os.ReadFile(target)
 	if err != nil || string(got) != "first" {
 		t.Fatalf("got %q (err=%v), want %q", string(got), err, "first")
+	}
+}
+
+func TestWriteFileAtomicCASConcurrentSerialization(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "shared.txt")
+	if err := os.WriteFile(target, []byte("base"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := safefs.StampFile(target, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	start := make(chan struct{})
+	var okCount atomic.Int32
+	var conflictCount atomic.Int32
+	var otherErr atomic.Value
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			payload := []byte(fmt.Sprintf("writer-%d", id))
+			err := safefs.WriteFileAtomicCAS(target, payload, 0o600, &stamp)
+			switch {
+			case err == nil:
+				okCount.Add(1)
+			case errors.Is(err, safefs.ErrConcurrentModification):
+				conflictCount.Add(1)
+			default:
+				otherErr.Store(err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if err := otherErr.Load(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if okCount.Load() != 1 || conflictCount.Load() != workers-1 {
+		t.Fatalf("got ok=%d conflict=%d, want ok=1 conflict=%d", okCount.Load(), conflictCount.Load(), workers-1)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "shared.txt" {
+		t.Fatalf("unexpected leftover files (no .lock or .tmp-* allowed): %v", entries)
+	}
+}
+
+func TestWriteFileAtomicNoSync(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "cache.bin")
+	if err := safefs.WriteFileAtomicNoSync(target, []byte("v1"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomicNoSync create: %v", err)
+	}
+	if err := safefs.WriteFileAtomicNoSync(target, []byte("v2-updated"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomicNoSync replace: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "v2-updated" {
+		t.Fatalf("got %q (err=%v), want %q", string(got), err, "v2-updated")
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("perm = %o, want 0600", info.Mode().Perm())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "cache.bin" {
+		t.Fatalf("unexpected leftover files: %v", entries)
 	}
 }

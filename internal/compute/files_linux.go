@@ -899,20 +899,32 @@ func (e *Engine) fileChange(ctx context.Context, name, rel string, a *arguments)
 }
 
 func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mode os.FileMode, original os.FileInfo, expectedSHA256 string) error {
-	// Stage in the control-plane directory so partial writes are never visible
-	// in the workspace before the atomic rename or link.
-	staging, err := e.openDir(".harness", false)
-	if err != nil {
+	targetPath := filepath.Join(e.cfg.Root, parentPath, base)
+	unlock := safefs.LockPath(targetPath)
+	defer unlock()
+
+	if err := checkLocation(parent, filepath.Join(e.cfg.Root, parentPath)); err != nil {
 		return err
 	}
-	defer staging.Close()
+	// Stage inside the pinned parent directory so Linkat/Renameat stay on the
+	// same filesystem (avoiding EXDEV) while openAt enforces O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC.
 	name := ".compute-write-" + rand.Text()
-	file, err := openAt(staging, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, 0600)
+	file, err := openAt(parent, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	defer syscall.Unlinkat(int(staging.Fd()), name)
-	defer file.Close()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = syscall.Unlinkat(int(parent.Fd()), name)
+		}
+	}()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+	}()
 	if _, err := file.WriteString(text); err != nil {
 		return err
 	}
@@ -922,13 +934,17 @@ func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mod
 	if err := file.Sync(); err != nil {
 		return err
 	}
+	closed = true
+	if err := file.Close(); err != nil {
+		return err
+	}
 	if err := checkLocation(parent, filepath.Join(e.cfg.Root, parentPath)); err != nil {
 		return err
 	}
 	if original == nil {
 		// Link installs a complete file only if the destination is absent.
-		if err := os.Link(filepath.Join(fmt.Sprintf("/proc/self/fd/%d", staging.Fd()), name),
-			filepath.Join(fmt.Sprintf("/proc/self/fd/%d", parent.Fd()), base)); err != nil {
+		parentFDDir := fmt.Sprintf("/proc/self/fd/%d", parent.Fd())
+		if err := os.Link(filepath.Join(parentFDDir, name), filepath.Join(parentFDDir, base)); err != nil {
 			return err
 		}
 		return parent.Sync()
@@ -954,9 +970,10 @@ func (e *Engine) atomicWrite(parent *os.File, parentPath, base, text string, mod
 	} else if !original.ModTime().Equal(current.ModTime()) {
 		return safefs.ErrConcurrentModification
 	}
-	if err := syscall.Renameat(int(staging.Fd()), name, int(parent.Fd()), base); err != nil {
+	if err := syscall.Renameat(int(parent.Fd()), name, int(parent.Fd()), base); err != nil {
 		return err
 	}
+	cleanup = false
 	return parent.Sync()
 }
 
