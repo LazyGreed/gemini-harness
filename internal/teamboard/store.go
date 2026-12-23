@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -286,17 +287,36 @@ func (s *stateStore) mergeExternalMembersLocked(diskBoards map[string]*Board) {
 			for _, msg := range memBoard.Messages {
 				seenSeq[msg.Seq] = struct{}{}
 			}
+			appended := false
 			for _, msg := range diskBoard.Messages {
 				if _, exists := seenSeq[msg.Seq]; !exists {
 					memBoard.Messages = append(memBoard.Messages, msg)
 					seenSeq[msg.Seq] = struct{}{}
+					appended = true
 				}
+			}
+			if appended && len(memBoard.Messages) > 1 {
+				sort.Slice(memBoard.Messages, func(i, j int) bool {
+					return memBoard.Messages[i].Seq < memBoard.Messages[j].Seq
+				})
 			}
 			if diskBoard.NextSeq > memBoard.NextSeq {
 				memBoard.NextSeq = diskBoard.NextSeq
 			}
 		}
 		for scope, diskClaim := range diskBoard.Claims {
+			if p, ok := memBoard.Participants[diskClaim.ParticipantID]; ok && p.Status == ParticipantStatusRevoked {
+				continue
+			}
+			if p, ok := diskBoard.Participants[diskClaim.ParticipantID]; ok && p.Status == ParticipantStatusRevoked {
+				continue
+			}
+			if m, ok := memBoard.Members[diskClaim.HolderPrincipal]; ok && m.Revoked {
+				continue
+			}
+			if m, ok := diskBoard.Members[diskClaim.HolderPrincipal]; ok && m.Revoked {
+				continue
+			}
 			if _, exists := memBoard.Claims[scope]; !exists {
 				if memBoard.Claims == nil {
 					memBoard.Claims = make(map[string]Claim)

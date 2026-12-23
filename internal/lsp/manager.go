@@ -102,6 +102,8 @@ var allowedLSPBinaries = map[string]bool{
 // Manager lazily spawns and reuses local LSP servers over JSON-RPC stdio.
 type Manager struct {
 	root              string
+	lifeCtx           context.Context
+	lifeCancel        context.CancelFunc
 	hostMode          func() bool
 	execGuard         func(binary string, args []string) error
 	allowedServerCmds map[string]bool
@@ -161,9 +163,12 @@ func New(workspaceRoot string) (*Manager, error) {
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = resolved
 	}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &Manager{
-		root:    abs,
-		clients: make(map[string]*client),
+		root:       abs,
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
+		clients:    make(map[string]*client),
 	}, nil
 }
 
@@ -361,12 +366,16 @@ func (m *Manager) StopLanguage(language string) int {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	m.closed = true
+	cancel := m.lifeCancel
 	targets := make([]*client, 0, len(m.clients))
 	for _, c := range m.clients {
 		targets = append(targets, c)
 	}
 	m.clients = make(map[string]*client)
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	for _, c := range targets {
 		c.close()
 	}
@@ -872,6 +881,10 @@ func (m *Manager) clientForCmd(ctx context.Context, language, serverCmd, project
 		return nil, errors.New("lsp manager is closed")
 	}
 	execGuard := m.execGuard
+	procCtx := m.lifeCtx
+	if procCtx == nil {
+		procCtx = context.Background()
+	}
 	if c, ok := m.clients[key]; ok {
 		if !c.isClosed() {
 			m.mu.Unlock()
@@ -906,7 +919,7 @@ func (m *Manager) clientForCmd(ctx context.Context, language, serverCmd, project
 		}
 		m.mu.Unlock()
 	}
-	c, err := startClientWithExit(ctx, spec, binPath, projectRoot, relRoot, onExit)
+	c, err := startClientWithExit(procCtx, ctx, spec, binPath, projectRoot, relRoot, onExit)
 	if err != nil {
 		return nil, err
 	}
@@ -1039,11 +1052,17 @@ type rpcError struct {
 }
 
 func startClient(ctx context.Context, spec serverSpec, binPath, root, relRoot string) (*client, error) {
-	return startClientWithExit(ctx, spec, binPath, root, relRoot, nil)
+	return startClientWithExit(ctx, ctx, spec, binPath, root, relRoot, nil)
 }
 
-func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, relRoot string, onExit func(*client)) (*client, error) {
-	cmd := exec.CommandContext(ctx, binPath, spec.Args...)
+func startClientWithExit(procCtx, initCtx context.Context, spec serverSpec, binPath, root, relRoot string, onExit func(*client)) (*client, error) {
+	if procCtx == nil {
+		procCtx = context.Background()
+	}
+	if initCtx == nil {
+		initCtx = procCtx
+	}
+	cmd := exec.CommandContext(procCtx, binPath, spec.Args...)
 	cmd.Dir = root
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
@@ -1088,10 +1107,10 @@ func startClientWithExit(ctx context.Context, spec serverSpec, binPath, root, re
 	}
 	go c.readLoop(stdoutR)
 
-	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	initRPC, cancel := context.WithTimeout(initCtx, 10*time.Second)
 	defer cancel()
 	var initRes any
-	if err := c.call(initCtx, "initialize", map[string]any{
+	if err := c.call(initRPC, "initialize", map[string]any{
 		"processId": os.Getpid(),
 		"rootUri":   fileURI(root),
 		"capabilities": map[string]any{

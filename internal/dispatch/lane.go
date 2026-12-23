@@ -6,9 +6,12 @@ import (
 	"sync"
 )
 
+const defaultMaxIdleLanes = 256
+
 type laneEntry struct {
 	epoch    uint64
 	nextID   uint64
+	lastUsed uint64
 	children map[uint64]context.CancelFunc
 }
 
@@ -17,14 +20,17 @@ type laneEntry struct {
 // contexts belonging to prior epochs of that lane and never affects other
 // lanes or the global Dispatcher emergency stop latch.
 type LaneRegistry struct {
-	mu    sync.Mutex
-	lanes map[string]*laneEntry
+	mu           sync.Mutex
+	lanes        map[string]*laneEntry
+	accessSeq    uint64
+	maxIdleLanes int
 }
 
-// NewLaneRegistry creates an empty LaneRegistry.
+// NewLaneRegistry creates an empty LaneRegistry with bounded idle lane retention.
 func NewLaneRegistry() *LaneRegistry {
 	return &LaneRegistry{
-		lanes: make(map[string]*laneEntry),
+		lanes:        make(map[string]*laneEntry),
+		maxIdleLanes: defaultMaxIdleLanes,
 	}
 }
 
@@ -32,15 +38,52 @@ func normalizeLane(lane string) string {
 	return strings.TrimSpace(lane)
 }
 
+func (r *LaneRegistry) maxIdleLocked() int {
+	if r.maxIdleLanes <= 0 {
+		return defaultMaxIdleLanes
+	}
+	return r.maxIdleLanes
+}
+
+func (r *LaneRegistry) evictIdleLocked(keep string) {
+	limit := r.maxIdleLocked()
+	for len(r.lanes) > limit {
+		var (
+			victimKey  string
+			victimUsed uint64
+			found      bool
+		)
+		for name, e := range r.lanes {
+			if name == keep || len(e.children) > 0 {
+				continue
+			}
+			if !found || e.lastUsed < victimUsed {
+				victimKey = name
+				victimUsed = e.lastUsed
+				found = true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(r.lanes, victimKey)
+	}
+}
+
 func (r *LaneRegistry) entryLocked(norm string) *laneEntry {
+	r.accessSeq++
 	e, ok := r.lanes[norm]
 	if !ok {
 		e = &laneEntry{
 			epoch:    1,
+			lastUsed: r.accessSeq,
 			children: make(map[uint64]context.CancelFunc),
 		}
 		r.lanes[norm] = e
+		r.evictIdleLocked(norm)
+		return e
 	}
+	e.lastUsed = r.accessSeq
 	return e
 }
 
@@ -77,6 +120,9 @@ func (r *LaneRegistry) ContextFor(parent context.Context, lane string) (context.
 			r.mu.Lock()
 			if cur, ok := r.lanes[norm]; ok && cur.epoch == epoch {
 				delete(cur.children, id)
+				if len(cur.children) == 0 && len(r.lanes) > r.maxIdleLocked() {
+					r.evictIdleLocked("")
+				}
 			}
 			r.mu.Unlock()
 			cancel()
@@ -99,17 +145,21 @@ func (r *LaneRegistry) Preempt(lane string) uint64 {
 		return 0
 	}
 	r.mu.Lock()
+	r.accessSeq++
 	e, ok := r.lanes[norm]
 	if !ok {
 		e = &laneEntry{
 			epoch:    1,
+			lastUsed: r.accessSeq,
 			children: make(map[uint64]context.CancelFunc),
 		}
 		r.lanes[norm] = e
+		r.evictIdleLocked(norm)
 		next := e.epoch
 		r.mu.Unlock()
 		return next
 	}
+	e.lastUsed = r.accessSeq
 	oldChildren := e.children
 	e.epoch++
 	e.children = make(map[uint64]context.CancelFunc)
@@ -138,4 +188,14 @@ func (r *LaneRegistry) Epoch(lane string) uint64 {
 		return e.epoch
 	}
 	return 0
+}
+
+// Len returns the number of tracked lane entries currently retained in the registry.
+func (r *LaneRegistry) Len() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.lanes)
 }

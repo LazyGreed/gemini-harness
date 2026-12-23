@@ -182,14 +182,14 @@ func (s *Store) RecallWindow(ctx context.Context, req RecallRequest) (RecallResu
 				item.raw = raw
 				item.rawLoaded = true
 			} else {
-				hasToken := false
+				allTokens := len(queryTerms) > 0
 				for _, term := range queryTerms {
-					if postings, ok := idx.InvertedIndex[term]; ok && len(postings) > 0 {
-						hasToken = true
+					if postings, ok := idx.InvertedIndex[term]; !ok || len(postings) == 0 {
+						allTokens = false
 						break
 					}
 				}
-				if !hasToken {
+				if !allTokens {
 					raw, err := s.readRawLocked(id)
 					if err != nil {
 						return RecallResult{}, err

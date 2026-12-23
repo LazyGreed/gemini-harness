@@ -72,6 +72,9 @@ func ResolveDoH(ctx context.Context, endpoint, host string, client *http.Client)
 		httpClient = *netguard.NewSafeHTTPClient(5*time.Second, 5*time.Second)
 	} else {
 		httpClient = *client
+		if httpClient.Transport == nil {
+			httpClient.Transport = netguard.NewSafeHTTPTransport(5 * time.Second)
+		}
 	}
 	origCheckRedirect := httpClient.CheckRedirect
 	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {

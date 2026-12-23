@@ -161,3 +161,40 @@ func TestRecallWindowPrincipalIsolationAndQueryTimeFilter(t *testing.T) {
 		t.Fatalf("expected only aliceNew hit from time-filtered Query, got %+v", qRes.Hits)
 	}
 }
+
+func TestRecallWindowMultiTermAndSemantics(t *testing.T) {
+	t.Parallel()
+	store, err := contextmode.NewStore(t.TempDir(), contextmode.DefaultIndexOptions())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if _, err := store.Index(ctx, "logs/alpha", "alpha only event\n", nil); err != nil {
+		t.Fatalf("index alpha: %v", err)
+	}
+	if _, err := store.Index(ctx, "logs/beta", "beta only event\n", nil); err != nil {
+		t.Fatalf("index beta: %v", err)
+	}
+	both, err := store.Index(ctx, "logs/both", "alpha and beta together x->y\n", nil)
+	if err != nil {
+		t.Fatalf("index both: %v", err)
+	}
+
+	res, err := store.RecallWindow(ctx, contextmode.RecallRequest{Query: "alpha beta"})
+	if err != nil {
+		t.Fatalf("RecallWindow multi-term: %v", err)
+	}
+	if res.TotalMatched != 1 || len(res.Samples) != 1 || res.Samples[0].EntryID != both.ID {
+		t.Fatalf("expected only entry containing both terms, got %+v", res)
+	}
+
+	phraseRes, err := store.RecallWindow(ctx, contextmode.RecallRequest{Query: "x->y"})
+	if err != nil {
+		t.Fatalf("RecallWindow punctuation fallback: %v", err)
+	}
+	if phraseRes.TotalMatched != 1 || phraseRes.Samples[0].EntryID != both.ID {
+		t.Fatalf("expected punctuation phrase fallback match, got %+v", phraseRes)
+	}
+}

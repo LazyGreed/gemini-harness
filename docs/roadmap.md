@@ -23,6 +23,7 @@ Architectural roadmap and completed milestones for Gemini Harness.
 - [ ] **Audit cost CLI & lane control exposure (`internal/cli`, `internal/dispatch`):** Implement `gemini-harness audit-stats` (`tool-audit.jsonl` summary: top tools by `resp_bytes`, p50/p95 `duration_ms`, error/retry rate, building on `internal/devtools/self_telemetry.go`) and expose `Dispatcher.PreemptLane`/`LaneEpoch` via explicit operator/control surfaces.
 - [x] **Schema budget CI gate (Implemented in `v0.5.0`):** `test/dispatch/catalog_budget_test.go` asserts `describe(compact=true) <= 16384` bytes so new tools cannot silently re-introduce MCP schema bloat.
 - [x] **CI & static analysis (`.github/workflows/ci.yml`, `go.mod`):** Bumped `go.mod` to `go 1.26.0` and added `govulncheck` to CI (keeping optional `staticcheck` as a future follow-up).
+- [x] **Lifecycle, merge, lane, recall & DoH hardening (`internal/lsp`, `internal/teamboard`, `internal/dispatch`, `internal/contextmode`, `internal/ops`, `internal/audit`):** Bound shared LSP process lifetime to manager-owned context canceled in `Close()`, prevented revoked claim resurrection and sorted merged messages by `Seq` in `teamboard`, propagated `Interrupted`/`InterruptedAt` in parallel `batch` with bounded LRU eviction for idle `LaneRegistry` entries, aligned `RecallWindow` multi-term AND/fallback matching, applied `netguard.NewSafeHTTPTransport` for nil-transport `ResolveDoH` clients, and removed dead `io.EOF` branch in `audit.Log.Recover`.
 
 ---
 

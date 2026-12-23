@@ -389,9 +389,6 @@ func (a *Log) Recover() (int64, error) {
 			break
 		}
 		validEnd += int64(len(line))
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
 	}
 	truncated := totalSize - validEnd
 	if truncated <= 0 {

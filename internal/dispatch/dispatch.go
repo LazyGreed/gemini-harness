@@ -1273,6 +1273,24 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 			})
 		}
 		workers.Wait()
+		if ctx.Err() != nil {
+			interrupted = true
+			interruptedAt = len(results)
+			for i := range results {
+				if results[i].Skip {
+					interruptedAt = i
+					break
+				}
+			}
+			if interruptedAt == len(results) {
+				for i := range results {
+					if valid[i] && !results[i].OK {
+						interruptedAt = i
+						break
+					}
+				}
+			}
+		}
 		if d.batchSpiller != nil {
 			cumulativeBytes := 0
 			for i := range results {

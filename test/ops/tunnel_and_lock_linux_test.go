@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/ops"
 )
 
@@ -79,5 +81,24 @@ func TestFilterFakeIPsAndResolveDoH(t *testing.T) {
 	}
 	if len(ips) != 1 || ips[0].String() != "198.51.100.42" {
 		t.Fatalf("expected [198.51.100.42], got %v", ips)
+	}
+}
+
+func TestResolveDoHNilTransportClientPinsDialer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Answer": []map[string]any{{"type": 1, "data": "198.51.100.42"}},
+		})
+	}))
+	defer srv.Close()
+
+	port := uint16(srv.Listener.Addr().(*net.TCPAddr).Port)
+	netguard.RegisterBlockedLoopbackPort(port)
+	defer netguard.UnregisterBlockedLoopbackPort(port)
+
+	// Non-nil client with nil Transport must receive netguard's dial-time IP/port guard.
+	_, err := ops.ResolveDoH(context.Background(), srv.URL, "example.ts.net", &http.Client{Timeout: 2 * time.Second})
+	if !errors.Is(err, netguard.ErrBlockedPort) {
+		t.Fatalf("expected dial-time netguard.ErrBlockedPort for nil-transport client, got %v", err)
 	}
 }

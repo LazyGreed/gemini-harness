@@ -186,6 +186,87 @@ func TestOutOfBandRevokeSurvivesConcurrentStaleSave(t *testing.T) {
 	}
 }
 
+func TestMergeExternalMembersDoesNotResurrectRevokedClaimsAndSortsMessages(t *testing.T) {
+	dataDir := t.TempDir()
+
+	mgrA, err := teamboard.New(t.TempDir(), teamboard.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New mgrA: %v", err)
+	}
+	t.Cleanup(func() { _ = mgrA.Close() })
+
+	const aliceToken = "tb_alice_merge_token"
+	if _, err := mgrA.AddMemberWithToken(teamboard.DefaultBoardName, "alice@team", "Alice", aliceToken); err != nil {
+		t.Fatalf("add alice: %v", err)
+	}
+
+	// Alice joins and claims a scope via HTTP so both participant and claim persist to disk.
+	ts := httptest.NewServer(teamboard.NewHTTPServer(mgrA, teamboard.ServerConfig{}))
+	defer ts.Close()
+	postCall := func(action string, args map[string]any) {
+		t.Helper()
+		payload, _ := json.Marshal(teamboardCallPayload{Action: action, Args: args})
+		req, err := http.NewRequest(http.MethodPost, ts.URL+teamboardCallPath, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+aliceToken)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do req: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s returned %d", action, resp.StatusCode)
+		}
+	}
+	postCall("join", map[string]any{"board": teamboard.DefaultBoardName, "handle": "Alice"})
+	postCall("claim", map[string]any{"board": teamboard.DefaultBoardName, "scope": "internal/lsp", "note": "working"})
+	if _, err := mgrA.OperatorPostEx(teamboard.DefaultBoardName, "Op", "msg-1", "message", "", 0); err != nil {
+		t.Fatalf("op post 1: %v", err)
+	}
+
+	// Second manager loads state (sees alice's claim), posts a message to advance disk stamp
+	// while keeping alice's claim on disk.
+	mgrB, err := teamboard.New(t.TempDir(), teamboard.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New mgrB: %v", err)
+	}
+	t.Cleanup(func() { _ = mgrB.Close() })
+	if _, err := mgrB.OperatorPostEx(teamboard.DefaultBoardName, "Op", "msg-from-disk", "message", "", 0); err != nil {
+		t.Fatalf("mgrB post: %v", err)
+	}
+
+	// mgrA (stale diskStamp) posts another message and revokes alice, triggering mergeExternalMembersLocked
+	// against diskBoard which still contains alice's claim and msg-from-disk.
+	if err := mgrA.RevokeMember(teamboard.DefaultBoardName, "alice@team"); err != nil {
+		t.Fatalf("mgrA revoke alice: %v", err)
+	}
+
+	mgrCheck, err := teamboard.New(t.TempDir(), teamboard.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("New mgrCheck: %v", err)
+	}
+	t.Cleanup(func() { _ = mgrCheck.Close() })
+	snap := mgrCheck.Snapshot()
+	for _, b := range snap.Boards {
+		if b.Name != teamboard.DefaultBoardName {
+			continue
+		}
+		for _, c := range b.Claims {
+			if c.Scope == "internal/lsp" {
+				t.Fatalf("revoked member claim %+v was resurrected during merge", c)
+			}
+		}
+		for i := 1; i < len(b.Messages); i++ {
+			if b.Messages[i].Seq < b.Messages[i-1].Seq {
+				t.Fatalf("merged messages not sorted by Seq: %+v", b.Messages)
+			}
+		}
+	}
+}
+
 func TestRemoteClientRejectsRedirectSSRFAndDowngrade(t *testing.T) {
 	var targetHits atomic.Int32
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -158,5 +159,70 @@ func TestBatchLosslessPartialCommitOnLanePreemption(t *testing.T) {
 		"args": map[string]any{"path": "blocked.txt", "content": "x"},
 	}); !errors.Is(err, dispatch.ErrEmergencyStop) {
 		t.Fatalf("expected ErrEmergencyStop after EmergencyStop, got %v", err)
+	}
+}
+
+func TestParallelBatchSetsInterruptedOnLanePreemption(t *testing.T) {
+	var d *dispatch.Dispatcher
+	backend := func(ctx context.Context, name string, args map[string]any) (any, error) {
+		path, _ := args["path"].(string)
+		if path == "p0.txt" {
+			d.PreemptLane("lane-par")
+			return map[string]any{"ok": true, "path": path}, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	d = testDispatcher(t, backend)
+	val, err := d.Call(context.Background(), "batch", map[string]any{
+		"lane":     "lane-par",
+		"parallel": true,
+		"calls": []any{
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "p0.txt"}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "p1.txt"}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "p2.txt"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("parallel batch returned unexpected error: %v", err)
+	}
+	resp := val.(dispatch.BatchResponse)
+	if !resp.Interrupted {
+		t.Fatalf("expected Interrupted=true on preempted parallel batch, got %+v", resp)
+	}
+	if resp.InterruptedAt == nil {
+		t.Fatalf("expected non-nil InterruptedAt on preempted parallel batch, got %+v", resp)
+	}
+	if resp.LaneEpoch != 1 {
+		t.Fatalf("expected LaneEpoch=1, got %d", resp.LaneEpoch)
+	}
+}
+
+func TestLaneRegistryEvictsIdleLanes(t *testing.T) {
+	reg := dispatch.NewLaneRegistry()
+	activeCtx, activeEpoch, releaseActive := reg.ContextFor(context.Background(), "active-lane")
+	defer releaseActive()
+	if activeEpoch != 1 {
+		t.Fatalf("expected active-lane epoch 1, got %d", activeEpoch)
+	}
+
+	for i := range 320 {
+		_, _, rel := reg.ContextFor(context.Background(), fmt.Sprintf("dynamic-%d", i))
+		rel()
+	}
+	if got := reg.Len(); got > 257 {
+		t.Fatalf("expected idle lane entries to be bounded, got %d", got)
+	}
+	if got := reg.Epoch("active-lane"); got != 1 {
+		t.Fatalf("active lane must not be evicted while held, got epoch %d", got)
+	}
+	if next := reg.Preempt("active-lane"); next != 2 {
+		t.Fatalf("expected active-lane preempt to advance to epoch 2, got %d", next)
+	}
+	select {
+	case <-activeCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected active-lane context to be canceled after Preempt")
 	}
 }
