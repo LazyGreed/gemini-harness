@@ -154,7 +154,12 @@ func New(cfg Config) (*Manager, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", m.HandleRPC)
-	m.httpServer = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	m.httpServer = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    16 << 10,
+	}
 
 	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

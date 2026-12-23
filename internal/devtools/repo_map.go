@@ -257,6 +257,9 @@ func hasSignatureExtractor(path string) bool {
 }
 
 func repoMapPriority(slashRel string, hasCustomPattern bool) int {
+	if hostpath.IsGeneratedPath(slashRel) {
+		return 3
+	}
 	if !hasCustomPattern && !hasSignatureExtractor(slashRel) {
 		return 2
 	}
@@ -267,6 +270,9 @@ func repoMapPriority(slashRel string, hasCustomPattern bool) int {
 }
 
 func isDeprioritizedPath(slashRel string) bool {
+	if hostpath.IsGeneratedPath(slashRel) {
+		return true
+	}
 	parts := strings.Split(slashRel, "/")
 	for i := 0; i < len(parts)-1; i++ {
 		switch strings.ToLower(parts[i]) {

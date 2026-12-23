@@ -301,3 +301,31 @@ func TestBlockedLoopbackPortsAndDynamicRegistration(t *testing.T) {
 		t.Errorf("allowPolicy.ValidateURL unexpected error: %v", err)
 	}
 }
+
+func TestValidateAddrBlocksZeroAndReservedRanges(t *testing.T) {
+	blocked := []string{
+		"0.0.0.0",
+		"0.0.0.1",
+		"0.255.255.255",
+		"240.0.0.1",
+		"255.255.255.255",
+	}
+	for _, raw := range blocked {
+		addr := netip.MustParseAddr(raw)
+		if err := netguard.DefaultFetchPolicy.ValidateAddr(addr); !errors.Is(err, netguard.ErrBlockedAddress) {
+			t.Fatalf("DefaultFetchPolicy.ValidateAddr(%s) = %v, want ErrBlockedAddress", raw, err)
+		}
+		if err := netguard.StrictPublicPolicy.ValidateAddr(addr); !errors.Is(err, netguard.ErrBlockedAddress) {
+			t.Fatalf("StrictPublicPolicy.ValidateAddr(%s) = %v, want ErrBlockedAddress", raw, err)
+		}
+	}
+}
+
+func TestNewHTTPTransportDisablesProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+	tr := netguard.NewSafeHTTPTransport(time.Second)
+	if tr.Proxy != nil {
+		t.Fatal("expected NewSafeHTTPTransport to set Proxy = nil")
+	}
+}

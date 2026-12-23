@@ -2,6 +2,7 @@ package harness_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -319,5 +320,73 @@ func TestUpdatePolicyLiveReloadsDescribeCatalogVisibility(t *testing.T) {
 	finalOps := describeOperationNames(t, app)
 	if slices.Contains(finalOps, "browser_cdp") {
 		t.Fatalf("expected browser_cdp hidden after ClearEmergencyStop, got %v", finalOps)
+	}
+}
+
+func TestClearEmergencyStopCannotResurrectAfterClose(t *testing.T) {
+	cfg := config.Default()
+	cfg.WorkspaceRoot = t.TempDir()
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = false
+	app, err := harness.New(cfg, true)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctrl := app.EmergencyController()
+
+	ctrl.EmergencyStop()
+	select {
+	case <-ctrl.StoppedChan():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StoppedChan")
+	}
+	stoppedDisp := app.Dispatch()
+
+	if err := app.Close(); err != nil {
+		t.Fatalf("app.Close: %v", err)
+	}
+	if _, err := app.ClearEmergencyStop(context.Background()); err == nil {
+		t.Fatal("expected ClearEmergencyStop to fail after app.Close()")
+	}
+	if got := app.Dispatch(); got != stoppedDisp || !got.IsStopped() {
+		t.Fatal("ClearEmergencyStop resurrected dispatcher after app.Close()")
+	}
+}
+
+func TestPausedCodeRunSurfacesMaxSyncTimeoutSec(t *testing.T) {
+	root := t.TempDir()
+	storeDir := filepath.Join(root, jobs.StoreRelPath)
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, jobs.AdmissionGuardFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.WorkspaceRoot = root
+	cfg.DisableDesktop = true
+	cfg.ExecutionMode = config.ModeHost
+	cfg.AutoResumeUnclean = false
+	app, err := harness.New(cfg, true)
+	if err != nil {
+		t.Fatalf("harness.New: %v", err)
+	}
+	defer app.Close()
+
+	text, failed := schemaCall(t, app, "code_run", map[string]any{
+		"language":    "bash",
+		"code":        "echo hello",
+		"timeout_sec": 50,
+	}, nil)
+	if !failed {
+		t.Fatalf("expected paused auto-promoted code_run to fail, got %s", text)
+	}
+	var errBody map[string]any
+	if err := json.Unmarshal([]byte(text), &errBody); err != nil {
+		t.Fatalf("unmarshal error payload %q: %v", text, err)
+	}
+	if errBody["ok"] != false || errBody["max_sync_timeout_sec"] != float64(45) || errBody["auto_promoted"] != true {
+		t.Fatalf("expected structured max_sync_timeout_sec=45 + auto_promoted=true, got %+v", errBody)
 	}
 }

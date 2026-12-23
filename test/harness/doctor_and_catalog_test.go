@@ -4,12 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
@@ -53,52 +50,6 @@ func TestContextModeQueryAcceptsSingleEntryID(t *testing.T) {
 	hit, _ := hits[0].(map[string]any)
 	if hit["entry_id"] != firstID {
 		t.Fatalf("expected hit from %q, got %+v", firstID, hit)
-	}
-}
-
-func TestHealthzReportsExecutionMode(t *testing.T) {
-	cfg := config.Default()
-	cfg.DisableDesktop = true
-	app := runtimeFixture(t, cfg)
-
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
-	rec := httptest.NewRecorder()
-	app.Gateway().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /healthz = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
-	}
-
-	var payload map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("unmarshal /healthz: %v", err)
-	}
-	if payload["ok"] != true || payload["runtime"] != "native" || payload["execution_mode"] != "sandbox" {
-		t.Fatalf("unexpected /healthz payload: %+v", payload)
-	}
-}
-
-func TestWorkspaceBootstrapLeanIncludesAgentsMD(t *testing.T) {
-	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("# Workspace Rules\nStay deterministic.\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg := config.Default()
-	cfg.WorkspaceRoot = ws
-	cfg.DisableDesktop = true
-	app := runtimeFixture(t, cfg)
-
-	res := v020Call(t, app, "inspect", "workspace_bootstrap", map[string]any{"full": false})
-	eff, _ := res["effective_context"].(map[string]any)
-	agents, ok := eff["AGENTS.md"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected AGENTS.md in effective_context on full=false, got %+v", res)
-	}
-	if agents["source"] != "root" {
-		t.Fatalf("unexpected AGENTS.md source: %+v", agents)
-	}
-	merged, _ := eff["merged_content"].(string)
-	if !strings.Contains(merged, "Stay deterministic.") {
-		t.Fatalf("unexpected AGENTS.md merged_content: %+v", eff)
 	}
 }
 

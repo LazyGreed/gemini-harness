@@ -212,11 +212,12 @@ const (
 
 // TriggerRule defines one deterministic, zero-token local trigger rule.
 type TriggerRule struct {
-	ID      string       `json:"id"`
-	Class   TriggerClass `json:"class"`
-	Pattern string       `json:"pattern"`
-	Target  string       `json:"target"`
-	Enabled bool         `json:"enabled"`
+	ID       string       `json:"id"`
+	Class    TriggerClass `json:"class"`
+	Pattern  string       `json:"pattern"`
+	Target   string       `json:"target"`
+	Enabled  bool         `json:"enabled"`
+	compiled *regexp.Regexp
 }
 
 // TriggerEvent represents an incoming local event evaluated against TriggerEngine.
@@ -234,7 +235,14 @@ type TriggerEngine struct {
 // NewTriggerEngine creates a TriggerEngine initialized with optional rules.
 func NewTriggerEngine(rules ...TriggerRule) *TriggerEngine {
 	e := &TriggerEngine{}
-	e.rules = append(e.rules, rules...)
+	for _, r := range rules {
+		if r.Class == TriggerKeywordRegex && r.compiled == nil {
+			if rx, err := regexp.Compile(r.Pattern); err == nil {
+				r.compiled = rx
+			}
+		}
+		e.rules = append(e.rules, r)
+	}
 	return e
 }
 
@@ -244,9 +252,11 @@ func (e *TriggerEngine) AddRule(rule TriggerRule) error {
 		return fmt.Errorf("%w: rule id and class are required", ErrInvalidArgument)
 	}
 	if rule.Class == TriggerKeywordRegex {
-		if _, err := regexp.Compile(rule.Pattern); err != nil {
-			return fmt.Errorf("%w: invalid regex %q: %v", ErrInvalidArgument, rule.Pattern, err)
+		rx, err := regexp.Compile(rule.Pattern)
+		if err != nil {
+			return fmt.Errorf("%w: invalid regex %q: %w", ErrInvalidArgument, rule.Pattern, err)
 		}
+		rule.compiled = rx
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -269,7 +279,13 @@ func (e *TriggerEngine) Evaluate(evt TriggerEvent) []TriggerRule {
 				matched = append(matched, r)
 			}
 		case TriggerKeywordRegex:
-			if rx, err := regexp.Compile(r.Pattern); err == nil && rx.MatchString(evt.Payload) {
+			rx := r.compiled
+			if rx == nil {
+				if compiled, err := regexp.Compile(r.Pattern); err == nil {
+					rx = compiled
+				}
+			}
+			if rx != nil && rx.MatchString(evt.Payload) {
 				matched = append(matched, r)
 			}
 		case TriggerTaskLifecycle, TriggerScheduleProbe, TriggerWebhook:

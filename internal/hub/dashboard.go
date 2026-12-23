@@ -295,6 +295,7 @@ func (s *Server) startDashboard(ctx context.Context) (*http.Server, <-chan error
 		Handler:           s.DashboardHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    16 << 10,
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

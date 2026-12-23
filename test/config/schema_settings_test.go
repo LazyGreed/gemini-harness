@@ -11,7 +11,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/config"
 )
 
-func TestCanonicalSchemaCoversAll35TOMLKeys(t *testing.T) {
+func TestCanonicalSchemaCoversAllTOMLKeys(t *testing.T) {
 	rt := reflect.TypeOf(config.Config{})
 	tomlKeys := make(map[string]bool)
 	for i := 0; i < rt.NumField(); i++ {

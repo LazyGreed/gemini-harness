@@ -65,8 +65,8 @@ func TestRestartPersistenceAndRetention(t *testing.T) {
 	ctx := context.Background()
 	joinRes, err := mgr.Call(ctx, "alice@example.com", "k-join-1", map[string]any{
 		"action":       "join",
-		"board":        "fintech-ocr",
-		"handle":       "Denia",
+		"board":        "demo-board",
+		"handle":       "WorkerA",
 		"project_id":   "proj-ocr",
 		"machine_id":   "host-a",
 		"mcp_instance": "mcp-1",
@@ -83,7 +83,7 @@ func TestRestartPersistenceAndRetention(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		_, err := mgr.Call(ctx, "alice@example.com", fmt.Sprintf("k-post-%d", i), map[string]any{
 			"action":         "post",
-			"board":          "fintech-ocr",
+			"board":          "demo-board",
 			"participant_id": pid,
 			"body":           fmt.Sprintf("msg-%d", i),
 			"kind":           "decision",
@@ -97,7 +97,7 @@ func TestRestartPersistenceAndRetention(t *testing.T) {
 	// Claim a scope.
 	claimRes, err := mgr.Call(ctx, "alice@example.com", "k-claim-1", map[string]any{
 		"action":         "claim",
-		"board":          "fintech-ocr",
+		"board":          "demo-board",
 		"participant_id": pid,
 		"scope":          "path:internal/teamboard/*.go",
 		"ttl_sec":        300,
@@ -144,7 +144,7 @@ func TestRestartPersistenceAndRetention(t *testing.T) {
 		t.Fatalf("expected 1 board after restart, got %d", len(snap.Boards))
 	}
 	b := snap.Boards[0]
-	if b.Name != "fintech-ocr" || b.NextSeq != 5 {
+	if b.Name != "demo-board" || b.NextSeq != 5 {
 		t.Fatalf("unexpected board after restart: name=%q next_seq=%d", b.Name, b.NextSeq)
 	}
 	if len(b.Messages) != 3 || b.Messages[0].Seq != 3 || b.Messages[2].Seq != 5 {
@@ -162,8 +162,8 @@ func TestRestartPersistenceAndRetention(t *testing.T) {
 	// Idempotency key survives restart.
 	retryJoin, err := mgr2.Call(ctx, "alice@example.com", "k-join-1", map[string]any{
 		"action": "join",
-		"board":  "fintech-ocr",
-		"handle": "Denia",
+		"board":  "demo-board",
+		"handle": "WorkerA",
 	})
 	if err != nil {
 		t.Fatalf("retry join after restart: %v", err)
@@ -623,7 +623,7 @@ func TestRemoteHTTPServerClientAndIdempotencyForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New remoteMgr: %v", err)
 	}
-	if _, err := remoteMgr.AddMemberWithToken("fintech-ocr", "alice@team", "Alice", "tok-alice-secret"); err != nil {
+	if _, err := remoteMgr.AddMemberWithToken("demo-board", "alice@team", "Alice", "tok-alice-secret"); err != nil {
 		t.Fatalf("AddMemberWithToken: %v", err)
 	}
 
@@ -645,7 +645,7 @@ func TestRemoteHTTPServerClientAndIdempotencyForwarding(t *testing.T) {
 	if err := badClient.Health(ctx); err != nil {
 		t.Fatalf("Health: %v", err)
 	}
-	if _, err := badClient.Call(ctx, "status", "", map[string]any{"board": "fintech-ocr"}); !errors.Is(err, teamboard.ErrUnauthorized) {
+	if _, err := badClient.Call(ctx, "status", "", map[string]any{"board": "demo-board"}); !errors.Is(err, teamboard.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized for bad token, got %v", err)
 	}
 
@@ -663,8 +663,8 @@ func TestRemoteHTTPServerClientAndIdempotencyForwarding(t *testing.T) {
 
 	joinRes, err := localMgr.Call(ctx, "local-unused", "remote-join-1", map[string]any{
 		"action":             "join",
-		"board":              "fintech-ocr",
-		"handle":             "Denia",
+		"board":              "demo-board",
+		"handle":             "WorkerA",
 		"url":                ts.URL,
 		"credential_profile": "research-team",
 	})
@@ -676,7 +676,7 @@ func TestRemoteHTTPServerClientAndIdempotencyForwarding(t *testing.T) {
 	// Forward idempotency_key end-to-end on remote post retries (using implicit remote participant_id routing).
 	p1, err := localMgr.Call(ctx, "local-unused", "remote-post-key-1", map[string]any{
 		"action":         "post",
-		"board":          "fintech-ocr",
+		"board":          "demo-board",
 		"participant_id": pid,
 		"body":           "OCR pipeline ready",
 	})
@@ -685,7 +685,7 @@ func TestRemoteHTTPServerClientAndIdempotencyForwarding(t *testing.T) {
 	}
 	p2, err := localMgr.Call(ctx, "local-unused", "remote-post-key-1", map[string]any{
 		"action":         "post",
-		"board":          "fintech-ocr",
+		"board":          "demo-board",
 		"participant_id": pid,
 		"body":           "OCR pipeline ready",
 	})
@@ -705,12 +705,12 @@ func TestRemoteHTTPServerClientAndIdempotencyForwarding(t *testing.T) {
 	}
 
 	// Revoke Alice on remote server -> immediate HTTP 403 / ErrRevoked.
-	if err := remoteMgr.RevokeMember("fintech-ocr", "alice@team"); err != nil {
+	if err := remoteMgr.RevokeMember("demo-board", "alice@team"); err != nil {
 		t.Fatalf("remote RevokeMember: %v", err)
 	}
 	_, err = localMgr.Call(ctx, "local-unused", "", map[string]any{
 		"action":         "post",
-		"board":          "fintech-ocr",
+		"board":          "demo-board",
 		"participant_id": pid,
 		"body":           "should fail",
 	})
@@ -843,7 +843,7 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 	j1, err := mgr.Call(ctx, "alice", "", map[string]any{
 		"action":       "join",
 		"board":        "ops",
-		"handle":       "Denia",
+		"handle":       "WorkerA",
 		"project_id":   "proj-1",
 		"machine_id":   "host-1",
 		"mcp_instance": "mcp-1",
@@ -857,14 +857,14 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 		t.Fatalf("first join should not be marked reused: %#v", j1Map)
 	}
 
-	// Post a ping to @Denia, drain it (deliveredSeq=1), then post a second unread ping (seq=2).
-	if _, err := mgr.OperatorPostEx("ops", "Human", "first ping", "message", "Denia", 0); err != nil {
+	// Post a ping to @WorkerA, drain it (deliveredSeq=1), then post a second unread ping (seq=2).
+	if _, err := mgr.OperatorPostEx("ops", "Human", "first ping", "message", "WorkerA", 0); err != nil {
 		t.Fatalf("OperatorPostEx 1: %v", err)
 	}
 	if got := mgr.DrainPings("alice"); !strings.Contains(got, "first ping") {
 		t.Fatalf("expected first ping, got %q", got)
 	}
-	if _, err := mgr.OperatorPostEx("ops", "Human", "second unread ping", "message", "Denia", 0); err != nil {
+	if _, err := mgr.OperatorPostEx("ops", "Human", "second unread ping", "message", "WorkerA", 0); err != nil {
 		t.Fatalf("OperatorPostEx 2: %v", err)
 	}
 
@@ -873,7 +873,7 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 	j2, err := mgr.Call(ctx, "alice", "", map[string]any{
 		"action":       "join",
 		"board":        "ops",
-		"handle":       "denia",
+		"handle":       "workera",
 		"project_id":   "proj-2",
 		"machine_id":   "host-2",
 		"mcp_instance": "mcp-2",
@@ -889,7 +889,7 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 		t.Fatalf("expected reused=true on rejoin, got %#v", j2Map)
 	}
 	p2 := toJSONMap(t, j2Map["participant"])
-	if p2["handle"] != "denia" || p2["project_id"] != "proj-2" || p2["machine_id"] != "host-2" || p2["mcp_instance"] != "mcp-2" {
+	if p2["handle"] != "workera" || p2["project_id"] != "proj-2" || p2["machine_id"] != "host-2" || p2["mcp_instance"] != "mcp-2" {
 		t.Fatalf("expected updated participant metadata on rejoin, got %#v", p2)
 	}
 
@@ -899,7 +899,7 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 		t.Fatalf("expected only unread ping #2 after rejoin, got %q", unread)
 	}
 
-	// Simulate legacy state file containing two active duplicates for (ops, alice, denia),
+	// Simulate legacy state file containing two active duplicates for (ops, alice, workera),
 	// where the older duplicate holds an unexpired claim.
 	storePath := mgr.StorePath()
 	raw, err := os.ReadFile(storePath)
@@ -918,7 +918,7 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 	parts[legacyOldPID] = map[string]any{
 		"participant_id":  legacyOldPID,
 		"board":           "ops",
-		"handle":          "DENIA",
+		"handle":          "WORKERA",
 		"bound_principal": "alice",
 		"status":          "active",
 		"joined_at":       olderTime.Format(time.RFC3339Nano),
@@ -929,7 +929,7 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 		"scope":            "task:legacy-migrated",
 		"board":            "ops",
 		"participant_id":   legacyOldPID,
-		"holder_handle":    "DENIA",
+		"holder_handle":    "WORKERA",
 		"holder_principal": "alice",
 		"ttl_sec":          600,
 		"acquired_at":      olderTime.Format(time.RFC3339Nano),
@@ -954,7 +954,7 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 	j3, err := mgr2.Call(ctx, "alice", "", map[string]any{
 		"action": "join",
 		"board":  "ops",
-		"handle": "Denia",
+		"handle": "WorkerA",
 	})
 	if err != nil {
 		t.Fatalf("join 3 (legacy cleanup): %v", err)
@@ -990,8 +990,8 @@ func TestJoinDedupeReuseAndLegacyDuplicateCleanup(t *testing.T) {
 	if oldDup.Status != teamboard.ParticipantStatusLeft || oldDup.LeftAt == nil {
 		t.Fatalf("expected legacy duplicate marked left with LeftAt, got %+v", oldDup)
 	}
-	if len(opsSnap.Claims) != 1 || opsSnap.Claims[0].ParticipantID != pid1 || opsSnap.Claims[0].HolderHandle != "Denia" {
-		t.Fatalf("expected claim migrated to reused pid %q with handle Denia, got %+v", pid1, opsSnap.Claims)
+	if len(opsSnap.Claims) != 1 || opsSnap.Claims[0].ParticipantID != pid1 || opsSnap.Claims[0].HolderHandle != "WorkerA" {
+		t.Fatalf("expected claim migrated to reused pid %q with handle WorkerA, got %+v", pid1, opsSnap.Claims)
 	}
 }
 

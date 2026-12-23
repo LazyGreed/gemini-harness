@@ -51,7 +51,7 @@ func TestTeamBoardCLIProfileAndMemberLifecycle(t *testing.T) {
 	errBuf.Reset()
 	code, err = cli.Run(context.Background(), []string{
 		"--workspace-root", root,
-		"teamboard", "member", "add", "fintech-ocr", "alice@example.com", "--label", "Alice",
+		"teamboard", "member", "add", "demo-board", "alice@example.com", "--label", "Alice",
 	}, info, &out, &errBuf)
 	if err != nil || code != 0 {
 		t.Fatalf("member add failed: code=%d err=%v stderr=%s", code, err, errBuf.String())
@@ -68,7 +68,7 @@ func TestTeamBoardCLIProfileAndMemberLifecycle(t *testing.T) {
 	errBuf.Reset()
 	code, err = cli.Run(context.Background(), []string{
 		"--workspace-root", root,
-		"teamboard", "member", "revoke", "fintech-ocr", "alice@example.com",
+		"teamboard", "member", "revoke", "demo-board", "alice@example.com",
 	}, info, &out, &errBuf)
 	if err != nil || code != 0 {
 		t.Fatalf("member revoke failed: code=%d err=%v stderr=%s", code, err, errBuf.String())

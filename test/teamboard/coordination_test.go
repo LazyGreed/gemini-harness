@@ -8,15 +8,15 @@ import (
 )
 
 func TestAnchorURIRoundTrip(t *testing.T) {
-	uri, err := teamboard.FormatAnchorURI("fintech-ocr", 42)
+	uri, err := teamboard.FormatAnchorURI("demo-board", 42)
 	if err != nil {
 		t.Fatalf("FormatAnchorURI: %v", err)
 	}
-	if uri != "board://fintech-ocr/msg/42" {
+	if uri != "board://demo-board/msg/42" {
 		t.Fatalf("unexpected URI: %s", uri)
 	}
 	board, seq, err := teamboard.ParseAnchorURI(uri)
-	if err != nil || board != "fintech-ocr" || seq != 42 {
+	if err != nil || board != "demo-board" || seq != 42 {
 		t.Fatalf("ParseAnchorURI mismatch: board=%q seq=%d err=%v", board, seq, err)
 	}
 }

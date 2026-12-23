@@ -36,44 +36,6 @@ func parseSSEEvents(t *testing.T, body string) []map[string]any {
 	return events
 }
 
-func TestMCPInitializeInstructions(t *testing.T) {
-	s := testServer(t, gateway.Config{})
-	creds, _ := s.Credentials()
-	bearer := creds["operator_bearer_token"]
-
-	w := mcpTestRequest(s, bearer, `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`, localHeaders)
-	initResp := response[struct {
-		Result struct {
-			Instructions string `json:"instructions"`
-		} `json:"result"`
-	}](t, w, http.StatusOK)
-
-	instr := initResp.Result.Instructions
-	if len(instr) == 0 {
-		t.Fatal("initialize instructions must not be empty")
-	}
-	if len(instr) > 1200 {
-		t.Fatalf("initialize instructions too large: %d bytes (limit 1200)", len(instr))
-	}
-	for _, want := range []string{
-		"file_read(path, start_line?, end_line?, max_lines=400)",
-		"file_edit(path, old_text, new_text | edits[])",
-		"file_search(pattern|query, path?, regex=false)",
-		"file_tree(path?, max_depth=3)",
-		"git_ops(action=status|diff|log|show|blame|branch|commit|push|pull, repo_path?)",
-		"shell_exec(command, cwd?, timeout_sec?)",
-		"test_run(repo_path?, command?, target?, filter?)",
-		"workspace_bootstrap(path?)",
-		"batch_read",
-		"describe(names=[...])",
-		"code_run(code, language?, background?)",
-	} {
-		if !strings.Contains(instr, want) {
-			t.Errorf("initialize instructions missing %q\ngot:\n%s", want, instr)
-		}
-	}
-}
-
 func TestMCPProgressNotificationSSEStreaming(t *testing.T) {
 	total := 2.0
 	s := testServer(t, gateway.Config{

@@ -626,7 +626,7 @@ func isSensitiveEnvKey(key string, allowSSHAgent bool) bool {
 		return true
 	}
 	for _, prefix := range []string{
-		"GEMINI_", "MCP_", "HARNESS_", "NIGHTCORD_", "CUA_",
+		"GEMINI_", "MCP_", "HARNESS_", "CUA_",
 		"AWS_", "AZURE_", "GCP_", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_",
 		"OPENAI_", "ANTHROPIC_", "HUGGING_FACE_", "HF_TOKEN",
 		"GITHUB_", "GH_TOKEN", "GITLAB_", "BITBUCKET_",

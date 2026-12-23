@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LazyGreed/gemini-harness/internal/hostpath"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -557,10 +558,11 @@ type indexedSymbol struct {
 	sym       Symbol
 	lowerName string
 	qualified string
+	generated bool
 }
 
 type symbolIndex struct {
-	// entries is pre-sorted by (File, Line, Name) for deterministic zero-sort query results.
+	// entries is pre-sorted by (generated, File, Line, Name) for deterministic zero-sort query results.
 	entries      []indexedSymbol
 	refsBySymbol map[string][]Reference
 }
@@ -587,6 +589,7 @@ func buildSymbolIndex(files map[string]*FileNode) *symbolIndex {
 				sym:       sym,
 				lowerName: lowerName,
 				qualified: qualified,
+				generated: hostpath.IsGeneratedPath(sym.File),
 			})
 		}
 		for _, ref := range node.References {
@@ -595,6 +598,12 @@ func buildSymbolIndex(files map[string]*FileNode) *symbolIndex {
 	}
 
 	slices.SortFunc(entries, func(a, b indexedSymbol) int {
+		if a.generated != b.generated {
+			if a.generated {
+				return 1
+			}
+			return -1
+		}
 		if c := strings.Compare(a.sym.File, b.sym.File); c != 0 {
 			return c
 		}
@@ -681,9 +690,10 @@ func (idx *Index) SymbolsInPath(query, pathPrefix string, kind SymbolKind, limit
 		return out
 	}
 
-	// symIdx.entries is pre-sorted by (File, Line, Name), so each score bucket
-	// preserves exact deterministic order without sorting per query.
+	// symIdx.entries is pre-sorted by (generated, File, Line, Name), so each
+	// score bucket preserves exact deterministic order with generated stubs last.
 	var exact, pref, substr []Symbol
+	var genExact, genPref, genSubstr []Symbol
 	for i := range symIdx.entries {
 		e := &symIdx.entries[i]
 		if kind != "" && e.sym.Kind != kind {
@@ -694,27 +704,35 @@ func (idx *Index) SymbolsInPath(query, pathPrefix string, kind SymbolKind, limit
 		}
 		switch {
 		case e.lowerName == q || e.qualified == q:
-			exact = append(exact, e.sym)
-			if limit > 0 && len(exact) >= limit {
-				return exact[:limit]
+			if e.generated {
+				genExact = append(genExact, e.sym)
+			} else {
+				exact = append(exact, e.sym)
+				if limit > 0 && len(exact) >= limit {
+					return exact[:limit]
+				}
 			}
 		case strings.HasPrefix(e.lowerName, q) || strings.HasPrefix(e.qualified, q):
-			if limit <= 0 || len(exact)+len(pref) < limit {
+			if e.generated {
+				genPref = append(genPref, e.sym)
+			} else if limit <= 0 || len(exact)+len(pref) < limit {
 				pref = append(pref, e.sym)
 			}
 		case strings.Contains(e.lowerName, q) || strings.Contains(e.qualified, q):
-			if limit <= 0 || len(exact)+len(pref)+len(substr) < limit {
+			if e.generated {
+				genSubstr = append(genSubstr, e.sym)
+			} else if limit <= 0 || len(exact)+len(pref)+len(substr) < limit {
 				substr = append(substr, e.sym)
 			}
 		}
 	}
 
-	total := len(exact) + len(pref) + len(substr)
+	total := len(exact) + len(pref) + len(substr) + len(genExact) + len(genPref) + len(genSubstr)
 	if limit > 0 && total > limit {
 		total = limit
 	}
 	out := make([]Symbol, 0, total)
-	for _, bucket := range [][]Symbol{exact, pref, substr} {
+	for _, bucket := range [][]Symbol{exact, pref, substr, genExact, genPref, genSubstr} {
 		if len(out) >= total {
 			break
 		}

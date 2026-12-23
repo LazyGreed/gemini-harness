@@ -246,8 +246,8 @@ func TestTeamBoardEndpointsAndCSRF(t *testing.T) {
 			return map[string]any{
 				"enabled":      true,
 				"boards":       []any{map[string]any{"id": "main"}},
-				"participants": []any{map[string]any{"participant_id": "p_1", "handle": "Denia"}},
-				"messages":     []any{map[string]any{"board": "main", "handle": "Denia", "body": "hello"}},
+				"participants": []any{map[string]any{"participant_id": "p_1", "handle": "WorkerA"}},
+				"messages":     []any{map[string]any{"board": "main", "handle": "WorkerA", "body": "hello"}},
 				"claims":       []any{map[string]any{"board": "main", "scope": "path:internal/config", "participant_id": "p_1"}},
 			}, nil
 		},
@@ -270,7 +270,7 @@ func TestTeamBoardEndpointsAndCSRF(t *testing.T) {
 	tok := dash.Token()
 
 	getOK := doJSON(dash, http.MethodGet, "/api/teamboard", nil, "", "", "")
-	if getOK.Code != http.StatusOK || !strings.Contains(getOK.Body.String(), "Denia") {
+	if getOK.Code != http.StatusOK || !strings.Contains(getOK.Body.String(), "WorkerA") {
 		t.Fatalf("unexpected GET /api/teamboard: code=%d body=%s", getOK.Code, getOK.Body.String())
 	}
 

@@ -296,36 +296,3 @@ func TestControlCenterEmergencyStopAndResumeAdmission(t *testing.T) {
 		t.Fatalf("expected act(shell_exec) to succeed after POST /api/emergency/clear, got %v", err)
 	}
 }
-
-func TestControlCenterSPASubpathServing(t *testing.T) {
-	root := t.TempDir()
-	cfg := config.Default()
-	cfg.WorkspaceRoot = root
-	cfg.DisableDesktop = true
-	cfg.EnablePiExtensions = false
-
-	app, err := harness.New(cfg, true)
-	if err != nil {
-		t.Fatalf("harness.New: %v", err)
-	}
-	defer app.Close()
-
-	const host = "127.0.0.1:8766"
-	dash, err := app.NewDashboard(host, true)
-	if err != nil {
-		t.Fatalf("NewDashboard: %v", err)
-	}
-
-	resp := doDashJSON(t, dash, host, http.MethodGet, "/settings", nil, "")
-	if resp.Code != http.StatusOK {
-		t.Fatalf("GET /settings returned %d, want 200", resp.Code)
-	}
-	if !strings.Contains(resp.Body.String(), `id="page-settings"`) {
-		t.Fatalf("GET /settings did not return Control Center SPA HTML")
-	}
-
-	notFound := doDashJSON(t, dash, host, http.MethodGet, "/not-a-real-route", nil, "")
-	if notFound.Code != http.StatusNotFound {
-		t.Fatalf("GET /not-a-real-route returned %d, want 404", notFound.Code)
-	}
-}

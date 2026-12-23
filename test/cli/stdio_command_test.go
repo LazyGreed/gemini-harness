@@ -104,8 +104,26 @@ func TestRunStdioDirectInProcess(t *testing.T) {
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[2]), &listResp); err != nil {
-		t.Fatalf("tools/list stdout line is not valid JSON: %v\nline: %s", err, lines[2])
+	foundList := false
+	for _, line := range lines {
+		var resp struct {
+			ID     int `json:"id"`
+			Result struct {
+				Tools []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("stdout line is not valid JSON: %v\nline: %s", err, line)
+		}
+		if resp.ID == 3 {
+			listResp = resp
+			foundList = true
+		}
+	}
+	if !foundList {
+		t.Fatalf("missing tools/list response (id=3) in stdout:\n%s", stdout.String())
 	}
 	var names []string
 	for _, tool := range listResp.Result.Tools {

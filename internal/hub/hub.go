@@ -531,6 +531,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		Handler:           s,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    16 << 10,
 	}
 	sighup := make(chan os.Signal, 2)
 	signal.Notify(sighup, syscall.SIGHUP)

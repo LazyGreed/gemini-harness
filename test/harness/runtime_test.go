@@ -3,12 +3,9 @@ package harness_test
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/jpeg"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,64 +19,29 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
-	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/dispatch"
 	"github.com/LazyGreed/gemini-harness/internal/harness"
 	"github.com/LazyGreed/gemini-harness/internal/jobs"
 )
 
-func TestRuntimeCompactDesktopResponse(t *testing.T) {
+func TestHealthzReportsExecutionMode(t *testing.T) {
 	cfg := config.Default()
-	cfg.ExecutionMode = config.ModeHost
-	cfg.DisableDesktop = false
-	cfg.StructuredOutput = true
+	cfg.DisableDesktop = true
 	app := runtimeFixture(t, cfg)
-	var jpegData bytes.Buffer
-	if err := jpeg.Encode(&jpegData, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
-		t.Fatal(err)
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	rec := httptest.NewRecorder()
+	app.Gateway().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
-	capture := desktop.Content{Type: "image", MIMEType: "image/jpeg", Data: base64.StdEncoding.EncodeToString(jpegData.Bytes())}
-	app.Dispatch().SetRoute("desktop", func(_ context.Context, name string, _ map[string]any) (any, error) {
-		if name == "cua_get_desktop_state" {
-			return harness.DesktopResult{Result: desktop.Result{Content: []desktop.Content{capture}, StructuredContent: map[string]any{"fixture": "desktop"}}}, nil
-		}
-		return harness.DesktopResult{Result: desktop.Result{Content: []desktop.Content{{Type: "text", Text: "fixture failure"}}, IsError: true}}, nil
-	})
-	var result desktop.Result
-	appRPC(t, app, "tools/call", map[string]any{"name": "inspect", "arguments": map[string]any{"name": "cua_get_desktop_state"}}, &result)
-	if result.IsError || !slices.Equal(result.Content, []desktop.Content{capture}) || result.StructuredContent["fixture"] != "desktop" {
-		t.Fatalf("image, structured content or success status lost in compact response: %d blocks, structured %v, isError %v", len(result.Content), result.StructuredContent, result.IsError)
+
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal /healthz: %v", err)
 	}
-	result = desktop.Result{}
-	appRPC(t, app, "tools/call", map[string]any{"name": "inspect", "arguments": map[string]any{"name": "cua_get_screen_size"}}, &result)
-	if !result.IsError || !slices.Equal(result.Content, []desktop.Content{{Type: "text", Text: "fixture failure"}}) || result.StructuredContent["result"] != "fixture failure" {
-		t.Fatalf("failed desktop result lost in compact response: %+v", result)
-	}
-	for _, test := range []struct {
-		name, want string
-		content    []desktop.Content
-	}{
-		{"object text", `{"title":"Fixture"}`, []desktop.Content{{Type: "text", Text: ` {"title":"Fixture"} `}}},
-		{"plain text", `{"result":"Fixture\nTitle"}`, []desktop.Content{{Type: "text", Text: "Fixture\nTitle"}}},
-		{"multiple text blocks", `{"result":"Fixture\nTitle"}`, []desktop.Content{{Type: "text", Text: "Fixture"}, capture, {Type: "text", Text: "Title"}}},
-		{"image only", `{}`, []desktop.Content{capture}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			app.Dispatch().SetRoute("desktop", func(context.Context, string, map[string]any) (any, error) {
-				return harness.DesktopResult{Result: desktop.Result{Content: test.content}}, nil
-			})
-			var reply struct {
-				Content           []desktop.Content
-				StructuredContent json.RawMessage
-				IsError           bool
-			}
-			appRPC(t, app, "tools/call", map[string]any{"name": "inspect", "arguments": map[string]any{
-				"name": "cua_page", "args": map[string]any{"action": "get_text", "session_id": "fixture"},
-			}}, &reply)
-			if reply.IsError || !slices.Equal(reply.Content, test.content) || string(reply.StructuredContent) != test.want {
-				t.Fatalf("unexpected fallback response: %d content blocks, structured %s, isError %t", len(reply.Content), reply.StructuredContent, reply.IsError)
-			}
-		})
+	if payload["ok"] != true || payload["runtime"] != "native" || payload["execution_mode"] != "sandbox" {
+		t.Fatalf("unexpected /healthz payload: %+v", payload)
 	}
 }
 

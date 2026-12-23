@@ -30,11 +30,11 @@ func TestTeamBoardDispatchAndBatchReadWaitRejection(t *testing.T) {
 	// Join board via act.
 	joinVal, err := app.Dispatch().Call(ctx, "act", map[string]any{
 		"name":            "team_board",
-		"idempotency_key": "join-denia-1",
+		"idempotency_key": "join-workera-1",
 		"args": map[string]any{
 			"action": "join",
-			"board":  "fintech-ocr",
-			"handle": "Denia",
+			"board":  "demo-board",
+			"handle": "WorkerA",
 		},
 	})
 	if err != nil {
@@ -52,7 +52,7 @@ func TestTeamBoardDispatchAndBatchReadWaitRejection(t *testing.T) {
 		"idempotency_key": "post-1",
 		"args": map[string]any{
 			"action":         "post",
-			"board":          "fintech-ocr",
+			"board":          "demo-board",
 			"participant_id": pid,
 			"body":           "Interface ready.",
 		},
@@ -67,7 +67,7 @@ func TestTeamBoardDispatchAndBatchReadWaitRejection(t *testing.T) {
 				"name": "team_board",
 				"args": map[string]any{
 					"action":   "read",
-					"board":    "fintech-ocr",
+					"board":    "demo-board",
 					"wait_sec": 5,
 				},
 			},
@@ -75,7 +75,7 @@ func TestTeamBoardDispatchAndBatchReadWaitRejection(t *testing.T) {
 				"name": "team_board",
 				"args": map[string]any{
 					"action":   "read",
-					"board":    "fintech-ocr",
+					"board":    "demo-board",
 					"wait_sec": 100000,
 				},
 			},
@@ -83,7 +83,7 @@ func TestTeamBoardDispatchAndBatchReadWaitRejection(t *testing.T) {
 				"name": "team_board",
 				"args": map[string]any{
 					"action":   "read",
-					"board":    "fintech-ocr",
+					"board":    "demo-board",
 					"wait_sec": 0,
 				},
 			},

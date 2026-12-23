@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	stdioPrincipal       = "operator"
-	maxProxyResponseSize = 16 << 20
+	stdioPrincipal             = "operator"
+	maxProxyResponseSize       = 16 << 20
+	maxStdioConcurrentRequests = 8
 )
 
 type stdioLine struct {
@@ -49,6 +50,7 @@ func ServeStdio(ctx context.Context, srv *Server, r io.Reader, w io.Writer) erro
 	defer cancelRun()
 
 	sw := &stdioWriter{w: w}
+	sem := make(chan struct{}, maxStdioConcurrentRequests)
 	var wg sync.WaitGroup
 	finish := func(retErr error) error {
 		wg.Wait()
@@ -92,9 +94,15 @@ func ServeStdio(ctx context.Context, srv *Server, r io.Reader, w io.Writer) erro
 				continue
 			}
 			payload := trimmed
+			select {
+			case sem <- struct{}{}:
+			case <-runCtx.Done():
+				return finish(nil)
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() { <-sem }()
 				out, hasOut := handleStdioPayload(runCtx, srv, payload)
 				if !hasOut || runCtx.Err() != nil {
 					return
