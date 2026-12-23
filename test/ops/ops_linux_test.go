@@ -60,7 +60,7 @@ case "$cmd" in
     printf '%s\n' "$@"
     ;;
   serve)
-    trap 'if [ -n "${sleeper:-}" ]; then wait "$sleeper" || :; fi; printf stopped > "$OPS_TEST_ROOT/app-stop"; exit 0' TERM
+    trap 'if [ -n "${sleeper:-}" ]; then kill "$sleeper" 2>/dev/null || :; wait "$sleeper" 2>/dev/null || :; fi; printf stopped > "$OPS_TEST_ROOT/app-stop"; exit 0' TERM
     if [ "$OPS_TEST_MODE" = stubborn ]; then trap '' TERM; fi
     printf '%s\n' "$@" > "$OPS_TEST_ROOT/serve"
     case "$OPS_TEST_MODE" in
