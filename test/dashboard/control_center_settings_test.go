@@ -409,6 +409,7 @@ func TestControlCenterUIContractsAndProjectJobCWDMatching(t *testing.T) {
 		"renderJobsTable",
 		"renderExtSkills",
 		"— (disabled)",
+		"/api/jobs/output?id=",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("Control Center JS missing expected helper/status %q", want)
@@ -458,5 +459,19 @@ func TestControlCenterUIContractsAndProjectJobCWDMatching(t *testing.T) {
 			}
 		}
 		return false
+	})
+
+	// 3. /api/jobs/output alias serves job output cleanly (avoids ad-blocker /log?id= filters).
+	testutil.WaitUntil(t, 4*time.Second, "job output via /api/jobs/output", func() bool {
+		resp := doReq(http.MethodGet, "/api/jobs/output?id="+jobID+"&tail_lines=50", nil)
+		if resp.Code != http.StatusOK {
+			return false
+		}
+		var out map[string]any
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			return false
+		}
+		tail, _ := out["tail"].(string)
+		return strings.Contains(tail, "alpha-cwd-job")
 	})
 }

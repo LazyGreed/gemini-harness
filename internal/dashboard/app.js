@@ -542,7 +542,7 @@
     state.jobLogAbort = controller;
     const reqSeq = ++state.jobLogReqSeq;
     const requestedJobId = state.selectedJobId;
-    let url = "/api/job/log?id=" + encodeURIComponent(requestedJobId) + "&tail_lines=200";
+    let url = "/api/jobs/output?id=" + encodeURIComponent(requestedJobId) + "&tail_lines=200";
     if (incremental && state.jobLogCursor != null) {
       url += "&cursor=" + encodeURIComponent(String(state.jobLogCursor));
     }

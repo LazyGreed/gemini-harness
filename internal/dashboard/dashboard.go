@@ -308,7 +308,7 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			snap := d.snapshot(ctx)
 			return map[string]any{"jobs": snap.Jobs}, nil
 		})
-	case "/api/job/log":
+	case "/api/job/log", "/api/jobs/output":
 		d.handleJobLog(w, r)
 	case "/api/jobs/control":
 		d.handleJSONPost(w, r, sameOrigin, func(ctx context.Context, body map[string]any) (int, any) {
