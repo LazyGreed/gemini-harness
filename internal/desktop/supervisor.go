@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"sync"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -203,6 +204,9 @@ func (s *supervisor) run(ctx context.Context) error {
 	}()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for ctx.Err() == nil {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
@@ -211,9 +215,20 @@ func (s *supervisor) run(ctx context.Context) error {
 			}
 			return err
 		}
-		if s.handle(ctx, conn) {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = conn.Close()
 			break
 		}
+		wg.Add(1)
+		go func(c *net.UnixConn) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if s.handle(ctx, c) {
+				cancel()
+			}
+		}(conn)
 	}
 	return nil
 }

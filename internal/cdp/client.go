@@ -431,7 +431,13 @@ func New(workspaceRoot, cdpURL string) (*Client, error) {
 	return &Client{
 		root:            workspaceRoot,
 		cdpURL:          strings.TrimRight(cdpURL, "/"),
-		http:            &http.Client{Timeout: 4 * time.Second},
+		http: &http.Client{
+			Timeout:   4 * time.Second,
+			Transport: &http.Transport{Proxy: nil},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		sessions:        make(map[string]*targetSession),
 		projectContexts: make(map[string]string),
 		projectTargets:  make(map[string]string),

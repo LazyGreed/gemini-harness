@@ -24,6 +24,10 @@ var proxyHeaders = []string{
 	"X-Real-IP",
 	"CF-Connecting-IP",
 	"X-Forwarded-Host",
+	"X-Forwarded-Proto",
+	"X-Forwarded-Port",
+	"X-Forwarded-Server",
+	"Via",
 }
 
 // ParseAuthority validates raw as a host or host:port authority without userinfo or paths.

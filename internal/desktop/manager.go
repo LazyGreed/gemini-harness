@@ -287,12 +287,19 @@ func (m *Manager) EnsureControlToken() (string, error) { return m.token(true) }
 
 // WaitChild waits for the managed desktop supervisor child to exit or ctx to expire.
 func (m *Manager) WaitChild(ctx context.Context) error {
-	if m.child == nil {
+	select {
+	case m.gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	child := m.child
+	<-m.gate
+	if child == nil {
 		return nil
 	}
 	select {
-	case <-m.child.done:
-		return m.child.err
+	case <-child.done:
+		return child.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}

@@ -165,9 +165,11 @@ func (m *Manager) startSidecar(ctx context.Context, ext DiscoveredExtension, per
 		s.mu.Unlock()
 		close(s.done)
 	}()
-	lines := make(chan string, 128)
-	go scanLines(stdout, lines, s.logs)
-	go scanLines(stderr, nil, s.logs)
+	control := make(chan string, 4)
+	stopScan := make(chan struct{})
+	defer close(stopScan)
+	go scanLines(stdout, control, stopScan, s.logs)
+	go scanLines(stderr, nil, nil, s.logs)
 
 	startTimeout := m.cfg.StartTimeout
 	if startTimeout <= 0 {
@@ -189,9 +191,9 @@ func (m *Manager) startSidecar(ctx context.Context, ext DiscoveredExtension, per
 		case <-s.done:
 			m.unbindToken(s.token)
 			return nil, fmt.Errorf("extension host exited before ready: %v: %s", s.getExitErr(), s.logs.String())
-		case line, ok := <-lines:
+		case line, ok := <-control:
 			if !ok {
-				lines = nil
+				control = nil
 				continue
 			}
 			if strings.HasPrefix(line, incompatiblePrefix) {
@@ -367,10 +369,10 @@ func dedupeHookWarnings(in []HookWarning) []HookWarning {
 	return out
 }
 
-func scanLines(reader io.Reader, lines chan<- string, logs *logRing) {
+func scanLines(reader io.Reader, control chan<- string, stop <-chan struct{}, logs *logRing) {
 	defer func() {
-		if lines != nil {
-			close(lines)
+		if control != nil {
+			close(control)
 		}
 	}()
 	scanner := bufio.NewScanner(reader)
@@ -380,10 +382,11 @@ func scanLines(reader io.Reader, lines chan<- string, logs *logRing) {
 		if logs != nil {
 			logs.add(line)
 		}
-		if lines != nil {
+		if control != nil && (strings.HasPrefix(line, readyPrefix) || strings.HasPrefix(line, incompatiblePrefix)) {
 			select {
-			case lines <- line:
-			default:
+			case control <- line:
+			case <-stop:
+				control = nil
 			}
 		}
 	}

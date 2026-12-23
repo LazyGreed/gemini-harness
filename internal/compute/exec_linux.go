@@ -417,18 +417,29 @@ func (e *Engine) hostCommand(ctx context.Context, request Request, program []str
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = cmdDir
-	env := hostenv.DefaultCommandEnv(os.Environ())
+	treeMarker := computeTreeEnvKey + "=" + newTreeToken()
+	treePrefix := computeTreeEnvKey + "="
+	baseEnv := hostenv.DefaultCommandEnv(os.Environ())
+	env := make([]string, 0, len(baseEnv)+8)
+	env = append(env, treeMarker)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, treePrefix) {
+			continue
+		}
+		env = append(env, kv)
+	}
 	if request.EnvProfile != "" {
 		profile, err := e.loadProfile(request.EnvProfile)
 		if err != nil {
 			return nil, err
 		}
 		for key, value := range profile {
+			if key == computeTreeEnvKey {
+				continue
+			}
 			env = append(env, key+"="+value)
 		}
 	}
-	treeMarker := computeTreeEnvKey + "=" + newTreeToken()
-	env = append(env, treeMarker)
 	cmd.Env = env
 	attr := &syscall.SysProcAttr{Setpgid: true}
 	if !request.Detached {

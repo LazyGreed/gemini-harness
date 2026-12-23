@@ -342,6 +342,9 @@ func TestBrowserBridgeWebExtensionAuthAndRPC(t *testing.T) {
 }
 
 func TestLiveHeadlessLibreWolfBiDiSmoke(t *testing.T) {
+	if os.Getenv("GEMINI_LIVE_BROWSER_TESTS") != "1" {
+		t.Skip("skipping live headless LibreWolf BiDi smoke test (set GEMINI_LIVE_BROWSER_TESTS=1 to enable)")
+	}
 	if testing.Short() {
 		t.Skip("skipping live LibreWolf launch in -short mode")
 	}

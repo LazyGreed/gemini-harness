@@ -63,6 +63,7 @@ func TestContextModeCrossPrincipalIsolation(t *testing.T) {
 	cfg := config.Default()
 	cfg.DisableDesktop = true
 	cfg.TrustedProxy = true
+	cfg.UnixSocket = "/tmp/test-principal-mcp.sock"
 	app := runtimeFixture(t, cfg)
 
 	// Principal A indexes an entry directly.

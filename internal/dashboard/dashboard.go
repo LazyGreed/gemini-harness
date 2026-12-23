@@ -792,7 +792,7 @@ func (d *Dashboard) streamEvents(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			runningJobs := 0
 			for _, j := range snap.Jobs {
-				if j.Status == "running" {
+				if j.Status == "running" || j.Status == "starting" {
 					runningJobs++
 				}
 			}

@@ -119,6 +119,9 @@ func runTeamBoardServe(ctx context.Context, workspaceRoot string, args []string,
 		Addr:              apiLn.Addr().String(),
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	var uiLn net.Listener
@@ -142,6 +145,9 @@ func runTeamBoardServe(ctx context.Context, workspaceRoot string, args []string,
 			Addr:              uiLn.Addr().String(),
 			Handler:           uiHandler,
 			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 		}
 	}
 

@@ -163,7 +163,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 ### Guides, Architecture, and Policies
 | Guide | Covers |
 | :--- | :--- |
-| **[Features Guide](docs/features.md)** | Narrative tour of all major subsystems (`v0.5.0`). |
+| **[Features Guide](docs/features.md)** | Narrative tour of all major subsystems (`v0.5.1`). |
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Step-by-step first-time setup and Gemini Web linking. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port multi-user Linux hub, systemd isolation, `hub` CLI, and uninstall steps. |
 | **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |

@@ -714,12 +714,13 @@ func stageGit(ctx context.Context, repoURL, packagesRoot string) (string, error)
 	}
 
 	// git clone requires either a non-existent or empty target directory.
-	// Disable git hooks and ext:: transport to limit supply-chain execution.
-	cmd := exec.CommandContext(ctx, gitPath, "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--", repoURL, stagingDir)
-	out, err := cmd.CombinedOutput()
+	// Disable git hooks, fsmonitor, prompts, and ext:: transport to limit supply-chain execution.
+	cmd := exec.CommandContext(ctx, gitPath, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--", repoURL, stagingDir)
+	cmd.Env = packageCmdEnv("GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https:http:ssh:git:file")
+	out, err := runCappedOutput(cmd, maxPackageCmdOutputBytes)
 	if err != nil {
 		_ = os.RemoveAll(stagingDir)
-		return "", fmt.Errorf("piext: git clone %q failed: %w: %s", repoURL, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("piext: git clone %q failed: %w: %s", repoURL, err, strings.TrimSpace(out))
 	}
 	return stagingDir, nil
 }
@@ -740,10 +741,11 @@ func updateGit(ctx context.Context, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("piext: git binary not found: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, gitPath, "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "-C", destDir, "pull", "--ff-only")
-	out, err := cmd.CombinedOutput()
+	cmd := exec.CommandContext(ctx, gitPath, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-C", destDir, "pull", "--ff-only")
+	cmd.Env = packageCmdEnv("GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https:http:ssh:git:file")
+	out, err := runCappedOutput(cmd, maxPackageCmdOutputBytes)
 	if err != nil {
-		return fmt.Errorf("git pull --ff-only failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("git pull --ff-only failed: %w: %s", err, strings.TrimSpace(out))
 	}
 	return nil
 }
@@ -767,10 +769,11 @@ func stageNPM(ctx context.Context, pkgSpec, packagesRoot string) (string, error)
 	// Always pass --ignore-scripts so untrusted npm packages cannot execute arbitrary
 	// preinstall/postinstall hooks on the host during installation.
 	cmd := exec.CommandContext(ctx, npmPath, "install", "--ignore-scripts", "--prefix", stagingDir, "--no-audit", "--no-fund", "--omit=dev", "--", pkgSpec)
-	out, err := cmd.CombinedOutput()
+	cmd.Env = packageCmdEnv()
+	out, err := runCappedOutput(cmd, maxPackageCmdOutputBytes)
 	if err != nil {
 		_ = os.RemoveAll(stagingDir)
-		return "", fmt.Errorf("piext: npm install %q failed: %w: %s", pkgSpec, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("piext: npm install %q failed: %w: %s", pkgSpec, err, strings.TrimSpace(out))
 	}
 
 	// Promote the installed npm package's files to the staging root so discovery
@@ -1036,4 +1039,57 @@ func inspectPackageDir(name, dir, scope string, readOnly bool, meta *PackageMani
 func isGitDir(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, ".git"))
 	return err == nil
+}
+
+const maxPackageCmdOutputBytes = 64 << 10
+
+var allowedPackageEnvKeys = []string{
+	"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "TERM",
+	"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+	"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+	"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "NPM_CONFIG_CACHE",
+}
+
+func packageCmdEnv(extra ...string) []string {
+	env := make([]string, 0, len(allowedPackageEnvKeys)+len(extra))
+	for _, key := range allowedPackageEnvKeys {
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
+		}
+	}
+	return append(env, extra...)
+}
+
+type cappedOutputBuffer struct {
+	limit     int
+	buf       []byte
+	truncated bool
+}
+
+func (b *cappedOutputBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(b.buf) >= b.limit {
+		b.truncated = true
+		return n, nil
+	}
+	rem := b.limit - len(b.buf)
+	if len(p) > rem {
+		b.buf = append(b.buf, p[:rem]...)
+		b.truncated = true
+	} else {
+		b.buf = append(b.buf, p...)
+	}
+	return n, nil
+}
+
+func runCappedOutput(cmd *exec.Cmd, limit int) (string, error) {
+	buf := &cappedOutputBuffer{limit: limit}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	err := cmd.Run()
+	out := string(buf.buf)
+	if buf.truncated {
+		out += "\n... (output truncated)"
+	}
+	return out, err
 }

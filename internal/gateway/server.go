@@ -38,6 +38,8 @@ type Config struct {
 	StaticRedirectURIs []string
 	TrustCloudflare    bool
 	TrustedProxy       bool
+	UnixSocket         string
+	TrustedProxyToken  string
 	StoreSyncHook      func(*os.File) error
 }
 
@@ -71,6 +73,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.TrustCloudflare && (origin.Scheme != "https" || !oauth.IsPublicHost(origin.Hostname())) {
 		return nil, errors.New("TrustCloudflare requires a nonlocal HTTPS public origin")
+	}
+	if cfg.TrustedProxy && strings.TrimSpace(cfg.UnixSocket) == "" && strings.TrimSpace(cfg.TrustedProxyToken) == "" {
+		return nil, errors.New("TrustedProxy requires UnixSocket binding or TrustedProxyToken")
 	}
 	root, err := filepath.Abs(cfg.Root)
 	if err != nil {

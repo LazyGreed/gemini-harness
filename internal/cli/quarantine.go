@@ -56,7 +56,7 @@ func printQuarantineUsage(w io.Writer) {
 	fmt.Fprintln(w, "  approve [--json] [--store PATH] (--kind KIND --key KEY | <kind> <key> | --all [--kind KIND])")
 }
 
-func resolveQuarantineStorePath(workspaceRoot, configPath, storeFlag string) (string, error) {
+func resolveQuarantineStorePath(workspaceRoot, configPath, storeFlag string, allowHomeFallback bool) (string, error) {
 	if p := strings.TrimSpace(storeFlag); p != "" {
 		return filepath.Abs(p)
 	}
@@ -65,7 +65,7 @@ func resolveQuarantineStorePath(workspaceRoot, configPath, storeFlag string) (st
 		return "", fmt.Errorf("resolve workspace config: %w", err)
 	}
 	storePath := filepath.Join(cfg.WorkspaceRoot, ".harness", "private", "contract-pins.json")
-	if workspaceRoot == "" && configPath == "" && strings.TrimSpace(os.Getenv("GEMINI_HARNESS_WORKSPACE_ROOT")) == "" {
+	if allowHomeFallback && workspaceRoot == "" && configPath == "" && strings.TrimSpace(os.Getenv("GEMINI_HARNESS_WORKSPACE_ROOT")) == "" {
 		if _, statErr := os.Stat(storePath); errors.Is(statErr, os.ErrNotExist) {
 			if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
 				hostStore := filepath.Join(home, "gemini-workspace", ".harness", "private", "contract-pins.json")
@@ -97,7 +97,7 @@ func runQuarantineList(workspaceRoot, configPath string, args []string, stdout, 
 		return 2, err
 	}
 
-	storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag)
+	storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag, true)
 	if err != nil {
 		return 1, err
 	}
@@ -158,7 +158,7 @@ func runQuarantineDiff(workspaceRoot, configPath string, args []string, stdout, 
 		return 2, err
 	}
 
-	storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag)
+	storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag, true)
 	if err != nil {
 		return 1, err
 	}
@@ -214,7 +214,7 @@ func runQuarantineApprove(workspaceRoot, configPath string, args []string, stdou
 		if err != nil {
 			return 2, err
 		}
-		storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag)
+		storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag, false)
 		if err != nil {
 			return 1, err
 		}
@@ -242,7 +242,7 @@ func runQuarantineApprove(workspaceRoot, configPath string, args []string, stdou
 		return 2, err
 	}
 
-	storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag)
+	storePath, err := resolveQuarantineStorePath(workspaceRoot, configPath, *storeFlag, false)
 	if err != nil {
 		return 1, err
 	}

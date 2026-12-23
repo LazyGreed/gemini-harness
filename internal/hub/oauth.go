@@ -928,7 +928,17 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rec, ok := s.oauth.Tokens[h]; ok && rec.ClientID == clientID {
+		family := rec.Family
+		removed := make(map[string]oauthTokenRecord, 2)
+		for k, tokRec := range s.oauth.Tokens {
+			if k == h || (family != "" && tokRec.Family == family) {
+				removed[k] = tokRec
+			}
+		}
 		delete(s.oauth.Tokens, h)
+		if family != "" {
+			s.revokeFamilyLocked(family)
+		}
 		if err := s.saveOAuthStateLocked(r.Context()); err != nil {
 			if oauth.IsUncertainDurability(err) {
 				s.oauthMu.Unlock()
@@ -936,7 +946,9 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 				oauth.WriteProblem(w, oauth.Capacity("Revocation durability could not be confirmed. Retry revocation."))
 				return
 			}
-			s.oauth.Tokens[h] = rec
+			for k, prev := range removed {
+				s.oauth.Tokens[k] = prev
+			}
 			s.oauthMu.Unlock()
 			oauth.WriteProblem(w, oauth.Problem{Status: http.StatusInternalServerError, Code: "server_error", Description: "Could not persist token revocation"})
 			return

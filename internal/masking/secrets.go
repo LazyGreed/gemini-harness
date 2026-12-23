@@ -84,13 +84,17 @@ var (
 			validate: isLikelyRealAPIKey,
 			re: regexp.MustCompile(`\b(?:` +
 				`sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|` +
+				`sk_(?:live|test)_[A-Za-z0-9]{20,}|` +
 				`rk_(?:live|test)_[A-Za-z0-9]{20,}|` +
 				`AIza[0-9A-Za-z_-]{35}|` +
 				`(?:AKIA|ASIA)[0-9A-Z]{16}|` +
 				`gh[pousr]_[A-Za-z0-9_]{30,}|` +
+				`ghubr?_[A-Za-z0-9_-]{20,}|` +
+				`gsk_[A-Za-z0-9_-]{20,}|` +
 				`github_pat_[A-Za-z0-9_]{22,}|` +
 				`glpat-[A-Za-z0-9_-]{20,}|` +
 				`xox[baprs]-[0-9A-Za-z-]{10,}|` +
+				`xai-[A-Za-z0-9_-]{20,}|` +
 				`SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}|` +
 				`hf_[A-Za-z0-9]{20,}|` +
 				`npm_[A-Za-z0-9]{30,}|` +
@@ -177,7 +181,7 @@ var (
 func hasRepeatedDummyRun(s string) bool {
 	// Strip common prefixes (sk-, sk-proj-, ghp_, hf_, etc.) before checking character variety.
 	body := s
-	for _, p := range []string{"sk-proj-", "sk-ant-", "sk-live-", "sk-test-", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "glpat-", "hf_", "npm_", "pypi-", "gmcp_"} {
+	for _, p := range []string{"sk-proj-", "sk-ant-", "sk-live-", "sk-test-", "sk_live_", "sk_test_", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "ghubr_", "ghub_", "gsk_", "xai-", "glpat-", "hf_", "npm_", "pypi-", "gmcp_"} {
 		if strings.HasPrefix(body, p) {
 			body = body[len(p):]
 			break
@@ -640,7 +644,7 @@ func scanSecretHints(s string) uint16 {
 				}
 			}
 		case b == 's':
-			if hints&hintAPIKey == 0 && i+2 < n && s[i+1] == 'k' && s[i+2] == '-' {
+			if hints&hintAPIKey == 0 && i+2 < n && s[i+1] == 'k' && (s[i+2] == '-' || (s[i+2] == '_' && i+8 <= n && (s[i:i+8] == "sk_live_" || s[i:i+8] == "sk_test_"))) {
 				hints |= hintAPIKey
 			}
 		case b == 'r':
@@ -658,7 +662,8 @@ func scanSecretHints(s string) uint16 {
 		case b == 'g':
 			if hints&hintAPIKey == 0 && i+3 < n {
 				c1 := s[i+1]
-				if (c1 == 'h' && s[i+3] == '_') ||
+				if (c1 == 'h' && (s[i+3] == '_' || (i+5 <= n && s[i:i+5] == "ghub_") || (i+6 <= n && s[i:i+6] == "ghubr_"))) ||
+					(c1 == 's' && i+4 <= n && s[i:i+4] == "gsk_") ||
 					(c1 == 'i' && i+11 <= n && s[i:i+11] == "github_pat_") ||
 					(c1 == 'l' && i+6 <= n && s[i:i+6] == "glpat-") ||
 					(c1 == 'm' && i+5 <= n && s[i:i+5] == "gmcp_") {
@@ -666,7 +671,7 @@ func scanSecretHints(s string) uint16 {
 				}
 			}
 		case b == 'x':
-			if hints&hintAPIKey == 0 && i+4 < n && s[i+1] == 'o' && s[i+2] == 'x' && s[i+4] == '-' {
+			if hints&hintAPIKey == 0 && ((i+4 < n && s[i+1] == 'o' && s[i+2] == 'x' && s[i+4] == '-') || (i+4 <= n && s[i:i+4] == "xai-")) {
 				hints |= hintAPIKey
 			}
 		case b == 'S':
@@ -723,9 +728,36 @@ func ruleHintMask(idx int) uint16 {
 }
 
 // MaskString replaces all rule-matched secrets in input with stable in-memory placeholders.
+func isInvisibleFormatRune(r rune) bool {
+	return (r >= 0xE0000 && r <= 0xE007F) ||
+		(r >= 0x200B && r <= 0x200F) ||
+		(r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2060 && r <= 0x206F) ||
+		r == 0xFEFF
+}
+
+func stripInvisibleRunes(s string) (string, bool) {
+	for _, r := range s {
+		if isInvisibleFormatRune(r) {
+			var b strings.Builder
+			b.Grow(len(s))
+			for _, rr := range s {
+				if !isInvisibleFormatRune(rr) {
+					b.WriteRune(rr)
+				}
+			}
+			return b.String(), true
+		}
+	}
+	return s, false
+}
+
 func (v *SecretVault) MaskString(input string) (string, int) {
 	if v == nil || input == "" {
 		return input, 0
+	}
+	if cleaned, stripped := stripInvisibleRunes(input); stripped {
+		input = cleaned
 	}
 	hints := scanSecretHints(input)
 	if hints == 0 {

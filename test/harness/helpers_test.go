@@ -19,6 +19,7 @@ import (
 
 func runtimeFixture(t *testing.T, cfg config.Config) *harness.Application {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
 	if cfg.WorkspaceRoot == "" {
 		cfg.WorkspaceRoot = t.TempDir()
 	}

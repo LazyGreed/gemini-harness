@@ -1,4 +1,4 @@
-/* Gemini Harness v0.3.1 Control Center — Minimal Vanilla JS */
+/* Gemini Harness v0.5.1 Control Center — Minimal Vanilla JS */
 (function () {
   "use strict";
 
@@ -558,7 +558,7 @@
       const truncPart = d.truncated ? " · truncated" : "";
       $("job-log-meta").textContent = state.selectedJobId + exitPart + sizePart + truncPart;
 
-      const active = status === "running" || status === "queued";
+      const active = status === "starting" || status === "running" || status === "queued";
       $("btn-job-stop").disabled = !active;
 
       const metricsEl = $("job-log-metrics");
@@ -864,7 +864,7 @@
     }
   }
 
-  /* ---------------- 6. SETTINGS (CANONICAL 31-KEY SCHEMA) ---------------- */
+  /* ---------------- 6. SETTINGS (CANONICAL 40-KEY SCHEMA) ---------------- */
   function valuesEqual(a, b) {
     return JSON.stringify(a) === JSON.stringify(b);
   }

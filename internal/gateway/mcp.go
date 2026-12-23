@@ -375,6 +375,12 @@ func (s *Server) authenticated(r *http.Request) (string, error) {
 
 func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if s.cfg.TrustedProxy {
+		if tok := strings.TrimSpace(s.cfg.TrustedProxyToken); tok != "" {
+			if !oauth.SameSecret(r.Header.Get("X-Harness-Proxy-Token"), tok) {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				return "", false
+			}
+		}
 		if p := strings.TrimSpace(r.Header.Get("X-Harness-Principal")); p != "" {
 			return p, true
 		}

@@ -46,7 +46,11 @@ func (s Strategy) String() string {
 
 // ParseStrategy parses a case-insensitive strategy string.
 func ParseStrategy(raw string) (Strategy, error) {
-	s := Strategy(strings.ToLower(strings.TrimSpace(raw)))
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "batch" {
+		norm = string(Batched)
+	}
+	s := Strategy(norm)
 	if !s.Valid() {
 		return "", fmt.Errorf("%w: %q", ErrInvalidStrategy, raw)
 	}

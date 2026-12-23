@@ -175,12 +175,12 @@ func TestCompactJobReceipts(t *testing.T) {
 	}
 }
 
-func TestGB10UnifiedMemoryFallback(t *testing.T) {
+func TestUnifiedMemoryGPUFallback(t *testing.T) {
 	t.Run("synthetic meminfo fallback", func(t *testing.T) {
 		gpus := []telemetry.GPUDevice{
 			{
 				Index:             telemetry.IntValue(0),
-				Name:              "NVIDIA GB10",
+				Name:              "Test Unified-Memory GPU",
 				UtilizationGPUPct: telemetry.IntValue(5),
 				TemperatureC:      telemetry.IntValue(42),
 				PowerDrawW:        telemetry.FloatValue(18.2),
@@ -193,10 +193,10 @@ func TestGB10UnifiedMemoryFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("ParseGPU GB10 N/A triggers host /proc/meminfo fallback", func(t *testing.T) {
-		devices, err := telemetry.ParseGPU([]byte("0, NVIDIA GB10, 5, [N/A], [N/A], 42, 18.2\n"))
+	t.Run("ParseGPU unified-memory N/A triggers host /proc/meminfo fallback", func(t *testing.T) {
+		devices, err := telemetry.ParseGPU([]byte("0, Test Unified-Memory GPU, 5, [N/A], [N/A], 42, 18.2\n"))
 		if err != nil || len(devices) != 1 {
-			t.Fatalf("ParseGPU failed on GB10 CSV: %+v %v", devices, err)
+			t.Fatalf("ParseGPU failed on unified-memory CSV: %+v %v", devices, err)
 		}
 		total, ok := devices[0].MemoryTotalMB.Any().(int64)
 		if !ok || total <= 0 {
@@ -212,7 +212,7 @@ func TestGB10UnifiedMemoryFallback(t *testing.T) {
 	})
 
 	t.Run("discrete GPU keeps nvidia-smi VRAM without unified_memory flag", func(t *testing.T) {
-		devices, err := telemetry.ParseGPU([]byte("0, NVIDIA RTX 5070 Ti, 12, 1024, 16384, 55, 110.5\n"))
+		devices, err := telemetry.ParseGPU([]byte("0, Test Discrete GPU, 12, 1024, 16384, 55, 110.5\n"))
 		if err != nil || len(devices) != 1 {
 			t.Fatalf("ParseGPU failed on discrete CSV: %+v %v", devices, err)
 		}

@@ -344,15 +344,15 @@ func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) 
 		if tool == "act" && call.ReadOnly && len(call.Op.Actions) == 0 {
 			return nil, fmt.Errorf("%s: operation %s must be called through %s", tool, call.Op.Name, routeFor(call.ReadOnly))
 		}
-		if tool == "act" && d.idempotency != nil {
-			if rawKey, _ := args["idempotency_key"].(string); strings.TrimSpace(rawKey) != "" {
-				return d.executeIdempotent(ctx, rawKey, call)
-			}
-		}
 		if lane != "" {
 			var release func()
 			ctx, _, release = d.lanes.ContextFor(ctx, lane)
 			defer release()
+		}
+		if tool == "act" && d.idempotency != nil {
+			if rawKey, _ := args["idempotency_key"].(string); strings.TrimSpace(rawKey) != "" {
+				return d.executeIdempotent(ctx, rawKey, call)
+			}
 		}
 		return d.Execute(ctx, call, true)
 	case "batch_read", "batch":

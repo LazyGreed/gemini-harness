@@ -130,6 +130,7 @@ func TestOutputMiddlewareTailMaskingCodemodeSpillAndContextMetadata(t *testing.T
 	cfg.EnablePiExtensions = false
 	cfg.EnableSecretMasking = true
 	cfg.TrustedProxy = true
+	cfg.UnixSocket = "/tmp/test-trusted-mcp.sock"
 	app := runtimeFixture(t, cfg)
 	ctx := context.Background()
 
@@ -337,6 +338,7 @@ func TestMonitorJobAndPTYStreams(t *testing.T) {
 	cfg.DisableDesktop = true
 	cfg.EnablePiExtensions = false
 	cfg.TrustedProxy = true
+	cfg.UnixSocket = "/tmp/test-trusted-mcp.sock"
 	app := runtimeFixture(t, cfg)
 	ctx := context.Background()
 

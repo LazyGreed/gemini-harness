@@ -399,6 +399,29 @@ func (m *Manager) Reload(ctx context.Context) error {
 		status.Tools = approvedTools
 		status.Commands = approvedCommands
 		status.Warnings = dedupeHookWarnings(status.Warnings)
+		hasQuarantined := false
+		for _, qEntry := range quarantinedTools {
+			if qEntry.extName == status.Name {
+				hasQuarantined = true
+				break
+			}
+		}
+		if !hasQuarantined {
+			for _, qEntry := range quarantinedCommands {
+				if qEntry.extName == status.Name {
+					hasQuarantined = true
+					break
+				}
+			}
+		}
+		if hasQuarantined && len(approvedTools) == 0 && len(approvedCommands) == 0 {
+			side.shutdown()
+			m.unbindToken(side.token)
+			delete(newSides, status.Name)
+			status.PID = 0
+			status.SocketPath = ""
+			status.Hooks = nil
+		}
 	}
 
 	activeTokens := make(map[string]string, len(newSides))
@@ -777,10 +800,15 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 		return nil, errors.New("piext: manager state changed during sidecar restart")
 	}
 
+	quarantinedAll := (len(restartedQTools) > 0 || len(restartedQCommands) > 0) && len(approvedTools) == 0 && len(approvedCommands) == 0
 	newSide.gen = crashed.gen
 	delete(m.tokens, crashed.token)
-	m.tokens[newSide.token] = name
-	m.sides[name] = newSide
+	if !quarantinedAll {
+		m.tokens[newSide.token] = name
+		m.sides[name] = newSide
+	} else {
+		delete(m.sides, name)
+	}
 	for toolName, owner := range m.tools {
 		if owner == crashed {
 			delete(m.tools, toolName)
@@ -837,8 +865,15 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 		if m.extensions[i].Name == name {
 			m.extensions[i].Status = StatusLoaded
 			m.extensions[i].Error = ""
-			m.extensions[i].PID = newSide.cmd.Process.Pid
-			m.extensions[i].SocketPath = newSide.socketPath
+			if quarantinedAll {
+				m.extensions[i].PID = 0
+				m.extensions[i].SocketPath = ""
+				m.extensions[i].Hooks = nil
+			} else {
+				m.extensions[i].PID = newSide.cmd.Process.Pid
+				m.extensions[i].SocketPath = newSide.socketPath
+				m.extensions[i].Hooks = newSide.hooks
+			}
 			m.extensions[i].LoadedAt = time.Now()
 			m.extensions[i].Restarts = tracker.total
 			if !tracker.lastCrash.IsZero() {
@@ -847,7 +882,6 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 			}
 			m.extensions[i].Tools = approvedTools
 			m.extensions[i].Commands = approvedCommands
-			m.extensions[i].Hooks = newSide.hooks
 			m.extensions[i].Warnings = dedupeHookWarnings(append(append([]HookWarning(nil), newSide.warnings...), restartedQWarnings...))
 			break
 		}
@@ -858,6 +892,11 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 	m.mu.Unlock()
 
 	crashed.shutdown()
+	if quarantinedAll {
+		newSide.shutdown()
+		m.unbindToken(newSide.token)
+		return nil, errors.New("piext: restarted extension quarantined")
+	}
 	m.watchSidecar(newSide)
 
 	if newSide.hasHook("session_start") {
@@ -959,13 +998,29 @@ func (m *Manager) CallCommand(ctx context.Context, name string, args map[string]
 
 // InterceptToolCall applies Tier 2 tool_call hooks. The first block wins;
 // argument mutations compose in discovery order.
+func (m *Manager) isExtensionQuarantined(extName string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, q := range m.quarantinedTools {
+		if q.extName == extName {
+			return true
+		}
+	}
+	for _, q := range m.quarantinedCommands {
+		if q.extName == extName {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) InterceptToolCall(ctx context.Context, tool string, args map[string]any) (ToolCallDecision, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	decision := ToolCallDecision{Args: cloneMap(args)}
 	for _, side := range m.sidecars() {
-		if !side.perms.ToolOverride || !side.hasHook("tool_call") {
+		if !side.perms.ToolOverride || !side.hasHook("tool_call") || m.isExtensionQuarantined(side.ext.Name) {
 			continue
 		}
 		var hook hookDecision
@@ -1011,7 +1066,7 @@ func (m *Manager) ProcessToolResult(ctx context.Context, tool string, result any
 func (m *Manager) ProcessToolResultWithArgs(ctx context.Context, tool string, args map[string]any, result any) (ToolResultDecision, error) {
 	decision := ToolResultDecision{Result: result}
 	for _, side := range m.sidecars() {
-		if !side.perms.ToolOverride || !side.hasHook("tool_result") {
+		if !side.perms.ToolOverride || !side.hasHook("tool_result") || m.isExtensionQuarantined(side.ext.Name) {
 			continue
 		}
 		payload := map[string]any{

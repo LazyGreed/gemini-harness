@@ -164,7 +164,7 @@ func RequestPeer(r *http.Request) netip.Addr {
 	return ip.Unmap().WithZone("")
 }
 
-var proxyHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "X-Forwarded-Host"}
+var proxyHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-Server", "Via"}
 
 // IsLoopbackRequest reports whether r arrived directly from a loopback peer with a loopback Host and no proxy headers.
 func IsLoopbackRequest(r *http.Request) bool {

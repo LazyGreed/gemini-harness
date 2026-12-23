@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"golang.org/x/sys/unix"
 )
 
 type pathLockEntry struct {
@@ -249,7 +251,12 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode, expected *FileS
 		}
 	}
 
-	if err := os.Rename(tmpPath, cleaned); err != nil {
+	dirFD, dErr := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if dErr != nil {
+		return dErr
+	}
+	defer unix.Close(dirFD)
+	if err := unix.Renameat(dirFD, filepath.Base(tmpPath), dirFD, filepath.Base(cleaned)); err != nil {
 		return err
 	}
 	cleanup = false
@@ -268,4 +275,19 @@ func SyncDir(dirPath string) error {
 	syncErr := d.Sync()
 	closeErr := d.Close()
 	return errors.Join(syncErr, closeErr)
+}
+
+// RemoveFileNoFollow unlinks path via dirfd-anchored unlinkat without following
+// symlinks on the parent directory or leaf name.
+func RemoveFileNoFollow(path string) error {
+	if strings.ContainsRune(path, 0) || strings.TrimSpace(path) == "" {
+		return fmt.Errorf("%w: empty path", ErrInvalidPath)
+	}
+	cleaned := filepath.Clean(path)
+	dirFD, err := unix.Open(filepath.Dir(cleaned), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirFD)
+	return unix.Unlinkat(dirFD, filepath.Base(cleaned), 0)
 }

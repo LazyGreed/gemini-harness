@@ -262,7 +262,7 @@ var canonicalFieldMeta = map[string]fieldMeta{
 	},
 	"dashboard_port": {
 		Group: "gateway", Label: "Dashboard port",
-		Description: "Loopback TCP port for the Control Center UI (0 disables the dashboard).",
+		Description: "Loopback TCP port for the Control Center UI (0 binds an ephemeral loopback port).",
 		Type:        "int", Min: intPtr(0), Max: intPtr(65535),
 	},
 	"public_url": {
@@ -463,7 +463,7 @@ func extractFieldValue(v reflect.Value) any {
 	return nil
 }
 
-// ConfigMap returns a map of TOML key -> value for all 39 TOML-backed fields of cfg.
+// ConfigMap returns a map of TOML key -> value for all 40 TOML-backed fields of cfg.
 func ConfigMap(cfg Config) map[string]any {
 	rt := reflect.TypeOf(cfg)
 	rv := reflect.ValueOf(cfg)
@@ -819,7 +819,12 @@ func (cfg Config) ValidateDetailed() ValidationResult {
 	}
 	for _, uri := range cfg.StaticRedirectURIs {
 		u, uErr := url.Parse(uri)
-		if uErr != nil || u.Scheme == "" || (u.Host == "" && u.Opaque == "") {
+		if uErr != nil || u == nil {
+			addField("static_redirect_uris", fmt.Sprintf("invalid redirect URI %q", uri))
+			break
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme == "" || u.Opaque != "" || u.Host == "" || scheme == "javascript" || scheme == "data" {
 			addField("static_redirect_uris", fmt.Sprintf("invalid redirect URI %q", uri))
 			break
 		}

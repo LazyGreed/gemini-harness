@@ -63,11 +63,27 @@ func AcquireInstanceLock(privateDir, mode string, port int) (*InstanceLock, erro
 		Port:      port,
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	payload, _ := json.Marshal(meta)
-	_ = f.Truncate(0)
-	_, _ = f.Seek(0, 0)
-	_, _ = f.Write(append(payload, '\n'))
-	_ = f.Sync()
+	payload, err := json.Marshal(meta)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("marshal instance lock metadata: %w", err)
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("truncate instance lock: %w", err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("seek instance lock: %w", err)
+	}
+	if _, err := f.Write(append(payload, '\n')); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("write instance lock: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("sync instance lock: %w", err)
+	}
 	return &InstanceLock{file: f, path: lockPath}, nil
 }
 

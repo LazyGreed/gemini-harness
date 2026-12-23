@@ -504,8 +504,8 @@ func HarnessCatalog(defaultTimeout int, executionMode ...config.ExecutionMode) [
 		actions(signature("machine_route", "machine_route", "Register, unregister, list, or execute commands on local or remote SSH machines.", false,
 			d("action", "list"), s("machine_id"), s("label"), s("transport").choices("", "local", "ssh"), s("host"), s("user"), i("port"), s("workspace_root"), csvArray("tags", 0), d("enabled", true), s("tag"), s("command"), array("args", "string", 0, 64), s("work_dir"), array("env", "string", 0, 64), s("stdin"), i("timeout_sec")),
 			"list", "register unregister exec"),
-		signature("adaptive", "adaptive_plan", "Deterministically choose an execution strategy (sync, background, batch, codemode) and timeout from an operation profile.", true,
-			r("tool_name"), s("command"), i("estimated_ms"), i("item_count"), s("caller_preference").choices("", "sync", "background", "batch", "codemode"), d("background_allowed", true), d("batchable", false), csvArray("hints", 0)),
+		signature("adaptive", "adaptive_plan", "Deterministically choose an execution strategy (sync, background, batched) and timeout from an operation profile.", true,
+			r("tool_name"), s("command"), i("estimated_ms"), i("item_count"), s("caller_preference").choices("", "sync", "background", "batched", "batch"), d("background_allowed", true), d("batchable", false), csvArray("hints", 0)),
 	}
 }
 

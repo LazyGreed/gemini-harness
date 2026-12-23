@@ -13,6 +13,15 @@ Architectural roadmap and completed milestones for Gemini Harness.
 
 ---
 
+## 2. v0.5.1 — Exhaustive Security, Concurrency & Reliability Hardening (Implemented)
+
+- [x] **Pi & Quarantine trust boundary (`internal/piext`, `internal/quarantine`, `internal/cli`):** Stopped/disabled quarantined sidecars, blocked Tier 2 hooks (`InterceptToolCall`/`ProcessToolResultWithArgs`) for quarantined extensions, isolated `PIEXT_READY`/`PIEXT_INCOMPATIBLE` onto a dedicated blocking control channel, scrubbed package-install env with capped output + `GIT_TERMINAL_PROMPT=0`/`core.fsmonitor=false`, hardened `quarantine/store.go` (`O_NOFOLLOW`, `0600`, 8 MiB cap, `flock`), and removed implicit `$HOME/gemini-workspace` fallback on `quarantine approve`.
+- [x] **Auth, Proxy, Masking & FS boundaries (`internal/hub`, `internal/gateway`, `internal/netguard`, `internal/oauth`, `internal/masking`, `internal/compute`, `internal/safefs`):** Full token-family revocation + rollback in `hub/oauth.go`, non-root hardened hub systemd unit + `HubGroup` validation, fail-closed `gateway.New` for `TrustedProxy` (requiring `UnixSocket` or `TrustedProxyToken`), blocked `Via`/`X-Forwarded-Proto|Port|Server` in `netguard`/`oauth`, added `ghub_`/`ghubr_`/`sk_live_`/`sk_test_`/`gsk_`/`xai-` + invisible-Unicode/Tags (`U+E0000–U+E007F`) masking, dirfd-anchored `safefs` `Renameat`/`RemoveFileNoFollow` + `O_NONBLOCK` in `patch_linux.go`, and prepended `GEMINI_COMPUTE_TREE` before user env.
+- [x] **Browser, Desktop, Dashboard & Runtime (`internal/cdp`, `extensions/browser-bridge`, `internal/desktop`, `internal/dashboard`, `internal/dispatch`, `internal/adaptive`, `internal/harness`, `internal/receipts`, `internal/checkpoint`, `internal/codemode`, `internal/teamboard`, `internal/ops`):** Disabled redirects/proxy on `cdp.Client.http`, reset bridge metadata on reconnect, enforced `http`/`https`/`about:blank` allowlist + active-tab screenshot check in `browser-bridge`, bounded concurrent Unix-socket IPC in `desktop/supervisor.go` + `m.gate` in `WaitChild`, fixed `#btn-ext-reload` double-submit + `starting`/`interrupted` job states in dashboard, aligned `adaptive_plan` enum, attached lane context before `executeIdempotent`, held `settingsMu` in `ReloadConfig`, enforced `0700` state/receipts dirs + hash-suffixed receipt filenames, added SHA-256 + bounded reads on `checkpoint.Restore`, `UseNumber()` + `project_id` enforcement in `codemode`, error propagation + idempotency merge in `teamboard/store.go`, and error handling in `instance_lock_linux.go`.
+- [x] **Test hygiene & privacy (`test/`):** Isolated `HOME` in `test/harness/helpers_test.go`, replaced `time.Sleep` in `test/jobs/epoch_fencing_test.go`, gated live LibreWolf smoke test behind `GEMINI_LIVE_BROWSER_TESTS=1`, and anonymized hardware GPU fixture names.
+
+---
+
 ## 2. v0.5.x — Durability, Storage & Protocol Hardening (Planned)
 
 - [x] **Durability policy split (`internal/safefs`, `internal/contextmode`):** Added `safefs.WriteFileAtomicNoSync` for rebuildable `contextmode` raw/index cache writes while keeping crash-critical metadata/credential stores (`WriteFileAtomic` / `WriteFileAtomicCAS`) fully synced (`fsync` + parent `dirsync`, preserving `RFC-0001`). Follow-up: evaluate `NoSync` for `semantic.Index.saveState()` and optional `XDG_RUNTIME_DIR` cache placement without changing the `RFC-0003` 40-key schema.
@@ -86,7 +95,7 @@ All 13 capabilities from the v0.3.0 Neon Native Linux Runtime & Deterministic Co
 ## 6. v0.3.1 Release: Implemented in `v0.3.1`
 
 - [x] **Control Center 6-page redesign & schema-driven Settings (`internal/dashboard`, `internal/config`):** Schema-driven `config.toml` editor with provenance badges, diff preview, live vs. restart indicators, and cursor-based job log streaming.
-- [x] **Multi-backend browser automation (`internal/cdp`, `extensions/browser-bridge`):** Added pure-Go WebDriver BiDi backend (LibreWolf/Firefox with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), loopback WebExtension Bridge, and unified cross-backend `dom_snapshot`.
+- [x] **Multi-backend browser automation (`internal/cdp`, `extensions/browser-bridge`):** Added pure-Go WebDriver BiDi backend (LibreWolf/Firefox with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS` stripped), loopback WebExtension Bridge, and unified cross-backend `dom_snapshot`.
 - [x] **Default secret masking & catalog consolidation (`internal/masking`, `internal/dispatch`):** Rule-based + Luhn secret masking enabled by default (`enable_secret_masking = true`), `account_continuation` removed, and overlapping ops consolidated behind hidden deprecated aliases.
 - [x] **Architecture RFCs (`docs/rfcs/`):** Formalized `RFC-0001` through `RFC-0006` architectural invariants.
 

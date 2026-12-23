@@ -154,6 +154,17 @@ async function handleRPC(method, params) {
     case "navigate": {
       const url = String(params.url || "").trim();
       if (!url) throw new Error("url is required");
+      if (url !== "about:blank") {
+        let parsed;
+        try {
+          parsed = new URL(url);
+        } catch {
+          throw new Error("invalid navigate url");
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw new Error(`disallowed navigate scheme: ${parsed.protocol}`);
+        }
+      }
       if (params.new_tab) {
         const tab = await browser.tabs.create({ url, active: true });
         return { target_id: String(tab.id), url };
@@ -493,6 +504,13 @@ async function handleRPC(method, params) {
     case "screenshot": {
       const tabId = await resolveTabId(params);
       const tab = await browser.tabs.get(tabId);
+      if (!tab.active) {
+        if (params.activate === true) {
+          await browser.tabs.update(tabId, { active: true });
+        } else {
+          throw new Error(`tab ${tabId} is not active; pass activate=true to focus before screenshot`);
+        }
+      }
       const dataUrl = await browser.tabs.captureVisibleTab(tab.windowId, { format: "png" });
       return { target_id: String(tabId), data_url: dataUrl };
     }

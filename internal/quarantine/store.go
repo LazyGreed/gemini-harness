@@ -11,12 +11,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
-const storeSchemaVersion = 1
+const (
+	storeSchemaVersion = 1
+	maxStoreFileBytes  = 8 << 20
+)
 
 type pinID struct {
 	kind ContractKind
@@ -56,12 +60,17 @@ func OpenStore(path string, policy FirstSeenPolicy) (*Store, error) {
 		pins:   make(map[pinID]ContractPin),
 	}
 
-	data, err := os.ReadFile(cleaned)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	var data []byte
+	readErr := s.withFileLock(false, func() error {
+		var rErr error
+		data, rErr = readStoreFileStrict(cleaned)
+		return rErr
+	})
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
 			return s, nil
 		}
-		return nil, fmt.Errorf("quarantine: read store %q: %w", cleaned, err)
+		return nil, fmt.Errorf("quarantine: read store %q: %w", cleaned, readErr)
 	}
 
 	var doc persistedStore
@@ -360,10 +369,74 @@ func (s *Store) persistLocked() error {
 	}
 	raw = append(raw, '\n')
 
-	if err := safefs.WriteFileAtomic(s.path, raw, 0o600); err != nil {
-		return fmt.Errorf("quarantine: write store atomically: %w", err)
+	return s.withFileLock(true, func() error {
+		if err := safefs.WriteFileAtomic(s.path, raw, 0o600); err != nil {
+			return fmt.Errorf("quarantine: write store atomically: %w", err)
+		}
+		return nil
+	})
+}
+
+func readStoreFileStrict(path string) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("quarantine store is not a regular file")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("quarantine store has overly permissive mode %04o (expected 0600)", info.Mode().Perm())
+	}
+	if info.Size() > maxStoreFileBytes {
+		return nil, fmt.Errorf("quarantine store exceeds %d bytes", maxStoreFileBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxStoreFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxStoreFileBytes {
+		return nil, fmt.Errorf("quarantine store exceeds %d bytes", maxStoreFileBytes)
+	}
+	return data, nil
+}
+
+func (s *Store) withFileLock(exclusive bool, fn func() error) error {
+	dir := filepath.Dir(s.path)
+	if !exclusive {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return fn()
+		}
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := s.path + ".lock"
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return fmt.Errorf("quarantine: open lock file: %w", err)
+	}
+	defer syscall.Close(fd)
+	how := syscall.LOCK_SH
+	if exclusive {
+		how = syscall.LOCK_EX
+	}
+	for {
+		err = syscall.Flock(fd, how)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("quarantine: flock: %w", err)
+	}
+	defer syscall.Flock(fd, syscall.LOCK_UN)
+	return fn()
 }
 
 func sortPins(pins []ContractPin) {

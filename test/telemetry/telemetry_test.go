@@ -55,11 +55,11 @@ func TestCollectorDisabledAndUntrustedPath(t *testing.T) {
 
 func TestParseGPUSanitizesIntegerAndFloatPowerDraw(t *testing.T) {
 	csvData := strings.Join([]string{
-		"0, NVIDIA GeForce RTX 4090 Laptop GPU, 15, 1024, 16384, 52, 650",
-		"1, NVIDIA GeForce RTX 4090 Laptop GPU, 20, 2048, 16384, 55, 120",
-		"2, NVIDIA GeForce RTX 4090, 40, 4096, 24576, 60, 1500",
-		"3, NVIDIA GeForce RTX 4090, 10, 512, 24576, 45, -5",
-		"4, NVIDIA GeForce RTX 4090, 50, 8192, 24576, 64, 250.5",
+		"0, Test Laptop GPU, 15, 1024, 16384, 52, 650",
+		"1, Test Laptop GPU, 20, 2048, 16384, 55, 120",
+		"2, Test Discrete GPU, 40, 4096, 24576, 60, 1500",
+		"3, Test Discrete GPU, 10, 512, 24576, 45, -5",
+		"4, Test Discrete GPU, 50, 8192, 24576, 64, 250.5",
 	}, "\n") + "\n"
 
 	gpus, err := telemetry.ParseGPU([]byte(csvData))

@@ -102,14 +102,21 @@ func TestEpochFencesInFlightLaunchAcrossStopReset(t *testing.T) {
 	close(release)
 
 	// Wait briefly to confirm the fenced launch terminates without running the payload.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
 		view := call(t, m, "job_inspect", map[string]any{"job_id": id})
 		status := view["status"].(string)
 		if status == string(jobs.StatusCanceled) || status == string(jobs.StatusFailed) {
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for fenced job %s to terminate (status=%s)", id, status)
+		}
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("fenced job payload executed despite epoch advance")

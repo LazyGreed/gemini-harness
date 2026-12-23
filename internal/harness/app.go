@@ -209,6 +209,10 @@ func (app *Application) initCoreSubsystems(cfg config.Config, noDesktop bool) er
 
 func (app *Application) initCapabilitySubsystems(cfg config.Config) error {
 	stateRoot := filepath.Join(cfg.WorkspaceRoot, ".harness", "state")
+	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
+		return fmt.Errorf("init state root: %w", err)
+	}
+	_ = os.Chmod(stateRoot, 0o700)
 	var err error
 	if app.contextmode, err = contextmode.NewStore(filepath.Join(stateRoot, "contextmode"), contextmode.DefaultIndexOptions()); err != nil {
 		return fmt.Errorf("init contextmode store: %w", err)
@@ -337,7 +341,9 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 		log.Printf("audit: truncated %d corrupt/torn tail bytes during recovery", truncated)
 	}
 	if app.jobs != nil && app.jobs.UncleanAutoRecovered() {
-		_ = app.dispatchAudit.WriteDurable("jobs_unclean_auto_recovered", "jobs", true, time.Now(), 0)
+		if err := app.dispatchAudit.WriteDurable("jobs_unclean_auto_recovered", "jobs", true, time.Now(), 0); err != nil {
+			log.Printf("audit: record unclean job recovery failed: %v", err)
+		}
 	}
 	app.initCodeMode(cfg)
 	app.dispatch.Store(app.buildDispatcher(ops, published, app.dispatchAudit))
@@ -347,7 +353,7 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 			return app.Dispatch().Call(ctx, tool, args)
 		}, Piggyback: app.teamBoardPiggyback, Resources: WorkspaceResources, ResourceTemplates: WorkspaceResourceTemplates,
 		ReadResource: app.ReadResource, ListPrompts: app.ListPrompts, GetPrompt: app.GetPrompt, Health: app.Health,
-		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy,
+		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy, UnixSocket: cfg.UnixSocket,
 	})
 	return err
 }
@@ -1036,6 +1042,8 @@ func (app *Application) ResetSettings(expectedRevision string) (config.PatchResu
 
 // ReloadConfig reloads config.toml and applies updated policy flags live.
 func (app *Application) ReloadConfig() error {
+	app.settingsMu.Lock()
+	defer app.settingsMu.Unlock()
 	app.cfgMu.RLock()
 	cur := app.cfg
 	cfgPath := app.configPath

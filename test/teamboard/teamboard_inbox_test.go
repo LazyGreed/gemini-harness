@@ -235,6 +235,7 @@ func TestGatewayPiggybackAppendsSecondContentBlock(t *testing.T) {
 		Root:         root,
 		PublicURL:    "http://127.0.0.1:8765",
 		TrustedProxy: true,
+		UnixSocket: "/tmp/test-trusted-mcp.sock",
 		Tools: []gateway.Tool{
 			{
 				Name:        "ping_echo",
@@ -442,6 +443,7 @@ func TestGatewayPiggybackInjectsStructuredContent(t *testing.T) {
 		Root:         root,
 		PublicURL:    "http://127.0.0.1:8765",
 		TrustedProxy: true,
+		UnixSocket: "/tmp/test-trusted-mcp.sock",
 		Tools: []gateway.Tool{
 			{
 				Name:         "code_echo",
@@ -515,6 +517,7 @@ func TestGatewayPiggybackMergesPlainTextSingleBlock(t *testing.T) {
 		Root:         root,
 		PublicURL:    "http://127.0.0.1:8765",
 		TrustedProxy: true,
+		UnixSocket: "/tmp/test-trusted-mcp.sock",
 		Tools: []gateway.Tool{
 			{
 				Name:        "plain_echo",
@@ -668,6 +671,7 @@ func TestGatewayPiggybackPreservesErrorAndBatchReadPayload(t *testing.T) {
 		Root:         root,
 		PublicURL:    "http://127.0.0.1:8765",
 		TrustedProxy: true,
+		UnixSocket: "/tmp/test-trusted-mcp.sock",
 		Tools: []gateway.Tool{
 			{
 				Name:        "failing_tool",

@@ -1,6 +1,8 @@
 package receipts
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -23,7 +25,7 @@ func NewLogStore(dir string) (*LogStore, error) {
 		return nil, fmt.Errorf("%w: log store directory is required", safefs.ErrInvalidPath)
 	}
 	clean := filepath.Clean(trimmed)
-	if err := os.MkdirAll(clean, 0o755); err != nil {
+	if err := os.MkdirAll(clean, 0o700); err != nil {
 		return nil, fmt.Errorf("create receipt log store directory: %w", err)
 	}
 	return &LogStore{root: clean}, nil
@@ -120,5 +122,6 @@ func sanitizeReceiptFileName(id, ext string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("%w: receipt id has no valid characters", ErrInvalidReceipt)
 	}
-	return name + ext, nil
+	sum := sha256.Sum256([]byte(trimmed))
+	return name + "_" + hex.EncodeToString(sum[:6]) + ext, nil
 }

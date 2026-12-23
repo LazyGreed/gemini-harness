@@ -16,6 +16,7 @@ func TestInitializeInstructions(t *testing.T) {
 		Root:         t.TempDir(),
 		PublicURL:    "http://127.0.0.1:8080",
 		TrustedProxy: true,
+		UnixSocket:   "/tmp/test-mcp.sock",
 	})
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)

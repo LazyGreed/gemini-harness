@@ -1,6 +1,6 @@
 # Features Guide
 
-Narrative overview of the 35 core Gemini Harness operations (`v0.5.0`, 6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). For exhaustive argument tables, see [Operations Catalog](operations-catalog.md). For CLI flags, config keys, hosting, and troubleshooting, see [CLI Reference](cli-reference.md), [Configuration Reference](configuration.md), [Hosting & Networking](hosting-and-networking.md), and [FAQ & Troubleshooting](faq.md).
+Narrative overview of the 35 core Gemini Harness operations (`v0.5.1`, 6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). For exhaustive argument tables, see [Operations Catalog](operations-catalog.md). For CLI flags, config keys, hosting, and troubleshooting, see [CLI Reference](cli-reference.md), [Configuration Reference](configuration.md), [Hosting & Networking](hosting-and-networking.md), and [FAQ & Troubleshooting](faq.md).
 
 Call read-only operations through `inspect` (or `batch_read`, which spills individual results >= `MinBatchSpillBytes` = 1024 bytes to `context_mode` when envelopes exceed budget) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
 
@@ -40,7 +40,7 @@ Gemini Harness enforces the deterministic actionable-output invariant: Gemini re
 
 ## Browser Intelligence (`browser_cdp` / `internal/cdp`)
 
-Multi-backend loopback browser automation (`backend="auto"|"cdp"|"bidi"|"bridge"`) supporting Chromium CDP (with per-project `BrowserContext` isolation and idle headless cleanup), LibreWolf/Firefox WebDriver BiDi (`launch(browser="librewolf"|"firefox")` with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), and the live WebExtension Bridge (`extensions/browser-bridge`, `bridge_status`):
+Multi-backend loopback browser automation (`backend="auto"|"cdp"|"bidi"|"bridge"`) supporting Chromium CDP (with per-project `BrowserContext` isolation and idle headless cleanup), LibreWolf/Firefox WebDriver BiDi (`launch(browser="librewolf"|"firefox")` with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS` stripped), and the live WebExtension Bridge (`extensions/browser-bridge`, `bridge_status`):
 
 - **Core actions:** `launch`, `close`, `targets`, `navigate`, `eval`, `click`, `type`, `screenshot`, `resize` (`width`, `height`, `device_scale_factor`, `mobile`), `close_project`, `bridge_status`.
 - **`dom_snapshot`:** Unified cross-backend (`cdp`, `bidi`, `bridge`) page snapshot returning normalized `{title, url, text, controls, headings, links}` with optional `selector` and `max_chars`.

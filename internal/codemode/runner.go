@@ -334,7 +334,8 @@ func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *h
 		return
 	}
 	var body rpcRequest
-	if err := json.NewDecoder(io.LimitReader(req.Body, 4<<20)).Decode(&body); err != nil {
+	dec := json.NewDecoder(io.LimitReader(req.Body, 4<<20))
+	if err := dec.Decode(&body); err != nil {
 		writeRPC(w, false, nil, err.Error())
 		return
 	}
@@ -364,9 +365,13 @@ func (r *Runner) handleRPC(runCtx context.Context, w http.ResponseWriter, req *h
 			if callArgs == nil {
 				callArgs = map[string]any{}
 			}
-			if _, hasPID := callArgs["project_id"]; !hasPID {
-				callArgs["project_id"] = defaultProjectID
+			if rawPID, hasPID := callArgs["project_id"]; hasPID {
+				if sPID, ok := rawPID.(string); !ok || strings.TrimSpace(sPID) != defaultProjectID {
+					writeRPC(w, false, nil, "codemode script cannot override project_id")
+					return
+				}
 			}
+			callArgs["project_id"] = defaultProjectID
 		}
 		res, err := r.invoke(runCtx, body.Name, callArgs)
 		if err != nil {

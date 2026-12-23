@@ -208,7 +208,7 @@ func commitPatches(pending []pendingPatchWrite) error {
 			return fmt.Errorf("commit %s: %w", pw.rel, err)
 		}
 		if pw.deleted {
-			if err := os.Remove(pw.abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := safefs.RemoveFileNoFollow(pw.abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 				_ = backups.Restore()
 				return err
 			}
@@ -253,7 +253,7 @@ func inspectPatchTarget(abs string, allowNotExist bool) (os.FileInfo, error) {
 }
 
 func readPatchFile(abs string) ([]byte, error) {
-	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

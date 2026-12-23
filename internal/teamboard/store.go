@@ -344,10 +344,30 @@ func (s *stateStore) save() error {
 			return err
 		}
 		if diskStamp != s.lastStamp && diskStamp.exists {
-			if data, readErr := os.ReadFile(s.filePath); readErr == nil {
-				if diskBoards, _, _, parseErr := parsePersistedState(data, s.maxIdempotencyEntries); parseErr == nil {
-					s.mergeExternalMembersLocked(diskBoards)
+			data, readErr := os.ReadFile(s.filePath)
+			if readErr != nil {
+				return fmt.Errorf("read teamboard state for merge: %w", readErr)
+			}
+			diskBoards, diskOrder, _, parseErr := parsePersistedState(data, s.maxIdempotencyEntries)
+			if parseErr != nil {
+				return fmt.Errorf("parse teamboard state for merge: %w", parseErr)
+			}
+			s.mergeExternalMembersLocked(diskBoards)
+			for _, rec := range diskOrder {
+				if _, exists := s.idempotencyIndex[rec.Key]; !exists {
+					if s.idempotencyIndex == nil {
+						s.idempotencyIndex = make(map[string]json.RawMessage)
+					}
+					s.idempotencyIndex[rec.Key] = rec.Response
+					s.idempotencyOrder = append(s.idempotencyOrder, rec)
 				}
+			}
+			if s.maxIdempotencyEntries > 0 && len(s.idempotencyOrder) > s.maxIdempotencyEntries {
+				trim := len(s.idempotencyOrder) - s.maxIdempotencyEntries
+				for _, dropped := range s.idempotencyOrder[:trim] {
+					delete(s.idempotencyIndex, dropped.Key)
+				}
+				s.idempotencyOrder = append([]idempotencyRecord(nil), s.idempotencyOrder[trim:]...)
 			}
 		}
 		ps := persistedState{

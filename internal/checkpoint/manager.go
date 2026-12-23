@@ -343,9 +343,15 @@ func (m *Manager) Restore(id string) ([]string, error) {
 		if f.Blob == "" || filepath.Base(f.Blob) != f.Blob || !filepath.IsLocal(f.Blob) {
 			return nil, rollback(fmt.Errorf("invalid checkpoint blob name %q", f.Blob))
 		}
-		blob, err := safefs.ReadFileNoFollow(filepath.Join(cpDir, f.Blob), 0)
+		blob, err := safefs.ReadFileNoFollow(filepath.Join(cpDir, f.Blob), 64<<20)
 		if err != nil {
 			return nil, rollback(fmt.Errorf("read checkpoint blob %q: %w", f.Blob, err))
+		}
+		if f.SHA256 != "" {
+			sum := sha256.Sum256(blob)
+			if hex.EncodeToString(sum[:]) != f.SHA256 {
+				return nil, rollback(fmt.Errorf("checkpoint blob %q failed SHA-256 integrity check", f.Blob))
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 			return nil, rollback(err)

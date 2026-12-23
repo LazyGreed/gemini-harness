@@ -38,6 +38,9 @@ func InstallSystem(opts SystemInstallOptions) (SystemInstallResult, error) {
 	if group == "" {
 		group = "gemini-harness-hub"
 	}
+	if !validLinuxUsername(group) || group == "root" {
+		return SystemInstallResult{}, fmt.Errorf("invalid hub group %q", group)
+	}
 	listen := strings.TrimSpace(opts.Listen)
 	if listen == "" {
 		listen = defaultListen
@@ -117,9 +120,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=gemini-harness
 Group=%s
 RuntimeDirectory=gemini-harness
 RuntimeDirectoryMode=0755
+ReadWritePaths=/run/gemini-harness
+ProtectSystem=strict
+PrivateDevices=yes
 ExecStart=/usr/local/bin/gemini-harness hub --config /etc/gemini-harness/hub.toml
 Restart=always
 RestartSec=3
@@ -144,6 +151,8 @@ UMask=0077
 WorkingDirectory=/home/%i
 RuntimeDirectory=gemini-harness/%i
 RuntimeDirectoryMode=0700
+ProtectSystem=strict
+PrivateDevices=yes
 ProtectHome=tmpfs
 BindPaths=/home/%i
 PrivateTmp=yes

@@ -207,9 +207,9 @@ func (h *BridgeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.ws = ws
 	h.connectedAt = time.Now()
-	if h.browser == "" {
-		h.browser = "webextension"
-	}
+	h.browser = "webextension"
+	h.version = ""
+	h.extensionVer = ""
 	h.mu.Unlock()
 
 	h.readLoop(ws)
