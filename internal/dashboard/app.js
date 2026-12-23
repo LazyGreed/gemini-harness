@@ -18,6 +18,10 @@
     jobLogAbort: null,
     jobLogReqSeq: 0,
     jobLogHasNetworkError: false,
+    jobsCache: [],
+    jobsSearch: "",
+    extSkills: [],
+    extSkillsSearch: "",
     unloading: false,
     settingsSnapshot: null,
     settingsDraft: {},
@@ -77,10 +81,23 @@
 
   function statusPillClass(status) {
     const s = String(status || "").toLowerCase();
-    if (["running", "succeeded", "ok", "connected", "ready", "listening", "clean"].includes(s)) return "pill-ok";
-    if (["queued", "warning", "dirty", "pending", "stale", "reconnecting", "incompatible"].includes(s)) return "pill-warn";
-    if (["failed", "error", "danger", "unreachable", "stopped", "cancelled", "killed"].includes(s)) return "pill-danger";
+    if (["running", "succeeded", "completed", "ok", "connected", "ready", "listening", "clean"].includes(s)) return "pill-ok";
+    if (["queued", "starting", "warning", "dirty", "pending", "stale", "reconnecting", "incompatible"].includes(s)) return "pill-warn";
+    if (["failed", "error", "danger", "unreachable", "stopped", "cancelled", "canceled", "killed", "interrupted", "timed_out"].includes(s)) return "pill-danger";
     return "pill-muted";
+  }
+
+  function renderJobLabel(j) {
+    const id = j.id || "";
+    const name = j.name || "";
+    if (name && name !== id) {
+      return '<div><strong>' + esc(name) + '</strong></div><div class="mono muted">' + esc(id) + '</div>';
+    }
+    const cmd = String(j.command || "").trim();
+    if (cmd) {
+      return '<div class="mono"><strong>' + esc(id) + '</strong></div><div class="mono muted truncate" style="max-width:340px;" title="' + esc(cmd) + '">' + esc(cmd) + '</div>';
+    }
+    return '<div class="mono"><strong>' + esc(id) + '</strong></div>';
   }
 
   function isNetworkFetchError(err) {
@@ -341,7 +358,7 @@
           (host.load_1m != null ? [host.load_1m, host.load_5m, host.load_15m].map((n) => Number(n).toFixed(2)).join(" / ") : "unavailable") + '</strong></div>';
       }
       if (memTotal > 0) {
-        telHTML += renderMeter("Host RAM", memUsed, memTotal, Math.round(memUsed) + " / " + Math.round(memTotal) + " MiB");
+        telHTML += renderMeter("Host RAM", memUsed, memTotal, (memUsed / 1024).toFixed(1) + " / " + (memTotal / 1024).toFixed(1) + " GiB");
       }
       if (host.disk_total_gb > 0) {
         telHTML += renderMeter("Workspace Disk", Number(host.disk_used_gb) || 0, Number(host.disk_total_gb), (Number(host.disk_used_gb) || 0).toFixed(1) + " / " + Number(host.disk_total_gb).toFixed(1) + " GB");
@@ -378,11 +395,14 @@
         ? '<div class="empty-state">No jobs recorded yet.</div>'
         : '<table class="data-table"><thead><tr><th>Job</th><th>Status</th><th>Exit</th></tr></thead><tbody>' +
           jobs.slice(0, 8).map((j) =>
-            '<tr class="selectable" data-open-job="' + esc(j.id) + '"><td><div><strong>' + esc(j.name || j.id) + '</strong></div><div class="mono muted">' + esc(j.id) + '</div></td>' +
+            '<tr class="selectable" data-open-job="' + esc(j.id) + '"><td>' + renderJobLabel(j) + '</td>' +
             '<td><span class="pill ' + statusPillClass(j.status) + '">' + esc(j.status) + '</span></td>' +
             '<td class="mono">' + (j.exit_code != null ? esc(j.exit_code) : "—") + '</td></tr>'
           ).join("") + '</tbody></table>';
 
+      if ($("overview-projects-count")) {
+        $("overview-projects-count").textContent = projects.length > 8 ? ("8 of " + projects.length) : String(projects.length);
+      }
       $("overview-projects").innerHTML = projects.length === 0
         ? '<div class="empty-state">No projects registered.</div>'
         : '<table class="data-table"><thead><tr><th>Project</th><th>Root</th></tr></thead><tbody>' +
@@ -419,9 +439,11 @@
             ? '<span class="mono">' + wts.length + '</span> <span class="muted">' + esc(wts.map((w) => w.branch || "detached").slice(0, 3).join(", ")) + '</span>'
             : '<span class="muted">—</span>';
           const pJobs = Array.isArray(p.jobs) ? p.jobs : [];
-          const running = pJobs.filter((j) => j.status === "running").length;
+          const running = pJobs.filter((j) => j.status === "running" || j.status === "queued" || j.status === "starting").length;
+          const projTitle = p.name || p.project_id;
+          const showRootSub = p.root_path && p.root_path !== projTitle;
           return '<tr>' +
-            '<td><div><strong>' + esc(p.name || p.project_id) + '</strong></div><div class="mono muted">' + esc(p.root_path) + '</div></td>' +
+            '<td><div><strong>' + esc(projTitle) + '</strong></div>' + (showRootSub ? '<div class="mono muted">' + esc(p.root_path) + '</div>' : '') + '</td>' +
             '<td>' + gitCell + '</td>' +
             '<td>' + wtCell + '</td>' +
             '<td class="mono">' + running + ' active / ' + pJobs.length + ' total</td>' +
@@ -436,13 +458,43 @@
   }
 
   /* ---------------- 3. JOBS & FIXED CURSOR LOGS ---------------- */
+  function renderJobsTable() {
+    const wrap = $("jobs-table-wrap");
+    if (!wrap) return;
+    const all = state.jobsCache || [];
+    const q = (state.jobsSearch || "").trim().toLowerCase();
+    const jobs = q
+      ? all.filter((j) =>
+          (String(j.id || "") + " " + String(j.name || "") + " " + String(j.command || "") + " " + String(j.status || ""))
+            .toLowerCase()
+            .includes(q)
+        )
+      : all;
+    if ($("jobs-total-pill")) {
+      $("jobs-total-pill").textContent = jobs.length === all.length ? String(all.length) : (jobs.length + " / " + all.length);
+    }
+    if (jobs.length === 0) {
+      wrap.innerHTML = '<div class="empty-state">No jobs match the current filter.</div>';
+      return;
+    }
+    wrap.innerHTML = '<table class="data-table"><thead><tr><th>Job</th><th>Status</th><th>PID</th><th>Exit</th></tr></thead><tbody>' +
+      jobs.map((j) => {
+        const sel = j.id === state.selectedJobId ? " selected" : "";
+        return '<tr class="selectable' + sel + '" data-select-job="' + esc(j.id) + '" data-job-status="' + esc(j.status) + '">' +
+          '<td>' + renderJobLabel(j) + '</td>' +
+          '<td><span class="pill ' + statusPillClass(j.status) + '">' + esc(j.status) + '</span></td>' +
+          '<td class="mono">' + (j.pid || "—") + '</td>' +
+          '<td class="mono">' + (j.exit_code != null ? esc(j.exit_code) : "—") + '</td></tr>';
+      }).join("") + '</tbody></table>';
+  }
+
   async function loadJobs() {
     const wrap = $("jobs-table-wrap");
     const status = $("jobs-status-filter") ? $("jobs-status-filter").value : "all";
     try {
       const d = await apiGet("/api/jobs?status=" + encodeURIComponent(status) + "&limit=100");
       const jobs = Array.isArray(d.jobs) ? d.jobs : [];
-      if ($("jobs-total-pill")) $("jobs-total-pill").textContent = String(jobs.length);
+      state.jobsCache = jobs;
 
       const adm = d.admission || {};
       const admBanner = $("jobs-admission-banner");
@@ -455,19 +507,7 @@
         }
       }
 
-      if (jobs.length === 0) {
-        wrap.innerHTML = '<div class="empty-state">No jobs match the current filter.</div>';
-        return;
-      }
-      wrap.innerHTML = '<table class="data-table"><thead><tr><th>Job</th><th>Status</th><th>PID</th><th>Exit</th></tr></thead><tbody>' +
-        jobs.map((j) => {
-          const sel = j.id === state.selectedJobId ? " selected" : "";
-          return '<tr class="selectable' + sel + '" data-select-job="' + esc(j.id) + '" data-job-status="' + esc(j.status) + '">' +
-            '<td><div><strong>' + esc(j.name || j.id) + '</strong></div><div class="mono muted">' + esc(j.id) + '</div></td>' +
-            '<td><span class="pill ' + statusPillClass(j.status) + '">' + esc(j.status) + '</span></td>' +
-            '<td class="mono">' + (j.pid || "—") + '</td>' +
-            '<td class="mono">' + (j.exit_code != null ? esc(j.exit_code) : "—") + '</td></tr>';
-        }).join("") + '</tbody></table>';
+      renderJobsTable();
 
       if (!state.selectedJobId && jobs.length > 0) {
         selectJob(jobs[0].id);
@@ -618,17 +658,41 @@
 
       const skillsObj = d.skills || {};
       const skills = Array.isArray(skillsObj.skills) ? skillsObj.skills : [];
+      state.extSkills = skills;
       if (d.skills_error) {
+        if ($("ext-skills-count")) $("ext-skills-count").textContent = "0";
         $("ext-skills").innerHTML = '<div class="diag-item warning"><div><strong>Skills unavailable</strong><div class="muted">' + esc(d.skills_error) + '</div></div></div>';
-      } else if (skills.length === 0) {
-        $("ext-skills").innerHTML = '<div class="empty-state">No workspace skills installed.</div>';
       } else {
-        $("ext-skills").innerHTML = '<table class="data-table"><thead><tr><th>Skill</th><th>Scope</th><th>Description</th></tr></thead><tbody>' +
-          skills.map((s) => '<tr><td class="mono"><strong>' + esc(s.name) + '</strong></td><td><span class="pill pill-muted">' + esc(s.scope || s.source || "workspace") + '</span></td><td class="muted">' + esc(s.description || "") + '</td></tr>').join("") +
-          '</tbody></table>';
+        renderExtSkills();
       }
     } catch (err) {
       $("ext-summary").innerHTML = '<div class="diag-item danger"><div><strong>Failed to load extensions</strong><div class="muted">' + esc(err.message) + '</div></div></div>';
+    }
+  }
+
+  function renderExtSkills() {
+    const wrap = $("ext-skills");
+    if (!wrap) return;
+    const all = state.extSkills || [];
+    const q = (state.extSkillsSearch || "").trim().toLowerCase();
+    const filtered = q
+      ? all.filter((s) =>
+          (String(s.name || "") + " " + String(s.scope || s.source || "") + " " + String(s.description || ""))
+            .toLowerCase()
+            .includes(q)
+        )
+      : all;
+    if ($("ext-skills-count")) {
+      $("ext-skills-count").textContent = filtered.length === all.length ? String(all.length) : (filtered.length + " / " + all.length);
+    }
+    if (all.length === 0) {
+      wrap.innerHTML = '<div class="empty-state">No workspace skills installed.</div>';
+    } else if (filtered.length === 0) {
+      wrap.innerHTML = '<div class="empty-state">No skills match "' + esc(state.extSkillsSearch) + '".</div>';
+    } else {
+      wrap.innerHTML = '<table class="data-table"><thead><tr><th>Skill</th><th>Scope</th><th>Description</th></tr></thead><tbody>' +
+        filtered.map((s) => '<tr><td class="mono"><strong>' + esc(s.name) + '</strong></td><td><span class="pill pill-muted">' + esc(s.scope || s.source || "workspace") + '</span></td><td class="muted">' + esc(s.description || "") + '</td></tr>').join("") +
+        '</tbody></table>';
     }
   }
 
@@ -790,7 +854,7 @@
 
         '<div class="panel"><div class="panel-header"><h2>Desktop, PTY &amp; LSP</h2><span class="pill ' + statusPillClass(desk.status) + '">Desktop: ' + esc(desk.status) + '</span></div>' +
           '<table class="data-table"><tbody>' +
-          '<tr><td class="muted">Desktop display</td><td class="mono">' + esc(desk.display || "—") + '</td></tr>' +
+          '<tr><td class="muted">Desktop display</td><td class="mono">' + esc((desk.status === "disabled" || desk.status === "disabled_in_sandbox") ? "— (disabled)" : (desk.display || "—")) + '</td></tr>' +
           '<tr><td class="muted">Active PTY sessions</td><td class="mono">' + esc(sess.pty_active || 0) + '</td></tr>' +
           '<tr><td class="muted">Running LSP servers</td><td class="mono">' + esc(sess.lsp_running || 0) + '</td></tr>' +
           '</tbody></table></div>';
@@ -1500,6 +1564,12 @@
     $("btn-projects-refresh").addEventListener("click", loadProjects);
     $("btn-jobs-refresh").addEventListener("click", loadJobs);
     $("jobs-status-filter").addEventListener("change", loadJobs);
+    if ($("jobs-search")) {
+      $("jobs-search").addEventListener("input", (ev) => {
+        state.jobsSearch = ev.target.value;
+        renderJobsTable();
+      });
+    }
     $("btn-job-log-refresh").addEventListener("click", () => fetchJobLog(true));
     $("btn-job-log-tail").addEventListener("click", () => toggleJobAutoTail());
     $("btn-job-stop").addEventListener("click", async () => {
@@ -1540,6 +1610,12 @@
     });
 
     $("btn-ext-refresh").addEventListener("click", loadExtensions);
+    if ($("ext-skills-search")) {
+      $("ext-skills-search").addEventListener("input", (ev) => {
+        state.extSkillsSearch = ev.target.value;
+        renderExtSkills();
+      });
+    }
     $("btn-ext-reload").addEventListener("click", async () => {
       const r = await apiPost("/api/extensions/reload", {});
       if (!r.ok) showGlobalBanner("danger", "Reload failed: " + esc(r.data.error || "unknown error"));

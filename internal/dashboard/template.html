@@ -122,7 +122,10 @@
           <div class="panel">
             <div class="panel-header">
               <h2>Registered projects</h2>
-              <button type="button" class="btn btn-sm" data-nav="projects">Open Projects</button>
+              <div class="toolbar">
+                <span id="overview-projects-count" class="pill pill-muted">0</span>
+                <button type="button" class="btn btn-sm" data-nav="projects">Open Projects</button>
+              </div>
             </div>
             <div id="overview-projects" class="table-wrap"><p class="muted">Loading projects…</p></div>
           </div>
@@ -177,14 +180,18 @@
             <p class="page-subtitle">Unified execution history, split-pane live cursor logs, exit codes, cancellation, and admission recovery.</p>
           </div>
           <div class="toolbar">
+            <label class="sr-only" for="jobs-search">Search jobs</label>
+            <input id="jobs-search" type="search" class="input" style="width:200px;" placeholder="Filter jobs…">
             <label class="sr-only" for="jobs-status-filter">Filter jobs by status</label>
             <select id="jobs-status-filter" class="select" style="width:auto;">
               <option value="all">All statuses</option>
               <option value="running">Running</option>
               <option value="queued">Queued</option>
-              <option value="succeeded">Succeeded</option>
+              <option value="completed">Completed</option>
               <option value="failed">Failed</option>
-              <option value="cancelled">Cancelled</option>
+              <option value="killed">Killed</option>
+              <option value="canceled">Canceled</option>
+              <option value="timed_out">Timed out</option>
             </select>
             <button id="btn-jobs-refresh" type="button" class="btn">Refresh</button>
           </div>
@@ -198,10 +205,10 @@
         <div class="jobs-split">
           <div class="panel">
             <div class="panel-header"><h2>Execution history</h2><span id="jobs-total-pill" class="pill pill-muted">0</span></div>
-            <div id="jobs-table-wrap" class="table-wrap"><p class="muted">Loading jobs…</p></div>
+            <div id="jobs-table-wrap" class="table-wrap table-scroll"><p class="muted">Loading jobs…</p></div>
           </div>
 
-          <div class="panel">
+          <div class="panel jobs-inspector">
             <div class="panel-header">
               <div>
                 <h2 id="job-log-title">Job inspector</h2>
@@ -257,14 +264,21 @@
           </div>
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2 grid-2-start">
           <div class="panel">
             <div class="panel-header"><h2>Registered tools, commands &amp; hooks</h2></div>
             <div id="ext-capabilities"><p class="muted">Loading…</p></div>
           </div>
           <div class="panel">
-            <div class="panel-header"><h2>Workspace skills</h2></div>
-            <div id="ext-skills"><p class="muted">Loading skills…</p></div>
+            <div class="panel-header">
+              <h2>Workspace skills</h2>
+              <div class="toolbar">
+                <label class="sr-only" for="ext-skills-search">Filter skills</label>
+                <input id="ext-skills-search" type="search" class="input" style="width:180px; min-height:28px; padding:4px 8px;" placeholder="Filter skills…">
+                <span id="ext-skills-count" class="pill pill-muted">0</span>
+              </div>
+            </div>
+            <div id="ext-skills" class="table-wrap table-scroll-md"><p class="muted">Loading skills…</p></div>
           </div>
         </div>
       </section>
@@ -292,18 +306,24 @@
               <p class="muted" style="margin: 2px 0 0;">Read-only configuration snippets and CLI commands for local and remote MCP clients.</p>
             </div>
             <div class="toolbar">
+              <span id="client-snippet-status" class="muted" aria-live="polite"></span>
               <button id="btn-client-copy" type="button" class="btn btn-primary">Copy snippet</button>
               <button id="btn-client-copy-cmd" type="button" class="btn" disabled>Copy CLI command</button>
             </div>
           </div>
-          <div class="toolbar" style="margin: 12px 0; flex-wrap: wrap; gap: 8px;">
-            <label class="muted" for="client-snippet-target">Client</label>
-            <select id="client-snippet-target" class="select" aria-label="Select MCP client"></select>
-            <label class="muted" for="client-snippet-transport">Transport</label>
-            <select id="client-snippet-transport" class="select" aria-label="Select transport"></select>
-            <label class="muted" for="client-snippet-scope">Scope</label>
-            <select id="client-snippet-scope" class="select" aria-label="Select scope"></select>
-            <span id="client-snippet-status" class="muted" aria-live="polite"></span>
+          <div class="snippet-controls">
+            <div>
+              <label class="kpi-label" style="display:block;" for="client-snippet-target">Client</label>
+              <select id="client-snippet-target" class="select" aria-label="Select MCP client"></select>
+            </div>
+            <div>
+              <label class="kpi-label" style="display:block;" for="client-snippet-transport">Transport</label>
+              <select id="client-snippet-transport" class="select" aria-label="Select transport"></select>
+            </div>
+            <div>
+              <label class="kpi-label" style="display:block;" for="client-snippet-scope">Scope</label>
+              <select id="client-snippet-scope" class="select" aria-label="Select scope"></select>
+            </div>
           </div>
           <div id="client-snippet-meta" class="muted" style="margin-bottom: 8px;"></div>
           <pre id="client-snippet-code" class="log-box" style="min-height: 120px; max-height: 360px;">Loading client snippets…</pre>
@@ -320,9 +340,7 @@
           </div>
           <div class="toolbar">
             <button id="btn-settings-reload" type="button" class="btn">Reload from disk</button>
-            <button id="btn-settings-discard" type="button" class="btn" disabled>Discard changes</button>
             <button id="btn-settings-reset" type="button" class="btn btn-danger">Reset to defaults</button>
-            <button id="btn-settings-review" type="button" class="btn btn-primary" disabled>Review &amp; Save</button>
           </div>
         </div>
 
@@ -331,6 +349,8 @@
           <div class="toolbar">
             <span id="settings-dirty-pill" class="pill pill-muted">No unsaved changes</span>
             <span id="settings-rev-pill" class="pill mono">Rev —</span>
+            <button id="btn-settings-discard" type="button" class="btn btn-sm" disabled>Discard changes</button>
+            <button id="btn-settings-review" type="button" class="btn btn-primary btn-sm" disabled>Review &amp; Save</button>
           </div>
         </div>
 

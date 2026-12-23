@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -300,4 +301,162 @@ func TestTeamBoardEndpointsAndCSRF(t *testing.T) {
 	if memResp.Code != http.StatusOK || revokedMember["participant_id"] != "p_1" {
 		t.Fatalf("unexpected POST /api/teamboard/revoke-member: code=%d revoked=%+v", memResp.Code, revokedMember)
 	}
+}
+
+func TestControlCenterUIContractsAndProjectJobCWDMatching(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "alpha-repo")
+	subDir := filepath.Join(projDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.WorkspaceRoot = root
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = false
+	cfg.AllowGit = false
+	cfgPath := filepath.Join(root, ".harness", "config.toml")
+	if err := config.WritePreservingMode(cfg, cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := harness.New(cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	app.SetConfigPath(cfgPath)
+
+	const host = "127.0.0.1:8767"
+	dash, err := app.NewDashboard(host, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := dash.Token()
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, "http://"+host+path, rdr)
+		req.RemoteAddr = "127.0.0.1:54321"
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://"+host)
+			req.Header.Set("X-CSRF-Token", tok)
+		}
+		w := httptest.NewRecorder()
+		dash.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. HTML, CSS, and JS UI/UX layout & filter contracts.
+	html := doReq(http.MethodGet, "/", nil).Body.String()
+	for _, want := range []string{
+		`id="overview-projects-count"`,
+		`id="jobs-search"`,
+		`<option value="completed">Completed</option>`,
+		`<option value="killed">Killed</option>`,
+		`<option value="canceled">Canceled</option>`,
+		`<option value="timed_out">Timed out</option>`,
+		`class="table-wrap table-scroll"`,
+		`class="panel jobs-inspector"`,
+		`class="grid-2 grid-2-start"`,
+		`id="ext-skills-search"`,
+		`class="snippet-controls"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("Control Center HTML missing expected UI markup %q", want)
+		}
+	}
+	for _, stale := range []string{
+		`<option value="succeeded">`,
+		`<option value="cancelled">`,
+	} {
+		if strings.Contains(html, stale) {
+			t.Errorf("Control Center HTML still contains stale status filter %q", stale)
+		}
+	}
+	// Verify Settings action buttons are inside the sticky bar.
+	stickyIdx := strings.Index(html, `class="settings-sticky-bar"`)
+	reviewIdx := strings.Index(html, `id="btn-settings-review"`)
+	if stickyIdx < 0 || reviewIdx < stickyIdx {
+		t.Errorf("expected #btn-settings-review inside .settings-sticky-bar (stickyIdx=%d reviewIdx=%d)", stickyIdx, reviewIdx)
+	}
+
+	css := doReq(http.MethodGet, "/styles.css", nil).Body.String()
+	for _, want := range []string{
+		".grid-2-start",
+		".table-scroll",
+		".jobs-inspector",
+		".snippet-controls",
+		"position: sticky;",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("Control Center CSS missing expected rule %q", want)
+		}
+	}
+
+	js := doReq(http.MethodGet, "/app.js", nil).Body.String()
+	for _, want := range []string{
+		"renderJobLabel",
+		`"completed"`,
+		"renderJobsTable",
+		"renderExtSkills",
+		"— (disabled)",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("Control Center JS missing expected helper/status %q", want)
+		}
+	}
+
+	// 2. Backend /api/projects matches jobs by CWD subdirectory even when project_id is unset.
+	upsert := doReq(http.MethodPost, "/api/projects/upsert", map[string]any{
+		"name":      "alpha-repo",
+		"root_path": "alpha-repo",
+	})
+	if upsert.Code != http.StatusOK {
+		t.Fatalf("POST /api/projects/upsert failed: %d %s", upsert.Code, upsert.Body.String())
+	}
+
+	startVal, err := app.Jobs().Call(context.Background(), "job_start", map[string]any{
+		"command": "echo alpha-cwd-job",
+		"cwd":     "alpha-repo/sub",
+	})
+	if err != nil {
+		t.Fatalf("job_start failed: %v", err)
+	}
+	jobID := startVal.(map[string]any)["id"].(string)
+
+	testutil.WaitUntil(t, 4*time.Second, "project CWD job attribution", func() bool {
+		resp := doReq(http.MethodGet, "/api/projects", nil)
+		if resp.Code != http.StatusOK {
+			return false
+		}
+		var payload struct {
+			Projects []struct {
+				Name string           `json:"name"`
+				Jobs []map[string]any `json:"jobs"`
+			} `json:"projects"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+			return false
+		}
+		for _, p := range payload.Projects {
+			if p.Name != "alpha-repo" {
+				continue
+			}
+			for _, j := range p.Jobs {
+				if j["id"] == jobID {
+					return true
+				}
+			}
+		}
+		return false
+	})
 }

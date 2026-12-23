@@ -911,8 +911,9 @@ func (app *Application) dashboardProjects(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	rows := routing.FirstRows(projRaw, "projects", 50)
-	jobRaw, _ := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0, "limit": 50})
-	allJobs := routing.FirstRows(jobRaw, "jobs", 50)
+	jobRaw, _ := app.jobs.Call(ctx, "job_inspect", map[string]any{"tail_lines": 0, "limit": 200})
+	allJobs := routing.FirstRows(jobRaw, "jobs", 200)
+	workspaceRoot := app.Config().WorkspaceRoot
 
 	enriched := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
@@ -922,10 +923,11 @@ func (app *Application) dashboardProjects(ctx context.Context) (any, error) {
 		}
 		rootPath, _ := row["root_path"].(string)
 		projectID, _ := row["project_id"].(string)
-		item["git"] = probeGitProject(ctx, rootPath)
+		absRoot := resolveProjectAbsPath(workspaceRoot, rootPath)
+		item["git"] = probeGitProject(ctx, absRoot)
 		pJobs := make([]map[string]any, 0)
 		for _, j := range allJobs {
-			if jpid, _ := j["project_id"].(string); jpid != "" && jpid == projectID {
+			if jobBelongsToProject(j, projectID, workspaceRoot, absRoot) {
 				pJobs = append(pJobs, j)
 			}
 		}
@@ -934,9 +936,35 @@ func (app *Application) dashboardProjects(ctx context.Context) (any, error) {
 	}
 	return map[string]any{
 		"ok":             true,
-		"workspace_root": app.Config().WorkspaceRoot,
+		"workspace_root": workspaceRoot,
 		"projects":       enriched,
 	}, nil
+}
+
+func resolveProjectAbsPath(workspaceRoot, raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) && strings.TrimSpace(workspaceRoot) != "" {
+		p = filepath.Join(workspaceRoot, p)
+	}
+	return filepath.Clean(p)
+}
+
+func jobBelongsToProject(job map[string]any, projectID, workspaceRoot, projectAbsRoot string) bool {
+	if jpid, _ := job["project_id"].(string); jpid != "" {
+		return jpid == projectID
+	}
+	if projectAbsRoot == "" {
+		return false
+	}
+	cwd, _ := job["cwd"].(string)
+	if strings.TrimSpace(cwd) == "" {
+		return false
+	}
+	absCWD := resolveProjectAbsPath(workspaceRoot, cwd)
+	return absCWD == projectAbsRoot || strings.HasPrefix(absCWD, projectAbsRoot+string(filepath.Separator))
 }
 
 func (app *Application) dashboardJobs(ctx context.Context, statusFilter, projectID string, limit int) (any, error) {

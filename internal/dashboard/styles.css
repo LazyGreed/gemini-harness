@@ -231,6 +231,10 @@ html, body {
 }
 
 .sidebar {
+  position: sticky;
+  top: var(--header-h);
+  height: calc(100vh - var(--header-h));
+  overflow-y: auto;
   background: var(--bg-surface);
   border-right: 1px solid var(--line);
   padding: 16px 12px;
@@ -378,6 +382,7 @@ html, body {
 .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
+.grid-2-start { align-items: start; }
 
 .panel {
   background: var(--bg-surface);
@@ -509,6 +514,22 @@ html, body {
 
 /* Tables */
 .table-wrap { width: 100%; overflow-x: auto; }
+.table-scroll {
+  max-height: calc(100vh - var(--header-h) - 210px);
+  min-height: 280px;
+  overflow-y: auto;
+}
+.table-scroll-md {
+  max-height: 480px;
+  overflow-y: auto;
+}
+.table-scroll table.data-table th,
+.table-scroll-md table.data-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-surface);
+  z-index: 2;
+}
 table.data-table {
   width: 100%;
   border-collapse: collapse;
@@ -542,6 +563,20 @@ table.data-table tbody tr.selected { background: var(--accent-soft); }
   grid-template-columns: minmax(320px, 1.15fr) minmax(360px, 1fr);
   gap: 16px;
   align-items: start;
+}
+
+.jobs-inspector {
+  position: sticky;
+  top: calc(var(--header-h) + 16px);
+}
+
+/* Client Setup Snippet Controls */
+.snippet-controls {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  gap: 12px;
+  align-items: end;
+  margin: 12px 0;
 }
 
 .log-box {
@@ -862,6 +897,7 @@ dialog.modal::backdrop { background: rgba(24, 34, 29, 0.42); }
 @media (max-width: 1100px) {
   .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .jobs-split { grid-template-columns: 1fr; }
+  .jobs-inspector { position: static; }
 }
 
 @media (max-width: 1000px) {
@@ -874,6 +910,9 @@ dialog.modal::backdrop { background: rgba(24, 34, 29, 0.42); }
   .topbar { padding: 0 12px; gap: 8px; }
   .shell { grid-template-columns: 1fr; }
   .sidebar {
+    position: static;
+    height: auto;
+    overflow-y: visible;
     border-right: none;
     border-bottom: 1px solid var(--line);
     padding: 8px 12px;
@@ -891,6 +930,6 @@ dialog.modal::backdrop { background: rgba(24, 34, 29, 0.42); }
   }
   .sidebar-policy { display: none; }
   .btn, .input, .select { min-height: 44px; }
-  .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; }
+  .grid-4, .grid-3, .grid-2, .snippet-controls { grid-template-columns: 1fr; }
   .main { padding: 16px 12px 40px; }
 }
