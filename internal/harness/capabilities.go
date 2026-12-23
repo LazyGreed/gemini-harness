@@ -80,10 +80,29 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 				maxBytes = cfgCap
 			}
 		}
+		var sincePtr, untilPtr *time.Time
+		if rawSince := strings.TrimSpace(argutil.Str(args, "since", "")); rawSince != "" {
+			ts, err := time.Parse(time.RFC3339Nano, rawSince)
+			if err != nil {
+				return nil, fmt.Errorf("context_mode query: invalid since %q: %w", rawSince, err)
+			}
+			u := ts.UTC()
+			sincePtr = &u
+		}
+		if rawUntil := strings.TrimSpace(argutil.Str(args, "until", "")); rawUntil != "" {
+			ts, err := time.Parse(time.RFC3339Nano, rawUntil)
+			if err != nil {
+				return nil, fmt.Errorf("context_mode query: invalid until %q: %w", rawUntil, err)
+			}
+			u := ts.UTC()
+			untilPtr = &u
+		}
 		req := contextmode.QueryRequest{
 			Query:        argutil.Str(args, "query", ""),
 			EntryIDs:     entryIDs,
 			SourcePrefix: argutil.Str(args, "source_prefix", ""),
+			Since:        sincePtr,
+			Until:        untilPtr,
 			MaxHits:      argutil.Int(args, "max_hits", 0, 0, 100),
 			MaxBytes:     maxBytes,
 			ContextLines: argutil.Int(args, "context_lines", 0, 0, 50),
@@ -93,6 +112,62 @@ func (app *Application) callContextMode(ctx context.Context, name string, args m
 		res, err := app.contextmode.Query(ctx, req)
 		if err != nil {
 			return nil, fmt.Errorf("context_mode query: %w", err)
+		}
+		return map[string]any{"ok": true, "result": res}, nil
+	case "recall":
+		var sincePtr, untilPtr *time.Time
+		if rawSince := strings.TrimSpace(argutil.Str(args, "since", "")); rawSince != "" {
+			ts, err := time.Parse(time.RFC3339Nano, rawSince)
+			if err != nil {
+				return nil, fmt.Errorf("context_mode recall: invalid since %q: %w", rawSince, err)
+			}
+			u := ts.UTC()
+			sincePtr = &u
+		}
+		if rawUntil := strings.TrimSpace(argutil.Str(args, "until", "")); rawUntil != "" {
+			ts, err := time.Parse(time.RFC3339Nano, rawUntil)
+			if err != nil {
+				return nil, fmt.Errorf("context_mode recall: invalid until %q: %w", rawUntil, err)
+			}
+			u := ts.UTC()
+			untilPtr = &u
+		}
+		req := contextmode.RecallRequest{
+			Since:           sincePtr,
+			Until:           untilPtr,
+			SinceExpr:       argutil.Str(args, "since_expr", ""),
+			SourcePrefix:    argutil.Str(args, "source_prefix", ""),
+			Query:           argutil.Str(args, "query", ""),
+			Regex:           argutil.Bool(args, "regex", false),
+			MaxSamples:      argutil.Int(args, "max_samples", 0, 0, 32),
+			MaxExcerptBytes: argutil.Int(args, "max_excerpt_bytes", 0, 0, 1<<16),
+		}
+		res, err := app.contextmode.RecallWindow(ctx, req)
+		if err != nil {
+			return nil, fmt.Errorf("context_mode recall: %w", err)
+		}
+		return map[string]any{"ok": true, "result": res}, nil
+	case "compact":
+		rawIDs := routing.StringValues(args["entry_ids"])
+		if singleID := strings.TrimSpace(argutil.Str(args, "entry_id", "")); singleID != "" {
+			rawIDs = append(rawIDs, singleID)
+		}
+		entryIDs := make([]contextmode.EntryID, 0, len(rawIDs))
+		for _, id := range rawIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				entryIDs = append(entryIDs, contextmode.EntryID(id))
+			}
+		}
+		req := contextmode.CompactRequest{
+			SourcePrefix:    argutil.Str(args, "source_prefix", ""),
+			EntryIDs:        entryIDs,
+			KeepRecent:      argutil.Int(args, "keep_recent", 0, 0, 100),
+			MaxSummaryBytes: argutil.Int(args, "max_summary_bytes", 0, 0, 1<<20),
+			DigestSource:    argutil.Str(args, "digest_source", ""),
+		}
+		res, err := app.contextmode.CompactSequence(ctx, req)
+		if err != nil {
+			return nil, fmt.Errorf("context_mode compact: %w", err)
 		}
 		return map[string]any{"ok": true, "result": res}, nil
 	case "read_range":

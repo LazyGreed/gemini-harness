@@ -22,15 +22,22 @@ var (
 )
 
 const (
-	defaultMaxChunkLines = 80
-	defaultMaxChunkBytes = 4096
-	defaultOverlapLines  = 4
-	defaultMaxHits       = 10
-	defaultMaxQueryBytes = 16384
-	defaultContextLines  = 3
-	defaultMaxEntries    = 200
-	defaultMaxTotalBytes = int64(64 << 20)
-	defaultEntryTTL      = 24 * time.Hour
+	defaultMaxChunkLines          = 80
+	defaultMaxChunkBytes          = 4096
+	defaultOverlapLines           = 4
+	defaultMaxHits                = 10
+	defaultMaxQueryBytes          = 16384
+	defaultContextLines           = 3
+	defaultMaxEntries             = 200
+	defaultMaxTotalBytes          = int64(64 << 20)
+	defaultEntryTTL               = 24 * time.Hour
+	defaultMaxRecallSamples       = 8
+	maxRecallSamplesLimit         = 32
+	defaultMaxRecallExcerptBytes  = 512
+	defaultCompactKeepRecent      = 2
+	defaultCompactMaxSummaryBytes = 8192
+	compactDigestSourceDefault    = "contextmode:compact_digest"
+	compactDigestKind             = "compact_digest"
 )
 
 // BoolPtr returns a pointer to v for optional boolean request fields.
@@ -198,14 +205,16 @@ func (o ReadRangeOptions) ShowLineNumbers() bool {
 
 // QueryRequest specifies a deterministic BM25 + exact-match or regex query across indexed entries.
 type QueryRequest struct {
-	Query        string    `json:"query"`
-	EntryIDs     []EntryID `json:"entry_ids,omitempty"`
-	SourcePrefix string    `json:"source_prefix,omitempty"`
-	MaxHits      int       `json:"max_hits,omitempty"`
-	MaxBytes     int       `json:"max_bytes,omitempty"`
-	ContextLines int       `json:"context_lines,omitempty"`
-	Regex        bool      `json:"regex,omitempty"`
-	LineNumbers  *bool     `json:"line_numbers,omitempty"`
+	Query        string     `json:"query"`
+	EntryIDs     []EntryID  `json:"entry_ids,omitempty"`
+	SourcePrefix string     `json:"source_prefix,omitempty"`
+	Since        *time.Time `json:"since,omitempty"`
+	Until        *time.Time `json:"until,omitempty"`
+	MaxHits      int        `json:"max_hits,omitempty"`
+	MaxBytes     int        `json:"max_bytes,omitempty"`
+	ContextLines int        `json:"context_lines,omitempty"`
+	Regex        bool       `json:"regex,omitempty"`
+	LineNumbers  *bool      `json:"line_numbers,omitempty"`
 }
 
 // ShowLineNumbers reports whether 1-based line number prefixes ("N: ") are enabled (default true).
@@ -233,6 +242,55 @@ type QueryResult struct {
 	TotalMatches  int        `json:"total_matches"`
 	ReturnedBytes int        `json:"returned_bytes"`
 	BudgetCapped  bool       `json:"budget_capped"`
+}
+
+// RecallRequest specifies a deterministic chronological window recall across indexed entries.
+type RecallRequest struct {
+	Since           *time.Time `json:"since,omitempty"`
+	Until           *time.Time `json:"until,omitempty"`
+	SinceExpr       string     `json:"since_expr,omitempty"`
+	SourcePrefix    string     `json:"source_prefix,omitempty"`
+	Query           string     `json:"query,omitempty"`
+	Regex           bool       `json:"regex,omitempty"`
+	MaxSamples      int        `json:"max_samples,omitempty"`
+	MaxExcerptBytes int        `json:"max_excerpt_bytes,omitempty"`
+}
+
+// RecallSample is a single chronologically ordered entry sample returned by RecallWindow.
+type RecallSample struct {
+	EntryID   EntryID   `json:"entry_id"`
+	Source    string    `json:"source"`
+	CreatedAt time.Time `json:"created_at"`
+	LineCount int       `json:"line_count"`
+	Excerpt   string    `json:"excerpt"`
+	Truncated bool      `json:"truncated,omitempty"`
+}
+
+// RecallResult summarizes the entries matched and uniformly sampled across a temporal window.
+type RecallResult struct {
+	TotalMatched int            `json:"total_matched"`
+	Samples      []RecallSample `json:"samples"`
+	Sampled      bool           `json:"sampled"`
+	WindowStart  *time.Time     `json:"window_start,omitempty"`
+	WindowEnd    *time.Time     `json:"window_end,omitempty"`
+}
+
+// CompactRequest configures deterministic rolling sequence compaction for principal-scoped entries.
+type CompactRequest struct {
+	SourcePrefix    string    `json:"source_prefix,omitempty"`
+	EntryIDs        []EntryID `json:"entry_ids,omitempty"`
+	KeepRecent      int       `json:"keep_recent,omitempty"`
+	MaxSummaryBytes int       `json:"max_summary_bytes,omitempty"`
+	DigestSource    string    `json:"digest_source,omitempty"`
+}
+
+// CompactResult summarizes a rolling sequence compaction run.
+type CompactResult struct {
+	DigestEntry    Entry     `json:"digest_entry"`
+	CompactedCount int       `json:"compacted_count"`
+	RetainedCount  int       `json:"retained_count"`
+	CompactedIDs   []EntryID `json:"compacted_ids"`
+	Skipped        bool      `json:"skipped"`
 }
 
 type persistedIndex struct {
@@ -279,6 +337,9 @@ func normalizeQueryRequest(req QueryRequest) (QueryRequest, error) {
 	}
 	if req.ContextLines < 0 {
 		return QueryRequest{}, fmt.Errorf("%w: context_lines must be >= 0", ErrInvalidRequest)
+	}
+	if req.Since != nil && req.Until != nil && req.Since.After(*req.Until) {
+		return QueryRequest{}, fmt.Errorf("%w: since must be <= until", ErrInvalidRequest)
 	}
 	return req, nil
 }

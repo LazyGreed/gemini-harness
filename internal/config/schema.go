@@ -399,6 +399,26 @@ func SchemaByKey() map[string]FieldSpec {
 	return out
 }
 
+// LiveReloadableKeys returns all canonical TOML keys marked LiveReloadable
+// in Schema(), sorted lexicographically for deterministic output.
+func LiveReloadableKeys() []string {
+	specs := Schema()
+	keys := make([]string, 0, len(specs))
+	for _, s := range specs {
+		if s.LiveReloadable {
+			keys = append(keys, s.Key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// LiveReloadableSummary returns a comma-space separated list of
+// LiveReloadableKeys() for catalog descriptions and operator messages.
+func LiveReloadableSummary() string {
+	return strings.Join(LiveReloadableKeys(), ", ")
+}
+
 func inferFieldType(t reflect.Type) string {
 	switch t.Kind() {
 	case reflect.Bool:

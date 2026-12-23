@@ -415,6 +415,12 @@ func (s *Store) Query(ctx context.Context, req QueryRequest) (QueryResult, error
 		if normReq.SourcePrefix != "" && !strings.HasPrefix(idx.Entry.Source, normReq.SourcePrefix) {
 			continue
 		}
+		if normReq.Since != nil && idx.Entry.CreatedAt.Before(normReq.Since.UTC()) {
+			continue
+		}
+		if normReq.Until != nil && idx.Entry.CreatedAt.After(normReq.Until.UTC()) {
+			continue
+		}
 		for _, ch := range idx.Chunks {
 			totalChunks++
 			totalTokens += ch.TokenCount

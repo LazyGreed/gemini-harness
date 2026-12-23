@@ -367,6 +367,7 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
   - `on_change` (bool, default `false`): Trigger when file mtime/size changes.
   - `timeout_sec` (int, default `20`): Maximum wait time.
   - `interval_ms` (int, default `250`): Poll interval.
+  - `ephemeral` (bool, default `false`): Skip `context_mode` output indexing/spilling for transient monitor probes (secret masking still applies).
 
 ---
 
@@ -441,14 +442,18 @@ By default, `gemini-harness` exposes 6 MCP tools instead of registering 35+ top-
 ## 5. Output Discipline, Web, Browser, and Extensions
 
 ### `context_mode`
-- **Access:** Read-only (`query`, `read_range`, `list`, `get`); Mutating (`index`, `delete`)
-- **Purpose:** Local indexed store for oversized command logs and tool responses. Lets Gemini search (`query`) or read exact line windows (`read_range`) without pulling megabytes into chat context.
+- **Access:** Read-only (`query`, `recall`, `read_range`, `list`, `get`); Mutating (`index`, `compact`, `delete`)
+- **Purpose:** Local indexed store for oversized command logs and tool responses. Lets Gemini search (`query`), evenly sample temporal windows (`recall`), read exact line windows (`read_range`), or build deterministic zero-LLM rolling digests (`compact`) without pulling megabytes into chat context.
 - **Arguments:**
-  - `action` (string, default `"list"`): `list | get | query | read_range | index | delete`
+  - `action` (string, default `"list"`): `list | get | query | recall | read_range | index | compact | delete`
   - `entry_id` (string): Target entry ID.
   - `source` (string), `content` (string), `metadata` (object): Inputs for `index`.
   - `query` (string): Search string or regex for `query`.
-  - `entry_ids` (string[]), `source_prefix` (string): Scope filters for `query`.
+  - `entry_ids` (string[]), `source_prefix` (string): Scope filters for `query`, `recall`, and `compact`.
+  - `since`, `until` (string): Inclusive RFC3339 timestamps for `query` and `recall`.
+  - `since_expr` (string): Relative or RFC3339 lower bound for `recall` (for example `last 5m`, `120s`).
+  - `max_samples` (int), `max_excerpt_bytes` (int): Sampling bounds for `recall`.
+  - `keep_recent` (int), `max_summary_bytes` (int), `digest_source` (string): Deterministic compaction bounds and target source label for `compact`.
   - `max_hits` (int), `max_bytes` (int), `max_output_chars` (int), `context_lines` (int): Result bounds (`read_range` and `query` default to `max_output_chars` from config; `read_range` truncates cleanly at line boundaries and returns `next_start_line`).
   - `regex` (bool, default `false`): Regex mode for `query`.
   - `line_numbers` (bool, default `true`): Prefix lines with 1-based numbers.

@@ -41,6 +41,7 @@ type MonitorOptions struct {
 	ReadJobLog func(ctx context.Context, jobID string) (string, error)
 	ReadPTY    func(ctx context.Context, sessionID string) (string, error)
 	Progress   func(msg string) // optional progress heartbeat callback
+	Ephemeral  bool             // mark returned results as ephemeral watch polls
 }
 
 // MonitorResult reports the outcome of a monitor wait.
@@ -55,6 +56,7 @@ type MonitorResult struct {
 	Match      string  `json:"match,omitempty"`
 	StatusCode int     `json:"status_code,omitempty"`
 	Detail     string  `json:"detail,omitempty"`
+	Ephemeral  bool    `json:"ephemeral,omitempty"`
 }
 
 // Monitor polls a target until a condition is met or timeout expires.
@@ -433,6 +435,7 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 				Match:      matchText,
 				StatusCode: lastStatus,
 				Detail:     lastDetail,
+				Ephemeral:  opts.Ephemeral,
 			}, nil
 		}
 
@@ -448,12 +451,13 @@ func Monitor(ctx context.Context, workspaceRoot string, opts MonitorOptions) (Mo
 				Checks:     checks,
 				StatusCode: lastStatus,
 				Detail:     lastDetail,
+				Ephemeral:  opts.Ephemeral,
 			}, nil
 		}
 
 		select {
 		case <-ctx.Done():
-			return MonitorResult{}, ctx.Err()
+			return MonitorResult{Ephemeral: opts.Ephemeral}, ctx.Err()
 		case <-ticker.C:
 		}
 	}

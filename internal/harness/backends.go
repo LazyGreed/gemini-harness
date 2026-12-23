@@ -1074,6 +1074,7 @@ func (app *Application) callDevTools(ctx context.Context, name string, args map[
 			Invert:     argutil.Bool(args, "invert", false),
 			FromStart:  argutil.Bool(args, "from_start", false),
 			OnChange:   argutil.Bool(args, "on_change", false),
+			Ephemeral:  argutil.Bool(args, "ephemeral", false),
 			TimeoutSec: argutil.Int(args, "timeout_sec", 0, 0, math.MaxInt),
 			IntervalMs: argutil.Int(args, "interval_ms", 0, 0, math.MaxInt),
 			HostMode:   isHost,

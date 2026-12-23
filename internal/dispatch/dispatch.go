@@ -55,6 +55,7 @@ type Dispatcher struct {
 	reads         chan struct{}
 	latch         context.Context
 	trip          context.CancelFunc
+	lanes         *LaneRegistry
 	stop          func()
 	stopOnce      sync.Once
 	stopped       chan struct{}
@@ -80,6 +81,7 @@ func New(operations, published []Operation, routes map[string]CallBackend, audit
 		reads:     make(chan struct{}, MaxParallelReads),
 		latch:     latch,
 		trip:      trip,
+		lanes:     NewLaneRegistry(),
 		stop:      stop,
 		stopped:   make(chan struct{}),
 		audit:     auditLog,
@@ -199,6 +201,24 @@ func (d *Dispatcher) CatalogOperation(name string) (Operation, bool) {
 	return op, ok
 }
 
+// PreemptLane increments the lane's monotonic epoch and cancels active
+// contexts from prior epochs for that lane without affecting other lanes or
+// the global emergency stop latch.
+func (d *Dispatcher) PreemptLane(lane string) uint64 {
+	if d == nil || d.lanes == nil {
+		return 0
+	}
+	return d.lanes.Preempt(lane)
+}
+
+// LaneEpoch returns the current monotonic preemption epoch for lane.
+func (d *Dispatcher) LaneEpoch(lane string) uint64 {
+	if d == nil || d.lanes == nil {
+		return 0
+	}
+	return d.lanes.Epoch(lane)
+}
+
 // PublishedCount returns the number of top-level published MCP tools.
 func (d *Dispatcher) PublishedCount() int {
 	return len(d.published)
@@ -268,11 +288,38 @@ func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) 
 		return nil, errors.New("unknown tool")
 	}
 	auditName = op.Name
-	args, readOnly, err := op.Bind(raw)
+	lane := ""
+	bindRaw := raw
+	if rawLane, hasLane := raw["lane"]; hasLane && rawLane != nil {
+		s, ok := rawLane.(string)
+		if !ok {
+			return nil, errors.New("lane must be a string")
+		}
+		lane = s
+		if _, declared := op.Arguments["lane"]; !declared {
+			bindRaw = make(map[string]any, len(raw)-1)
+			for k, v := range raw {
+				if k != "lane" {
+					bindRaw[k] = v
+				}
+			}
+		}
+	}
+	args, readOnly, err := op.Bind(bindRaw)
 	if err != nil {
 		return nil, err
 	}
+	if lane == "" {
+		if s, ok := args["lane"].(string); ok {
+			lane = s
+		}
+	}
 	if op.backend != "gateway" {
+		if lane != "" {
+			var release func()
+			ctx, _, release = d.lanes.ContextFor(ctx, lane)
+			defer release()
+		}
 		return d.Execute(ctx, PreparedCall{Op: op, Args: args, ReadOnly: readOnly}, false)
 	}
 	switch tool {
@@ -302,6 +349,11 @@ func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) 
 				return d.executeIdempotent(ctx, rawKey, call)
 			}
 		}
+		if lane != "" {
+			var release func()
+			ctx, _, release = d.lanes.ContextFor(ctx, lane)
+			defer release()
+		}
 		return d.Execute(ctx, call, true)
 	case "batch_read", "batch":
 		parallel := tool == "batch_read" || args["parallel"] == true
@@ -320,7 +372,7 @@ func (d *Dispatcher) Call(ctx context.Context, tool string, raw map[string]any) 
 		if !ok {
 			return nil, errors.New("calls must be an array")
 		}
-		return d.batch(ctx, calls, parallel, stopOnError)
+		return d.batch(ctx, calls, parallel, stopOnError, lane)
 	default:
 		return nil, errors.New("unregistered gateway operation")
 	}
@@ -1120,6 +1172,9 @@ type BatchResponse struct {
 	SucceededCount int         `json:"succeeded_count"`
 	FailedCount    int         `json:"failed_count"`
 	PartialOK      bool        `json:"partial_ok,omitempty"`
+	Interrupted    bool        `json:"interrupted,omitempty"`
+	InterruptedAt  *int        `json:"interrupted_at,omitempty"`
+	LaneEpoch      uint64      `json:"lane_epoch,omitempty"`
 	Results        []BatchItem `json:"results"`
 }
 
@@ -1166,10 +1221,20 @@ func (d *Dispatcher) validateBatchEntry(entry any, index int, parallel bool) (Pr
 	return call, call.Op.Name, nil
 }
 
-func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnError bool) (BatchResponse, error) {
+func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnError bool, lane string) (BatchResponse, error) {
+	var laneEpoch uint64
+	if lane != "" {
+		var release func()
+		ctx, laneEpoch, release = d.lanes.ContextFor(ctx, lane)
+		defer release()
+	}
 	calls := make([]PreparedCall, len(entries))
 	results := make([]BatchItem, len(entries))
 	valid := make([]bool, len(entries))
+	var (
+		interrupted   bool
+		interruptedAt int
+	)
 	for i, entry := range entries {
 		call, name, err := d.validateBatchEntry(entry, i, parallel)
 		if err != nil {
@@ -1253,7 +1318,15 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 				failed = true
 				continue
 			}
-			if (failed && stopOnError) || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				if !interrupted {
+					interrupted = true
+					interruptedAt = i
+				}
+				results[i] = BatchItem{Name: call.Op.Name, Error: ctx.Err().Error(), Skip: true}
+				continue
+			}
+			if failed && stopOnError {
 				results[i] = BatchItem{Name: call.Op.Name, Skip: true}
 				continue
 			}
@@ -1261,7 +1334,16 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 			failed = failed || !results[i].OK
 		}
 	}
-	response := BatchResponse{OK: true, Results: results}
+	response := BatchResponse{
+		OK:        true,
+		LaneEpoch: laneEpoch,
+		Results:   results,
+	}
+	if interrupted {
+		at := interruptedAt
+		response.Interrupted = true
+		response.InterruptedAt = &at
+	}
 	for _, result := range results {
 		response.OK = response.OK && result.OK
 		if result.OK {

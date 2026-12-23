@@ -16,6 +16,7 @@ These RFCs define the architectural invariants of `gemini-harness`. Any PR, refa
 | [RFC-0008](./RFC-0008-sandbox-execution-mode.md) | Sandbox Execution Mode by Default | Accepted | Default `execution_mode = "sandbox"` (Bubblewrap + seccomp, workspace confinement), opt-in `"host"`, restart-only mode, desktop hard-disabled in sandbox, sibling policies (`piext`, `codemode`, `machine_route`) |
 | [RFC-0009](./RFC-0009-multi-client-mcp-transports-and-oauth.md) | Multi-Client MCP Transports, OAuth 2.1 Interoperability & Client Onboarding | Accepted | Multi-client OAuth 2.1 allowlist (Google, ChatGPT, Claude, RFC 8252 loopback DCR with PKCE `S256`, `/.well-known/oauth-authorization-server/mcp`), Streamable HTTP (`GET`/`POST`/`DELETE /mcp`) + `stdio` transport parity, `client` CLI read-only & secret-hygiene invariants |
 | [RFC-0010](./RFC-0010-extension-and-skill-contract-quarantine.md) | Extension & Skill Contract Quarantine | Accepted | Stdlib-only SHA-256 contract pinning (`.harness/private/contract-pins.json`, `0600`) and rug-pull diff quarantine for Pi extensions (`internal/piext`) and discovered skills (`internal/workflow`), read-only MCP diff/status, host CLI approval only (amends RFC-0004) |
+| [RFC-0011](./RFC-0011-wayland-display-backend-and-desktop-quarantine.md) | Wayland Display Backend & Desktop Build-Tag Quarantine | Proposed | `DisplayBackend` abstraction (X11/Wayland/Portal), `//go:build desktop` headless default quarantine, explicit `RFC-0008` sandbox hard-disable preservation |
 
 ## Governance Rules
 

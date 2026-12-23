@@ -106,7 +106,7 @@ To connect Gemini Web over HTTPS, expose port `8765` with either Cloudflare Tunn
 | **Workspace & Context** | `workspace_bootstrap`, `session_handoff`, `project_manage`, `skill_manage`, `config_reload` | Multi-project `project_id` isolation, effective `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` loading, `SIGHUP`/chat policy hot-reload. |
 | **Code Navigation & Editing** | `file_read`, `file_tree`, `file_search`, `repo_map`, `semantic_nav`, `file_write`, `file_edit`, `apply_patch`, `checkpoint_manage` | Go AST + TS/JS/Python symbol index and impact analysis, atomic multi-file `edits[]` with rollback, SHA-256 optimistic locking, declarative `.harness/hooks.toml` gates. |
 | **Execution, Jobs & Dev Runtime** | `shell_exec`, `code_run`, `codemode`, `job_start`, `job_inspect`, `job_control`, `gpu_status`, `test_run`, `pty_session`, `lsp_query`, `monitor`, `adaptive_plan`, `machine_route` | `Setpgid` process groups, priority CPU/GPU background queues with `wait_for_exit`, persistent `/dev/ptmx` PTYs, lazy stdio LSP clients, bounded read-only `monitor`, local/SSH `machine_route`. |
-| **Output Discipline & Storage** | `context_mode`, `artifact_manage`, `web_fetch` | Deterministic ANSI/CR/duplicate masking, local line/byte chunk indexing (`query`, `read_range`), SHA-256 artifact store, SSRF-checked HTTP fetch. |
+| **Output Discipline & Storage** | `context_mode`, `artifact_manage`, `web_fetch` | Deterministic ANSI/CR/duplicate masking, local line/byte chunk indexing (`query`, `recall`, `compact`, `read_range`), SHA-256 artifact store, SSRF-checked HTTP fetch. |
 | **Browser & Pi Extensions** | `browser_cdp`, `pi_extensions` | Multi-backend automation (Chromium CDP, LibreWolf/Firefox BiDi, WebExtension Bridge) with `dom_snapshot`, `accessibility_snapshot`, `dom_diff`, `responsive_verify`; native Node/Bun `.pi` sidecar with compatibility auditing. |
 | **Git, Tasks & Collaboration** | `git_ops`, `task_manage`, `team_board`, `resource_lock` | Force-push and published-amend guards, persistent task checkpoints, peer-to-peer Team Board with atomic scope leases, advisory TTL resource locks. |
 
@@ -167,7 +167,7 @@ go build -o "$HOME/.local/bin/gemini-harness" ./cmd/gemini-harness
 | **[Setup & Tunnel Guide](docs/gemini-setup.md)** | Step-by-step first-time setup and Gemini Web linking. |
 | **[Multi-User Hub & Tailscale](docs/multi-user-hub.md)** | Single-port multi-user Linux hub, systemd isolation, `hub` CLI, and uninstall steps. |
 | **[Architecture](docs/architecture.md)** | Native Linux runtime, output pipeline, DDD package boundaries, Control Center endpoints, and state paths. |
-| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted architectural invariants (`RFC-0001` through `RFC-0010`). |
+| **[Architecture RFCs](docs/rfcs/README.md)** | Accepted & proposed architectural invariants (`RFC-0001` through `RFC-0011`). |
 | **[Pi Compatibility Matrix](docs/pi-compatibility-matrix.md)** | Tier 1 to Tier 3 support contract and compatibility verifier for `.pi` packages. |
 | **[v0.4.x Migration Guide](docs/migration-sandbox-mode.md)** | Breaking change: default `execution_mode = "sandbox"` (Bubblewrap + seccomp), disabled host/desktop/codemode ops, and `execution_mode = "host"` opt-in. |
 | **[v0.3.1 Migration Guide](docs/migration-control-center.md)** | Control Center 6-page redesign, schema-driven Settings, and deprecated alias consolidation. |

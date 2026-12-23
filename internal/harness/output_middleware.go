@@ -127,6 +127,11 @@ func (app *Application) PostProcessOutput(ctx context.Context, opName string, ar
 	if !ok || len(m) == 0 {
 		return applySecretMask(res)
 	}
+	if opName == "monitor" {
+		if ephemeral, _ := m["ephemeral"].(bool); ephemeral {
+			return applySecretMask(res)
+		}
+	}
 	threshold := app.outputIndexThreshold()
 	excerptLimit := min(defaultOutputExcerptBytes, threshold)
 
