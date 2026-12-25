@@ -179,6 +179,7 @@ type Server struct {
 	allowed            map[string]bool
 	tokens             []tokenBinding
 	dashboardTokenHash []byte
+	trustedProxyToken  string
 	lookupUID          func(username string) (int, error)
 	wakeUser           func(ctx context.Context, username string) error
 	stopUser           func(ctx context.Context, username string) error
@@ -226,6 +227,10 @@ func New(cfg Config) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.TrustedProxyToken != "" && strings.TrimSpace(cfg.TrustedProxyToken) == "" {
+		return nil, errors.New("hub: trusted proxy token must not be whitespace-only")
+	}
+	trustedProxyToken := strings.TrimSpace(cfg.TrustedProxyToken)
 	clientIPFn, err := buildClientIPFunc(cfg.TrustedProxyCIDRs, cfg.TrustCloudflare)
 	if err != nil {
 		return nil, err
@@ -270,6 +275,7 @@ func New(cfg Config) (*Server, error) {
 		allowed:            allowed,
 		tokens:             bindings,
 		dashboardTokenHash: hashDashboardToken(cfg.DashboardToken),
+		trustedProxyToken:  trustedProxyToken,
 		lookupUID:          lookupUID,
 		wakeUser:           wakeUser,
 		stopUser:           stopUser,
@@ -404,13 +410,14 @@ func (s *Server) proxyFor(username, sockPath string) *httputil.ReverseProxy {
 	proxy.Transport = transport
 	proxy.FlushInterval = -1 // stream SSE immediately
 	origDirector := proxy.Director
+	proxyToken := s.trustedProxyToken
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)
 		req.Header.Del(PrincipalHeader)
 		req.Header.Set(PrincipalHeader, "hub:"+username)
 		req.Header.Del(ProxyTokenHeader)
-		if tok := strings.TrimSpace(s.cfg.TrustedProxyToken); tok != "" {
-			req.Header.Set(ProxyTokenHeader, tok)
+		if proxyToken != "" {
+			req.Header.Set(ProxyTokenHeader, proxyToken)
 		}
 		req.Header.Del("Authorization")
 		req.Host = "127.0.0.1"

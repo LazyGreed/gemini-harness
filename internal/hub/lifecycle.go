@@ -113,11 +113,15 @@ func (s *Server) workerIsIdle(ctx context.Context, sockPath string) bool {
 	if err != nil {
 		return false
 	}
+	req.Host = "127.0.0.1"
 	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
 	var payload struct {
 		PTYActive int `json:"pty_active"`
 	}

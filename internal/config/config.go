@@ -237,7 +237,11 @@ func applyConfigEnv(cfg *Config, env func(string) string) error {
 			}
 		}
 	}
-	if tok := strings.TrimSpace(env(EnvPrefix + "TRUSTED_PROXY_TOKEN")); tok != "" {
+	if rawTok := env(EnvPrefix + "TRUSTED_PROXY_TOKEN"); rawTok != "" {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" {
+			return fmt.Errorf("%sTRUSTED_PROXY_TOKEN must not be whitespace-only", EnvPrefix)
+		}
 		cfg.TrustedProxyToken = tok
 	}
 	return nil

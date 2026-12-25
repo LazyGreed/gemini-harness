@@ -19,6 +19,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/desktop"
 	"github.com/LazyGreed/gemini-harness/internal/harness"
 	"github.com/LazyGreed/gemini-harness/internal/hub"
+	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/ops"
 	"github.com/LazyGreed/gemini-harness/internal/release"
 )
@@ -158,10 +159,15 @@ func runHub(ctx context.Context, rest []string, stdout, stderr io.Writer) (int, 
 	if flags.NArg() != 0 {
 		return 2, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
+	rawProxyToken := os.Getenv(config.EnvPrefix + "TRUSTED_PROXY_TOKEN")
+	if rawProxyToken != "" && strings.TrimSpace(rawProxyToken) == "" {
+		return 1, fmt.Errorf("%sTRUSTED_PROXY_TOKEN must not be whitespace-only", config.EnvPrefix)
+	}
 	hcfg, err := hub.LoadConfig(*hubCfgPath)
 	if err != nil {
 		return 1, err
 	}
+	hcfg.TrustedProxyToken = strings.TrimSpace(rawProxyToken)
 	srv, err := hub.New(hcfg)
 	if err != nil {
 		return 1, err
@@ -318,16 +324,16 @@ func configureServeCommand(ctx context.Context, flags *flag.FlagSet, workspaceFl
 	readyFD := flags.Int("ready-fd", -1, "inherited pipe descriptor for a startup readiness notification")
 	resetJobStop := flags.Bool("reset-job-stop", false, "resume job admission after inspecting stopped or interrupted jobs")
 	unixSocket := flags.String("unix-socket", "", "listen for MCP on a confined Unix domain socket instead of TCP")
-	trustedProxy := flags.Bool("trusted-proxy", false, "trust X-Harness-Principal from a local Unix-socket hub (requires --unix-socket)")
+	trustedProxy := flags.Bool("trusted-proxy", false, "trust X-Harness-Principal from a local hub (requires --unix-socket or "+config.EnvPrefix+"TRUSTED_PROXY_TOKEN; token-only TCP requires a loopback host)")
 	return func(cfg config.Config, configFile string) (int, error) {
 		if *noAuth {
 			return 2, errors.New("--no-auth is unavailable in the native OAuth gateway")
 		}
-		if *trustedProxy && strings.TrimSpace(*unixSocket) == "" {
-			return 2, errors.New("--trusted-proxy requires --unix-socket")
-		}
 		cfg.UnixSocket = strings.TrimSpace(*unixSocket)
 		cfg.TrustedProxy = *trustedProxy
+		if cfg.TrustedProxy && cfg.UnixSocket == "" && strings.TrimSpace(cfg.TrustedProxyToken) == "" {
+			return 2, fmt.Errorf("--trusted-proxy requires --unix-socket or %sTRUSTED_PROXY_TOKEN", config.EnvPrefix)
+		}
 		cliOverrides := make(map[string]config.CLIOverride)
 		if workspaceFlag != "" {
 			cliOverrides["workspace_root"] = config.CLIOverride{Flag: "--workspace-root", Value: cfg.WorkspaceRoot}
@@ -346,6 +352,9 @@ func configureServeCommand(ctx context.Context, flags *flag.FlagSet, workspaceFl
 		}
 		if *noDesktop {
 			cliOverrides["disable_desktop"] = config.CLIOverride{Flag: "--no-desktop", Value: true}
+		}
+		if cfg.TrustedProxy && cfg.UnixSocket == "" && !netguard.IsLoopbackHost(cfg.Host) {
+			return 2, fmt.Errorf("--trusted-proxy without --unix-socket requires a loopback host (got %q)", cfg.Host)
 		}
 		if err := cfg.Validate(); err != nil {
 			return 2, err
