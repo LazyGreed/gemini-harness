@@ -1,4 +1,4 @@
-/* Gemini Harness v0.5.1 Control Center — Minimal Vanilla JS */
+/* Gemini Harness v0.5.2 Control Center — Minimal Vanilla JS */
 (function () {
   "use strict";
 

@@ -1,6 +1,6 @@
 # Features Guide
 
-Narrative overview of the 35 core Gemini Harness operations (`v0.5.1`, 6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). For exhaustive argument tables, see [Operations Catalog](operations-catalog.md). For CLI flags, config keys, hosting, and troubleshooting, see [CLI Reference](cli-reference.md), [Configuration Reference](configuration.md), [Hosting & Networking](hosting-and-networking.md), and [FAQ & Troubleshooting](faq.md).
+Narrative overview of the 35 core Gemini Harness operations (`v0.5.2`, 6 top-level MCP tools: `describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`). For exhaustive argument tables, see [Operations Catalog](operations-catalog.md). For CLI flags, config keys, hosting, and troubleshooting, see [CLI Reference](cli-reference.md), [Configuration Reference](configuration.md), [Hosting & Networking](hosting-and-networking.md), and [FAQ & Troubleshooting](faq.md).
 
 Call read-only operations through `inspect` (or `batch_read`, which spills individual results >= `MinBatchSpillBytes` = 1024 bytes to `context_mode` when envelopes exceed budget) and mutating operations through `act` (or `batch`). Pass `idempotency_key` on `act` to prevent duplicate mutations on retries, and pass explicit `project_id` on file, Git, search, test, PTY, LSP, CDP, or job operations to route across concurrent independent projects.
 
