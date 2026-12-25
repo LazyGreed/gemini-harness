@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/LazyGreed/gemini-harness/internal/config"
+	"github.com/LazyGreed/gemini-harness/internal/gateway"
 	"github.com/LazyGreed/gemini-harness/internal/harness"
 )
 
@@ -25,6 +26,7 @@ func callAsPrincipal(t *testing.T, app *harness.Application, principal, route, n
 		t.Fatal(err)
 	}
 	req := localRequest(http.MethodPost, harness.LocalURL(app.Config())+"/mcp", string(body))
+	req = req.WithContext(gateway.WithUnixSocketConn(req.Context()))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if principal != "" {

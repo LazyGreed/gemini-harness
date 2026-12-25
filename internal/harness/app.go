@@ -353,7 +353,7 @@ func (app *Application) initDispatchAndGateway(cfg config.Config) error {
 			return app.Dispatch().Call(ctx, tool, args)
 		}, Piggyback: app.teamBoardPiggyback, Resources: WorkspaceResources, ResourceTemplates: WorkspaceResourceTemplates,
 		ReadResource: app.ReadResource, ListPrompts: app.ListPrompts, GetPrompt: app.GetPrompt, Health: app.Health,
-		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy, UnixSocket: cfg.UnixSocket,
+		StaticRedirectURIs: cfg.StaticRedirectURIs, TrustCloudflare: cfg.TrustCloudflare, TrustedProxy: cfg.TrustedProxy, UnixSocket: cfg.UnixSocket, TrustedProxyToken: cfg.TrustedProxyToken,
 	})
 	return err
 }

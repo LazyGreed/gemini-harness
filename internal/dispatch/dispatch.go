@@ -958,20 +958,33 @@ func cloneArgMap(m map[string]any) map[string]any {
 	return cp
 }
 
+type maskedError struct {
+	msg   string
+	cause error
+}
+
+func (e maskedError) Error() string { return e.msg }
+func (e maskedError) Unwrap() error { return e.cause }
+
 func (d *Dispatcher) sanitizeError(ctx context.Context, opName string, args map[string]any, err error) error {
 	if err == nil {
 		return nil
 	}
+	origErr := err
 	if d.maskError != nil {
 		err = d.maskError(err)
 		if err == nil {
 			return nil
 		}
+		if (errors.Is(origErr, context.Canceled) && !errors.Is(err, context.Canceled)) ||
+			(errors.Is(origErr, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded)) {
+			err = maskedError{msg: err.Error(), cause: origErr}
+		}
 	}
 	if d.postProcess != nil {
 		orig := err.Error()
 		if masked, ok := d.postProcess(ctx, opName, args, orig).(string); ok && masked != orig {
-			return errors.New(masked)
+			return maskedError{msg: masked, cause: err}
 		}
 	}
 	return err
@@ -1251,6 +1264,7 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 	if parallel {
 		values := make([]any, len(entries))
 		alreadySpilled := make([]bool, len(entries))
+		canceled := make([]bool, len(entries))
 		var workers sync.WaitGroup
 		workerCount := min(len(calls), MaxParallelReads)
 		for worker := 0; worker < workerCount; worker++ {
@@ -1261,12 +1275,14 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 					}
 					select {
 					case d.reads <- struct{}{}:
-						item, rawVal, spilled := d.batchResultWithValue(ctx, calls[i])
+						item, rawVal, spilled, wasCanceled := d.batchResultWithValue(ctx, calls[i])
 						results[i] = item
 						values[i] = rawVal
 						alreadySpilled[i] = spilled
+						canceled[i] = wasCanceled
 						<-d.reads
 					case <-ctx.Done():
+						canceled[i] = true
 						results[i] = BatchItem{Name: calls[i].Op.Name, Error: ctx.Err().Error(), Skip: true}
 					}
 				}
@@ -1284,7 +1300,7 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 			}
 			if interruptedAt == len(results) {
 				for i := range results {
-					if valid[i] && !results[i].OK {
+					if valid[i] && canceled[i] {
 						interruptedAt = i
 						break
 					}
@@ -1377,12 +1393,13 @@ func (d *Dispatcher) batch(ctx context.Context, entries []any, parallel, stopOnE
 }
 
 func (d *Dispatcher) batchResult(ctx context.Context, call PreparedCall) BatchItem {
-	item, _, _ := d.batchResultWithValue(ctx, call)
+	item, _, _, _ := d.batchResultWithValue(ctx, call)
 	return item
 }
 
-func (d *Dispatcher) batchResultWithValue(ctx context.Context, call PreparedCall) (BatchItem, any, bool) {
+func (d *Dispatcher) batchResultWithValue(ctx context.Context, call PreparedCall) (BatchItem, any, bool, bool) {
 	value, err := d.Execute(ctx, call, true)
+	canceled := err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 	item := BatchItem{Name: call.Op.Name, OK: CallSucceeded(value, err)}
 	spilled := false
 	if err == nil {
@@ -1414,7 +1431,7 @@ func (d *Dispatcher) batchResultWithValue(ctx context.Context, call PreparedCall
 		item.OK = false
 		item.Error = safefs.TruncateUTF8(err.Error(), 2048)
 	}
-	return item, value, spilled
+	return item, value, spilled, canceled
 }
 
 func asObject(value any) (map[string]any, error) {

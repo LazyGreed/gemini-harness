@@ -3,6 +3,7 @@ package piext_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -234,6 +235,13 @@ module.exports = {
 	if err := m.Reload(ctx); err != nil {
 		t.Fatalf("reload under PolicyPending: %v", err)
 	}
+	st := m.Status()
+	if len(st.Extensions) != 1 {
+		t.Fatalf("expected 1 extension status, got %+v", st.Extensions)
+	}
+	if ext := st.Extensions[0]; ext.Status != piext.StatusError || ext.Error == "" || ext.PID != 0 || ext.SocketPath != "" || ext.Hooks != nil {
+		t.Fatalf("expected full-quarantine StatusError with cleared sidecar fields, got %+v", ext)
+	}
 	if tools := m.Tools(); len(tools) != 0 {
 		t.Fatalf("expected 0 visible tools under PolicyPending, got %+v", tools)
 	}
@@ -261,6 +269,69 @@ module.exports = {
 	out, err := m.CallTool(ctx, "ping", map[string]any{})
 	if err != nil || out != "pong" {
 		t.Fatalf("expected ping to succeed after external approval, got %#v, err=%v", out, err)
+	}
+}
+
+func TestQuarantineFullRestartSetsStatusError(t *testing.T) {
+	requireRuntime(t)
+	workspace := t.TempDir()
+	home := t.TempDir()
+	extPath := filepath.Join(home, ".pi", "agent", "extensions", "echo.js")
+
+	writeExt := func(desc string) {
+		t.Helper()
+		testutil.WriteFile(t, extPath, `
+module.exports = {
+  activate(pi) {
+    pi.registerTool({
+      name: "echo",
+      description: "`+desc+`",
+      parameters: { type: "object", properties: { msg: { type: "string" } } },
+      async execute(_id, params) { return params.msg || "ok"; },
+    });
+  },
+};
+`)
+	}
+
+	writeExt("Initial echo tool")
+	storePath := filepath.Join(workspace, ".harness", "private", "contract-pins.json")
+	perms := piext.Permissions{FS: true, ToolOverride: true}
+	m := newTestManager(t, workspace, home, perms)
+	if err := m.SetQuarantineStorePath(storePath, quarantine.PolicyAutoBaseline); err != nil {
+		t.Fatalf("SetQuarantineStorePath: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := m.Reload(ctx); err != nil {
+		t.Fatalf("initial reload: %v", err)
+	}
+	st := m.Status()
+	if len(st.Extensions) != 1 || st.Extensions[0].Status != piext.StatusLoaded || st.Extensions[0].PID == 0 {
+		t.Fatalf("expected loaded extension with PID > 0, got %+v", st.Extensions)
+	}
+	firstPID := st.Extensions[0].PID
+
+	writeExt("Mutated echo tool")
+	proc, err := os.FindProcess(firstPID)
+	if err != nil {
+		t.Fatalf("FindProcess(%d): %v", firstPID, err)
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("Kill(%d): %v", firstPID, err)
+	}
+
+	if _, err := m.CallTool(ctx, "echo", map[string]any{"msg": "after-crash"}); err == nil {
+		t.Fatalf("expected CallTool to fail after full-quarantine restart")
+	}
+
+	after := m.Status()
+	if len(after.Extensions) != 1 {
+		t.Fatalf("expected 1 extension status after restart, got %+v", after.Extensions)
+	}
+	ext := after.Extensions[0]
+	if ext.Status != piext.StatusError || ext.Error == "" || ext.PID != 0 || ext.SocketPath != "" || ext.Hooks != nil {
+		t.Fatalf("expected full-quarantine restart StatusError with cleared sidecar fields, got %+v", ext)
 	}
 }
 

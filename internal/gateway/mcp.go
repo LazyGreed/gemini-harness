@@ -380,6 +380,9 @@ func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, b
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return "", false
 			}
+		} else if !isUnixSocketConn(r.Context()) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return "", false
 		}
 		if p := strings.TrimSpace(r.Header.Get("X-Harness-Principal")); p != "" {
 			return p, true

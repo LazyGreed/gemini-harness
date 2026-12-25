@@ -202,9 +202,21 @@ func (s *supervisor) run(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}()
+	return ServeControlConnections(ctx, listener, 8, s.handle, cancel)
+}
+
+// ServeControlConnections accepts desktop supervisor control connections on listener
+// with up to maxConcurrent active handlers until ctx is canceled.
+func ServeControlConnections(
+	ctx context.Context,
+	listener *net.UnixListener,
+	maxConcurrent int,
+	handle func(context.Context, *net.UnixConn) bool,
+	onStop func(),
+) error {
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, maxConcurrent)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for ctx.Err() == nil {
@@ -219,14 +231,14 @@ func (s *supervisor) run(ctx context.Context) error {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			_ = conn.Close()
-			break
+			return nil
 		}
 		wg.Add(1)
 		go func(c *net.UnixConn) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if s.handle(ctx, c) {
-				cancel()
+			if handle(ctx, c) {
+				onStop()
 			}
 		}(conn)
 	}

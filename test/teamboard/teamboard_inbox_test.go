@@ -268,6 +268,7 @@ func TestGatewayPiggybackAppendsSecondContentBlock(t *testing.T) {
 			},
 		})
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/mcp", bytes.NewReader(payload))
+		req = req.WithContext(gateway.WithUnixSocketConn(req.Context()))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		req.Header.Set("X-Harness-Principal", "agent-1@local")
@@ -476,6 +477,7 @@ func TestGatewayPiggybackInjectsStructuredContent(t *testing.T) {
 		},
 	})
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/mcp", bytes.NewReader(payload))
+	req = req.WithContext(gateway.WithUnixSocketConn(req.Context()))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("X-Harness-Principal", "agent-1@local")
@@ -549,6 +551,7 @@ func TestGatewayPiggybackMergesPlainTextSingleBlock(t *testing.T) {
 		},
 	})
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/mcp", bytes.NewReader(payload))
+	req = req.WithContext(gateway.WithUnixSocketConn(req.Context()))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("X-Harness-Principal", "agent-1@local")
@@ -720,6 +723,7 @@ func TestGatewayPiggybackPreservesErrorAndBatchReadPayload(t *testing.T) {
 			},
 		})
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/mcp", bytes.NewReader(payload))
+		req = req.WithContext(gateway.WithUnixSocketConn(req.Context()))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		req.Header.Set("X-Harness-Principal", "agent-1@local")

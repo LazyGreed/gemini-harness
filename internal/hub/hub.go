@@ -44,6 +44,8 @@ const (
 	SocketFilename = "mcp.sock"
 	// PrincipalHeader carries the authenticated hub principal to worker processes.
 	PrincipalHeader = "X-Harness-Principal"
+	// ProxyTokenHeader carries the optional shared secret between the hub and worker processes.
+	ProxyTokenHeader = "X-Harness-Proxy-Token"
 )
 
 // Config configures the single-port multi-user hub.
@@ -57,6 +59,7 @@ type Config struct {
 	AllowUsers        []string          `toml:"allow_users"`
 	Tokens            map[string]string `toml:"tokens"` // bearer_token -> linux_username
 	TrustedProxyCIDRs []string          `toml:"trusted_proxy_cidrs"`
+	TrustedProxyToken string            `toml:"-"`
 	TrustCloudflare   bool              `toml:"trust_cloudflare"`
 	MinUID            int               `toml:"min_uid"`
 	IdleTimeoutMin    int               `toml:"idle_timeout_min"`
@@ -405,6 +408,10 @@ func (s *Server) proxyFor(username, sockPath string) *httputil.ReverseProxy {
 		origDirector(req)
 		req.Header.Del(PrincipalHeader)
 		req.Header.Set(PrincipalHeader, "hub:"+username)
+		req.Header.Del(ProxyTokenHeader)
+		if tok := strings.TrimSpace(s.cfg.TrustedProxyToken); tok != "" {
+			req.Header.Set(ProxyTokenHeader, tok)
+		}
 		req.Header.Del("Authorization")
 		req.Host = "127.0.0.1"
 	}

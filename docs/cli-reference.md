@@ -76,7 +76,7 @@ gemini-harness [--workspace-root DIR] [--config FILE] serve [flags]
 | `--ready-fd` | int | `-1` | Inherited FIFO pipe file descriptor (`>= 3`) used by `start` to detect startup readiness. |
 | `--reset-job-stop` | bool | `false` | Clear a persisted Emergency Stop latch on startup so new background jobs can be admitted. |
 | `--unix-socket` | string | `""` | Listen for MCP requests on a confined Unix domain socket instead of TCP (used by `hub` workers). |
-| `--trusted-proxy` | bool | `false` | Trust `X-Harness-Principal` header from a local Unix-socket hub. Requires `--unix-socket`. |
+| `--trusted-proxy` | bool | `false` | Trust `X-Harness-Principal` header from a verified local Unix-socket hub (enforced per connection via `ConnContext`) or matching `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` (`X-Harness-Proxy-Token`). Requires `--unix-socket` or `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN`. |
 
 Signals:
 - `SIGINT` / `SIGTERM`: Graceful HTTP shutdown and process-group cleanup.

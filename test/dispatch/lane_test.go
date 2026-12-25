@@ -199,6 +199,114 @@ func TestParallelBatchSetsInterruptedOnLanePreemption(t *testing.T) {
 	}
 }
 
+func TestParallelBatchInterruptedAtIgnoresUnrelatedError(t *testing.T) {
+	var d *dispatch.Dispatcher
+	var entered atomic.Int32
+	allEntered := make(chan struct{})
+
+	backend := func(ctx context.Context, name string, args map[string]any) (any, error) {
+		if entered.Add(1) == 3 {
+			close(allEntered)
+		}
+		select {
+		case <-allEntered:
+		case <-time.After(2 * time.Second):
+			return nil, errors.New("barrier timeout")
+		}
+		path, _ := args["path"].(string)
+		switch path {
+		case "p0.txt":
+			return nil, errors.New("not found")
+		case "p1.txt":
+			d.PreemptLane("lane-par-err")
+			return map[string]any{"ok": true, "path": path}, nil
+		case "p2.txt":
+			<-ctx.Done()
+			return nil, ctx.Err()
+		default:
+			return nil, fmt.Errorf("unexpected path %s", path)
+		}
+	}
+
+	d = testDispatcher(t, backend)
+	val, err := d.Call(context.Background(), "batch", map[string]any{
+		"lane":     "lane-par-err",
+		"parallel": true,
+		"calls": []any{
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "p0.txt"}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "p1.txt"}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "p2.txt"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("parallel batch returned unexpected error: %v", err)
+	}
+	resp := val.(dispatch.BatchResponse)
+	if !resp.Interrupted {
+		t.Fatalf("expected Interrupted=true, got %+v", resp)
+	}
+	if resp.InterruptedAt == nil || *resp.InterruptedAt != 2 {
+		t.Fatalf("expected InterruptedAt=2 (not unrelated failure at 0), got %v (results=%+v)", resp.InterruptedAt, resp.Results)
+	}
+	if resp.Results[0].Skip || resp.Results[1].Skip || resp.Results[2].Skip {
+		t.Fatalf("expected no skipped entries after barrier, got %+v", resp.Results)
+	}
+}
+
+func TestParallelBatchInterruptedAtDeadlineExceeded(t *testing.T) {
+	var entered atomic.Int32
+	allEntered := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	backend := func(ctx context.Context, name string, args map[string]any) (any, error) {
+		if entered.Add(1) == 3 {
+			close(allEntered)
+		}
+		select {
+		case <-allEntered:
+		case <-time.After(2 * time.Second):
+			return nil, errors.New("barrier timeout")
+		}
+		path, _ := args["path"].(string)
+		switch path {
+		case "d0.txt":
+			return nil, errors.New("not found")
+		case "d1.txt":
+			return map[string]any{"ok": true, "path": path}, nil
+		case "d2.txt":
+			<-ctx.Done()
+			return nil, ctx.Err()
+		default:
+			return nil, fmt.Errorf("unexpected path %s", path)
+		}
+	}
+
+	d := testDispatcher(t, backend)
+	val, err := d.Call(ctx, "batch", map[string]any{
+		"lane":     "lane-par-deadline",
+		"parallel": true,
+		"calls": []any{
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "d0.txt"}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "d1.txt"}},
+			map[string]any{"name": "file_read", "args": map[string]any{"path": "d2.txt"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("parallel batch returned unexpected error: %v", err)
+	}
+	resp := val.(dispatch.BatchResponse)
+	if !resp.Interrupted {
+		t.Fatalf("expected Interrupted=true on deadline exceeded, got %+v", resp)
+	}
+	if resp.InterruptedAt == nil || *resp.InterruptedAt != 2 {
+		t.Fatalf("expected InterruptedAt=2 (not unrelated failure at 0), got %v (results=%+v)", resp.InterruptedAt, resp.Results)
+	}
+	if resp.Results[0].Skip || resp.Results[1].Skip || resp.Results[2].Skip {
+		t.Fatalf("expected no skipped entries after barrier, got %+v", resp.Results)
+	}
+}
+
 func TestLaneRegistryEvictsIdleLanes(t *testing.T) {
 	reg := dispatch.NewLaneRegistry()
 	activeCtx, activeEpoch, releaseActive := reg.ContextFor(context.Background(), "active-lane")

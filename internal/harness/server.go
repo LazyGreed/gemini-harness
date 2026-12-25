@@ -298,6 +298,7 @@ func ServeWithOverrides(ctx context.Context, cfg config.Config, configPath, vers
 	defer stopWatch()
 
 	mcpHTTP := httpServer(base, app.gateway)
+	mcpHTTP.ConnContext = gateway.ConnContext
 	if localHTTP != nil {
 		localHTTP.BaseContext = func(net.Listener) context.Context { return base }
 	}

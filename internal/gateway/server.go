@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -156,6 +157,32 @@ func (s *Server) Credentials() (map[string]string, error) {
 func (s *Server) Close() error { return s.store.root.Close() }
 
 type principalKey struct{}
+type unixSocketConnKey struct{}
+
+// ConnContext marks requests arriving over a Unix domain socket listener so
+// TrustedProxy mode can verify per-request Unix-socket provenance.
+func ConnContext(ctx context.Context, c net.Conn) context.Context {
+	if c == nil {
+		return ctx
+	}
+	if _, ok := c.(*net.UnixConn); ok {
+		return WithUnixSocketConn(ctx)
+	}
+	if addr := c.LocalAddr(); addr != nil && addr.Network() == "unix" {
+		return WithUnixSocketConn(ctx)
+	}
+	return ctx
+}
+
+// WithUnixSocketConn tags ctx as originating from a verified Unix domain socket connection.
+func WithUnixSocketConn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unixSocketConnKey{}, true)
+}
+
+func isUnixSocketConn(ctx context.Context) bool {
+	ok, _ := ctx.Value(unixSocketConnKey{}).(bool)
+	return ok
+}
 
 // Principal returns the stable authenticated identity for a tool or resource call.
 // An unauthenticated context returns the empty string.

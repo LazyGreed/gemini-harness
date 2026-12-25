@@ -90,6 +90,7 @@ type Config struct {
 	TeamBoardDefaultLeaseSec int           `toml:"team_board_default_lease_sec"`
 	UnixSocket               string        `toml:"-"`
 	TrustedProxy             bool          `toml:"-"`
+	TrustedProxyToken        string        `toml:"-"`
 }
 
 // Default returns the baseline configuration for the native Linux runtime.
@@ -235,6 +236,9 @@ func applyConfigEnv(cfg *Config, env func(string) string) error {
 				field.Set(reflect.ValueOf(&v))
 			}
 		}
+	}
+	if tok := strings.TrimSpace(env(EnvPrefix + "TRUSTED_PROXY_TOKEN")); tok != "" {
+		cfg.TrustedProxyToken = tok
 	}
 	return nil
 }

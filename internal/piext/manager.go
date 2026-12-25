@@ -418,6 +418,8 @@ func (m *Manager) Reload(ctx context.Context) error {
 			side.shutdown()
 			m.unbindToken(side.token)
 			delete(newSides, status.Name)
+			status.Status = StatusError
+			status.Error = "extension quarantined"
 			status.PID = 0
 			status.SocketPath = ""
 			status.Hooks = nil
@@ -863,13 +865,15 @@ func (m *Manager) restartSidecar(ctx context.Context, crashed *sidecar) (*sideca
 	tracker.lastCrash = now
 	for i := range m.extensions {
 		if m.extensions[i].Name == name {
-			m.extensions[i].Status = StatusLoaded
-			m.extensions[i].Error = ""
 			if quarantinedAll {
+				m.extensions[i].Status = StatusError
+				m.extensions[i].Error = "restarted extension quarantined"
 				m.extensions[i].PID = 0
 				m.extensions[i].SocketPath = ""
 				m.extensions[i].Hooks = nil
 			} else {
+				m.extensions[i].Status = StatusLoaded
+				m.extensions[i].Error = ""
 				m.extensions[i].PID = newSide.cmd.Process.Pid
 				m.extensions[i].SocketPath = newSide.socketPath
 				m.extensions[i].Hooks = newSide.hooks

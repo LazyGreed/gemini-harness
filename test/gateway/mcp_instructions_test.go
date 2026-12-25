@@ -25,6 +25,7 @@ func TestInitializeInstructions(t *testing.T) {
 
 	body := bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`)
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", body)
+	req = req.WithContext(gateway.WithUnixSocketConn(req.Context()))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 

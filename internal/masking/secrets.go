@@ -727,7 +727,6 @@ func ruleHintMask(idx int) uint16 {
 	}
 }
 
-// MaskString replaces all rule-matched secrets in input with stable in-memory placeholders.
 func isInvisibleFormatRune(r rune) bool {
 	return (r >= 0xE0000 && r <= 0xE007F) ||
 		(r >= 0x200B && r <= 0x200F) ||
@@ -736,28 +735,40 @@ func isInvisibleFormatRune(r rune) bool {
 		r == 0xFEFF
 }
 
-func stripInvisibleRunes(s string) (string, bool) {
-	for _, r := range s {
+func stripInvisibleRunesWithMap(s string) (string, []int, bool) {
+	for i, r := range s {
 		if isInvisibleFormatRune(r) {
 			var b strings.Builder
 			b.Grow(len(s))
-			for _, rr := range s {
-				if !isInvisibleFormatRune(rr) {
-					b.WriteRune(rr)
-				}
+			origOffsets := make([]int, 0, len(s)+1)
+			b.WriteString(s[:i])
+			for j := 0; j < i; j++ {
+				origOffsets = append(origOffsets, j)
 			}
-			return b.String(), true
+			for pos := i; pos < len(s); {
+				rr, size := utf8.DecodeRuneInString(s[pos:])
+				if !isInvisibleFormatRune(rr) {
+					b.WriteString(s[pos : pos+size])
+					for k := 0; k < size; k++ {
+						origOffsets = append(origOffsets, pos+k)
+					}
+				}
+				pos += size
+			}
+			origOffsets = append(origOffsets, len(s))
+			return b.String(), origOffsets, true
 		}
 	}
-	return s, false
+	return s, nil, false
 }
 
+// MaskString replaces all rule-matched secrets in input with stable in-memory placeholders.
 func (v *SecretVault) MaskString(input string) (string, int) {
 	if v == nil || input == "" {
 		return input, 0
 	}
-	if cleaned, stripped := stripInvisibleRunes(input); stripped {
-		input = cleaned
+	if clean, origOffsets, stripped := stripInvisibleRunesWithMap(input); stripped {
+		return v.maskStringWithInvisibleMap(input, clean, origOffsets)
 	}
 	hints := scanSecretHints(input)
 	if hints == 0 {
@@ -858,6 +869,122 @@ func (v *SecretVault) MaskString(input string) (string, int) {
 		v.maskedCount.Add(uint64(total))
 	}
 	return out, total
+}
+
+func (v *SecretVault) maskStringWithInvisibleMap(orig, clean string, origOffsets []int) (string, int) {
+	hints := scanSecretHints(clean)
+	if hints == 0 && v.vaultedCount.Load() == 0 {
+		return orig, 0
+	}
+	type matchedSpan struct {
+		start int
+		end   int
+		tok   string
+	}
+	var spans []matchedSpan
+	overlaps := func(s, e int) bool {
+		for _, sp := range spans {
+			if s < sp.end && sp.start < e {
+				return true
+			}
+		}
+		return false
+	}
+	if hints != 0 {
+		for idx, rule := range secretRules {
+			if hints&ruleHintMask(idx) == 0 {
+				continue
+			}
+			if rule.group == 0 {
+				locs := rule.re.FindAllStringIndex(clean, -1)
+				for _, loc := range locs {
+					gs, ge := loc[0], loc[1]
+					match := clean[gs:ge]
+					if strings.HasPrefix(match, "{{") && strings.HasSuffix(match, "}}") {
+						continue
+					}
+					if overlaps(gs, ge) {
+						continue
+					}
+					if rule.validate != nil && !rule.validate(match) {
+						continue
+					}
+					if rule.validateBounds != nil && !rule.validateBounds(clean, gs, ge) {
+						continue
+					}
+					spans = append(spans, matchedSpan{start: gs, end: ge, tok: v.tokenFor(rule.kind, match)})
+				}
+				continue
+			}
+			locs := rule.re.FindAllStringSubmatchIndex(clean, -1)
+			for _, loc := range locs {
+				gs, ge := loc[rule.group*2], loc[rule.group*2+1]
+				if gs < 0 || ge <= gs {
+					continue
+				}
+				secret := clean[gs:ge]
+				if strings.HasPrefix(secret, "{{") && strings.HasSuffix(secret, "}}") {
+					continue
+				}
+				if overlaps(gs, ge) {
+					continue
+				}
+				if rule.validate != nil && !rule.validate(secret) {
+					continue
+				}
+				if rule.validateBounds != nil && !rule.validateBounds(clean, gs, ge) {
+					continue
+				}
+				spans = append(spans, matchedSpan{start: gs, end: ge, tok: v.tokenFor(rule.kind, secret)})
+			}
+		}
+	}
+	for _, e := range v.knownEntries() {
+		off := 0
+		for off < len(clean) {
+			idx := strings.Index(clean[off:], e.val)
+			if idx < 0 {
+				break
+			}
+			gs := off + idx
+			ge := gs + len(e.val)
+			if overlaps(gs, ge) {
+				off = gs + 1
+				continue
+			}
+			spans = append(spans, matchedSpan{start: gs, end: ge, tok: e.tok})
+			off = ge
+		}
+	}
+	if len(spans) == 0 {
+		return orig, 0
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end < spans[j].end
+	})
+	var b strings.Builder
+	b.Grow(len(orig))
+	last := 0
+	applied := 0
+	for _, sp := range spans {
+		os := origOffsets[sp.start]
+		oe := origOffsets[sp.end-1] + 1
+		if os < last {
+			continue
+		}
+		b.WriteString(orig[last:os])
+		b.WriteString(sp.tok)
+		last = oe
+		applied++
+	}
+	b.WriteString(orig[last:])
+	if applied > 0 {
+		v.maskedCount.Add(uint64(applied))
+	}
+	return b.String(), applied
 }
 
 // UnmaskString restores any vaulted {{KIND_xxxxxxxx}} placeholders back to their original values.
