@@ -13,8 +13,8 @@ flowchart TB
     H -.->|"Auto-wake if socket missing"| S["systemd: systemctl start gemini-harness@%i"]
     UI["Hub Admin Dashboard (:8766 loopback)"] -.-> H
 
-    A -->|"alice"| SA["/run/gemini-harness/alice/mcp.sock (0660 alice:hub)"]
-    A -->|"bob"| SB["/run/gemini-harness/bob/mcp.sock (0660 bob:hub)"]
+    A -->|"alice"| SA["/run/gemini-harness/alice/mcp.sock (0660 alice:alice; dir 0700)"]
+    A -->|"bob"| SB["/run/gemini-harness/bob/mcp.sock (0660 bob:bob; dir 0700)"]
 
     subgraph WA["gemini-harness@alice (User=alice, ProtectHome=tmpfs)"]
         DA["Worker (--workspace-root /home/alice/gemini-workspace)"]
@@ -33,7 +33,10 @@ flowchart TB
 - The hub never executes user code; workers never run as `root` (`min_uid = 1000` enforced; `root` rejected in `allow_users` and `[tokens]`).
 - Each worker runs as `User=%i`, `Group=%i` with `ProtectHome=tmpfs`, `BindPaths=/home/%i`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, and `--workspace-root /home/%i/gemini-workspace`.
 - Per-user worker units use `RuntimeDirectoryMode=0700`, `UMask=0077`, no shared `gemini-harness-hub` supplementary group, `--no-desktop`, and disable the loopback Control Center in Hub/Unix-socket mode.
-- `--trusted-proxy` is valid only with `--unix-socket` and is refused on TCP listeners.
+- `--trusted-proxy` requires `--unix-socket` or `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN`. Token-only TCP mode requires a loopback bind host (non-loopback TCP is rejected with exit code `2`). Across `--trusted-proxy` requests, the gateway requires single `X-Harness-Proxy-Token` (when configured) and `X-Harness-Principal` headers, compares SHA-256 token digests in constant time, and narrows the `Host` allowlist bypass to `/mcp` only (OAuth and other routes remain host-checked).
+- When both `--unix-socket` and `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` are set, token authentication is strictly required (`401 Unauthorized` without a single matching `X-Harness-Proxy-Token` header; no fallback to Unix-socket provenance).
+- `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` is env-only (`toml:"-"`), restart-required (not reloaded via `SIGHUP`), and never persisted in `hub.toml` or `config.toml`. Unset or empty `""` disables token mode; whitespace-only values are explicitly rejected.
+- `hub` does not spawn workers directly or forward environment variables across `systemctl start|stop`. Default `install-system` remains Unix-socket-only (avoiding a cross-tenant shared secret across `%i` users). Operators who opt into `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` must supply it separately to the hub and workers via a restricted `EnvironmentFile=` (never inline `Environment=` in `0644` unit files); one global secret shared across all `%i` users lets a compromised worker impersonate `hub:<other>` against workers honoring that token.
 - OAuth 2.1 consent uses single-use `SameSite=Strict` CSRF cookies and per-IP rate limiting.
 
 ## 1. Admin Installation

@@ -75,12 +75,12 @@ gemini-harness [--workspace-root DIR] [--config FILE] serve [flags]
 | `--log-level` | string | `info` | Startup log verbosity: `debug`, `info`, `warning`, `error`, `critical`. |
 | `--ready-fd` | int | `-1` | Inherited FIFO pipe file descriptor (`>= 3`) used by `start` to detect startup readiness. |
 | `--reset-job-stop` | bool | `false` | Clear a persisted Emergency Stop latch on startup so new background jobs can be admitted. |
-| `--unix-socket` | string | `""` | Listen for MCP requests on a confined Unix domain socket instead of TCP (used by `hub` workers). |
-| `--trusted-proxy` | bool | `false` | Trust `X-Harness-Principal` header from a verified local Unix-socket hub (enforced per connection via `ConnContext`) or matching `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` (`X-Harness-Proxy-Token`). Requires `--unix-socket` or `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN`. |
+| `--unix-socket` | string | `""` | Listen for MCP requests on a Unix domain socket (`0660`; parent directory created `0750`) instead of TCP (used by `hub` workers). |
+| `--trusted-proxy` | bool | `false` | Trust `X-Harness-Principal` from a verified local Unix-socket hub (`ConnContext`) or matching `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` (`X-Harness-Proxy-Token`). Requires `--unix-socket` or `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN`. Token-only TCP mode requires a loopback bind host (non-loopback exits `2`). Across `--trusted-proxy` requests, the gateway requires single `X-Harness-Proxy-Token` (when configured) and `X-Harness-Principal` headers, compares SHA-256 token digests in constant time, and narrows the `Host` allowlist bypass to `/mcp` only (OAuth and other routes remain host-checked). When both `--unix-socket` and token are set, the token is strictly required (`401 Unauthorized` without a single matching `X-Harness-Proxy-Token` header; no Unix-socket fallback). `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` is env-only (`toml:"-"`), restart-required, never persisted in `config.toml` or `hub.toml`, disabled when unset or `""`, and rejected when whitespace-only. |
 
 Signals:
 - `SIGINT` / `SIGTERM`: Graceful HTTP shutdown and process-group cleanup.
-- `SIGHUP`: Hot-reloads all 7 live-reloadable policy flags (`allow_browser_cdp`, `allow_git`, `allow_gpu`, `allow_machine_route`, `allow_network`, `cdp_url`, `enable_secret_masking`) from `.harness/config.toml`. `execution_mode` is strictly restart-required (`RFC-0008`).
+- `SIGHUP`: Hot-reloads all 7 live-reloadable policy flags (`allow_browser_cdp`, `allow_git`, `allow_gpu`, `allow_machine_route`, `allow_network`, `cdp_url`, `enable_secret_masking`) from `.harness/config.toml`. `execution_mode` (`RFC-0008`) and `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` are strictly restart-required.
 
 ---
 
@@ -364,6 +364,8 @@ gemini-harness hub add-user [--config /etc/gemini-harness/hub.toml] <username>
 gemini-harness hub rotate-token [--config /etc/gemini-harness/hub.toml] <username>
 gemini-harness hub revoke-user [--config /etc/gemini-harness/hub.toml] <username>
 ```
+
+`hub` reads `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` as an env-only (`toml:"-"`), restart-required secret (unset or `""` disables token mode; whitespace-only values are rejected; never persisted in `hub.toml`). It does not spawn workers directly or forward environment variables across `systemctl start|stop`; see [docs/multi-user-hub.md](multi-user-hub.md) for systemd `EnvironmentFile=` and shared-secret caveats.
 
 ---
 
