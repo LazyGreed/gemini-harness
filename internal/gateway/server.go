@@ -46,19 +46,20 @@ type Config struct {
 
 // Server is an HTTP handler backed by workspace-local credentials and grants.
 type Server struct {
-	cfg        Config
-	store      *store
-	creds      credentials
-	publicURL  string
-	authority  string
-	resource   string
-	hosts      map[string]bool
-	tools      map[string]Tool
-	toolList   []toolInfo
-	resources    map[string]Resource
-	resList      []Resource
-	resTemplates []ResourceTemplate
-	bearerHash   string
+	cfg                   Config
+	store                 *store
+	creds                 credentials
+	publicURL             string
+	authority             string
+	resource              string
+	hosts                 map[string]bool
+	tools                 map[string]Tool
+	toolList              []toolInfo
+	resources             map[string]Resource
+	resList               []Resource
+	resTemplates          []ResourceTemplate
+	bearerHash            string
+	trustedProxyTokenHash string
 
 	inflightMu sync.Mutex
 	inflight   map[string]map[*inflightRequest]struct{}
@@ -75,7 +76,11 @@ func New(cfg Config) (*Server, error) {
 	if cfg.TrustCloudflare && (origin.Scheme != "https" || !oauth.IsPublicHost(origin.Hostname())) {
 		return nil, errors.New("TrustCloudflare requires a nonlocal HTTPS public origin")
 	}
-	if cfg.TrustedProxy && strings.TrimSpace(cfg.UnixSocket) == "" && strings.TrimSpace(cfg.TrustedProxyToken) == "" {
+	trimmedProxyToken := strings.TrimSpace(cfg.TrustedProxyToken)
+	if cfg.TrustedProxyToken != "" && trimmedProxyToken == "" {
+		return nil, errors.New("TrustedProxyToken must not be whitespace-only")
+	}
+	if cfg.TrustedProxy && strings.TrimSpace(cfg.UnixSocket) == "" && trimmedProxyToken == "" {
 		return nil, errors.New("TrustedProxy requires UnixSocket binding or TrustedProxyToken")
 	}
 	root, err := filepath.Abs(cfg.Root)
@@ -127,6 +132,9 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("open gateway OAuth store: %w", err)
 	}
 	s.bearerHash = oauth.SHA256Hex(s.creds.Bearer)
+	if trimmedProxyToken != "" {
+		s.trustedProxyTokenHash = oauth.SHA256Hex(trimmedProxyToken)
+	}
 	return s, nil
 }
 
@@ -193,7 +201,7 @@ func Principal(ctx context.Context) string {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !s.cfg.TrustedProxy && !s.allowedHost(r.Host) {
+	if !(s.cfg.TrustedProxy && r.URL.Path == "/mcp") && !s.allowedHost(r.Host) {
 		http.Error(w, "Invalid Host", http.StatusForbidden)
 		return
 	}

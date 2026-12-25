@@ -23,7 +23,9 @@ import (
 )
 
 const (
-	currentProtocol = "2025-11-25"
+	currentProtocol             = "2025-11-25"
+	trustedProxyPrincipalHeader = "X-Harness-Principal"
+	trustedProxyTokenHeader     = "X-Harness-Proxy-Token"
 	// MaxMCPBody is the maximum accepted JSON-RPC request body size in bytes.
 	MaxMCPBody = 1 << 20
 	// initializeInstructions is the compact operational cheat sheet returned in MCP initialize.
@@ -375,8 +377,9 @@ func (s *Server) authenticated(r *http.Request) (string, error) {
 
 func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if s.cfg.TrustedProxy {
-		if tok := strings.TrimSpace(s.cfg.TrustedProxyToken); tok != "" {
-			if !oauth.SameSecret(r.Header.Get("X-Harness-Proxy-Token"), tok) {
+		if s.trustedProxyTokenHash != "" {
+			vals := r.Header.Values(trustedProxyTokenHeader)
+			if len(vals) != 1 || !oauth.SameSecret(oauth.SHA256Hex(vals[0]), s.trustedProxyTokenHash) {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return "", false
 			}
@@ -384,8 +387,15 @@ func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, b
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return "", false
 		}
-		if p := strings.TrimSpace(r.Header.Get("X-Harness-Principal")); p != "" {
-			return p, true
+		principals := r.Header.Values(trustedProxyPrincipalHeader)
+		if len(principals) > 1 {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return "", false
+		}
+		if len(principals) == 1 {
+			if p := strings.TrimSpace(principals[0]); p != "" {
+				return p, true
+			}
 		}
 		return "hub", true
 	}
