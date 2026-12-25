@@ -142,7 +142,7 @@ var (
 		},
 		{
 			kind:           "SECRET",
-			re:             regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|APP_SECRET|SIGNING_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
+			re:             regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|APP_SECRET|SIGNING_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET|PROXY[_-]TOKEN)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
 			group:          1,
 			validate:       isLikelyRealSecret,
 			validateBounds: isLikelySecretAssignmentValue,
