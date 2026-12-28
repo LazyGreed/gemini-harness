@@ -26,7 +26,55 @@ const (
 	idxSuffix            = ".idx.json"
 	maxReadRangeBytes    = int64(8 << 20)
 	rangeScanBufferBytes = 64 << 10
+	// CarrierMetadataKey is the canonical metadata key recording deterministic
+	// carrier provenance (e.g. "guidance", "skill", "pi_extension", "hook") on an Entry.
+	CarrierMetadataKey = "carrier"
 )
+
+type persistedIndexWithCarrier struct {
+	persistedIndex
+	Carrier string `json:"carrier,omitempty"`
+}
+
+func normalizeCarrier(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func carrierFromSourcePrefix(source string) string {
+	lower := strings.ToLower(strings.TrimSpace(source))
+	switch {
+	case strings.HasPrefix(lower, "guidance:"):
+		return "guidance"
+	case strings.HasPrefix(lower, "skill:"):
+		return "skill"
+	case strings.HasPrefix(lower, "pi_extension:"), strings.HasPrefix(lower, "pi:"):
+		return "pi_extension"
+	case strings.HasPrefix(lower, "hook:"):
+		return "hook"
+	default:
+		return ""
+	}
+}
+
+func resolveCarrier(source string, meta map[string]string) string {
+	if meta != nil {
+		if c := normalizeCarrier(meta[CarrierMetadataKey]); c != "" {
+			return c
+		}
+	}
+	return carrierFromSourcePrefix(source)
+}
+
+// EntryCarrier returns the normalized carrier provenance recorded for entry, or ""
+// when no carrier provenance is attached.
+func EntryCarrier(entry Entry) string {
+	if entry.Metadata != nil {
+		if c := normalizeCarrier(entry.Metadata[CarrierMetadataKey]); c != "" {
+			return c
+		}
+	}
+	return carrierFromSourcePrefix(entry.Source)
+}
 
 // Store persists raw tool outputs and deterministic inverted indexes under a confined state directory.
 type Store struct {
@@ -127,11 +175,20 @@ func (s *Store) Index(ctx context.Context, source string, content string, meta m
 	spans := computeLineSpans(content)
 	chunks, inverted := buildChunks(content, spans, s.opts)
 
+	clonedMeta := cloneStringMap(meta)
+	carrier := resolveCarrier(source, clonedMeta)
+	if carrier != "" {
+		if clonedMeta == nil {
+			clonedMeta = make(map[string]string, 1)
+		}
+		clonedMeta[CarrierMetadataKey] = carrier
+	}
+
 	entry := Entry{
 		ID:             id,
 		Source:         source,
 		OwnerPrincipal: principalFromContext(ctx),
-		Metadata:       cloneStringMap(meta),
+		Metadata:       clonedMeta,
 		ContentBytes:   len(content),
 		LineCount:      len(spans),
 		ChunkCount:     len(chunks),
@@ -139,11 +196,14 @@ func (s *Store) Index(ctx context.Context, source string, content string, meta m
 		CreatedAt:      s.currentTime(),
 	}
 
-	idxDoc := persistedIndex{
-		Entry:         entry,
-		LineOffsets:   lineOffsetsFromSpans(spans),
-		Chunks:        chunks,
-		InvertedIndex: inverted,
+	idxDoc := persistedIndexWithCarrier{
+		persistedIndex: persistedIndex{
+			Entry:         entry,
+			LineOffsets:   lineOffsetsFromSpans(spans),
+			Chunks:        chunks,
+			InvertedIndex: inverted,
+		},
+		Carrier: carrier,
 	}
 	idxJSON, err := json.Marshal(idxDoc)
 	if err != nil {
@@ -611,11 +671,23 @@ func (s *Store) loadIndexLocked(id EntryID) (persistedIndex, error) {
 		}
 		return persistedIndex{}, fmt.Errorf("contextmode: read index %s: %w", id, err)
 	}
-	var idx persistedIndex
-	if err := json.Unmarshal(data, &idx); err != nil {
+	var doc persistedIndexWithCarrier
+	if err := json.Unmarshal(data, &doc); err != nil {
 		return persistedIndex{}, fmt.Errorf("contextmode: decode index %s: %w", id, err)
 	}
-	return idx, nil
+	carrier := normalizeCarrier(doc.Carrier)
+	if carrier == "" && doc.Entry.Metadata != nil {
+		carrier = normalizeCarrier(doc.Entry.Metadata[CarrierMetadataKey])
+	}
+	if carrier != "" {
+		if doc.Entry.Metadata == nil {
+			doc.Entry.Metadata = make(map[string]string, 1)
+		}
+		if doc.Entry.Metadata[CarrierMetadataKey] != carrier {
+			doc.Entry.Metadata[CarrierMetadataKey] = carrier
+		}
+	}
+	return doc.persistedIndex, nil
 }
 
 func (s *Store) readRawLocked(id EntryID) (string, error) {

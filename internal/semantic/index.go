@@ -2,12 +2,14 @@ package semantic
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -29,6 +31,8 @@ const (
 	stateSchemaVersion  = 1
 	defaultSaveDebounce = 2 * time.Second
 )
+
+var errEmptyState = errors.New("empty semantic index state")
 
 var defaultExcludedDirs = map[string]bool{
 	".git":         true,
@@ -141,7 +145,15 @@ func NewIndex(opts IndexOptions) (*Index, error) {
 
 	if idx.statePath != "" {
 		if err := idx.loadState(); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("semantic index: load state %q: %w", idx.statePath, err)
+			var syntaxErr *json.SyntaxError
+			var typeErr *json.UnmarshalTypeError
+			if errors.Is(err, errEmptyState) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+				if idx.logf != nil {
+					idx.logf("semantic index state %q discarded for rebuild: %v", idx.statePath, err)
+				}
+			} else {
+				return nil, fmt.Errorf("semantic index: load state %q: %w", idx.statePath, err)
+			}
 		}
 	}
 	return idx, nil
@@ -992,7 +1004,7 @@ func (idx *Index) saveState() error {
 	if err := os.MkdirAll(filepath.Dir(idx.statePath), 0o755); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
-	if err := safefs.WriteFileAtomic(idx.statePath, data, 0o600); err != nil {
+	if err := safefs.WriteFileAtomicNoSync(idx.statePath, data, 0o600); err != nil {
 		return fmt.Errorf("write state atomically: %w", err)
 	}
 	return nil
@@ -1002,6 +1014,9 @@ func (idx *Index) loadState() error {
 	data, err := os.ReadFile(idx.statePath)
 	if err != nil {
 		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return errEmptyState
 	}
 	var state persistedState
 	if err := json.Unmarshal(data, &state); err != nil {

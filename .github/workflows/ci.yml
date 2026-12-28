@@ -70,3 +70,7 @@ jobs:
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Run staticcheck (advisory)
+        continue-on-error: true
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LazyGreed/gemini-harness/internal/audit"
 	"github.com/LazyGreed/gemini-harness/internal/cli"
 	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 )
@@ -107,7 +108,7 @@ func TestQuarantineUsageAndHelp(t *testing.T) {
 	if code != 0 || err != nil {
 		t.Fatalf("quarantine --help returned (%d, %v), want (0, nil)", code, err)
 	}
-	for _, want := range []string{"list", "diff", "approve"} {
+	for _, want := range []string{"list", "diff", "approve", "coactivation"} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Fatalf("quarantine usage missing %q: %q", want, stderr.String())
 		}
@@ -352,6 +353,106 @@ func TestQuarantineApproveSingleAndAll(t *testing.T) {
 		}, cli.DefaultBuildInfo(), &stdout, &stderr)
 		if code != 1 || !errors.Is(err, quarantine.ErrNotFound) {
 			t.Fatalf("expected (1, ErrNotFound) for missing pin, got (%d, %v)", code, err)
+		}
+	})
+}
+
+type quarantineCoactivationEnvelope struct {
+	AuditLog string `json:"audit_log"`
+	audit.CoactivationSummary
+}
+
+func TestQuarantineCoactivationReadOnlyTextAndJSON(t *testing.T) {
+	ws := t.TempDir()
+
+	t.Run("missing audit log is side-effect free", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code, err := cli.Run(context.Background(), []string{"--workspace-root", ws, "quarantine", "coactivation"}, cli.DefaultBuildInfo(), &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("quarantine coactivation on empty workspace = (%d, %v), stderr=%q", code, err, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "No carrier co-activation events found.") {
+			t.Fatalf("unexpected empty coactivation output: %q", stdout.String())
+		}
+		if _, statErr := os.Stat(filepath.Join(ws, ".harness")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("read-only quarantine coactivation created .harness (statErr=%v)", statErr)
+		}
+	})
+
+	auditPath := filepath.Join(t.TempDir(), "tool-audit.jsonl")
+	log := audit.New(auditPath, 1<<20)
+	if err := log.WriteEntry(audit.Entry{Event: "activate", OK: true, SessionID: "s1", Carrier: "guidance"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.WriteEntry(audit.Entry{Event: "activate", OK: true, SessionID: "s1", Carrier: "skill"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.WriteEntry(audit.Entry{Event: "activate", OK: true, ProjectID: "p1", Carriers: []string{"pi_extension", "hook"}}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(auditPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(
+		`{"at":"2026-12-20T00:00:00Z","event":"legacy","ok":true}` + "\n" +
+			`{"at":"2026-12-20T00:00:00Z","event":"corrupt","ok":true,"frame_len":1,"crc32c":"deadbeef"}` + "\n",
+	); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("text output summarizes carriers and pairs", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code, err := cli.Run(context.Background(), []string{"quarantine", "coactivation", "--audit-log", auditPath}, cli.DefaultBuildInfo(), &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("quarantine coactivation text = (%d, %v), stderr=%q", code, err, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{"CARRIER", "CARRIER_A", "guidance", "skill", "hook", "pi_extension", "malformed skipped: 1"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("coactivation text output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("JSON output matches deterministic summary", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code, err := cli.Run(context.Background(), []string{"quarantine", "coactivation", "--json", "--audit-log", auditPath}, cli.DefaultBuildInfo(), &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("quarantine coactivation json = (%d, %v), stderr=%q", code, err, stderr.String())
+		}
+		var env quarantineCoactivationEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal coactivation JSON: %v\n%s", err, stdout.String())
+		}
+		if env.AuditLog != auditPath || env.TotalEntries != 4 || env.CarrierEntries != 3 || env.SkippedMalformed != 1 || env.Scopes != 2 {
+			t.Fatalf("unexpected coactivation envelope: %+v", env)
+		}
+		if len(env.Pairs) != 2 || env.Pairs[0].CarrierA != "guidance" || env.Pairs[0].CarrierB != "skill" || env.Pairs[1].CarrierA != "hook" || env.Pairs[1].CarrierB != "pi_extension" {
+			t.Fatalf("unexpected coactivation pairs: %+v", env.Pairs)
+		}
+	})
+
+	t.Run("unexpected positional argument and bad perms rejected", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code, err := cli.Run(context.Background(), []string{"quarantine", "coactivation", "extra"}, cli.DefaultBuildInfo(), &stdout, &stderr)
+		if code != 2 || err == nil {
+			t.Fatalf("expected exit 2 for positional arg, got (%d, %v)", code, err)
+		}
+
+		badPath := filepath.Join(t.TempDir(), "bad.jsonl")
+		if err := os.WriteFile(badPath, []byte{}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		code, err = cli.Run(context.Background(), []string{"quarantine", "coactivation", "--audit-log", badPath}, cli.DefaultBuildInfo(), &stdout, &stderr)
+		if code != 1 || err == nil {
+			t.Fatalf("expected exit 1 for non-0600 audit log, got (%d, %v)", code, err)
 		}
 	})
 }

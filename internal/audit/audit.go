@@ -5,6 +5,7 @@ package audit
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,8 +38,37 @@ type Entry struct {
 	OK         bool      `json:"ok"`
 	DurationMS int64     `json:"duration_ms,omitempty"`
 	RespBytes  int       `json:"resp_bytes,omitempty"`
+	SessionID  string    `json:"session_id,omitempty"`
+	ProjectID  string    `json:"project_id,omitempty"`
+	Carrier    string    `json:"carrier,omitempty"`
+	Carriers   []string  `json:"carriers,omitempty"`
 	FrameLen   int       `json:"frame_len,omitempty"`
 	CRC32C     string    `json:"crc32c,omitempty"`
+}
+
+// CarrierCount records how many distinct scopes activated a single carrier.
+type CarrierCount struct {
+	Carrier string `json:"carrier"`
+	Count   int    `json:"count"`
+}
+
+// CarrierPairCount records how many distinct scopes activated two carriers together.
+// CarrierA is always lexicographically less than CarrierB.
+type CarrierPairCount struct {
+	CarrierA string `json:"carrier_a"`
+	CarrierB string `json:"carrier_b"`
+	Count    int    `json:"count"`
+}
+
+// CoactivationSummary summarizes deterministic carrier provenance and pair co-activation
+// counts observed across audit log entries.
+type CoactivationSummary struct {
+	TotalEntries     int                `json:"total_entries"`
+	CarrierEntries   int                `json:"carrier_entries"`
+	SkippedMalformed int                `json:"skipped_malformed"`
+	Scopes           int                `json:"scopes"`
+	Carriers         []CarrierCount     `json:"carriers"`
+	Pairs            []CarrierPairCount `json:"pairs"`
 }
 
 func frameEntry(entry Entry) ([]byte, error) {
@@ -288,24 +319,47 @@ func (a *Log) Path() string {
 
 // Write appends one framed audit entry, rotating to .1 if maxBytes would be exceeded.
 func (a *Log) Write(event, tool string, ok bool, started time.Time, respBytes int) error {
-	return a.writeEntry(event, tool, ok, started, respBytes, false)
-}
-
-// WriteDurable appends one framed audit entry and fsyncs the file (and directory on rotation)
-// for commit-gated lifecycle transitions.
-func (a *Log) WriteDurable(event, tool string, ok bool, started time.Time, respBytes int) error {
-	return a.writeEntry(event, tool, ok, started, respBytes, true)
-}
-
-func (a *Log) writeEntry(event, tool string, ok bool, started time.Time, respBytes int, durable bool) error {
-	entry := Entry{
+	return a.writeEntry(Entry{
 		At:         time.Now().UTC(),
 		Event:      event,
 		Tool:       tool,
 		OK:         ok,
 		DurationMS: time.Since(started).Milliseconds(),
 		RespBytes:  respBytes,
+	}, false)
+}
+
+// WriteDurable appends one framed audit entry and fsyncs the file (and directory on rotation)
+// for commit-gated lifecycle transitions.
+func (a *Log) WriteDurable(event, tool string, ok bool, started time.Time, respBytes int) error {
+	return a.writeEntry(Entry{
+		At:         time.Now().UTC(),
+		Event:      event,
+		Tool:       tool,
+		OK:         ok,
+		DurationMS: time.Since(started).Milliseconds(),
+		RespBytes:  respBytes,
+	}, true)
+}
+
+// WriteEntry appends one framed audit entry (including optional SessionID, ProjectID,
+// Carrier, and Carriers provenance fields), rotating to .1 if maxBytes would be exceeded.
+func (a *Log) WriteEntry(entry Entry) error {
+	if entry.At.IsZero() {
+		entry.At = time.Now().UTC()
+	} else {
+		entry.At = entry.At.UTC()
 	}
+	entry.SessionID = strings.TrimSpace(entry.SessionID)
+	entry.ProjectID = strings.TrimSpace(entry.ProjectID)
+	entry.Carrier = normalizeCarrier(entry.Carrier)
+	if len(entry.Carriers) > 0 {
+		entry.Carriers = normalizeCarrierList(entry.Carriers)
+	}
+	return a.writeEntry(entry, false)
+}
+
+func (a *Log) writeEntry(entry Entry, durable bool) error {
 	line, err := frameEntry(entry)
 	if err != nil {
 		return err
@@ -464,4 +518,210 @@ func (a *Log) Recent(limit int) ([]Entry, error) {
 		}
 	}
 	return entries, nil
+}
+
+func normalizeCarrier(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func normalizeCarrierList(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, c := range raw {
+		if norm := normalizeCarrier(c); norm != "" {
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func entryCarriers(e Entry) []string {
+	combined := make([]string, 0, len(e.Carriers)+1)
+	if e.Carrier != "" {
+		combined = append(combined, e.Carrier)
+	}
+	combined = append(combined, e.Carriers...)
+	return normalizeCarrierList(combined)
+}
+
+func coactivationScopeKey(e Entry, index int) string {
+	sessionID := strings.TrimSpace(e.SessionID)
+	projectID := strings.TrimSpace(e.ProjectID)
+	switch {
+	case sessionID != "" && projectID != "":
+		return "project:" + projectID + ":session:" + sessionID
+	case sessionID != "":
+		return "session:" + sessionID
+	case projectID != "":
+		return "project:" + projectID
+	default:
+		return fmt.Sprintf("entry:%d", index)
+	}
+}
+
+// SummarizeCoactivation deterministically aggregates single-carrier and pairwise
+// carrier co-activation counts per session/project scope (or per entry when unscoped).
+// Distinct carrier pairs are counted once per scope with CarrierA < CarrierB.
+func SummarizeCoactivation(entries []Entry) CoactivationSummary {
+	summary := CoactivationSummary{
+		TotalEntries: len(entries),
+		Carriers:     []CarrierCount{},
+		Pairs:        []CarrierPairCount{},
+	}
+	scopeSets := make(map[string]map[string]struct{})
+	for i, e := range entries {
+		cs := entryCarriers(e)
+		if len(cs) == 0 {
+			continue
+		}
+		summary.CarrierEntries++
+		key := coactivationScopeKey(e, i)
+		set, ok := scopeSets[key]
+		if !ok {
+			set = make(map[string]struct{}, len(cs))
+			scopeSets[key] = set
+		}
+		for _, c := range cs {
+			set[c] = struct{}{}
+		}
+	}
+	summary.Scopes = len(scopeSets)
+
+	type carrierPair struct {
+		a string
+		b string
+	}
+	carrierCounts := make(map[string]int)
+	pairCounts := make(map[carrierPair]int)
+	for _, set := range scopeSets {
+		active := make([]string, 0, len(set))
+		for c := range set {
+			active = append(active, c)
+			carrierCounts[c]++
+		}
+		slices.Sort(active)
+		for i := 0; i < len(active); i++ {
+			for j := i + 1; j < len(active); j++ {
+				pairCounts[carrierPair{a: active[i], b: active[j]}]++
+			}
+		}
+	}
+
+	for c, count := range carrierCounts {
+		summary.Carriers = append(summary.Carriers, CarrierCount{Carrier: c, Count: count})
+	}
+	slices.SortFunc(summary.Carriers, func(a, b CarrierCount) int {
+		if d := cmp.Compare(b.Count, a.Count); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Carrier, b.Carrier)
+	})
+
+	for p, count := range pairCounts {
+		summary.Pairs = append(summary.Pairs, CarrierPairCount{
+			CarrierA: p.a,
+			CarrierB: p.b,
+			Count:    count,
+		})
+	}
+	slices.SortFunc(summary.Pairs, func(a, b CarrierPairCount) int {
+		if d := cmp.Compare(b.Count, a.Count); d != 0 {
+			return d
+		}
+		if d := cmp.Compare(a.CarrierA, b.CarrierA); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.CarrierB, b.CarrierB)
+	})
+	return summary
+}
+
+// SummarizeCoactivation reads the active audit log and its rotated .1 sibling
+// read-only and aggregates deterministic carrier co-activation counts.
+func (a *Log) SummarizeCoactivation() (CoactivationSummary, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return SummarizeCoactivationFile(a.path)
+}
+
+// SummarizeCoactivationFile reads path and its rotated .1 sibling read-only
+// (rejecting symlinks and non-0600 files) and returns deterministic carrier
+// co-activation counts. Missing files return an empty summary with a nil error.
+func SummarizeCoactivationFile(path string) (CoactivationSummary, error) {
+	var entries []Entry
+	skipped := 0
+	for _, p := range []string{path + ".1", path} {
+		fileEntries, fileSkipped, err := readVerifiedAuditFile(p)
+		if err != nil {
+			return CoactivationSummary{}, err
+		}
+		entries = append(entries, fileEntries...)
+		skipped += fileSkipped
+	}
+	summary := SummarizeCoactivation(entries)
+	summary.SkippedMalformed = skipped
+	return summary, nil
+}
+
+func readVerifiedAuditFile(path string) ([]Entry, int, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("audit: open %s: %w", path, err)
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("audit: stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		return nil, 0, errors.New("tool audit file must be a private regular file")
+	}
+
+	reader := bufio.NewReaderSize(file, auditScanBufferSize)
+	var entries []Entry
+	skipped := 0
+	for {
+		line, hasNewline, tooLong, readErr := readBoundedAuditLine(reader, maxAuditLineBytes)
+		if tooLong {
+			skipped++
+			if drainErr := discardUntilNewline(reader); drainErr != nil && !errors.Is(drainErr, io.EOF) {
+				return nil, 0, fmt.Errorf("audit: drain oversized line in %s: %w", path, drainErr)
+			}
+			continue
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, 0, fmt.Errorf("audit: read %s: %w", path, readErr)
+		}
+		if len(bytes.TrimSpace(line)) > 0 {
+			if entry, ok := VerifyLine(line); ok {
+				entries = append(entries, entry)
+			} else {
+				skipped++
+			}
+		}
+		if !hasNewline || errors.Is(readErr, io.EOF) {
+			break
+		}
+	}
+	return entries, skipped, nil
+}
+
+func discardUntilNewline(r *bufio.Reader) error {
+	for {
+		_, err := r.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return err
+	}
 }
