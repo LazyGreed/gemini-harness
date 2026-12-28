@@ -20,6 +20,7 @@ import (
 const (
 	maxCompactSkillDescriptionRunes      = 220
 	maxTightCompactSkillDescriptionRunes = 80
+	quarantinedSkillDescription          = "[redacted: quarantined]"
 )
 
 func compactSkillDescription(desc string, maxRunes int) string {
@@ -859,43 +860,56 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 		}
 	}
 
-	rows := make([]SkillSummary, 0, len(items))
-	counts := map[string]int{}
+	candidates := make([]SkillSummary, 0, len(items))
 	for _, item := range items {
 		if scopeFilter != "" && !strings.EqualFold(item.Scope, scopeFilter) {
 			continue
 		}
-		if query != "" &&
-			!strings.Contains(strings.ToLower(item.Name), query) &&
-			!strings.Contains(strings.ToLower(item.DirName), query) &&
-			!strings.Contains(strings.ToLower(item.Description), query) {
-			continue
-		}
-		counts[item.Scope]++
-		rows = append(rows, item)
+		candidates = append(candidates, item)
 	}
-	slices.SortFunc(rows, func(a, b SkillSummary) int { return strings.Compare(a.DirName, b.DirName) })
+	slices.SortFunc(candidates, func(a, b SkillSummary) int { return strings.Compare(a.DirName, b.DirName) })
+	rows := make([]SkillSummary, 0, len(candidates))
+	counts := map[string]int{}
 	quarantinedCount := 0
-	for i := range rows {
+	for _, item := range candidates {
 		if ws.m.quarantine != nil {
-			pin, evalErr := ws.evaluateSkillSummary(rows[i])
+			pin, evalErr := ws.evaluateSkillSummary(item)
 			if evalErr != nil {
-				warnings = append(warnings, fmt.Sprintf("quarantine evaluation failed for skill %q (%s): %v", rows[i].DirName, rows[i].Path, evalErr))
+				warnings = append(warnings, fmt.Sprintf("quarantine evaluation failed for skill %q (%s): %v", item.DirName, item.Path, evalErr))
 			} else {
-				rows[i].QuarantineState = pin.State
-				if pin.State.IsQuarantined() {
-					quarantinedCount++
-				}
+				item.QuarantineState = pin.State
 			}
 		}
-		if compact {
-			rows[i].Description = compactSkillDescription(rows[i].Description, maxTightCompactSkillDescriptionRunes)
-			rows[i].Path = ""
-			rows[i].Frontmatter = nil
-		} else if !full {
-			rows[i].Description = compactSkillDescription(rows[i].Description, maxCompactSkillDescriptionRunes)
-			rows[i].Frontmatter = nil
+		isQuarantined := item.QuarantineState.IsQuarantined()
+		if query != "" {
+			matches := strings.Contains(strings.ToLower(item.Name), query) ||
+				strings.Contains(strings.ToLower(item.DirName), query)
+			if !matches && !isQuarantined {
+				matches = strings.Contains(strings.ToLower(item.Description), query)
+			}
+			if !matches {
+				continue
+			}
 		}
+		counts[item.Scope]++
+		if isQuarantined {
+			quarantinedCount++
+			item.Description = quarantinedSkillDescription
+			item.Frontmatter = nil
+		}
+		if compact {
+			if !isQuarantined {
+				item.Description = compactSkillDescription(item.Description, maxTightCompactSkillDescriptionRunes)
+			}
+			item.Path = ""
+			item.Frontmatter = nil
+		} else if !full {
+			if !isQuarantined {
+				item.Description = compactSkillDescription(item.Description, maxCompactSkillDescriptionRunes)
+			}
+			item.Frontmatter = nil
+		}
+		rows = append(rows, item)
 	}
 	slices.SortFunc(invalid, func(a, b InvalidSkill) int {
 		if c := strings.Compare(a.DirName, b.DirName); c != 0 {
@@ -914,6 +928,10 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 		Warnings:         warnings,
 		InvalidSkills:    invalid,
 	}, nil
+}
+
+func skillCarrierFields(scope string) (carrier string, untrusted bool) {
+	return "skill", scope == "user" || scope == "package"
 }
 
 func readExternalSkillDir(dir, dirName, scope, source, act, file string, qStore *quarantine.Store) (SkillDetail, bool, error) {
@@ -961,17 +979,20 @@ func readExternalSkillDir(dir, dirName, scope, source, act, file string, qStore 
 	if meta.Frontmatter != nil {
 		fm = *meta.Frontmatter
 	}
+	carrier, untrusted := skillCarrierFields(meta.Scope)
 	return SkillDetail{
-		Name:        meta.Name,
-		DirName:     meta.DirName,
-		Description: meta.Description,
-		Scope:       meta.Scope,
-		Source:      meta.Source,
-		Path:        filepath.Join(dir, file),
-		Frontmatter: fm,
-		Content:     string(b),
-		References:  refs,
-		Warnings:    metaWarnings,
+		Name:            meta.Name,
+		DirName:         meta.DirName,
+		Description:     meta.Description,
+		Scope:           meta.Scope,
+		Source:          meta.Source,
+		Carrier:         carrier,
+		UntrustedSource: untrusted,
+		Path:            filepath.Join(dir, file),
+		Frontmatter:     fm,
+		Content:         string(b),
+		References:      refs,
+		Warnings:        metaWarnings,
 	}, true, nil
 }
 
@@ -1009,17 +1030,20 @@ func (ws workspaceService) readSkillFromRoot(sr skillRoot, name, act, file strin
 	if meta.Frontmatter != nil {
 		fm = *meta.Frontmatter
 	}
+	carrier, untrusted := skillCarrierFields(meta.Scope)
 	return SkillDetail{
-		Name:        meta.Name,
-		DirName:     meta.DirName,
-		Description: meta.Description,
-		Scope:       meta.Scope,
-		Source:      meta.Source,
-		Path:        filepath.Join(dir, file),
-		Frontmatter: fm,
-		Content:     content,
-		References:  refs,
-		Warnings:    metaWarnings,
+		Name:            meta.Name,
+		DirName:         meta.DirName,
+		Description:     meta.Description,
+		Scope:           meta.Scope,
+		Source:          meta.Source,
+		Carrier:         carrier,
+		UntrustedSource: untrusted,
+		Path:            filepath.Join(dir, file),
+		Frontmatter:     fm,
+		Content:         content,
+		References:      refs,
+		Warnings:        metaWarnings,
 	}, true, nil
 }
 

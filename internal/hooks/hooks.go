@@ -6,20 +6,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/LazyGreed/gemini-harness/internal/config"
 	"github.com/LazyGreed/gemini-harness/internal/hostpath"
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
-// MaxEditBackupBytes is the per-file size limit for pre-edit rollback snapshots.
-const MaxEditBackupBytes = 16 << 20
+const (
+	// MaxEditBackupBytes is the per-file size limit for pre-edit rollback snapshots.
+	MaxEditBackupBytes   = 16 << 20
+	maxHookContractBytes = 256 << 10
+	hookContractRelPath  = ".harness/hooks.toml"
+)
 
 // Rule defines a declarative on_edit or on_commit shell hook.
 type Rule struct {
@@ -98,6 +106,110 @@ func Load(workspaceRoot string) (Config, bool, error) {
 		}
 	}
 	return cfg, true, nil
+}
+
+// BuildContractSnapshot builds a deterministic RFC-0010 ContractSnapshot for
+// .harness/hooks.toml under workspaceRoot without enabling quarantine checks by
+// default. Returns exists=false when the hooks config file does not exist.
+func BuildContractSnapshot(workspaceRoot, key, source string) (quarantine.ContractSnapshot, bool, error) {
+	if strings.TrimSpace(workspaceRoot) == "" || strings.ContainsRune(workspaceRoot, 0) {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("%w: workspace root is required", safefs.ErrInvalidPath)
+	}
+	rootFS, err := safefs.OpenRoot(workspaceRoot)
+	if err != nil {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("open workspace root %q: %w", workspaceRoot, err)
+	}
+	defer rootFS.Close()
+
+	hInfo, err := rootFS.Lstat(".harness")
+	if errors.Is(err, os.ErrNotExist) {
+		return quarantine.ContractSnapshot{}, false, nil
+	}
+	if err != nil {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("inspect .harness: %w", err)
+	}
+	if hInfo.Mode()&os.ModeSymlink != 0 || !hInfo.IsDir() {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("invalid .harness directory for hook contract")
+	}
+
+	rootDir, err := rootFS.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("open workspace dir: %w", err)
+	}
+	defer rootDir.Close()
+
+	hDir, err := safefs.OpenDirUnder(rootDir, ".harness", false, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return quarantine.ContractSnapshot{}, false, nil
+	}
+	if err != nil {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("open .harness dir: %w", err)
+	}
+	defer hDir.Close()
+
+	f, err := safefs.OpenAtNoFollow(hDir, "hooks.toml", syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return quarantine.ContractSnapshot{}, false, nil
+	}
+	if err != nil {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("open %s: %w", hookContractRelPath, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("stat %s: %w", hookContractRelPath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("expected regular file: %s", hookContractRelPath)
+	}
+	if fi.Size() > maxHookContractBytes {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("%s exceeds %d bytes", hookContractRelPath, maxHookContractBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxHookContractBytes+1))
+	if err != nil {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("read %s: %w", hookContractRelPath, err)
+	}
+	if int64(len(raw)) > maxHookContractBytes {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("%s exceeds %d bytes", hookContractRelPath, maxHookContractBytes)
+	}
+	if !utf8.Valid(raw) {
+		return quarantine.ContractSnapshot{}, false, fmt.Errorf("expected UTF-8 text: %s", hookContractRelPath)
+	}
+
+	snapKey := strings.TrimSpace(key)
+	if snapKey == "" {
+		snapKey = hookContractRelPath
+	}
+	normSource := hookContractRelPath
+	if trimmed := strings.TrimSpace(source); trimmed != "" {
+		normSource = filepath.ToSlash(filepath.Clean(trimmed))
+	}
+	return quarantine.ContractSnapshot{
+		Kind:    quarantine.KindHook,
+		Key:     snapKey,
+		Source:  normSource,
+		Name:    "hooks.toml",
+		Content: string(raw),
+	}, true, nil
+}
+
+// EvaluateContract builds the canonical contract snapshot for .harness/hooks.toml
+// and evaluates it against store. This helper is opt-in and does not alter default
+// hook loading or execution behavior.
+func EvaluateContract(store *quarantine.Store, workspaceRoot string) (quarantine.ContractPin, bool, error) {
+	if store == nil {
+		return quarantine.ContractPin{}, false, errors.New("quarantine store is required")
+	}
+	snap, exists, err := BuildContractSnapshot(workspaceRoot, "", "")
+	if !exists || err != nil {
+		return quarantine.ContractPin{}, exists, err
+	}
+	pin, err := store.Evaluate(snap)
+	if err != nil {
+		return quarantine.ContractPin{}, true, err
+	}
+	return pin, true, nil
 }
 
 func hasBlockingOnEditConfig(hcfg Config) bool {

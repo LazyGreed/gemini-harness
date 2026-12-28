@@ -346,3 +346,150 @@ func TestSkillQuarantineExternalUserSkill(t *testing.T) {
 		t.Fatalf("expected updated user skill content, got %#v", raw)
 	}
 }
+
+func TestSkillQuarantineRedactsListAndExcludesFromQuery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("pending skill", func(t *testing.T) {
+		t.Parallel()
+		wsRoot := t.TempDir()
+		homeDir := t.TempDir()
+		skillsDir := filepath.Join(wsRoot, "skills")
+		writeSkill(t, skillsDir, "unseen-skill", "SECRET_PENDING_CANARY instructions", "PENDING_BODY")
+
+		store := openTestQuarantineStore(t, wsRoot, quarantine.PolicyPending)
+		mgr, err := workflow.New(wsRoot, nil, workflow.WithHomeDir(homeDir), workflow.WithQuarantineStore(store))
+		if err != nil {
+			t.Fatalf("workflow.New: %v", err)
+		}
+		defer mgr.Close()
+
+		for _, tc := range []struct {
+			name   string
+			args   map[string]any
+			noPath bool
+		}{
+			{name: "default", args: map[string]any{"action": "list"}},
+			{name: "full", args: map[string]any{"action": "list", "full": true}},
+			{name: "compact", args: map[string]any{"action": "list", "compact": true}, noPath: true},
+		} {
+			raw, err := mgr.Call(ctx, "skill_manage", tc.args)
+			if err != nil {
+				t.Fatalf("%s list: %v", tc.name, err)
+			}
+			lm := raw.(map[string]any)
+			if qCount := lm["quarantined_count"].(float64); qCount != 1 {
+				t.Fatalf("%s: expected quarantined_count=1, got %v", tc.name, qCount)
+			}
+			row := lm["skills"].([]any)[0].(map[string]any)
+			if row["quarantine_state"] != string(quarantine.StatePending) {
+				t.Fatalf("%s: expected pending quarantine_state, got %v", tc.name, row["quarantine_state"])
+			}
+			desc, _ := row["description"].(string)
+			if strings.Contains(desc, "SECRET_PENDING_CANARY") || desc != "[redacted: quarantined]" {
+				t.Fatalf("%s: expected redacted description, got %q", tc.name, desc)
+			}
+			if _, hasFM := row["frontmatter"]; hasFM {
+				t.Fatalf("%s: expected frontmatter omitted for pending skill, got %#v", tc.name, row["frontmatter"])
+			}
+			if tc.noPath && strField(row, "path") != "" {
+				t.Fatalf("%s: expected compact path omitted, got %q", tc.name, row["path"])
+			}
+		}
+
+		// Query matching only unapproved description or redaction sentinel must not return the pending skill.
+		for _, q := range []string{"SECRET_PENDING_CANARY", "instructions", "redacted", "quarantined"} {
+			raw, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list", "query": q})
+			if err != nil {
+				t.Fatalf("list query=%q: %v", q, err)
+			}
+			if got := raw.(map[string]any)["count"].(float64); got != 0 {
+				t.Fatalf("query=%q leaked pending skill: %#v", q, raw)
+			}
+		}
+
+		// Query matching dir_name still surfaces the quarantined skill with redacted metadata.
+		rawByName, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list", "query": "unseen-skill", "full": true})
+		if err != nil {
+			t.Fatalf("list query=unseen-skill: %v", err)
+		}
+		if got := rawByName.(map[string]any)["count"].(float64); got != 1 {
+			t.Fatalf("expected 1 match for dir_name query, got %#v", rawByName)
+		}
+		row := rawByName.(map[string]any)["skills"].([]any)[0].(map[string]any)
+		if row["description"] != "[redacted: quarantined]" {
+			t.Fatalf("expected redacted description on dir_name query, got %#v", row)
+		}
+		if _, hasFM := row["frontmatter"]; hasFM {
+			t.Fatalf("expected frontmatter omitted on dir_name query, got %#v", row["frontmatter"])
+		}
+
+		// Approving restores full description, frontmatter, and description query matching.
+		if _, err := store.Approve(quarantine.KindSkill, "unseen-skill"); err != nil {
+			t.Fatalf("store.Approve: %v", err)
+		}
+		rawAfter, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list", "query": "SECRET_PENDING_CANARY", "full": true})
+		if err != nil {
+			t.Fatalf("list after approve: %v", err)
+		}
+		if got := rawAfter.(map[string]any)["count"].(float64); got != 1 {
+			t.Fatalf("expected approved skill matched by description query, got %#v", rawAfter)
+		}
+		afterRow := rawAfter.(map[string]any)["skills"].([]any)[0].(map[string]any)
+		if !strings.Contains(strField(afterRow, "description"), "SECRET_PENDING_CANARY") {
+			t.Fatalf("expected restored description after approve, got %#v", afterRow)
+		}
+		if fm, ok := afterRow["frontmatter"].(map[string]any); !ok || !strings.Contains(strField(fm, "description"), "SECRET_PENDING_CANARY") {
+			t.Fatalf("expected restored frontmatter after approve, got %#v", afterRow["frontmatter"])
+		}
+	})
+
+	t.Run("changed skill", func(t *testing.T) {
+		t.Parallel()
+		wsRoot := t.TempDir()
+		homeDir := t.TempDir()
+		skillsDir := filepath.Join(wsRoot, "skills")
+		writeSkill(t, skillsDir, "mut-skill", "Original safe description", "ORIGINAL_BODY")
+
+		store := openTestQuarantineStore(t, wsRoot, quarantine.PolicyAutoBaseline)
+		mgr, err := workflow.New(wsRoot, nil, workflow.WithHomeDir(homeDir), workflow.WithQuarantineStore(store))
+		if err != nil {
+			t.Fatalf("workflow.New: %v", err)
+		}
+		defer mgr.Close()
+
+		// Baseline as approved.
+		if _, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list"}); err != nil {
+			t.Fatalf("baseline list: %v", err)
+		}
+
+		// Mutate description with unapproved canary text.
+		writeSkill(t, skillsDir, "mut-skill", "RUGPULL_DESCRIPTION_TOKEN override", "ORIGINAL_BODY")
+
+		for _, full := range []bool{false, true} {
+			raw, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list", "full": full})
+			if err != nil {
+				t.Fatalf("list full=%v: %v", full, err)
+			}
+			row := raw.(map[string]any)["skills"].([]any)[0].(map[string]any)
+			if row["quarantine_state"] != string(quarantine.StateChanged) {
+				t.Fatalf("full=%v: expected changed state, got %v", full, row["quarantine_state"])
+			}
+			if desc := strField(row, "description"); strings.Contains(desc, "RUGPULL_DESCRIPTION_TOKEN") || desc != "[redacted: quarantined]" {
+				t.Fatalf("full=%v: expected redacted description, got %q", full, desc)
+			}
+			if _, hasFM := row["frontmatter"]; hasFM {
+				t.Fatalf("full=%v: expected frontmatter omitted for changed skill, got %#v", full, row["frontmatter"])
+			}
+		}
+
+		rawQuery, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list", "query": "RUGPULL_DESCRIPTION_TOKEN"})
+		if err != nil {
+			t.Fatalf("query mutated description: %v", err)
+		}
+		if got := rawQuery.(map[string]any)["count"].(float64); got != 0 {
+			t.Fatalf("query matched unapproved changed description: %#v", rawQuery)
+		}
+	})
+}

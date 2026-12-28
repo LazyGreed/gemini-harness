@@ -23,12 +23,14 @@ const (
 	KindPiTool    ContractKind = "pi_tool"
 	KindPiCommand ContractKind = "pi_command"
 	KindSkill     ContractKind = "skill"
+	KindGuidance  ContractKind = "guidance"
+	KindHook      ContractKind = "hook"
 )
 
 // Valid reports whether k is a supported ContractKind.
 func (k ContractKind) Valid() bool {
 	switch k {
-	case KindPiTool, KindPiCommand, KindSkill:
+	case KindPiTool, KindPiCommand, KindSkill, KindGuidance, KindHook:
 		return true
 	default:
 		return false
@@ -77,7 +79,7 @@ func (p FirstSeenPolicy) Valid() bool {
 	}
 }
 
-// ContractSnapshot captures the hashable definition of a tool, command, or skill.
+// ContractSnapshot captures the hashable definition of a tool, command, skill, guidance file, or hook config.
 type ContractSnapshot struct {
 	Kind        ContractKind      `json:"kind"`
 	Key         string            `json:"key"`

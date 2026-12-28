@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/workflow"
 	"github.com/LazyGreed/gemini-harness/test/testutil"
 )
@@ -783,5 +784,169 @@ func TestSkillManageListQueryScopeAndCompact(t *testing.T) {
 	}
 	if p := strField(guard, "path"); p != "" {
 		t.Fatalf("expected compact skill_list to omit path, got %q", p)
+	}
+}
+
+func TestGuidanceOptInContractPinningAndDefaultUnchanged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, _, _ := fixture(t)
+
+	testutil.WriteFile(t, filepath.Join(root, "AGENTS.md"), "# Root AGENTS v1\n")
+	testutil.WriteFile(t, filepath.Join(root, "GEMINI.md"), "# Root GEMINI v1\n")
+	testutil.WriteFile(t, filepath.Join(root, "src", "nested", "AGENTS.md"), "# Nested AGENTS v1\n")
+
+	store := openTestQuarantineStore(t, root, quarantine.PolicyAutoBaseline)
+	m := startWithOptions(t, root, nil, workflow.WithHomeDir(home), workflow.WithQuarantineStore(store))
+
+	// Default workspace_bootstrap must remain unchanged and must not create KindGuidance pins.
+	boot := call(t, m, "workspace_bootstrap", map[string]any{})
+	if !strings.Contains(strField(getRow(boot, "effective_context"), "merged_content"), "Root AGENTS v1") {
+		t.Fatalf("expected Root AGENTS v1 in effective_context, got %v", boot["effective_context"])
+	}
+	if pins := store.List(quarantine.KindGuidance, false); len(pins) != 0 {
+		t.Fatalf("expected default bootstrap not to pin guidance, got %+v", pins)
+	}
+
+	// Opt-in EvaluateWorkspaceGuidance pins existing root guidance files in order.
+	pins, err := workflow.EvaluateWorkspaceGuidance(store, root)
+	if err != nil {
+		t.Fatalf("EvaluateWorkspaceGuidance: %v", err)
+	}
+	if len(pins) != 2 || pins[0].Key != "AGENTS.md" || pins[1].Key != "GEMINI.md" {
+		t.Fatalf("expected AGENTS.md and GEMINI.md pins, got %+v", pins)
+	}
+	if pins[0].Kind != quarantine.KindGuidance || pins[0].State != quarantine.StateApproved || pins[1].State != quarantine.StateApproved {
+		t.Fatalf("unexpected guidance pin states: %+v", pins)
+	}
+
+	// Mutating AGENTS.md leaves default bootstrap working, while opt-in evaluation detects StateChanged.
+	testutil.WriteFile(t, filepath.Join(root, "AGENTS.md"), "# Root AGENTS mutated\n")
+	boot2 := call(t, m, "workspace_bootstrap", map[string]any{})
+	if !strings.Contains(strField(getRow(boot2, "effective_context"), "merged_content"), "Root AGENTS mutated") {
+		t.Fatalf("expected default bootstrap to remain unchanged on mutated guidance, got %v", boot2["effective_context"])
+	}
+	pins2, err := workflow.EvaluateWorkspaceGuidance(store, root)
+	if err != nil {
+		t.Fatalf("EvaluateWorkspaceGuidance after mutation: %v", err)
+	}
+	if pins2[0].State != quarantine.StateChanged || pins2[1].State != quarantine.StateApproved {
+		t.Fatalf("expected AGENTS.md changed and GEMINI.md approved, got %+v", pins2)
+	}
+
+	// Nested guidance opt-in evaluation under PolicyPending.
+	pendingStore, err := quarantine.OpenStore(filepath.Join(t.TempDir(), "pending.json"), quarantine.PolicyPending)
+	if err != nil {
+		t.Fatalf("OpenStore pending: %v", err)
+	}
+	nestedPin, err := workflow.EvaluateGuidanceContract(pendingStore, root, "src/nested/AGENTS.md", "", "")
+	if err != nil {
+		t.Fatalf("EvaluateGuidanceContract nested: %v", err)
+	}
+	if nestedPin.Kind != quarantine.KindGuidance || nestedPin.Key != "src/nested/AGENTS.md" || nestedPin.State != quarantine.StatePending {
+		t.Fatalf("unexpected nested guidance pin: %+v", nestedPin)
+	}
+	if _, err := pendingStore.Approve(quarantine.KindGuidance, "src/nested/AGENTS.md"); err != nil {
+		t.Fatalf("Approve nested guidance: %v", err)
+	}
+	approvedNested, err := workflow.EvaluateGuidanceContract(pendingStore, root, "src/nested/AGENTS.md", "", "")
+	if err != nil || approvedNested.State != quarantine.StateApproved {
+		t.Fatalf("expected approved nested guidance, got pin=%+v err=%v", approvedNested, err)
+	}
+
+	// Invalid guidance filename, traversal, protected segment, and symlinks must be rejected.
+	testutil.WriteFile(t, filepath.Join(root, "NOTES.md"), "not guidance\n")
+	if _, err := workflow.BuildGuidanceSnapshot(root, "NOTES.md", "", ""); err == nil {
+		t.Fatal("expected unsupported guidance filename error")
+	}
+	if _, err := workflow.BuildGuidanceSnapshot(root, "../AGENTS.md", "", ""); err == nil {
+		t.Fatal("expected non-local guidance path error")
+	}
+	if _, err := workflow.BuildGuidanceSnapshot(root, ".harness/AGENTS.md", "", ""); err == nil {
+		t.Fatal("expected protected segment error")
+	}
+	outside := filepath.Join(t.TempDir(), "AGENTS.md")
+	testutil.WriteFile(t, outside, "outside\n")
+	if err := os.Symlink(outside, filepath.Join(root, "CLAUDE.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workflow.BuildGuidanceSnapshot(root, "CLAUDE.md", "", ""); err == nil {
+		t.Fatal("expected symlink rejection for CLAUDE.md")
+	}
+}
+
+func TestCarrierProvenanceFramingOnSkillsAndNestedGuidance(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, repo, _ := fixture(t)
+
+	testutil.WriteFile(t, filepath.Join(repo, "AGENTS.md"), "# Project Root Guidance\n")
+	testutil.WriteFile(t, filepath.Join(repo, "src", "nested", "AGENTS.md"), "# Nested Guidance\n")
+	testutil.WriteFile(t, filepath.Join(repo, "src", "nested", "app.go"), "package nested\n")
+
+	writeSkill(t, filepath.Join(repo, "skills"), "proj-skill", "project skill", "PROJ_BODY")
+	writeSkill(t, filepath.Join(root, "skills"), "ws-skill", "workspace skill", "WS_BODY")
+	writeSkill(t, filepath.Join(home, ".agents", "skills"), "user-skill", "user skill", "USER_BODY")
+	pkgSkillDir := filepath.Join(home, ".pi", "packages", "third-party-pkg", "skills")
+	writeSkill(t, pkgSkillDir, "pkg-skill", "package skill", "PKG_BODY")
+
+	m := startWithOptions(t, root, nil, workflow.WithHomeDir(home))
+	call(t, m, "project_manage", map[string]any{"action": "upsert", "project_id": "p", "name": "Project", "root_path": "p"})
+
+	// User and package skills carry untrusted_source=true.
+	for _, name := range []string{"user-skill", "pkg-skill"} {
+		detail := call(t, m, "skill_manage", map[string]any{"action": "read", "project_id": "p", "name": name})
+		if strField(detail, "carrier") != "skill" {
+			t.Fatalf("%s: expected carrier=skill, got %#v", name, detail)
+		}
+		if detail["untrusted_source"] != true {
+			t.Fatalf("%s: expected untrusted_source=true, got %#v", name, detail)
+		}
+	}
+
+	// Workspace and project skills keep carrier=skill and omit untrusted_source.
+	for _, name := range []string{"ws-skill", "proj-skill"} {
+		detail := call(t, m, "skill_manage", map[string]any{"action": "read", "project_id": "p", "name": name})
+		if strField(detail, "carrier") != "skill" {
+			t.Fatalf("%s: expected carrier=skill, got %#v", name, detail)
+		}
+		if _, hasUntrusted := detail["untrusted_source"]; hasUntrusted {
+			t.Fatalf("%s: expected untrusted_source omitted for repo-local skill, got %#v", name, detail)
+		}
+	}
+
+	// Nested guidance carries carrier=guidance and untrusted_source=true; root guidance omits untrusted_source.
+	boot := call(t, m, "workspace_bootstrap", map[string]any{"project_id": "p", "path": "src/nested/app.go"})
+	nested := boot["nested_guidance"].([]any)
+	if len(nested) != 1 {
+		t.Fatalf("expected 1 nested_guidance doc, got %#v", nested)
+	}
+	nRow := nested[0].(map[string]any)
+	if strField(nRow, "carrier") != "guidance" || nRow["untrusted_source"] != true {
+		t.Fatalf("expected nested_guidance carrier=guidance untrusted_source=true, got %#v", nRow)
+	}
+
+	pathDocs := boot["path_guidance"].([]any)
+	if len(pathDocs) != 2 {
+		t.Fatalf("expected 2 path_guidance docs, got %#v", pathDocs)
+	}
+	rootDoc := pathDocs[0].(map[string]any)
+	nestedPathDoc := pathDocs[1].(map[string]any)
+	if strField(rootDoc, "carrier") != "guidance" {
+		t.Fatalf("expected root path_guidance carrier=guidance, got %#v", rootDoc)
+	}
+	if _, hasUntrusted := rootDoc["untrusted_source"]; hasUntrusted {
+		t.Fatalf("expected root path_guidance to omit untrusted_source, got %#v", rootDoc)
+	}
+	if strField(nestedPathDoc, "carrier") != "guidance" || nestedPathDoc["untrusted_source"] != true {
+		t.Fatalf("expected nested path_guidance carrier=guidance untrusted_source=true, got %#v", nestedPathDoc)
+	}
+
+	directDocs, err := m.GuidanceForPath("p", "src/nested/app.go")
+	if err != nil {
+		t.Fatalf("GuidanceForPath: %v", err)
+	}
+	if len(directDocs) != 2 || directDocs[0].Carrier != "guidance" || directDocs[0].UntrustedSource || directDocs[1].Carrier != "guidance" || !directDocs[1].UntrustedSource {
+		t.Fatalf("unexpected GuidanceForPath provenance fields: %+v", directDocs)
 	}
 }

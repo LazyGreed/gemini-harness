@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
+	"github.com/LazyGreed/gemini-harness/internal/quarantine"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -130,11 +132,13 @@ func (ws workspaceService) discoverNestedGuidance(root string, skipDirs map[stri
 				}
 				totalBytes += len(content)
 				doc := NestedGuidanceDocument{
-					Dir:       filepath.ToSlash(relDir),
-					Name:      name,
-					Path:      filepath.ToSlash(wsPath),
-					Scope:     scope,
-					SizeBytes: len(content),
+					Dir:             filepath.ToSlash(relDir),
+					Name:            name,
+					Path:            filepath.ToSlash(wsPath),
+					Scope:           scope,
+					Carrier:         "guidance",
+					UntrustedSource: true,
+					SizeBytes:       len(content),
 				}
 				if includeContent {
 					doc.Content = content
@@ -284,12 +288,14 @@ func (ws workspaceService) guidanceForPath(root, targetPath string) ([]NestedGui
 				continue
 			}
 			docs = append(docs, NestedGuidanceDocument{
-				Dir:       filepath.ToSlash(dir),
-				Name:      name,
-				Path:      filepath.ToSlash(filePath),
-				Scope:     scope,
-				SizeBytes: len(content),
-				Content:   content,
+				Dir:             filepath.ToSlash(dir),
+				Name:            name,
+				Path:            filepath.ToSlash(filePath),
+				Scope:           scope,
+				Carrier:         "guidance",
+				UntrustedSource: dir != ".",
+				SizeBytes:       len(content),
+				Content:         content,
 			})
 		}
 	}
@@ -365,4 +371,97 @@ func ancestorDirs(relDir string) []string {
 		out = append(out, prefix)
 	}
 	return out
+}
+
+// BuildGuidanceSnapshot builds a deterministic RFC-0010 ContractSnapshot for a
+// standing guidance file (AGENTS.md, GEMINI.md, or CLAUDE.md) under
+// workspaceRoot without changing default guidance loading behavior.
+func BuildGuidanceSnapshot(workspaceRoot, relPath, key, source string) (quarantine.ContractSnapshot, error) {
+	if strings.TrimSpace(workspaceRoot) == "" || strings.ContainsRune(workspaceRoot, 0) {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("%w: workspace root is required", safefs.ErrInvalidPath)
+	}
+	rawRel := strings.TrimSpace(relPath)
+	if rawRel == "" || strings.ContainsRune(rawRel, 0) {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("%w: guidance path is required", safefs.ErrInvalidPath)
+	}
+	cleaned := filepath.Clean(rawRel)
+	if !filepath.IsLocal(cleaned) {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("guidance path must be local to workspace root: %q", relPath)
+	}
+	if seg, restricted := safefs.HasProtectedSegment(cleaned, ".wt"); restricted {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("restricted guidance path segment %q: %q", seg, relPath)
+	}
+	base := filepath.Base(cleaned)
+	if !slices.Contains(guidanceFilenames, base) {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("unsupported guidance filename %q (expected AGENTS.md, GEMINI.md, or CLAUDE.md)", base)
+	}
+
+	rootFS, err := safefs.OpenRoot(workspaceRoot)
+	if err != nil {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("open workspace root %q: %w", workspaceRoot, err)
+	}
+	defer rootFS.Close()
+
+	if err := noSymlinksInRoot(rootFS, cleaned); err != nil {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("guidance path symlink check %q: %w", relPath, err)
+	}
+	raw, err := readFileNoFollowInRoot(rootFS, cleaned, maxContextFile)
+	if err != nil {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("read guidance contract %s: %w", cleaned, err)
+	}
+	if !utf8.Valid(raw) {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("expected UTF-8 text: %s", cleaned)
+	}
+
+	normRel := filepath.ToSlash(cleaned)
+	snapKey := strings.TrimSpace(key)
+	if snapKey == "" {
+		snapKey = normRel
+	}
+	normSource := normRel
+	if trimmed := strings.TrimSpace(source); trimmed != "" {
+		normSource = filepath.ToSlash(filepath.Clean(trimmed))
+	}
+	return quarantine.ContractSnapshot{
+		Kind:    quarantine.KindGuidance,
+		Key:     snapKey,
+		Source:  normSource,
+		Name:    base,
+		Content: string(raw),
+	}, nil
+}
+
+// EvaluateGuidanceContract builds a canonical contract snapshot for relPath
+// under workspaceRoot and evaluates it against store. This helper is opt-in and
+// does not alter default guidance loading.
+func EvaluateGuidanceContract(store *quarantine.Store, workspaceRoot, relPath, key, source string) (quarantine.ContractPin, error) {
+	if store == nil {
+		return quarantine.ContractPin{}, errors.New("quarantine store is required")
+	}
+	snap, err := BuildGuidanceSnapshot(workspaceRoot, relPath, key, source)
+	if err != nil {
+		return quarantine.ContractPin{}, err
+	}
+	return store.Evaluate(snap)
+}
+
+// EvaluateWorkspaceGuidance evaluates existing root-level standing guidance
+// files (AGENTS.md, GEMINI.md, CLAUDE.md) under workspaceRoot against store in
+// deterministic precedence order. This helper is opt-in and skips missing files.
+func EvaluateWorkspaceGuidance(store *quarantine.Store, workspaceRoot string) ([]quarantine.ContractPin, error) {
+	if store == nil {
+		return nil, errors.New("quarantine store is required")
+	}
+	var pins []quarantine.ContractPin
+	for _, name := range guidanceFilenames {
+		pin, err := EvaluateGuidanceContract(store, workspaceRoot, name, name, name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		pins = append(pins, pin)
+	}
+	return pins, nil
 }

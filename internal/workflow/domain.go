@@ -550,26 +550,28 @@ type BootstrapStateSummary struct {
 }
 
 type NestedGuidanceDocument struct {
-	Dir       string `json:"dir"`
-	Name      string `json:"name"`
-	Path      string `json:"path"`
-	Scope     string `json:"scope"`
-	SizeBytes int    `json:"size_bytes,omitempty"`
-	Content   string `json:"content,omitempty"`
+	Dir             string `json:"dir"`
+	Name            string `json:"name"`
+	Path            string `json:"path"`
+	Scope           string `json:"scope"`
+	Carrier         string `json:"carrier,omitempty"`
+	UntrustedSource bool   `json:"untrusted_source,omitempty"`
+	SizeBytes       int    `json:"size_bytes,omitempty"`
+	Content         string `json:"content,omitempty"`
 }
 
 type BootstrapReport struct {
-	OK                bool                       `json:"ok"`
-	WorkspaceRoot     string                     `json:"workspace_root"`
-	ProjectID         string                     `json:"project_id"`
-	ProjectDir        string                     `json:"project_dir"`
-	EffectiveContext  EffectiveContext           `json:"effective_context"`
-	NestedGuidance    []NestedGuidanceDocument   `json:"nested_guidance,omitempty"`
-	PathGuidance      []NestedGuidanceDocument   `json:"path_guidance,omitempty"`
-	State             BootstrapStateSummary      `json:"state"`
+	OK                bool                     `json:"ok"`
+	WorkspaceRoot     string                   `json:"workspace_root"`
+	ProjectID         string                   `json:"project_id"`
+	ProjectDir        string                   `json:"project_dir"`
+	EffectiveContext  EffectiveContext         `json:"effective_context"`
+	NestedGuidance    []NestedGuidanceDocument `json:"nested_guidance,omitempty"`
+	PathGuidance      []NestedGuidanceDocument `json:"path_guidance,omitempty"`
+	State             BootstrapStateSummary    `json:"state"`
 	Skills            []SkillSummary           `json:"skills,omitempty"`
 	SkillCount        int                      `json:"skill_count,omitempty"`
-	LegacyQuarantined []string                   `json:"legacy_quarantined"`
+	LegacyQuarantined []string                 `json:"legacy_quarantined"`
 }
 
 type SkillFrontmatter struct {
@@ -618,16 +620,18 @@ type SkillQuarantineStatusReport struct {
 }
 
 type SkillDetail struct {
-	Name        string           `json:"name"`
-	DirName     string           `json:"dir_name"`
-	Description string           `json:"description"`
-	Scope       string           `json:"scope"`
-	Source      string           `json:"source,omitempty"`
-	Path        string           `json:"path"`
-	Frontmatter SkillFrontmatter `json:"frontmatter"`
-	Content     string           `json:"content"`
-	References  []string         `json:"references,omitempty"`
-	Warnings    []string         `json:"warnings,omitempty"`
+	Name            string           `json:"name"`
+	DirName         string           `json:"dir_name"`
+	Description     string           `json:"description"`
+	Scope           string           `json:"scope"`
+	Source          string           `json:"source,omitempty"`
+	Carrier         string           `json:"carrier,omitempty"`
+	UntrustedSource bool             `json:"untrusted_source,omitempty"`
+	Path            string           `json:"path"`
+	Frontmatter     SkillFrontmatter `json:"frontmatter"`
+	Content         string           `json:"content"`
+	References      []string         `json:"references,omitempty"`
+	Warnings        []string         `json:"warnings,omitempty"`
 }
 
 type SkillRemovalResult struct {
