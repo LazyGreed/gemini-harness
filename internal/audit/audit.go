@@ -468,7 +468,10 @@ func readBoundedAuditLine(r *bufio.Reader, maxBytes int) (line []byte, hasNewlin
 			continue
 		}
 		if len(line)+len(frag) > maxBytes {
-			return nil, false, true, nil
+			if readErr == nil {
+				return nil, true, true, nil
+			}
+			return nil, false, true, readErr
 		}
 		if len(frag) > 0 {
 			line = append(line, frag...)
@@ -694,8 +697,18 @@ func readVerifiedAuditFile(path string) ([]Entry, int, error) {
 		line, hasNewline, tooLong, readErr := readBoundedAuditLine(reader, maxAuditLineBytes)
 		if tooLong {
 			skipped++
-			if drainErr := discardUntilNewline(reader); drainErr != nil && !errors.Is(drainErr, io.EOF) {
-				return nil, 0, fmt.Errorf("audit: drain oversized line in %s: %w", path, drainErr)
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				return nil, 0, fmt.Errorf("audit: read %s: %w", path, readErr)
+			}
+			if !hasNewline {
+				if drainErr := discardUntilNewline(reader); errors.Is(drainErr, io.EOF) {
+					break
+				} else if drainErr != nil {
+					return nil, 0, fmt.Errorf("audit: drain oversized line in %s: %w", path, drainErr)
+				}
 			}
 			continue
 		}

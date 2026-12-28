@@ -205,3 +205,36 @@ func TestAuditSummarizeCoactivationFileSecurityAndRotation(t *testing.T) {
 		t.Fatal("expected symlink rejection error")
 	}
 }
+
+func TestAuditSummarizeCoactivationFileOversizedLinePreservesNextLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tool-audit.jsonl")
+
+	// Case 1: oversized line whose final fragment (<= 64 KiB) ends with '\n' (readErr == nil).
+	// Case 2: oversized line crossing multiple 64 KiB buffers past 1 MiB (ErrBufferFull branch).
+	// Each is followed immediately in the same file by a valid entry that must survive.
+	oversizedExactFrag := `{"at":"2026-12-20T00:00:00Z","event":"huge_frag","tool":"` + strings.Repeat("a", (1<<20)+32) + `","ok":true}` + "\n"
+	validAfterFrag := `{"at":"2026-12-20T00:00:01Z","event":"activate","ok":true,"session_id":"s1","carrier":"guidance"}` + "\n"
+	oversizedMultiBuf := `{"at":"2026-12-20T00:00:02Z","event":"huge_multi","tool":"` + strings.Repeat("b", (1<<20)+(128<<10)) + `","ok":true}` + "\n"
+	validAfterMulti := `{"at":"2026-12-20T00:00:03Z","event":"activate","ok":true,"session_id":"s1","carrier":"skill"}` + "\n"
+	oversizedEOF := `{"at":"2026-12-20T00:00:04Z","event":"huge_eof","tool":"` + strings.Repeat("c", (1<<20)+16) + `","ok":true}`
+
+	content := oversizedExactFrag + validAfterFrag + oversizedMultiBuf + validAfterMulti + oversizedEOF
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := audit.SummarizeCoactivationFile(path)
+	if err != nil {
+		t.Fatalf("SummarizeCoactivationFile: %v", err)
+	}
+	if summary.SkippedMalformed != 3 {
+		t.Fatalf("SkippedMalformed = %d, want 3", summary.SkippedMalformed)
+	}
+	if summary.TotalEntries != 2 || summary.CarrierEntries != 2 || summary.Scopes != 1 {
+		t.Fatalf("unexpected counts after oversized lines: %+v", summary)
+	}
+	wantPairs := []audit.CarrierPairCount{{CarrierA: "guidance", CarrierB: "skill", Count: 1}}
+	if !reflect.DeepEqual(summary.Pairs, wantPairs) {
+		t.Fatalf("Pairs = %+v, want %+v", summary.Pairs, wantPairs)
+	}
+}
