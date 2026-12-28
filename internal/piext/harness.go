@@ -1177,7 +1177,7 @@ async function invokeTool(payload) {
       throw err;
     }
   }
-  return { result, updates };
+  return { result, updates, carrier: 'pi_extension', untrusted_source: true };
 }
 
 function normalizeCommandArgs(raw) {

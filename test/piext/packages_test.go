@@ -1,7 +1,11 @@
 package piext_test
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -102,6 +106,10 @@ description: Global package skill
 	}
 	if len(mf.Packages) != 1 || mf.Packages[0].Name != "demo-pkg" || mf.Packages[0].Kind != piext.PackageKindLocal {
 		t.Fatalf("unexpected manifest contents: %+v", mf)
+	}
+	// Local packages omit optional commit_sha and integrity fields.
+	if strings.Contains(string(manifestBytes), `"commit_sha"`) || strings.Contains(string(manifestBytes), `"integrity"`) {
+		t.Fatalf("local package manifest should omit commit_sha and integrity: %s", manifestBytes)
 	}
 
 	// Verify hot-loaded tool, command, and skill are immediately callable/visible.
@@ -336,9 +344,26 @@ module.exports = {
 	if info.Name != "git-ext" || info.Kind != piext.PackageKindGit {
 		t.Fatalf("unexpected git PackageInfo: %+v", info)
 	}
+	v1SHA := strings.TrimSpace(testutil.Git(t, workRepo, "rev-parse", "HEAD"))
+	if info.CommitSHA != v1SHA {
+		t.Fatalf("expected git CommitSHA %q after install, got %q", v1SHA, info.CommitSHA)
+	}
 	out, err := m.CallTool(ctx, "git_ver", nil)
 	if err != nil || out != "git-v1" {
 		t.Fatalf("expected git-v1, got out=%#v err=%v", out, err)
+	}
+
+	// Verify .manifest.json persisted commit_sha.
+	mfRaw, err := os.ReadFile(filepath.Join(workspace, ".pi", "packages", ".manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest after git install: %v", err)
+	}
+	var mfV1 piext.PackageManifestFile
+	if err := json.Unmarshal(mfRaw, &mfV1); err != nil {
+		t.Fatalf("parse manifest after git install: %v", err)
+	}
+	if len(mfV1.Packages) != 1 || mfV1.Packages[0].CommitSHA != v1SHA {
+		t.Fatalf("expected manifest CommitSHA %q, got %+v", v1SHA, mfV1.Packages)
 	}
 
 	// Push v2 commit and update via git pull --ff-only.
@@ -354,9 +379,25 @@ module.exports = {
 `)
 	testutil.CommitAll(t, workRepo, "v2")
 	testutil.Git(t, workRepo, "push", "origin", "HEAD")
+	v2SHA := strings.TrimSpace(testutil.Git(t, workRepo, "rev-parse", "HEAD"))
 
-	if _, err := m.UpdatePackage(ctx, "git-ext"); err != nil {
+	updatedGit, err := m.UpdatePackage(ctx, "git-ext")
+	if err != nil {
 		t.Fatalf("UpdatePackage git failed: %v", err)
+	}
+	if len(updatedGit) != 1 || updatedGit[0].CommitSHA != v2SHA {
+		t.Fatalf("expected updated git CommitSHA %q, got %+v", v2SHA, updatedGit)
+	}
+	mfRaw2, err := os.ReadFile(filepath.Join(workspace, ".pi", "packages", ".manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest after git update: %v", err)
+	}
+	var mfV2 piext.PackageManifestFile
+	if err := json.Unmarshal(mfRaw2, &mfV2); err != nil {
+		t.Fatalf("parse manifest after git update: %v", err)
+	}
+	if len(mfV2.Packages) != 1 || mfV2.Packages[0].CommitSHA != v2SHA {
+		t.Fatalf("expected manifest CommitSHA %q after update, got %+v", v2SHA, mfV2.Packages)
 	}
 	out2, err := m.CallTool(ctx, "git_ver", nil)
 	if err != nil || out2 != "git-v2" {
@@ -527,5 +568,155 @@ func TestPackageSymlinkCycleRejectedAndSwapPreservesExistingOnFailure(t *testing
 	}
 	if got := testutil.ReadFile(t, marker); got != "intact-v1" {
 		t.Fatalf("existing package was lost after failed swap: got %q", got)
+	}
+}
+
+func TestPackageManifestBackwardsCompatAndNPMIntegrity(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	home := t.TempDir()
+
+	// 1. Legacy .manifest.json without commit_sha/integrity parses cleanly.
+	pkgsRoot := filepath.Join(workspace, ".pi", "packages")
+	legacyPkg := filepath.Join(pkgsRoot, "legacy-pkg")
+	testutil.WriteFile(t, filepath.Join(legacyPkg, "package.json"), `{"name":"legacy-pkg","pi":{"extensions":["index.js"]}}`)
+	testutil.WriteFile(t, filepath.Join(legacyPkg, "index.js"), `module.exports = { activate() {} };`)
+	testutil.WriteFile(t, filepath.Join(pkgsRoot, ".manifest.json"), `{
+  "packages": [
+    {
+      "name": "legacy-pkg",
+      "source": "/old/legacy-pkg",
+      "kind": "local",
+      "installed_at": "2025-01-01T00:00:00Z",
+      "updated_at": "2025-01-01T00:00:00Z"
+    }
+  ]
+}`)
+
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
+	defer func() { _ = m.Close() }()
+	listed, err := m.ListPackages()
+	if err != nil {
+		t.Fatalf("ListPackages with legacy manifest: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Name != "legacy-pkg" || listed[0].CommitSHA != "" || listed[0].Integrity != "" {
+		t.Fatalf("unexpected legacy PackageInfo: %+v", listed)
+	}
+
+	// 2. Local tarball npm:<path.tgz> records SHA-256 tarball integrity hash.
+	tarballPath := filepath.Join(t.TempDir(), "tarball-pkg-1.0.0.tgz")
+	writeSimplePackageTarball(t, tarballPath, "tarball-pkg", `module.exports = { activate() {} };`)
+	tbBytes, err := os.ReadFile(tarballPath)
+	if err != nil {
+		t.Fatalf("read tarball: %v", err)
+	}
+	tbSum := sha256.Sum256(tbBytes)
+	wantTarballIntegrity := "sha256:" + hex.EncodeToString(tbSum[:])
+
+	// Fake npm binary handles offline local tarball and lockfile SRI tests.
+	binDir := t.TempDir()
+	fakeNPM := filepath.Join(binDir, "npm")
+	script := `#!/bin/sh
+prefix=""
+spec=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--prefix" ]; then
+    prefix="$arg"
+    prev=""
+    continue
+  fi
+  prev="$arg"
+  spec="$arg"
+done
+case "$spec" in
+  *.tgz)
+    mkdir -p "$prefix/node_modules/tarball-pkg"
+    tar -xzf "$spec" -C "$prefix/node_modules/tarball-pkg"
+    ;;
+  lock-pkg*)
+    mkdir -p "$prefix/node_modules/lock-pkg"
+    printf '{"name":"lock-pkg","pi":{"extensions":["index.js"]}}' > "$prefix/node_modules/lock-pkg/package.json"
+    printf 'module.exports = { activate() {} };' > "$prefix/node_modules/lock-pkg/index.js"
+    printf '{"name":"tmp","lockfileVersion":3,"packages":{"":{},"node_modules/lock-pkg":{"version":"1.0.0","integrity":"sha512-abcDEF123=="}}}' > "$prefix/package-lock.json"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeNPM, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake npm: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tbInfo, err := m.InstallPackage(ctx, "npm:"+tarballPath, "tarball-pkg")
+	if err != nil {
+		t.Fatalf("InstallPackage tarball: %v", err)
+	}
+	if tbInfo.Integrity != wantTarballIntegrity {
+		t.Fatalf("expected tarball integrity %q, got %q", wantTarballIntegrity, tbInfo.Integrity)
+	}
+
+	// 3. Registry-style npm spec records package-lock.json SRI integrity.
+	lockInfo, err := m.InstallPackage(ctx, "npm:lock-pkg@1.0.0", "lock-pkg")
+	if err != nil {
+		t.Fatalf("InstallPackage lock-pkg: %v", err)
+	}
+	if lockInfo.Integrity != "sha512-abcDEF123==" {
+		t.Fatalf("expected lockfile integrity %q, got %q", "sha512-abcDEF123==", lockInfo.Integrity)
+	}
+
+	mfBytes, err := os.ReadFile(filepath.Join(pkgsRoot, ".manifest.json"))
+	if err != nil {
+		t.Fatalf("read .manifest.json: %v", err)
+	}
+	var mf piext.PackageManifestFile
+	if err := json.Unmarshal(mfBytes, &mf); err != nil {
+		t.Fatalf("parse .manifest.json: %v", err)
+	}
+	byName := map[string]piext.PackageManifestEntry{}
+	for _, entry := range mf.Packages {
+		byName[entry.Name] = entry
+	}
+	if byName["tarball-pkg"].Integrity != wantTarballIntegrity {
+		t.Fatalf("manifest missing tarball integrity: %+v", byName["tarball-pkg"])
+	}
+	if byName["lock-pkg"].Integrity != "sha512-abcDEF123==" {
+		t.Fatalf("manifest missing lockfile integrity: %+v", byName["lock-pkg"])
+	}
+}
+
+func writeSimplePackageTarball(t *testing.T, path, pkgName, indexJS string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create tarball: %v", err)
+	}
+	defer f.Close()
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	files := map[string]string{
+		"package.json": `{"name":"` + pkgName + `","pi":{"extensions":["index.js"]}}`,
+		"index.js":     indexJS,
+	}
+	for name, body := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
 	}
 }

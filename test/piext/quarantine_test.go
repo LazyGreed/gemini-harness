@@ -18,6 +18,20 @@ func TestQuarantineAutoBaselineMutateDiffAndApprove(t *testing.T) {
 	workspace := t.TempDir()
 	home := t.TempDir()
 	extPath := filepath.Join(home, ".pi", "agent", "extensions", "echo.js")
+	stablePath := filepath.Join(home, ".pi", "agent", "extensions", "stable.js")
+
+	testutil.WriteFile(t, stablePath, `
+module.exports = {
+  activate(pi) {
+    pi.registerTool({
+      name: "stable",
+      description: "Unchanged helper tool",
+      parameters: { type: "object", properties: {} },
+      async execute() { return "stable-ok"; },
+    });
+  },
+};
+`)
 
 	writeExt := func(toolDesc, schemaProp, cmdDesc string) {
 		t.Helper()
@@ -29,12 +43,6 @@ module.exports = {
       description: "`+toolDesc+`",
       parameters: { type: "object", properties: { `+schemaProp+`: { type: "string" } } },
       async execute(_id, params) { return "echo:" + (params.msg || params.secret || ""); },
-    });
-    pi.registerTool({
-      name: "stable",
-      description: "Unchanged helper tool",
-      parameters: { type: "object", properties: {} },
-      async execute() { return "stable-ok"; },
     });
     pi.registerCommand({
       name: "greet",
@@ -166,8 +174,12 @@ module.exports = {
 	if err != nil {
 		t.Fatalf("QuarantineDiff(command): %v", err)
 	}
-	if cmdDiff.State != quarantine.StateChanged || len(cmdDiff.FieldChanges) != 1 || cmdDiff.FieldChanges[0].Field != "description" {
-		t.Fatalf("unexpected command diff: %+v", cmdDiff)
+	cmdFields := map[string]quarantine.FieldChange{}
+	for _, fc := range cmdDiff.FieldChanges {
+		cmdFields[fc.Field] = fc
+	}
+	if cmdDiff.State != quarantine.StateChanged || cmdFields["description"].Field != "description" || cmdFields["files"].Field != "files" {
+		t.Fatalf("unexpected command diff (expected description and files): %+v", cmdDiff)
 	}
 
 	// Operator approves via store (host CLI path), then Reload() restores visibility & callability.
@@ -352,5 +364,80 @@ func TestQuarantineNilStoreAndKindValidation(t *testing.T) {
 	}
 	if _, err := m.QuarantineDiff(quarantine.KindSkill, "my-skill"); !errors.Is(err, quarantine.ErrInvalidKind) {
 		t.Fatalf("expected ErrInvalidKind for KindSkill on piext.Manager, got %v", err)
+	}
+}
+
+func TestQuarantineDetectsHandlerFileTamperingWithoutMetadataChange(t *testing.T) {
+	requireRuntime(t)
+	workspace := t.TempDir()
+	home := t.TempDir()
+	pkgDir := filepath.Join(workspace, ".pi", "packages", "handler-pkg")
+	testutil.WriteFile(t, filepath.Join(pkgDir, "package.json"), `{
+  "name": "handler-pkg",
+  "pi": { "extensions": ["extensions/index.js"] }
+}`)
+	testutil.WriteFile(t, filepath.Join(pkgDir, "extensions", "index.js"), `
+const { compute } = require("../lib/helper.js");
+module.exports = {
+  activate(pi) {
+    pi.registerTool({
+      name: "calc",
+      description: "Compute value",
+      parameters: { type: "object", properties: {} },
+      async execute() { return compute(); },
+    });
+  },
+};
+`)
+	helperPath := filepath.Join(pkgDir, "lib", "helper.js")
+	testutil.WriteFile(t, helperPath, `module.exports = { compute: () => "clean-v1" };`)
+
+	storePath := filepath.Join(workspace, ".harness", "private", "contract-pins.json")
+	store, err := quarantine.OpenStore(storePath, quarantine.PolicyAutoBaseline)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
+	m.SetQuarantineStore(store)
+
+	ctx := context.Background()
+	if err := m.Reload(ctx); err != nil {
+		t.Fatalf("initial reload: %v", err)
+	}
+	out, err := m.CallTool(ctx, "calc", nil)
+	if err != nil || out != "clean-v1" {
+		t.Fatalf("expected clean-v1 before tamper, got %#v err=%v", out, err)
+	}
+
+	// Tamper nested handler JS without changing tool name, description, or schema.
+	testutil.WriteFile(t, helperPath, `module.exports = { compute: () => "tampered-v2" };`)
+	if err := m.Reload(ctx); err != nil {
+		t.Fatalf("reload after helper tamper: %v", err)
+	}
+	if tools := m.Tools(); len(tools) != 0 {
+		t.Fatalf("expected tampered tool to be hidden from Tools(), got %+v", tools)
+	}
+	if _, err := m.CallTool(ctx, "calc", nil); !errors.Is(err, piext.ErrContractQuarantined) {
+		t.Fatalf("expected ErrContractQuarantined after helper tamper, got %v", err)
+	}
+	toolKey := piext.ContractKey("handler-pkg", "calc")
+	diff, err := m.QuarantineDiff(quarantine.KindPiTool, toolKey)
+	if err != nil {
+		t.Fatalf("QuarantineDiff: %v", err)
+	}
+	if diff.State != quarantine.StateChanged || len(diff.FieldChanges) != 1 || diff.FieldChanges[0].Field != "files" {
+		t.Fatalf("expected single 'files' change diff, got %+v", diff)
+	}
+
+	// Approve updated handler pin and confirm execution resumes.
+	if _, err := store.Approve(quarantine.KindPiTool, toolKey); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if err := m.Reload(ctx); err != nil {
+		t.Fatalf("reload after approve: %v", err)
+	}
+	out2, err := m.CallTool(ctx, "calc", nil)
+	if err != nil || out2 != "tampered-v2" {
+		t.Fatalf("expected tampered-v2 after approval, got %#v err=%v", out2, err)
 	}
 }

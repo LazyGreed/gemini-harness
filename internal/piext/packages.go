@@ -2,6 +2,8 @@ package piext
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
@@ -50,6 +53,8 @@ type PackageManifestEntry struct {
 	Name        string    `json:"name"`
 	Source      string    `json:"source"`
 	Kind        string    `json:"kind"`
+	CommitSHA   string    `json:"commit_sha,omitempty"`
+	Integrity   string    `json:"integrity,omitempty"`
 	InstalledAt time.Time `json:"installed_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
@@ -104,6 +109,8 @@ type PackageInfo struct {
 	Scope          string          `json:"scope"`
 	Path           string          `json:"path"`
 	ReadOnly       bool            `json:"read_only,omitempty"`
+	CommitSHA      string          `json:"commit_sha,omitempty"`
+	Integrity      string          `json:"integrity,omitempty"`
 	InstalledAt    time.Time       `json:"installed_at,omitempty"`
 	UpdatedAt      time.Time       `json:"updated_at,omitempty"`
 	Category       PackageCategory `json:"category,omitempty"`
@@ -142,6 +149,8 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 	pkgName := name
 	var destDir string
 	var existed bool
+	var commitSHA string
+	var integrity string
 	if pkgName != "" {
 		if err := validatePackageName(pkgName); err != nil {
 			return PackageInfo{}, err
@@ -152,15 +161,18 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 		}
 		_, statErr := os.Lstat(destDir)
 		existed = statErr == nil
-		if err := installByKind(ctx, kind, normalizedSource, destDir, root); err != nil {
+		commitSHA, integrity, err = installByKindWithProvenance(ctx, m.cfg.WorkspaceRoot, kind, normalizedSource, destDir, root)
+		if err != nil {
 			return PackageInfo{}, err
 		}
 	} else {
-		stagingDir, err := stageByKind(ctx, kind, normalizedSource, root)
+		stagingDir, stageCommit, stageIntegrity, err := stageByKindWithProvenance(ctx, m.cfg.WorkspaceRoot, kind, normalizedSource, root)
 		if err != nil {
 			return PackageInfo{}, err
 		}
 		defer func() { _ = os.RemoveAll(stagingDir) }()
+		commitSHA = stageCommit
+		integrity = stageIntegrity
 
 		pkgName = readPackageJSONName(stagingDir)
 		if pkgName == "" {
@@ -201,6 +213,8 @@ func (m *Manager) InstallPackage(ctx context.Context, source, name string) (Pack
 		Name:        pkgName,
 		Source:      normalizedSource,
 		Kind:        kind,
+		CommitSHA:   commitSHA,
+		Integrity:   integrity,
 		InstalledAt: now,
 		UpdatedAt:   now,
 	}
@@ -402,10 +416,16 @@ func (m *Manager) UpdatePackage(ctx context.Context, name string) ([]PackageInfo
 				if err := updateGit(ctx, destDir); err != nil {
 					return nil, err
 				}
+				commitSHA, err := resolveGitCommitSHA(ctx, destDir)
+				if err != nil {
+					return nil, err
+				}
 				if err := m.Reload(ctx); err != nil {
 					return nil, fmt.Errorf("piext: package %q updated but reload failed: %w", name, err)
 				}
-				return []PackageInfo{inspectPackageDir(name, destDir, PackageScopeWorkspace, false, nil)}, nil
+				info := inspectPackageDir(name, destDir, PackageScopeWorkspace, false, nil)
+				info.CommitSHA = commitSHA
+				return []PackageInfo{info}, nil
 			}
 			return nil, fmt.Errorf("piext: package %q is not installed in workspace manifest", name)
 		}
@@ -436,19 +456,32 @@ func (m *Manager) UpdatePackage(ctx context.Context, name string) ([]PackageInfo
 				if err := updateGit(ctx, destDir); err != nil {
 					return nil, fmt.Errorf("piext: update git package %q: %w", entry.Name, err)
 				}
+				commitSHA, err := resolveGitCommitSHA(ctx, destDir)
+				if err != nil {
+					return nil, fmt.Errorf("piext: resolve git commit for %q: %w", entry.Name, err)
+				}
+				manifest.Packages[idx].CommitSHA = commitSHA
 			} else {
-				if err := installGit(ctx, entry.Source, destDir, root); err != nil {
+				commitSHA, _, err := installGitWithCommit(ctx, entry.Source, destDir, root)
+				if err != nil {
 					return nil, fmt.Errorf("piext: reinstall git package %q: %w", entry.Name, err)
 				}
+				manifest.Packages[idx].CommitSHA = commitSHA
 			}
+			manifest.Packages[idx].Integrity = ""
 		case PackageKindNPM:
-			if err := installNPM(ctx, entry.Source, destDir, root); err != nil {
+			integrity, err := installNPMWithIntegrity(ctx, m.cfg.WorkspaceRoot, entry.Source, destDir, root)
+			if err != nil {
 				return nil, fmt.Errorf("piext: update npm package %q: %w", entry.Name, err)
 			}
+			manifest.Packages[idx].Integrity = integrity
+			manifest.Packages[idx].CommitSHA = ""
 		case PackageKindLocal:
 			if err := installLocal(entry.Source, destDir, root); err != nil {
 				return nil, fmt.Errorf("piext: update local package %q: %w", entry.Name, err)
 			}
+			manifest.Packages[idx].CommitSHA = ""
+			manifest.Packages[idx].Integrity = ""
 		default:
 			return nil, fmt.Errorf("piext: unsupported package kind %q for %q", entry.Kind, entry.Name)
 		}
@@ -632,29 +665,34 @@ func readPackageJSONName(dir string) string {
 	return candidate
 }
 
-func stageByKind(ctx context.Context, kind, source, packagesRoot string) (string, error) {
+func stageByKindWithProvenance(ctx context.Context, workspaceRoot, kind, source, packagesRoot string) (stagingDir, commitSHA, integrity string, err error) {
 	switch kind {
 	case PackageKindLocal:
-		return stageLocal(source, packagesRoot)
+		dir, err := stageLocal(source, packagesRoot)
+		return dir, "", "", err
 	case PackageKindGit:
-		return stageGit(ctx, source, packagesRoot)
+		dir, sha, err := stageGitWithCommit(ctx, source, packagesRoot)
+		return dir, sha, "", err
 	case PackageKindNPM:
-		return stageNPM(ctx, source, packagesRoot)
+		dir, sum, err := stageNPMWithIntegrity(ctx, workspaceRoot, source, packagesRoot)
+		return dir, "", sum, err
 	default:
-		return "", fmt.Errorf("piext: unknown package kind %q", kind)
+		return "", "", "", fmt.Errorf("piext: unknown package kind %q", kind)
 	}
 }
 
-func installByKind(ctx context.Context, kind, source, destDir, packagesRoot string) error {
+func installByKindWithProvenance(ctx context.Context, workspaceRoot, kind, source, destDir, packagesRoot string) (commitSHA, integrity string, err error) {
 	switch kind {
 	case PackageKindLocal:
-		return installLocal(source, destDir, packagesRoot)
+		return "", "", installLocal(source, destDir, packagesRoot)
 	case PackageKindGit:
-		return installGit(ctx, source, destDir, packagesRoot)
+		sha, _, err := installGitWithCommit(ctx, source, destDir, packagesRoot)
+		return sha, "", err
 	case PackageKindNPM:
-		return installNPM(ctx, source, destDir, packagesRoot)
+		sum, err := installNPMWithIntegrity(ctx, workspaceRoot, source, destDir, packagesRoot)
+		return "", sum, err
 	default:
-		return fmt.Errorf("piext: unknown package kind %q", kind)
+		return "", "", fmt.Errorf("piext: unknown package kind %q", kind)
 	}
 }
 
@@ -698,19 +736,19 @@ func installLocal(srcPath, destDir, packagesRoot string) error {
 	return swapStagingDir(stagingDir, destDir)
 }
 
-func stageGit(ctx context.Context, repoURL, packagesRoot string) (string, error) {
+func stageGitWithCommit(ctx context.Context, repoURL, packagesRoot string) (string, string, error) {
 	ctx, cancel := WithDefaultPackageTimeout(ctx)
 	defer cancel()
 	if strings.HasPrefix(repoURL, "-") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(repoURL)), "ext::") {
-		return "", fmt.Errorf("piext: invalid git url %q", repoURL)
+		return "", "", fmt.Errorf("piext: invalid git url %q", repoURL)
 	}
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
-		return "", fmt.Errorf("piext: git binary not found: %w", err)
+		return "", "", fmt.Errorf("piext: git binary not found: %w", err)
 	}
 	stagingDir, err := os.MkdirTemp(packagesRoot, ".staging-*")
 	if err != nil {
-		return "", fmt.Errorf("piext: create staging directory: %w", err)
+		return "", "", fmt.Errorf("piext: create staging directory: %w", err)
 	}
 
 	// git clone requires either a non-existent or empty target directory.
@@ -720,18 +758,64 @@ func stageGit(ctx context.Context, repoURL, packagesRoot string) (string, error)
 	out, err := runCappedOutput(cmd, maxPackageCmdOutputBytes)
 	if err != nil {
 		_ = os.RemoveAll(stagingDir)
-		return "", fmt.Errorf("piext: git clone %q failed: %w: %s", repoURL, err, strings.TrimSpace(out))
+		return "", "", fmt.Errorf("piext: git clone %q failed: %w: %s", repoURL, err, strings.TrimSpace(out))
 	}
-	return stagingDir, nil
+	commitSHA, err := resolveGitCommitSHA(ctx, stagingDir)
+	if err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return "", "", fmt.Errorf("piext: resolve git commit for %q: %w", repoURL, err)
+	}
+	return stagingDir, commitSHA, nil
+}
+
+func installGitWithCommit(ctx context.Context, repoURL, destDir, packagesRoot string) (string, string, error) {
+	stagingDir, commitSHA, err := stageGitWithCommit(ctx, repoURL, packagesRoot)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+	if err := swapStagingDir(stagingDir, destDir); err != nil {
+		return "", "", err
+	}
+	return commitSHA, "", nil
 }
 
 func installGit(ctx context.Context, repoURL, destDir, packagesRoot string) error {
-	stagingDir, err := stageGit(ctx, repoURL, packagesRoot)
+	_, _, err := installGitWithCommit(ctx, repoURL, destDir, packagesRoot)
+	return err
+}
+
+func resolveGitCommitSHA(ctx context.Context, dir string) (string, error) {
+	ctx, cancel := WithDefaultPackageTimeout(ctx)
+	defer cancel()
+	gitPath, err := exec.LookPath("git")
 	if err != nil {
-		return err
+		return "", fmt.Errorf("piext: git binary not found: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(stagingDir) }()
-	return swapStagingDir(stagingDir, destDir)
+	cmd := exec.CommandContext(ctx, gitPath, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-C", dir, "rev-parse", "HEAD")
+	cmd.Env = packageCmdEnv("GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https:http:ssh:git:file")
+	out, err := runCappedOutput(cmd, 4096)
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse HEAD failed: %w: %s", err, strings.TrimSpace(out))
+	}
+	sha := strings.TrimSpace(out)
+	if !isValidGitSHA(sha) {
+		return "", fmt.Errorf("piext: unexpected git commit sha %q", sha)
+	}
+	return sha, nil
+}
+
+func isValidGitSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func updateGit(ctx context.Context, destDir string) error {
@@ -750,20 +834,25 @@ func updateGit(ctx context.Context, destDir string) error {
 	return nil
 }
 
-func stageNPM(ctx context.Context, pkgSpec, packagesRoot string) (string, error) {
+const (
+	maxPackageLockBytes = 4 << 20
+	maxTarballHashBytes = 64 << 20
+)
+
+func stageNPMWithIntegrity(ctx context.Context, workspaceRoot, pkgSpec, packagesRoot string) (string, string, error) {
 	ctx, cancel := WithDefaultPackageTimeout(ctx)
 	defer cancel()
 	pkgSpec = strings.TrimSpace(pkgSpec)
 	if pkgSpec == "" || strings.HasPrefix(pkgSpec, "-") || strings.ContainsAny(pkgSpec, " \t\r\n") {
-		return "", fmt.Errorf("piext: invalid npm package spec %q", pkgSpec)
+		return "", "", fmt.Errorf("piext: invalid npm package spec %q", pkgSpec)
 	}
 	npmPath, err := exec.LookPath("npm")
 	if err != nil {
-		return "", fmt.Errorf("piext: npm binary not found: %w", err)
+		return "", "", fmt.Errorf("piext: npm binary not found: %w", err)
 	}
 	stagingDir, err := os.MkdirTemp(packagesRoot, ".staging-*")
 	if err != nil {
-		return "", fmt.Errorf("piext: create staging directory: %w", err)
+		return "", "", fmt.Errorf("piext: create staging directory: %w", err)
 	}
 
 	// Always pass --ignore-scripts so untrusted npm packages cannot execute arbitrary
@@ -773,29 +862,179 @@ func stageNPM(ctx context.Context, pkgSpec, packagesRoot string) (string, error)
 	out, err := runCappedOutput(cmd, maxPackageCmdOutputBytes)
 	if err != nil {
 		_ = os.RemoveAll(stagingDir)
-		return "", fmt.Errorf("piext: npm install %q failed: %w: %s", pkgSpec, err, strings.TrimSpace(out))
+		return "", "", fmt.Errorf("piext: npm install %q failed: %w: %s", pkgSpec, err, strings.TrimSpace(out))
+	}
+
+	pkgName := inferPackageName(PackageKindNPM, pkgSpec)
+	installedPkgDir := filepath.Join(stagingDir, "node_modules", filepath.FromSlash(pkgName))
+	if _, statErr := os.Stat(installedPkgDir); statErr != nil {
+		if detected := detectSingleInstalledNPMPackage(stagingDir); detected != "" {
+			pkgName = detected
+			installedPkgDir = filepath.Join(stagingDir, "node_modules", filepath.FromSlash(pkgName))
+		}
+	}
+
+	integrity, err := computeNPMIntegrity(workspaceRoot, stagingDir, pkgSpec, pkgName)
+	if err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return "", "", err
 	}
 
 	// Promote the installed npm package's files to the staging root so discovery
 	// finds package.json, extensions, and skills while keeping node_modules intact.
-	pkgName := inferPackageName(PackageKindNPM, pkgSpec)
-	installedPkgDir := filepath.Join(stagingDir, "node_modules", filepath.FromSlash(pkgName))
 	if info, err := os.Stat(installedPkgDir); err == nil && info.IsDir() {
 		if err := promoteNPMPackage(installedPkgDir, stagingDir); err != nil {
 			_ = os.RemoveAll(stagingDir)
-			return "", fmt.Errorf("piext: promote npm package %q: %w", pkgSpec, err)
+			return "", "", fmt.Errorf("piext: promote npm package %q: %w", pkgSpec, err)
 		}
 	}
-	return stagingDir, nil
+	return stagingDir, integrity, nil
 }
 
-func installNPM(ctx context.Context, pkgSpec, destDir, packagesRoot string) error {
-	stagingDir, err := stageNPM(ctx, pkgSpec, packagesRoot)
+func installNPMWithIntegrity(ctx context.Context, workspaceRoot, pkgSpec, destDir, packagesRoot string) (string, error) {
+	stagingDir, integrity, err := stageNPMWithIntegrity(ctx, workspaceRoot, pkgSpec, packagesRoot)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = os.RemoveAll(stagingDir) }()
-	return swapStagingDir(stagingDir, destDir)
+	if err := swapStagingDir(stagingDir, destDir); err != nil {
+		return "", err
+	}
+	return integrity, nil
+}
+
+func detectSingleInstalledNPMPackage(stagingDir string) string {
+	nmDir := filepath.Join(stagingDir, "node_modules")
+	entries, err := os.ReadDir(nmDir)
+	if err != nil {
+		return ""
+	}
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if strings.HasPrefix(name, "@") && entry.IsDir() {
+			scoped, err := os.ReadDir(filepath.Join(nmDir, name))
+			if err != nil {
+				continue
+			}
+			for _, sub := range scoped {
+				if sub.IsDir() && !strings.HasPrefix(sub.Name(), ".") {
+					names = append(names, name+"/"+sub.Name())
+				}
+			}
+			continue
+		}
+		if entry.IsDir() {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 1 {
+		return names[0]
+	}
+	return ""
+}
+
+func computeNPMIntegrity(workspaceRoot, stagingDir, pkgSpec, pkgName string) (string, error) {
+	if sum, ok, err := hashLocalTarballSHA256(workspaceRoot, pkgSpec); err != nil {
+		return "", err
+	} else if ok {
+		return sum, nil
+	}
+	return readPackageLockIntegrity(stagingDir, pkgName)
+}
+
+func hashLocalTarballSHA256(workspaceRoot, pkgSpec string) (string, bool, error) {
+	candidate := strings.TrimSpace(pkgSpec)
+	if strings.HasPrefix(strings.ToLower(candidate), "file://") {
+		candidate = candidate[len("file://"):]
+	}
+	lower := strings.ToLower(candidate)
+	if !strings.HasSuffix(lower, ".tgz") && !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tar") {
+		return "", false, nil
+	}
+	if !filepath.IsAbs(candidate) {
+		if strings.TrimSpace(workspaceRoot) == "" {
+			return "", false, nil
+		}
+		candidate = filepath.Join(workspaceRoot, candidate)
+	}
+	cleaned := filepath.Clean(candidate)
+	dir, err := os.Open(filepath.Dir(cleaned))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("piext: open tarball directory: %w", err)
+	}
+	defer dir.Close()
+	f, err := safefs.OpenAtNoFollow(dir, filepath.Base(cleaned), syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("piext: open tarball %q: %w", pkgSpec, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", false, fmt.Errorf("piext: stat tarball %q: %w", pkgSpec, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("piext: tarball %q is not a regular file", pkgSpec)
+	}
+	if info.Size() > maxTarballHashBytes {
+		return "", false, fmt.Errorf("piext: tarball %q exceeds %d bytes", pkgSpec, maxTarballHashBytes)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxTarballHashBytes+1))
+	if err != nil {
+		return "", false, fmt.Errorf("piext: hash tarball %q: %w", pkgSpec, err)
+	}
+	if n > maxTarballHashBytes {
+		return "", false, fmt.Errorf("piext: tarball %q exceeds %d bytes", pkgSpec, maxTarballHashBytes)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), true, nil
+}
+
+func readPackageLockIntegrity(stagingDir, pkgName string) (string, error) {
+	lockPath := filepath.Join(stagingDir, "package-lock.json")
+	data, err := safefs.ReadFileNoFollow(lockPath, maxPackageLockBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("piext: read package-lock.json: %w", err)
+	}
+	var lock struct {
+		Packages map[string]struct {
+			Integrity string `json:"integrity"`
+		} `json:"packages"`
+		Dependencies map[string]struct {
+			Integrity string `json:"integrity"`
+		} `json:"dependencies"`
+	}
+	if err := json.Unmarshal(data, &lock); err != nil {
+		return "", fmt.Errorf("piext: parse package-lock.json: %w", err)
+	}
+	if pkgName != "" {
+		if entry, ok := lock.Packages["node_modules/"+pkgName]; ok && strings.TrimSpace(entry.Integrity) != "" {
+			return strings.TrimSpace(entry.Integrity), nil
+		}
+		if entry, ok := lock.Dependencies[pkgName]; ok && strings.TrimSpace(entry.Integrity) != "" {
+			return strings.TrimSpace(entry.Integrity), nil
+		}
+	}
+	if len(lock.Packages) == 2 {
+		for k, v := range lock.Packages {
+			if k != "" && strings.TrimSpace(v.Integrity) != "" {
+				return strings.TrimSpace(v.Integrity), nil
+			}
+		}
+	}
+	return "", nil
 }
 
 func promoteNPMPackage(pkgDir, stagingDir string) error {
@@ -995,6 +1234,8 @@ func inspectPackageDir(name, dir, scope string, readOnly bool, meta *PackageMani
 	if meta != nil {
 		info.Source = meta.Source
 		info.Kind = meta.Kind
+		info.CommitSHA = meta.CommitSHA
+		info.Integrity = meta.Integrity
 		info.InstalledAt = meta.InstalledAt
 		info.UpdatedAt = meta.UpdatedAt
 	} else if isGitDir(dir) {

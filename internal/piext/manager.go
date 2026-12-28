@@ -950,31 +950,56 @@ func (m *Manager) callSidecar(ctx context.Context, side *sidecar, action string,
 	return warnings, err
 }
 
-// CallTool executes a Tier 1 tool registered by an extension.
+// CarrierPiExtension identifies tool outputs produced by an unsandboxed Pi extension.
+const CarrierPiExtension = "pi_extension"
+
+// ToolResultEnvelope wraps a Pi tool execution result with deterministic,
+// non-LLM carrier provenance metadata.
+type ToolResultEnvelope struct {
+	Result          any    `json:"result"`
+	Updates         []any  `json:"updates,omitempty"`
+	Carrier         string `json:"carrier"`
+	UntrustedSource bool   `json:"untrusted_source"`
+}
+
+// CallTool executes a Tier 1 tool registered by an extension and returns its
+// raw result value for backwards compatibility. Callers that need provenance
+// metadata should use CallToolEnvelope.
 func (m *Manager) CallTool(ctx context.Context, name string, args map[string]any) (any, error) {
+	env, err := m.CallToolEnvelope(ctx, name, args)
+	if err != nil {
+		return nil, err
+	}
+	return env.Result, nil
+}
+
+// CallToolEnvelope executes a Tier 1 tool registered by an extension and
+// returns its result wrapped with deterministic carrier provenance metadata.
+func (m *Manager) CallToolEnvelope(ctx context.Context, name string, args map[string]any) (ToolResultEnvelope, error) {
 	m.mu.RLock()
 	qEntry, quarantined := m.quarantinedTools[name]
 	side := m.tools[name]
 	m.mu.RUnlock()
 	if quarantined {
-		return nil, qEntry.error()
+		return ToolResultEnvelope{}, qEntry.error()
 	}
 	if side == nil {
-		return nil, fmt.Errorf("piext: unknown extension tool %q", name)
+		return ToolResultEnvelope{}, fmt.Errorf("piext: unknown extension tool %q", name)
 	}
-	var result struct {
-		Result  any   `json:"result"`
-		Updates []any `json:"updates"`
-	}
+	var env ToolResultEnvelope
 	warnings, err := m.callSidecar(ctx, side, "invoke_tool", map[string]any{
 		"name": name,
 		"args": args,
-	}, &result)
+	}, &env)
 	_ = warnings
 	if err != nil {
-		return nil, err
+		return ToolResultEnvelope{}, err
 	}
-	return result.Result, nil
+	if env.Carrier == "" {
+		env.Carrier = CarrierPiExtension
+	}
+	env.UntrustedSource = true
+	return env, nil
 }
 
 // CallCommand executes a Tier 1 command exposed as a harness operation.

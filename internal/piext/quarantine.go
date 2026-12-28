@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/LazyGreed/gemini-harness/internal/quarantine"
@@ -150,6 +152,39 @@ func contractSource(ext DiscoveredExtension) string {
 	return strings.TrimSpace(ext.Name)
 }
 
+func findPackageDirForExt(ext DiscoveredExtension) string {
+	if strings.TrimSpace(ext.PackageName) == "" || strings.TrimSpace(ext.Path) == "" {
+		return ""
+	}
+	dir := filepath.Dir(filepath.Clean(ext.Path))
+	for depth := 0; depth < 3; depth++ {
+		base := filepath.Base(dir)
+		if depth > 0 && (base == ".pi" || base == "packages" || base == "node_modules" || base == "agent") {
+			break
+		}
+		if fi, err := os.Lstat(filepath.Join(dir, "package.json")); err == nil && fi.Mode().IsRegular() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func hashExtensionFiles(ext DiscoveredExtension) (map[string]string, error) {
+	entryPath := strings.TrimSpace(ext.Path)
+	if entryPath == "" {
+		return nil, nil
+	}
+	if pkgDir := findPackageDirForExt(ext); pkgDir != "" {
+		return quarantine.HashExtensionFilesInDir(pkgDir, entryPath)
+	}
+	return quarantine.HashExtensionFiles(entryPath)
+}
+
 func toolContractSnapshot(ext DiscoveredExtension, tool ToolSpec) (quarantine.ContractSnapshot, error) {
 	extName := tool.Extension
 	if extName == "" {
@@ -163,6 +198,10 @@ func toolContractSnapshot(ext DiscoveredExtension, tool ToolSpec) (quarantine.Co
 		}
 		schemaJSON = string(raw)
 	}
+	files, err := hashExtensionFiles(ext)
+	if err != nil {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("piext: hash handler files for tool %q: %w", tool.Name, err)
+	}
 	return quarantine.ContractSnapshot{
 		Kind:        quarantine.KindPiTool,
 		Key:         ContractKey(extName, tool.Name),
@@ -170,13 +209,18 @@ func toolContractSnapshot(ext DiscoveredExtension, tool ToolSpec) (quarantine.Co
 		Name:        tool.Name,
 		Description: tool.Description,
 		SchemaJSON:  schemaJSON,
+		Files:       files,
 	}, nil
 }
 
-func commandContractSnapshot(ext DiscoveredExtension, cmd CommandSpec) quarantine.ContractSnapshot {
+func commandContractSnapshot(ext DiscoveredExtension, cmd CommandSpec) (quarantine.ContractSnapshot, error) {
 	extName := cmd.Extension
 	if extName == "" {
 		extName = ext.Name
+	}
+	files, err := hashExtensionFiles(ext)
+	if err != nil {
+		return quarantine.ContractSnapshot{}, fmt.Errorf("piext: hash handler files for command %q: %w", cmd.Name, err)
 	}
 	return quarantine.ContractSnapshot{
 		Kind:        quarantine.KindPiCommand,
@@ -184,7 +228,8 @@ func commandContractSnapshot(ext DiscoveredExtension, cmd CommandSpec) quarantin
 		Source:      contractSource(ext),
 		Name:        cmd.Name,
 		Description: cmd.Description,
-	}
+		Files:       files,
+	}, nil
 }
 
 func evaluateToolContract(store *quarantine.Store, ext DiscoveredExtension, tool ToolSpec) (quarantinedEntry, bool) {
@@ -235,7 +280,17 @@ func evaluateCommandContract(store *quarantine.Store, ext DiscoveredExtension, c
 	if extName == "" {
 		extName = ext.Name
 	}
-	snap := commandContractSnapshot(ext, cmd)
+	key := ContractKey(extName, cmd.Name)
+	snap, err := commandContractSnapshot(ext, cmd)
+	if err != nil {
+		return quarantinedEntry{
+			kind:    quarantine.KindPiCommand,
+			key:     key,
+			extName: extName,
+			state:   quarantine.StateChanged,
+			evalErr: err,
+		}, true
+	}
 	pin, err := store.Evaluate(snap)
 	if err != nil {
 		return quarantinedEntry{
