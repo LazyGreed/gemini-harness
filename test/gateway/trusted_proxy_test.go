@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -54,7 +55,7 @@ func TestTrustedProxyRequiresUnixSocketProvenanceWhenNoToken(t *testing.T) {
 			},
 		},
 	}
-	unixReq, err := http.NewRequest(http.MethodPost, "http://unix/mcp", bytes.NewBufferString(initBody))
+	unixReq, err := http.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", bytes.NewBufferString(initBody))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -72,11 +73,12 @@ func TestTrustedProxyRequiresUnixSocketProvenanceWhenNoToken(t *testing.T) {
 }
 
 func TestTrustedProxyTokenValidation(t *testing.T) {
+	const proxyToken = "secret_proxy_token_0123456789abc"
 	srv, err := gateway.New(gateway.Config{
 		Root:              t.TempDir(),
 		PublicURL:         "http://127.0.0.1:8080",
 		TrustedProxy:      true,
-		TrustedProxyToken: "secret-proxy-token",
+		TrustedProxyToken: proxyToken,
 	})
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
@@ -92,16 +94,16 @@ func TestTrustedProxyTokenValidation(t *testing.T) {
 		want       int
 	}{
 		{name: "missing", want: http.StatusUnauthorized},
-		{name: "wrong", tokens: []string{"bad-token"}, want: http.StatusUnauthorized},
+		{name: "wrong", tokens: []string{"wrong_proxy_token_0123456789abcd"}, want: http.StatusUnauthorized},
 		{name: "short_mismatch", tokens: []string{"sec"}, want: http.StatusUnauthorized},
-		{name: "long_mismatch", tokens: []string{"secret-proxy-token-extended-suffix"}, want: http.StatusUnauthorized},
-		{name: "whitespace_padded", tokens: []string{" secret-proxy-token "}, want: http.StatusUnauthorized},
-		{name: "duplicate_valid_and_bad", tokens: []string{"secret-proxy-token", "bad-token"}, want: http.StatusUnauthorized},
-		{name: "duplicate_both_valid", tokens: []string{"secret-proxy-token", "secret-proxy-token"}, want: http.StatusUnauthorized},
-		{name: "duplicate_principal", tokens: []string{"secret-proxy-token"}, principals: []string{"hub:alice", "hub:admin"}, want: http.StatusUnauthorized},
-		{name: "duplicate_identical_principal", tokens: []string{"secret-proxy-token"}, principals: []string{"hub:alice", "hub:alice"}, want: http.StatusUnauthorized},
-		{name: "single_principal", tokens: []string{"secret-proxy-token"}, principals: []string{"hub:alice"}, want: http.StatusOK},
-		{name: "valid", tokens: []string{"secret-proxy-token"}, want: http.StatusOK},
+		{name: "long_mismatch", tokens: []string{proxyToken + "_extended_suffix"}, want: http.StatusUnauthorized},
+		{name: "whitespace_padded", tokens: []string{" " + proxyToken + " "}, want: http.StatusUnauthorized},
+		{name: "duplicate_valid_and_bad", tokens: []string{proxyToken, "wrong_proxy_token_0123456789abcd"}, want: http.StatusUnauthorized},
+		{name: "duplicate_both_valid", tokens: []string{proxyToken, proxyToken}, want: http.StatusUnauthorized},
+		{name: "duplicate_principal", tokens: []string{proxyToken}, principals: []string{"hub:alice", "hub:admin"}, want: http.StatusUnauthorized},
+		{name: "duplicate_identical_principal", tokens: []string{proxyToken}, principals: []string{"hub:alice", "hub:alice"}, want: http.StatusUnauthorized},
+		{name: "single_principal", tokens: []string{proxyToken}, principals: []string{"hub:alice"}, want: http.StatusOK},
+		{name: "valid", tokens: []string{proxyToken}, want: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", bytes.NewBufferString(initBody))
@@ -135,7 +137,7 @@ func TestTrustedProxyDuplicatePrincipalRejectedOnUnixSocket(t *testing.T) {
 	defer srv.Close()
 
 	const initBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
-	req := httptest.NewRequest(http.MethodPost, "http://unix/mcp", bytes.NewBufferString(initBody))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", bytes.NewBufferString(initBody))
 	req = req.WithContext(gateway.WithUnixSocketConn(req.Context()))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -149,7 +151,10 @@ func TestTrustedProxyDuplicatePrincipalRejectedOnUnixSocket(t *testing.T) {
 	}
 }
 
-func TestTrustedProxyWhitespaceTokenRejected(t *testing.T) {
+func TestTrustedProxyInvalidTokenRejected(t *testing.T) {
+	valid32 := "abcdefghijklmnopqrstuvwxyz012345"
+	validHex64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	validBase64URL := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn-_0"
 	for _, tc := range []struct {
 		name    string
 		trusted bool
@@ -160,8 +165,17 @@ func TestTrustedProxyWhitespaceTokenRejected(t *testing.T) {
 		{name: "trusted_with_sock_spaces", trusted: true, sock: "/tmp/test-mcp.sock", token: "   ", wantErr: true},
 		{name: "trusted_no_sock_tabs_newlines", trusted: true, token: "\t\n ", wantErr: true},
 		{name: "untrusted_spaces", trusted: false, token: "   ", wantErr: true},
+		{name: "short_single_char_rejected", trusted: true, token: "x", wantErr: true},
+		{name: "short_31_bytes_rejected", trusted: true, token: valid32[:31], wantErr: true},
+		{name: "dot_rejected", trusted: true, token: valid32[:15] + "." + valid32[16:], wantErr: true},
+		{name: "comma_rejected", trusted: true, token: valid32[:15] + "," + valid32[16:], wantErr: true},
+		{name: "semicolon_rejected", trusted: true, token: valid32[:15] + ";" + valid32[16:], wantErr: true},
+		{name: "internal_space_rejected", trusted: true, token: valid32[:15] + " " + valid32[16:], wantErr: true},
+		{name: "slash_rejected", trusted: true, token: valid32[:15] + "/" + valid32[16:], wantErr: true},
 		{name: "empty_with_sock_allowed", trusted: true, sock: "/tmp/test-mcp.sock", token: "", wantErr: false},
-		{name: "short_token_allowed", trusted: true, token: "x", wantErr: false},
+		{name: "exact_32_bytes_allowed", trusted: true, token: valid32, wantErr: false},
+		{name: "hex_64_bytes_allowed", trusted: true, token: validHex64, wantErr: false},
+		{name: "base64url_allowed", trusted: true, token: validBase64URL, wantErr: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, err := gateway.New(gateway.Config{
@@ -185,13 +199,14 @@ func TestTrustedProxyWhitespaceTokenRejected(t *testing.T) {
 }
 
 func TestTrustedProxyTokenOverridesUnixSocketFallback(t *testing.T) {
+	const strictToken = "strict_proxy_token_0123456789abc"
 	sock := filepath.Join(t.TempDir(), "mcp.sock")
 	srv, err := gateway.New(gateway.Config{
 		Root:              t.TempDir(),
 		PublicURL:         "http://127.0.0.1:8080",
 		TrustedProxy:      true,
 		UnixSocket:        sock,
-		TrustedProxyToken: "strict-token",
+		TrustedProxyToken: strictToken,
 	})
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
@@ -217,7 +232,7 @@ func TestTrustedProxyTokenOverridesUnixSocketFallback(t *testing.T) {
 	}
 	const initBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
 
-	noTokReq, err := http.NewRequest(http.MethodPost, "http://unix/mcp", bytes.NewBufferString(initBody))
+	noTokReq, err := http.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", bytes.NewBufferString(initBody))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -232,13 +247,13 @@ func TestTrustedProxyTokenOverridesUnixSocketFallback(t *testing.T) {
 		t.Fatalf("expected 401 over Unix socket without token, got %d", noTokResp.StatusCode)
 	}
 
-	withTokReq, err := http.NewRequest(http.MethodPost, "http://unix/mcp", bytes.NewBufferString(initBody))
+	withTokReq, err := http.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", bytes.NewBufferString(initBody))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
 	withTokReq.Header.Set("Content-Type", "application/json")
 	withTokReq.Header.Set("Accept", "application/json, text/event-stream")
-	withTokReq.Header.Set("X-Harness-Proxy-Token", "strict-token")
+	withTokReq.Header.Set("X-Harness-Proxy-Token", strictToken)
 	withTokResp, err := client.Do(withTokReq)
 	if err != nil {
 		t.Fatalf("unix Do with token: %v", err)
@@ -249,12 +264,13 @@ func TestTrustedProxyTokenOverridesUnixSocketFallback(t *testing.T) {
 	}
 }
 
-func TestTrustedProxyHostBypassRestrictedToMCP(t *testing.T) {
+func TestTrustedProxyHostEnforcedOnMCP(t *testing.T) {
+	const proxyToken = "secret_proxy_token_0123456789abc"
 	srv, err := gateway.New(gateway.Config{
 		Root:              t.TempDir(),
 		PublicURL:         "http://127.0.0.1:8080",
 		TrustedProxy:      true,
-		TrustedProxyToken: "secret-proxy-token",
+		TrustedProxyToken: proxyToken,
 	})
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
@@ -265,24 +281,44 @@ func TestTrustedProxyHostBypassRestrictedToMCP(t *testing.T) {
 		method string
 		path   string
 		host   string
+		auth   bool
+		origin string
 	}{
-		{http.MethodGet, "/healthz", "evil.example"},
-		{http.MethodGet, "/healthz", "unix"},
-		{http.MethodPost, "/register", "evil.example"},
-		{http.MethodGet, "/authorize", "evil.example"},
-		{http.MethodGet, "/oauth/consent", "evil.example"},
-		{http.MethodPost, "/token", "evil.example"},
-		{http.MethodPost, "/revoke", "evil.example"},
-		{http.MethodPost, "/mcp/", "evil.example"},
+		{http.MethodGet, "/healthz", "evil.example", true, ""},
+		{http.MethodGet, "/healthz", "unix", true, ""},
+		{http.MethodPost, "/register", "evil.example", true, ""},
+		{http.MethodGet, "/authorize", "evil.example", true, ""},
+		{http.MethodGet, "/oauth/consent", "evil.example", true, ""},
+		{http.MethodPost, "/token", "evil.example", true, ""},
+		{http.MethodPost, "/revoke", "evil.example", true, ""},
+		{http.MethodPost, "/mcp/", "evil.example", true, ""},
+		{http.MethodGet, "/mcp", "evil.example", false, ""},
+		{http.MethodPost, "/mcp", "evil.example", false, ""},
+		{http.MethodDelete, "/mcp", "evil.example", false, ""},
+		{http.MethodOptions, "/mcp", "evil.example", false, "https://chatgpt.com"},
+		{http.MethodPost, "/mcp", "unix", true, ""},
 	} {
-		t.Run(tc.method+"_"+tc.path+"_"+tc.host, func(t *testing.T) {
+		name := tc.method + "_" + tc.path + "_" + tc.host
+		if !tc.auth {
+			name += "_unauth"
+		}
+		t.Run(name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, "http://"+tc.host+tc.path, nil)
 			req.Host = tc.host
-			req.Header.Set("X-Harness-Proxy-Token", "secret-proxy-token")
+			if tc.auth {
+				req.Header.Set("X-Harness-Proxy-Token", proxyToken)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+				req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+			}
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("expected 403 for %s %s Host=%s, got %d: %s", tc.method, tc.path, tc.host, rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("unexpected CORS header Access-Control-Allow-Origin=%q on rejected Host", got)
 			}
 		})
 	}
@@ -295,13 +331,39 @@ func TestTrustedProxyHostBypassRestrictedToMCP(t *testing.T) {
 	}
 
 	const initBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
-	mcpReq := httptest.NewRequest(http.MethodPost, "http://unix/mcp", bytes.NewBufferString(initBody))
+	mcpReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", bytes.NewBufferString(initBody))
 	mcpReq.Header.Set("Content-Type", "application/json")
 	mcpReq.Header.Set("Accept", "application/json, text/event-stream")
-	mcpReq.Header.Set("X-Harness-Proxy-Token", "secret-proxy-token")
+	mcpReq.Header.Set("X-Harness-Proxy-Token", proxyToken)
 	mcpRec := httptest.NewRecorder()
 	srv.ServeHTTP(mcpRec, mcpReq)
 	if mcpRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for trusted-proxy /mcp with Host=unix, got %d: %s", mcpRec.Code, mcpRec.Body.String())
+		t.Fatalf("expected 200 for trusted-proxy /mcp with Host=127.0.0.1, got %d: %s", mcpRec.Code, mcpRec.Body.String())
+	}
+
+	// Verify trusted-proxy /mcp ignores stateFile removal (no unauth or trusted-proxy disk stat).
+	creds, err := srv.Credentials()
+	if err != nil {
+		t.Fatalf("Credentials: %v", err)
+	}
+	if err := os.Remove(creds["oauth_state_path"]); err != nil {
+		t.Fatalf("remove oauth state file: %v", err)
+	}
+	unauthReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", bytes.NewBufferString(initBody))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthReq.Header.Set("Accept", "application/json, text/event-stream")
+	unauthRec := httptest.NewRecorder()
+	srv.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth /mcp with loopback Host, got %d: %s", unauthRec.Code, unauthRec.Body.String())
+	}
+	authedAfterRemove := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", bytes.NewBufferString(initBody))
+	authedAfterRemove.Header.Set("Content-Type", "application/json")
+	authedAfterRemove.Header.Set("Accept", "application/json, text/event-stream")
+	authedAfterRemove.Header.Set("X-Harness-Proxy-Token", proxyToken)
+	authedAfterRemoveRec := httptest.NewRecorder()
+	srv.ServeHTTP(authedAfterRemoveRec, authedAfterRemove)
+	if authedAfterRemoveRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for trusted-proxy /mcp without oauth state file, got %d: %s", authedAfterRemoveRec.Code, authedAfterRemoveRec.Body.String())
 	}
 }

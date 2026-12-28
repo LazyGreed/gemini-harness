@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/LazyGreed/gemini-harness/internal/proxyauth"
 	"github.com/LazyGreed/gemini-harness/internal/safefs"
 )
 
@@ -237,11 +238,15 @@ func applyConfigEnv(cfg *Config, env func(string) string) error {
 			}
 		}
 	}
-	if rawTok := env(EnvPrefix + "TRUSTED_PROXY_TOKEN"); rawTok != "" {
-		tok := strings.TrimSpace(rawTok)
-		if tok == "" {
-			return fmt.Errorf("%sTRUSTED_PROXY_TOKEN must not be whitespace-only", EnvPrefix)
-		}
+	return applyTrustedProxyTokenEnv(cfg, env)
+}
+
+func applyTrustedProxyTokenEnv(cfg *Config, env func(string) string) error {
+	tok, err := proxyauth.ValidateTrustedProxyToken(env(EnvPrefix + "TRUSTED_PROXY_TOKEN"))
+	if err != nil {
+		return fmt.Errorf("%sTRUSTED_PROXY_TOKEN: %w", EnvPrefix, err)
+	}
+	if tok != "" {
 		cfg.TrustedProxyToken = tok
 	}
 	return nil

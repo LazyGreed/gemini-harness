@@ -653,7 +653,7 @@ func applyConfigEnvTracked(cfg *Config, env func(string) string, tracked map[str
 			}
 		}
 	}
-	return nil
+	return applyTrustedProxyTokenEnv(cfg, env)
 }
 
 // FieldView combines canonical schema metadata with current runtime/persisted values and provenance.

@@ -32,6 +32,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/LazyGreed/gemini-harness/internal/oauth"
+	"github.com/LazyGreed/gemini-harness/internal/proxyauth"
 )
 
 const (
@@ -227,10 +228,10 @@ func New(cfg Config) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.TrustedProxyToken != "" && strings.TrimSpace(cfg.TrustedProxyToken) == "" {
-		return nil, errors.New("hub: trusted proxy token must not be whitespace-only")
+	trustedProxyToken, err := proxyauth.ValidateTrustedProxyToken(cfg.TrustedProxyToken)
+	if err != nil {
+		return nil, fmt.Errorf("hub: trusted proxy token: %w", err)
 	}
-	trustedProxyToken := strings.TrimSpace(cfg.TrustedProxyToken)
 	clientIPFn, err := buildClientIPFunc(cfg.TrustedProxyCIDRs, cfg.TrustCloudflare)
 	if err != nil {
 		return nil, err

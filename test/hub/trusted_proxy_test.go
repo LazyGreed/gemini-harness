@@ -42,11 +42,12 @@ func TestTrustedProxyHeaderStrippingTrimmingAndOmission(t *testing.T) {
 		go func() { _ = worker.Serve(ln) }()
 		defer worker.Close()
 
+		const hubToken = "hub_shared_secret_0123456789abcdef"
 		cfg := hub.DefaultConfig()
 		cfg.SocketDir = sockDir
 		cfg.AllowUsers = []string{"alice"}
 		cfg.Tokens = map[string]string{"tok-alice": "alice"}
-		cfg.TrustedProxyToken = "  hub-shared-secret \t"
+		cfg.TrustedProxyToken = "  " + hubToken + " \t"
 		cfg.LookupUID = func(string) (int, error) { return 1001, nil }
 		cfg.DisableWake = true
 		srv, err := hub.New(cfg)
@@ -68,8 +69,8 @@ func TestTrustedProxyHeaderStrippingTrimmingAndOmission(t *testing.T) {
 		if len(gotPrincipals) != 1 || gotPrincipals[0] != "hub:alice" {
 			t.Fatalf("principals = %v, want [hub:alice]", gotPrincipals)
 		}
-		if len(gotTokens) != 1 || gotTokens[0] != "hub-shared-secret" {
-			t.Fatalf("proxy tokens = %v, want [hub-shared-secret]", gotTokens)
+		if len(gotTokens) != 1 || gotTokens[0] != hubToken {
+			t.Fatalf("proxy tokens = %v, want [%s]", gotTokens, hubToken)
 		}
 		if gotAuth != "" {
 			t.Fatalf("Authorization leaked to worker: %q", gotAuth)
@@ -123,28 +124,57 @@ func TestTrustedProxyHeaderStrippingTrimmingAndOmission(t *testing.T) {
 	})
 }
 
-func TestHubNewRejectsWhitespaceOnlyTrustedProxyToken(t *testing.T) {
-	for _, raw := range []string{"   ", "\t\n "} {
+func TestHubNewValidatesTrustedProxyToken(t *testing.T) {
+	valid32 := "abcdefghijklmnopqrstuvwxyz012345"
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "spaces", raw: "   "},
+		{name: "tabs and newline", raw: "\t\n "},
+		{name: "31 bytes", raw: valid32[:31]},
+		{name: "dot", raw: valid32[:15] + "." + valid32[16:]},
+		{name: "comma", raw: valid32[:15] + "," + valid32[16:]},
+		{name: "semicolon", raw: valid32[:15] + ";" + valid32[16:]},
+		{name: "internal space", raw: valid32[:15] + " " + valid32[16:]},
+		{name: "slash", raw: valid32[:15] + "/" + valid32[16:]},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			cfg := hub.DefaultConfig()
+			cfg.SocketDir = t.TempDir()
+			cfg.TrustedProxyToken = tc.raw
+			if _, err := hub.New(cfg); err == nil {
+				t.Fatalf("hub.New accepted invalid TrustedProxyToken %q", tc.raw)
+			}
+		})
+	}
+
+	t.Run("accepts exact 32 bytes", func(t *testing.T) {
 		cfg := hub.DefaultConfig()
 		cfg.SocketDir = t.TempDir()
-		cfg.TrustedProxyToken = raw
-		if _, err := hub.New(cfg); err == nil {
-			t.Fatalf("hub.New accepted whitespace-only TrustedProxyToken %q", raw)
+		cfg.TrustedProxyToken = valid32
+		if _, err := hub.New(cfg); err != nil {
+			t.Fatalf("hub.New rejected valid 32-byte TrustedProxyToken: %v", err)
 		}
-	}
+	})
 }
 
 func TestHubToGatewayUnixSocketTrustedProxyEndToEnd(t *testing.T) {
+	const (
+		sharedToken = "shared_proxy_token_0123456789abc"
+		workerToken = "worker_proxy_token_0123456789abc"
+		hubToken    = "hub_proxy_token_0123456789abcdef"
+	)
 	cases := []struct {
 		name        string
 		hubToken    string
 		workerToken string
 		wantStatus  int
 	}{
-		{name: "matching tokens", hubToken: "  shared-secret  ", workerToken: "shared-secret", wantStatus: http.StatusOK},
+		{name: "matching tokens", hubToken: "  " + sharedToken + "  ", workerToken: sharedToken, wantStatus: http.StatusOK},
 		{name: "neither set", hubToken: "", workerToken: "", wantStatus: http.StatusOK},
-		{name: "worker token only", hubToken: "", workerToken: "worker-secret", wantStatus: http.StatusUnauthorized},
-		{name: "mismatched tokens", hubToken: "hub-secret", workerToken: "worker-secret", wantStatus: http.StatusUnauthorized},
+		{name: "worker token only", hubToken: "", workerToken: workerToken, wantStatus: http.StatusUnauthorized},
+		{name: "mismatched tokens", hubToken: hubToken, workerToken: workerToken, wantStatus: http.StatusUnauthorized},
 	}
 
 	for _, tc := range cases {
@@ -249,7 +279,8 @@ tok-alice = "alice"
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	hcfg.TrustedProxyToken = "immutable-proxy-token"
+	const immutableToken = "immutable_proxy_token_0123456789"
+	hcfg.TrustedProxyToken = immutableToken
 	hcfg.LookupUID = func(string) (int, error) { return 1001, nil }
 	hcfg.DisableWake = true
 	srv, err := hub.New(hcfg)
@@ -273,8 +304,8 @@ tok-alice = "alice"
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
-	if gotToken != "immutable-proxy-token" {
-		t.Fatalf("proxy token after ReloadConfig = %q, want %q", gotToken, "immutable-proxy-token")
+	if gotToken != immutableToken {
+		t.Fatalf("proxy token after ReloadConfig = %q, want %q", gotToken, immutableToken)
 	}
 
 	// Confirm TOML encoding omits TrustedProxyToken and ManageUser never persists it to hub.toml.
@@ -282,7 +313,7 @@ tok-alice = "alice"
 	if err := toml.NewEncoder(&encoded).Encode(hcfg); err != nil {
 		t.Fatalf("encode config: %v", err)
 	}
-	if strings.Contains(strings.ToLower(encoded.String()), "trusted_proxy_token") || strings.Contains(encoded.String(), "immutable-proxy-token") {
+	if strings.Contains(strings.ToLower(encoded.String()), "trusted_proxy_token") || strings.Contains(encoded.String(), immutableToken) {
 		t.Fatalf("TrustedProxyToken leaked into TOML encoding:\n%s", encoded.String())
 	}
 	if _, err := hub.ManageUser(cfgPath, "add-user", "bob"); err != nil {
@@ -292,7 +323,7 @@ tok-alice = "alice"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(strings.ToLower(string(raw)), "trusted_proxy_token") || strings.Contains(string(raw), "immutable-proxy-token") {
+	if strings.Contains(strings.ToLower(string(raw)), "trusted_proxy_token") || strings.Contains(string(raw), immutableToken) {
 		t.Fatalf("TrustedProxyToken leaked into hub.toml after ManageUser:\n%s", string(raw))
 	}
 	// Verify ReloadConfig also works cleanly after ManageUser rewrite.
@@ -303,7 +334,7 @@ tok-alice = "alice"
 	req.Header.Set("Authorization", "Bearer tok-alice")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || gotToken != "immutable-proxy-token" {
+	if rec.Code != http.StatusOK || gotToken != immutableToken {
 		t.Fatalf("after ManageUser reload: status=%d token=%q", rec.Code, gotToken)
 	}
 }

@@ -418,10 +418,14 @@ func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, b
 
 func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 	oauth.NoStore(w)
-	beforeStat, beforeErr := s.store.root.Lstat(stateFile)
 	principal, ok := s.mcpPrincipal(w, r)
 	if !ok {
 		return
+	}
+	var beforeStat os.FileInfo
+	var beforeErr error
+	if !s.cfg.TrustedProxy && principal != "operator" {
+		beforeStat, beforeErr = s.store.root.Lstat(stateFile)
 	}
 	switch r.Method {
 	case http.MethodDelete:
@@ -459,7 +463,7 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		rpcError(w, status, nil, -32700, "Could not read request body")
 		return
 	}
-	if principal != "operator" && s.grantsChanged(beforeStat, beforeErr) {
+	if !s.cfg.TrustedProxy && principal != "operator" && s.grantsChanged(beforeStat, beforeErr) {
 		principal, ok = s.mcpPrincipal(w, r)
 		if !ok {
 			return

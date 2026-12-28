@@ -21,6 +21,7 @@ import (
 	"github.com/LazyGreed/gemini-harness/internal/hub"
 	"github.com/LazyGreed/gemini-harness/internal/netguard"
 	"github.com/LazyGreed/gemini-harness/internal/ops"
+	"github.com/LazyGreed/gemini-harness/internal/proxyauth"
 	"github.com/LazyGreed/gemini-harness/internal/release"
 )
 
@@ -159,15 +160,15 @@ func runHub(ctx context.Context, rest []string, stdout, stderr io.Writer) (int, 
 	if flags.NArg() != 0 {
 		return 2, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
-	rawProxyToken := os.Getenv(config.EnvPrefix + "TRUSTED_PROXY_TOKEN")
-	if rawProxyToken != "" && strings.TrimSpace(rawProxyToken) == "" {
-		return 1, fmt.Errorf("%sTRUSTED_PROXY_TOKEN must not be whitespace-only", config.EnvPrefix)
+	proxyToken, err := proxyauth.ValidateTrustedProxyToken(os.Getenv(config.EnvPrefix + "TRUSTED_PROXY_TOKEN"))
+	if err != nil {
+		return 1, fmt.Errorf("%sTRUSTED_PROXY_TOKEN: %w", config.EnvPrefix, err)
 	}
 	hcfg, err := hub.LoadConfig(*hubCfgPath)
 	if err != nil {
 		return 1, err
 	}
-	hcfg.TrustedProxyToken = strings.TrimSpace(rawProxyToken)
+	hcfg.TrustedProxyToken = proxyToken
 	srv, err := hub.New(hcfg)
 	if err != nil {
 		return 1, err
@@ -331,7 +332,12 @@ func configureServeCommand(ctx context.Context, flags *flag.FlagSet, workspaceFl
 		}
 		cfg.UnixSocket = strings.TrimSpace(*unixSocket)
 		cfg.TrustedProxy = *trustedProxy
-		if cfg.TrustedProxy && cfg.UnixSocket == "" && strings.TrimSpace(cfg.TrustedProxyToken) == "" {
+		proxyToken, err := proxyauth.ValidateTrustedProxyToken(cfg.TrustedProxyToken)
+		if err != nil {
+			return 2, fmt.Errorf("%sTRUSTED_PROXY_TOKEN: %w", config.EnvPrefix, err)
+		}
+		cfg.TrustedProxyToken = proxyToken
+		if cfg.TrustedProxy && cfg.UnixSocket == "" && cfg.TrustedProxyToken == "" {
 			return 2, fmt.Errorf("--trusted-proxy requires --unix-socket or %sTRUSTED_PROXY_TOKEN", config.EnvPrefix)
 		}
 		cliOverrides := make(map[string]config.CLIOverride)

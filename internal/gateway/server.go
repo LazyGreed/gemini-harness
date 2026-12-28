@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/oauth"
+	"github.com/LazyGreed/gemini-harness/internal/proxyauth"
 )
 
 // Config binds the gateway to a workspace and an OAuth issuer origin.
@@ -76,9 +77,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.TrustCloudflare && (origin.Scheme != "https" || !oauth.IsPublicHost(origin.Hostname())) {
 		return nil, errors.New("TrustCloudflare requires a nonlocal HTTPS public origin")
 	}
-	trimmedProxyToken := strings.TrimSpace(cfg.TrustedProxyToken)
-	if cfg.TrustedProxyToken != "" && trimmedProxyToken == "" {
-		return nil, errors.New("TrustedProxyToken must not be whitespace-only")
+	trimmedProxyToken, err := proxyauth.ValidateTrustedProxyToken(cfg.TrustedProxyToken)
+	if err != nil {
+		return nil, fmt.Errorf("TrustedProxyToken: %w", err)
 	}
 	if cfg.TrustedProxy && strings.TrimSpace(cfg.UnixSocket) == "" && trimmedProxyToken == "" {
 		return nil, errors.New("TrustedProxy requires UnixSocket binding or TrustedProxyToken")
@@ -201,7 +202,7 @@ func Principal(ctx context.Context) string {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !(s.cfg.TrustedProxy && r.URL.Path == "/mcp") && !s.allowedHost(r.Host) {
+	if !s.allowedHost(r.Host) {
 		http.Error(w, "Invalid Host", http.StatusForbidden)
 		return
 	}
