@@ -141,8 +141,32 @@ var (
 			group: 1,
 		},
 		{
+			kind:     "SECRET",
+			re:       regexp.MustCompile(`(?i)\b(?:GEMINI_HARNESS_TRUSTED_PROXY_TOKEN|X[-_]HARNESS[-_]PROXY[-_]TOKEN|TRUSTED[_-]PROXY[_-]TOKEN|PROXY[_-]TOKEN):\[([^\]\r\n"]{4,})\]`),
+			group:    1,
+			validate: isLikelyRealProxyToken,
+		},
+		{
+			kind:     "SECRET",
+			re:       regexp.MustCompile(`(?i)\b(?:GEMINI_HARNESS_TRUSTED_PROXY_TOKEN|X[-_]HARNESS[-_]PROXY[-_]TOKEN|TRUSTED[_-]PROXY[_-]TOKEN|PROXY[_-]TOKEN)["']?\s*[:=]\s*(?:\[\s*)?"((?:\\.|[^"\\\r\n]){4,})"`),
+			group:    1,
+			validate: isLikelyRealProxyToken,
+		},
+		{
+			kind:     "SECRET",
+			re:       regexp.MustCompile(`(?i)\b(?:GEMINI_HARNESS_TRUSTED_PROXY_TOKEN|X[-_]HARNESS[-_]PROXY[-_]TOKEN|TRUSTED[_-]PROXY[_-]TOKEN|PROXY[_-]TOKEN)["']?\s*[:=]\s*(?:\[\s*)?'((?:\\.|[^'\\\r\n]){4,})'`),
+			group:    1,
+			validate: isLikelyRealProxyToken,
+		},
+		{
+			kind:     "SECRET",
+			re:       regexp.MustCompile("(?i)\\b(?:GEMINI_HARNESS_TRUSTED_PROXY_TOKEN|X[-_]HARNESS[-_]PROXY[-_]TOKEN)\\s*[:=]\\s*([^\\s\"'`,;}{\\[\\]\\)][^\\s\"'`,;}{\\]\\)]{3,})"),
+			group:    1,
+			validate: isLikelyRealProxyToken,
+		},
+		{
 			kind:           "SECRET",
-			re:             regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|APP_SECRET|SIGNING_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET|PROXY[_-]TOKEN)[A-Z0-9_]*\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
+			re:             regexp.MustCompile("(?i)\\b[A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|APP_SECRET|SIGNING_SECRET|PASSWORD|PASSWD|DB_PASS|WEBHOOK_SECRET|PROXY[_-]TOKEN)[A-Z0-9_]*[\"']?\\s*[:=]\\s*[\"']?([^\\s\"'`,;}{\\]\\)]{8,})[\"']?"),
 			group:          1,
 			validate:       isLikelyRealSecret,
 			validateBounds: isLikelySecretAssignmentValue,
@@ -210,20 +234,36 @@ func hasRepeatedDummyRun(s string) bool {
 	return false
 }
 
+func isDummyOrPlaceholderSecret(val string) bool {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if lower == "" || strings.HasPrefix(lower, "{{") || strings.HasPrefix(lower, "<") || strings.HasPrefix(lower, "$") {
+		return true
+	}
+	for _, dummy := range []string{"changeme", "example", "placeholder", "your_", "your-", "replace_me", "redacted", "dummy", "test_secret", "xxxxxxxx"} {
+		if strings.Contains(lower, dummy) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLikelyRealAPIKey(val string) bool {
 	if hasRepeatedDummyRun(val) {
 		return false
 	}
-	lower := strings.ToLower(strings.TrimSpace(val))
-	if lower == "" || strings.HasPrefix(lower, "{{") || strings.HasPrefix(lower, "<") || strings.HasPrefix(lower, "$") {
+	return !isDummyOrPlaceholderSecret(val)
+}
+
+func isLikelyRealProxyToken(val string) bool {
+	if isDummyOrPlaceholderSecret(val) {
 		return false
 	}
-	for _, dummy := range []string{"changeme", "example", "placeholder", "your_", "your-", "replace_me", "redacted", "dummy", "test_secret", "xxxxxxxx"} {
-		if strings.Contains(lower, dummy) {
-			return false
-		}
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "none", "disabled", "null", "unset":
+		return false
+	default:
+		return true
 	}
-	return true
 }
 
 func isLikelyRealSecret(val string) bool {
@@ -718,9 +758,9 @@ func ruleHintMask(idx int) uint16 {
 		return hintQueryParam
 	case 8:
 		return hintDBPass
-	case 9:
+	case 9, 10, 11, 12, 13:
 		return hintKeyAssign
-	case 10:
+	case 14:
 		return hintCard
 	default:
 		return ^uint16(0)
