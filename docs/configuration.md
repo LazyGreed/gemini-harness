@@ -131,7 +131,7 @@ block_on_fail = true
 
 When `enable_secret_masking = true` (default; live-reloadable via Settings or `GEMINI_HARNESS_ENABLE_SECRET_MASKING`), `internal/masking` replaces high-confidence secrets in outbound tool results with deterministic per-process `{{KIND_xxxxxxxx}}` placeholders and transparently unmasks those placeholders on inbound tool arguments. Mappings live strictly in process memory with a per-process random HMAC salt and are never persisted to disk.
 
-Detected patterns include vendor API keys (AWS `AKIA`/`ASIA`, OpenAI `sk-proj-`, GitHub `ghp_`/`github_pat_`, GitLab `glpat-`, Slack `xox*`, Hugging Face `hf_`, etc.), PEM private keys, JWTs, `Bearer` tokens, database URL passwords, key-value secret assignments, and Luhn-validated payment cards.
+Detected patterns include vendor API keys (AWS `AKIA`/`ASIA`, OpenAI `sk-proj-`, GitHub `ghp_`/`github_pat_`, GitLab `glpat-`, Slack `xox*`, Hugging Face `hf_`, etc.), PEM private keys, JWTs, `Bearer` tokens, database URL passwords, key-value secret assignments (including JSON-quoted keys at `8+` chars), and Luhn-validated payment cards. Dedicated rules also redact `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN`, `X-Harness-Proxy-Token`, `TRUSTED_PROXY_TOKEN`, and `PROXY_TOKEN` across Go-map `KEY:[...]` syntax and quoted JSON/KV values (`4+` chars, escaped quotes), plus explicit unquoted `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` / `X-Harness-Proxy-Token` values (`4+` chars, covering all-digit and dotted values).
 
 ### Dummy & AWS Example-Key Exemption
 
@@ -140,7 +140,23 @@ To avoid false-positive redaction in documentation, configs, and test fixtures, 
 - Consist of low-entropy or repeated character runs (6+ identical consecutive characters or `<= 2` unique characters after the prefix).
 - Appear as source-code syntax rather than a real secret value on generic `KEY[:=]VALUE` assignments (e.g., generics/angle brackets `<...>`, union pipes `|`, leading references `&`, or low-entropy unquoted identifiers/types like `pub worker_secret: Option<String>`). Quoted string literals and high-entropy unquoted tokens remain masked.
 
+Dedicated proxy-token rules (`isLikelyRealProxyToken`) skip those same placeholder substrings plus literal `none`, `disabled`, `null`, and `unset`.
+
 As a result, AWS's official documentation example key `AKIAIOSFODNN7EXAMPLE` is **intentionally not masked** (because it contains `EXAMPLE`), while non-example AWS access keys matching `(?:AKIA|ASIA)[0-9A-Z]{16}` and real-looking keys such as `ghp_...` or `sk-proj-...` are masked normally.
+
+---
+
+## Contract Quarantine & Cross-Carrier Posture (RFC-0010)
+
+Gemini Harness applies deterministic, zero-LLM contract pinning and provenance tagging across extension, skill, guidance, and hook carriers. It does **not** include LLM scanners, Tool-Guard planners, or MCP-exposed contract approval.
+
+- **First-seen policy (`quarantine.PolicyPending`):** Default store behavior auto-baselines newly discovered contracts so existing workspaces work out of the box. For untrusted repositories, callers can opt into `quarantine.PolicyPending` (`"pending"`) so unseen contracts start quarantined until explicitly approved via host CLI `gemini-harness quarantine approve`.
+- **`piext` unsandboxed boundary (`sandboxed: false`):** Even when `execution_mode = "sandbox"`, Node/Bun Pi extension sidecars run unsandboxed on the host. `rpc_permissions` gate only extension-to-harness RPC callbacks — they do **not** restrict OS-level filesystem, network, or subprocess access.
+- **Opt-in guidance and hook pins:** `quarantine.KindGuidance` (`"guidance"`) and `quarantine.KindHook` (`"hook"`) provide deterministic snapshot helpers (`workflow.BuildGuidanceSnapshot`, `workflow.EvaluateGuidanceContract`, `workflow.EvaluateWorkspaceGuidance`, `hooks.BuildContractSnapshot`) without changing default guidance or hook loading.
+- **Quarantined skill redaction:** `listSkills` replaces quarantined skill `Description` with `"[redacted: quarantined]"`, clears `Frontmatter`, and excludes quarantined descriptions from search `query` matching.
+- **Handler file hashing & package provenance:** Pi tool and command contract snapshots include symlink-safe SHA-256 hashes of `.js`/`.mjs`/`.cjs`/`.ts`/`.mts`/`.cts` handler files (`1 MiB`/file, `8 MiB`/extension, `128` files, depth `4`, `512` directory entries) via `quarantine.HashExtensionFiles` / `HashExtensionFilesInDir`. Installed packages record resolved `commit_sha` (Git) or `integrity` (npm) in `.pi/packages/.manifest.json`.
+- **Deterministic carrier provenance:** Outputs carry explicit `carrier` and `untrusted_source` metadata without altering text via LLM framing: `NestedGuidanceDocument` (`"guidance"`, non-root documents untrusted), `SkillDetail` (`"skill"`, `user`/`package` scopes untrusted), `piext.ToolResultEnvelope` / `CallToolEnvelope` (`"pi_extension"`, always untrusted), and `contextmode.CarrierMetadataKey` / `EntryCarrier`.
+- **Co-activation inspection (read-only):** Run `gemini-harness quarantine coactivation [--json] [--audit-log PATH]` to summarize verified carrier counts and co-activation pairs per scope from `tool-audit.jsonl` (see [CLI Reference](cli-reference.md#contract-quarantine-commands-quarantine)).
 
 ---
 

@@ -11,7 +11,7 @@
 1. Multi-client OAuth 2.1 allowlists, RFC 8252 loopback Dynamic Client Registration (DCR) with mandatory PKCE `S256`, and RFC 8414 path-inserted discovery metadata.
 2. Full Streamable HTTP (`GET`/`POST`/`DELETE /mcp`) and native `stdio` (`--direct` and `--connect`/auto-proxy) transport parity.
 3. Read-only CLI invariants and secret hygiene in `gemini-harness client` and the Control Center `Connections` page.
-4. Strict preservation of `RFC-0001` through `RFC-0008` (including the 6-tool MCP surface, 39/33 canonical config schema, and default `execution_mode = "sandbox"`).
+4. Strict preservation of `RFC-0001` through `RFC-0008` (including the 6-tool MCP surface, 39/33 canonical config schema at acceptance — currently 40/34, and default `execution_mode = "sandbox"`).
 
 ## Non-Negotiable Invariants
 
@@ -55,7 +55,7 @@
 5. **Full compatibility with `RFC-0001` through `RFC-0008`**:
    - **`RFC-0001` (Security Boundary)**: `.harness/private/` (`0600`/`0700`), read-only CLI commands, default in-memory secret masking, and loopback-only Control Center/CDP/BiDi/WebExtension bridge remain unchanged.
    - **`RFC-0002` (Compact 6-Tool Surface)**: Every client and transport exposes the exact same 6 top-level MCP tools (`describe`, `inspect`, `act`, `batch_read`, `batch`, `code_run`) backed by the 35-op core catalog. No client-specific top-level tools are added.
-   - **`RFC-0003` (Canonical Configuration & Control Center)**: Multi-client OAuth allowlists, loopback DCR, Streamable HTTP methods, and `stdio` require **zero new `.harness/config.toml` keys** (the canonical schema stays at 39 total / 33 active keys). Copyable client configuration snippets are integrated into the existing Control Center `Connections` page without adding a new tab.
+   - **`RFC-0003` (Canonical Configuration & Control Center)**: Multi-client OAuth allowlists, loopback DCR, Streamable HTTP methods, and `stdio` require **zero new `.harness/config.toml` keys** (the canonical schema stayed at 39 total / 33 active keys at acceptance; currently 40 total / 34 active). Copyable client configuration snippets are integrated into the existing Control Center `Connections` page without adding a new tab.
    - **`RFC-0004` (Pi Compatibility)**: Hosting `.pi` extensions in `gemini-harness` is unchanged. When Pi connects to `gemini-harness` as a client via `pi-mcp-adapter`, configurations MUST set `directTools: ["describe","inspect","act","batch_read","batch","code_run"]` so `pi-mcp-adapter` exposes the 6 compact tools directly rather than double-wrapping discovery behind another meta-proxy.
    - **`RFC-0005` / `RFC-0006` / `RFC-0007` / `RFC-0008`**: `browser_cdp` behavior is unchanged; all new transport and client-config code remains stdlib-first; multiple local clients using proxy `stdio` or HTTP share one daemon's Team Board; and `execution_mode = "sandbox"` remains the default across every transport.
 

@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Supersedes**: `RFC-0001` Invariant #1 ("Pure host execution (no workspace confinement)") and Forbidden Regression #1
-- **Amends**: `RFC-0003` (registers `execution_mode`, reconciles canonical schema counts to 39 total TOML keys / 33 active, hides legacy desktop keys in sandbox mode)
+- **Amends**: `RFC-0003` (registers `execution_mode`, reconciles canonical schema counts to 39 total TOML keys / 33 active at acceptance — currently 40 total / 34 active in `internal/config/schema.go`, hides legacy desktop keys in sandbox mode)
 - **Applies to**: `internal/compute`, `internal/jobs`, `internal/config`, `internal/harness`, `internal/dispatch`, `internal/dashboard`, `internal/hostpath`, `internal/cdp`, `internal/codemode`, `internal/piext`, `internal/routing`, `internal/semantic`
 
 ## Summary
@@ -27,7 +27,7 @@
 3. **Restart-required `execution_mode` & canonical config schema reconciliation (amends `RFC-0003`)**:
    - `execution_mode` MUST be registered in `internal/config/schema.go` with `Type: "enum"`, `Options: ["sandbox", "host"]`, default `"sandbox"`, `LiveReloadable: false`, and `EnvVar: "GEMINI_HARNESS_EXECUTION_MODE"`.
    - Changing `execution_mode` MUST require restarting `gemini-harness serve`. `POST /api/settings/save`, `/action/policy`, `config_reload`, `SIGHUP`, and `compute.Engine.SetPolicy` MUST NOT hot-swap `execution_mode` on a running process (only live-reloadable capability flags such as `allow_network`, `allow_gpu`, `allow_git`, `cdp_url`, `enable_secret_masking`, `allow_machine_route`, and `allow_browser_cdp` apply live).
-   - Canonical schema counts in `internal/config/schema.go` are reconciled to **39 total TOML keys / 33 active** (incorporating `execution_mode` along with `tool_profile`, `allow_machine_route`, and `allow_browser_cdp`). The 6 legacy desktop keys (`desktop_display`, `desktop_resolution`, `cua_image_mode`, `cua_jpeg_quality`, `cua_max_image_width`, `cua_socket_path`) MUST be hidden in Control Center Settings whenever `disable_desktop = true` or `execution_mode = "sandbox"` (unless customized/overridden).
+   - Canonical schema counts in `internal/config/schema.go` are reconciled to **39 total TOML keys / 33 active** (incorporating `execution_mode` along with `tool_profile`, `allow_machine_route`, and `allow_browser_cdp`; subsequently **40 total / 34 active**). The 6 legacy desktop keys (`desktop_display`, `desktop_resolution`, `cua_image_mode`, `cua_jpeg_quality`, `cua_max_image_width`, `cua_socket_path`) MUST be hidden in Control Center Settings whenever `disable_desktop = true` or `execution_mode = "sandbox"` (unless customized/overridden).
 4. **Workspace-root path confinement in sandbox mode**:
    - In `"sandbox"` mode, all file, patch, search, semantic, job `cwd`, and browser screenshot operations (`file_*`, `apply_patch`, `multi_edit`, `semantic_nav`, `job_start`, `browser_cdp` screenshot output) MUST confine paths to `workspace_root` via `hostpath.Resolve(root, raw, allowHost=false)`, rejecting `..` escapes and external paths.
    - In `"host"` mode, `hostpath.Resolve(root, raw, allowHost=true)` permits unconfined host paths while continuing to protect `.harness/` private state.
@@ -53,5 +53,5 @@
 
 - `test/compute`: Bubblewrap filesystem confinement, `.harness`/`.git`/`.wt` masking, seccomp `AF_UNIX`/`io_uring` denial, `allow_network`/`allow_gpu`/`allow_git` enforcement, `SetPolicy` rejecting live `execution_mode` mutation, and workspace-root confinement in sandbox mode vs unconfined paths in host mode.
 - `test/jobs`: `bwrap --json-status-fd` startup/exit tracking, PID namespace signaling, `ReleaseCommandFiles` cleanup in sandbox mode; host `.exit` receipts and `SetHostMode(false)` outside-workspace `cwd` rejection.
-- `test/config` & `test/dashboard`: default `execution_mode = "sandbox"`, 39 total / 33 active canonical schema keys, `LiveReloadable: false` / `PendingRestart` handling, and hiding legacy desktop keys in sandbox mode.
+- `test/config` & `test/dashboard`: default `execution_mode = "sandbox"`, 39 total / 33 active canonical schema keys (currently 40 total / 34 active), `LiveReloadable: false` / `PendingRestart` handling, and hiding legacy desktop keys in sandbox mode.
 - `test/harness`, `test/dispatch`, & `test/piext`: desktop/CUA hard-disabled in sandbox mode, `browser_cdp` operational when `allow_browser_cdp = true`, `codemode` rejected in sandbox mode, `piext` reporting `sandboxed: false`, and `ReloadConfig` preserving running `execution_mode`.

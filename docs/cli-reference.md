@@ -76,7 +76,7 @@ gemini-harness [--workspace-root DIR] [--config FILE] serve [flags]
 | `--ready-fd` | int | `-1` | Inherited FIFO pipe file descriptor (`>= 3`) used by `start` to detect startup readiness. |
 | `--reset-job-stop` | bool | `false` | Clear a persisted Emergency Stop latch on startup so new background jobs can be admitted. |
 | `--unix-socket` | string | `""` | Listen for MCP requests on a Unix domain socket (`0660`; parent directory created `0750`) instead of TCP (used by `hub` workers). |
-| `--trusted-proxy` | bool | `false` | Trust `X-Harness-Principal` from a verified local Unix-socket hub (`ConnContext`) or matching `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` (`X-Harness-Proxy-Token`). Requires `--unix-socket` or `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN`. Token-only TCP mode requires a loopback bind host (non-loopback exits `2`). Across `--trusted-proxy` requests, the gateway requires single `X-Harness-Proxy-Token` (when configured) and `X-Harness-Principal` headers, compares SHA-256 token digests in constant time, and narrows the `Host` allowlist bypass to `/mcp` only (OAuth and other routes remain host-checked). When both `--unix-socket` and token are set, the token is strictly required (`401 Unauthorized` without a single matching `X-Harness-Proxy-Token` header; no Unix-socket fallback). `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` is env-only (`toml:"-"`), restart-required, never persisted in `config.toml` or `hub.toml`, disabled when unset or `""`, and rejected when whitespace-only. |
+| `--trusted-proxy` | bool | `false` | Trust `X-Harness-Principal` from a verified local Unix-socket hub (`ConnContext`) or matching `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` (`X-Harness-Proxy-Token`). Requires `--unix-socket` or `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN`. Token-only TCP mode requires a loopback bind host (non-loopback exits `2`). Requires single `X-Harness-Proxy-Token` (when configured) and `X-Harness-Principal` headers, compares SHA-256 token digests in constant time, and enforces the `Host` allowlist on all `/mcp` methods including `OPTIONS` CORS preflight (`403 Forbidden` on spoofed `Host`). State-file `Lstat` runs only after auth (skipped for `--trusted-proxy` and `"operator"`). When both `--unix-socket` and token are set, the token is strictly required (`401 Unauthorized` without a single matching header; no Unix-socket fallback). **Breaking change (v0.5.3):** Enabled tokens must be `>= 32` ASCII bytes in `[A-Za-z0-9_-]` (`openssl rand -hex 32` or `openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`); short, dotted, and custom tokens with `. , ; \` { } ] ) ( [ < > |`, quotes, or whitespace are rejected across `config.Load`, `config.LoadWithProvenance`, `cli`, `hub`, and `gateway`. Env-only (`toml:"-"`), restart-required, never persisted, disabled when unset or `""`. Outbound masking covers JSON-quoted keys, `4+`-char explicit env/header names (all-digit, dotted, quoted delimiters), and Go-map `[...]`. |
 
 Signals:
 - `SIGINT` / `SIGTERM`: Graceful HTTP shutdown and process-group cleanup.
@@ -226,6 +226,7 @@ Inspects, diffs, and approves SHA-256 pinned contracts for Pi extensions (`pi_to
 gemini-harness [--workspace-root DIR] [--config FILE] quarantine list [--kind pi_tool|pi_command|skill] [--all] [--json] [--store PATH]
 gemini-harness [--workspace-root DIR] [--config FILE] quarantine diff [--json] [--store PATH] (--kind KIND --key KEY | <kind> <key>)
 gemini-harness [--workspace-root DIR] [--config FILE] quarantine approve [--json] [--store PATH] (--kind KIND --key KEY | <kind> <key> | --all [--kind KIND])
+gemini-harness [--workspace-root DIR] [--config FILE] quarantine coactivation [--json] [--audit-log PATH]
 ```
 
 | Subcommand | Mode | Description |
@@ -233,14 +234,18 @@ gemini-harness [--workspace-root DIR] [--config FILE] quarantine approve [--json
 | `list` | Read-only | Lists quarantined contracts (or all pinned contracts with `--all`). |
 | `diff` | Read-only | Prints field-level diffs between the approved and current contract snapshots. |
 | `approve` | Write (atomic) | Approves a single contract (`--kind`/`--key` or positional `<kind> <key>`) or all pending/changed contracts (`--all`, optionally scoped by `--kind`). |
+| `coactivation` | Read-only | Summarizes verified carrier counts and co-activation pairs per scope from `tool-audit.jsonl` (zero writes; skips malformed lines and counts them in `skipped_malformed`). |
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--kind` | string | `""` | Contract kind: `pi_tool`, `pi_command`, or `skill`. |
+| `--kind` | string | `""` | Contract kind (CLI usage lists `pi_tool`, `pi_command`, `skill`; `quarantine.ContractKind.Valid` also accepts opt-in `guidance` and `hook`). |
 | `--key` | string | `""` | Contract key (required for `diff`, and for `approve` without `--all`). |
 | `--all` | bool | `false` | For `list`: include approved contracts. For `approve`: approve all quarantined contracts (cannot combine with `--key`). |
 | `--store` | string | `<workspace>/.harness/private/contract-pins.json` | Optional custom pin store path. |
+| `--audit-log` | string | `<state_dir>/tool-audit.jsonl` | For `coactivation`: optional override path for the audit log to inspect. |
 | `--json` | bool | `false` | Emit machine-readable JSON output. |
+
+See [Contract Quarantine & Cross-Carrier Posture](configuration.md#contract-quarantine--cross-carrier-posture-rfc-0010) for `PolicyPending` opt-in, handler file hashing, redacted skill listings, `piext` unsandboxed boundaries, and carrier provenance framing.
 
 ---
 
@@ -365,7 +370,7 @@ gemini-harness hub rotate-token [--config /etc/gemini-harness/hub.toml] <usernam
 gemini-harness hub revoke-user [--config /etc/gemini-harness/hub.toml] <username>
 ```
 
-`hub` reads `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` as an env-only (`toml:"-"`), restart-required secret (unset or `""` disables token mode; whitespace-only values are rejected; never persisted in `hub.toml`). It does not spawn workers directly or forward environment variables across `systemctl start|stop`; see [docs/multi-user-hub.md](multi-user-hub.md) for systemd `EnvironmentFile=` and shared-secret caveats.
+`hub` reads `GEMINI_HARNESS_TRUSTED_PROXY_TOKEN` as an env-only (`toml:"-"`), restart-required secret validated by `internal/proxyauth.ValidateTrustedProxyToken` (unset or `""` disables token mode; enabled tokens must be `>= 32` ASCII bytes in `[A-Za-z0-9_-]`, e.g. `openssl rand -hex 32` or `openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`; never persisted in `hub.toml`). It does not spawn workers directly or forward environment variables across `systemctl start|stop`; see [docs/multi-user-hub.md](multi-user-hub.md) for breaking-change details, systemd `EnvironmentFile=`, and shared-secret caveats.
 
 ---
 
