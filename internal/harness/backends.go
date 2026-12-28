@@ -927,11 +927,17 @@ func (app *Application) callPiExtDirect(ctx context.Context, name string, args m
 	if args == nil {
 		args = map[string]any{}
 	}
-	val, err := app.piext.CallTool(ctx, toolName, args)
+	env, err := app.piext.CallToolEnvelope(ctx, toolName, args)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "tool": toolName, "result": val}, nil
+	return map[string]any{
+		"ok":               true,
+		"tool":             toolName,
+		"result":           env.Result,
+		"carrier":          env.Carrier,
+		"untrusted_source": env.UntrustedSource,
+	}, nil
 }
 
 func (app *Application) callPTY(ctx context.Context, name string, args map[string]any) (any, error) {

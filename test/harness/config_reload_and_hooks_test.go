@@ -81,6 +81,9 @@ func TestConfigReloadAndDeclarativeHooks(t *testing.T) {
 		if res["ok"] != true || res["result"] != "hi:gemini" {
 			t.Fatalf("unexpected pi:hello_direct response: %+v", res)
 		}
+		if res["carrier"] != "pi_extension" || res["untrusted_source"] != true {
+			t.Fatalf("expected pi_extension untrusted provenance envelope, got: %+v", res)
+		}
 
 		// Invalid typed argument must fail pre-execution validation.
 		if _, err := app.Dispatch().Call(context.Background(), "act", map[string]any{

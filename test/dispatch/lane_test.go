@@ -334,3 +334,63 @@ func TestLaneRegistryEvictsIdleLanes(t *testing.T) {
 		t.Fatal("expected active-lane context to be canceled after Preempt")
 	}
 }
+
+func TestLaneSnapshotsAndNilSafety(t *testing.T) {
+	var nilReg *dispatch.LaneRegistry
+	if got := nilReg.Snapshot(); got == nil || len(got) != 0 {
+		t.Fatalf("expected empty non-nil snapshot for nil LaneRegistry, got %#v", got)
+	}
+	var nilDisp *dispatch.Dispatcher
+	if got := nilDisp.LaneSnapshots(); got == nil || len(got) != 0 {
+		t.Fatalf("expected empty non-nil snapshot for nil Dispatcher, got %#v", got)
+	}
+	if got := nilDisp.LaneEpoch("alpha"); got != 0 {
+		t.Fatalf("expected epoch 0 for nil Dispatcher, got %d", got)
+	}
+	if got := nilDisp.PreemptLane("alpha"); got != 0 {
+		t.Fatalf("expected preempt 0 for nil Dispatcher, got %d", got)
+	}
+
+	reg := dispatch.NewLaneRegistry()
+	ctxA, _, relA := reg.ContextFor(context.Background(), "zeta")
+	_, _, relB := reg.ContextFor(context.Background(), "alpha")
+	defer relA()
+	defer relB()
+
+	snaps := reg.Snapshot()
+	if len(snaps) != 2 || snaps[0].Lane != "alpha" || snaps[0].Epoch != 1 || snaps[0].Active != 1 ||
+		snaps[1].Lane != "zeta" || snaps[1].Epoch != 1 || snaps[1].Active != 1 {
+		t.Fatalf("unexpected sorted snapshots: %+v", snaps)
+	}
+	if next := reg.Preempt("zeta"); next != 2 {
+		t.Fatalf("expected zeta epoch 2, got %d", next)
+	}
+	<-ctxA.Done()
+	snaps = reg.Snapshot()
+	if snaps[1].Lane != "zeta" || snaps[1].Epoch != 2 || snaps[1].Active != 0 {
+		t.Fatalf("expected zeta epoch=2 active=0 after preempt, got %+v", snaps)
+	}
+
+	relB()
+	snaps = reg.Snapshot()
+	if snaps[0].Lane != "alpha" || snaps[0].Epoch != 1 || snaps[0].Active != 0 {
+		t.Fatalf("expected alpha active=0 after release, got %+v", snaps)
+	}
+
+	d := testDispatcher(t, func(context.Context, string, map[string]any) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	if got := d.LaneSnapshots(); got == nil || len(got) != 0 {
+		t.Fatalf("expected empty non-nil Dispatcher snapshots initially, got %#v", got)
+	}
+	if next := d.PreemptLane("beta"); next != 1 || d.LaneEpoch("beta") != 1 {
+		t.Fatalf("expected initial preempt epoch 1, got next=%d epoch=%d", next, d.LaneEpoch("beta"))
+	}
+	if next := d.PreemptLane("alpha"); next != 1 {
+		t.Fatalf("expected initial preempt epoch 1 for alpha, got %d", next)
+	}
+	dSnaps := d.LaneSnapshots()
+	if len(dSnaps) != 2 || dSnaps[0].Lane != "alpha" || dSnaps[1].Lane != "beta" || dSnaps[0].Epoch != 1 || dSnaps[1].Epoch != 1 {
+		t.Fatalf("unexpected Dispatcher.LaneSnapshots: %+v", dSnaps)
+	}
+}

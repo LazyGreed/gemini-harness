@@ -1,10 +1,19 @@
 package dispatch
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"strings"
 	"sync"
 )
+
+// LaneSnapshot reports the current preemption epoch and active call count for a tracked lane.
+type LaneSnapshot struct {
+	Lane   string `json:"lane"`
+	Epoch  uint64 `json:"epoch"`
+	Active int    `json:"active"`
+}
 
 const defaultMaxIdleLanes = 256
 
@@ -198,4 +207,26 @@ func (r *LaneRegistry) Len() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.lanes)
+}
+
+// Snapshot returns a deterministically sorted slice of currently tracked lanes,
+// their monotonic epochs, and active call counts.
+func (r *LaneRegistry) Snapshot() []LaneSnapshot {
+	if r == nil {
+		return []LaneSnapshot{}
+	}
+	r.mu.Lock()
+	out := make([]LaneSnapshot, 0, len(r.lanes))
+	for name, e := range r.lanes {
+		out = append(out, LaneSnapshot{
+			Lane:   name,
+			Epoch:  e.epoch,
+			Active: len(e.children),
+		})
+	}
+	r.mu.Unlock()
+	slices.SortFunc(out, func(a, b LaneSnapshot) int {
+		return cmp.Compare(a.Lane, b.Lane)
+	})
+	return out
 }

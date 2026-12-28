@@ -391,11 +391,11 @@ func (s *store) loadFromDisk() (OAuthState, os.FileInfo, error) {
 	return data, info, nil
 }
 
-func (s *store) load() (OAuthState, error) {
+func (s *store) loadWithInfo() (OAuthState, os.FileInfo, error) {
 	info, err := s.root.Lstat(stateFile)
 	if err != nil {
 		s.invalidateCache()
-		return OAuthState{}, err
+		return OAuthState{}, nil, err
 	}
 	if info.Mode().IsRegular() && info.Mode().Perm()&0077 == 0 {
 		s.cacheMu.Lock()
@@ -404,22 +404,28 @@ func (s *store) load() (OAuthState, error) {
 			s.cacheInfo.Size() == info.Size() &&
 			s.cacheInfo.Mode() == info.Mode() {
 			cached := s.cached.clone()
+			cachedInfo := s.cacheInfo
 			s.cacheMu.Unlock()
-			return cached, nil
+			return cached, cachedInfo, nil
 		}
 		s.cacheMu.Unlock()
 	}
 	data, fileInfo, err := s.loadFromDisk()
 	if err != nil {
 		s.invalidateCache()
-		return OAuthState{}, err
+		return OAuthState{}, nil, err
 	}
 	s.cacheMu.Lock()
 	s.cached = data.clone()
 	s.cacheInfo = fileInfo
 	s.hasCache = true
 	s.cacheMu.Unlock()
-	return data, nil
+	return data, fileInfo, nil
+}
+
+func (s *store) load() (OAuthState, error) {
+	data, _, err := s.loadWithInfo()
+	return data, err
 }
 
 // A change error leaves the current generation untouched. confirmState asks

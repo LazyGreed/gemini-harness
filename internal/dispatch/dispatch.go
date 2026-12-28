@@ -219,6 +219,15 @@ func (d *Dispatcher) LaneEpoch(lane string) uint64 {
 	return d.lanes.Epoch(lane)
 }
 
+// LaneSnapshots returns a deterministically sorted snapshot of tracked lanes,
+// their monotonic preemption epochs, and active call counts.
+func (d *Dispatcher) LaneSnapshots() []LaneSnapshot {
+	if d == nil || d.lanes == nil {
+		return []LaneSnapshot{}
+	}
+	return d.lanes.Snapshot()
+}
+
 // PublishedCount returns the number of top-level published MCP tools.
 func (d *Dispatcher) PublishedCount() int {
 	return len(d.published)

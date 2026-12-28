@@ -342,67 +342,67 @@ func argumentMatches(typ string, value any) bool {
 	}
 }
 
-func (s *Server) authenticated(r *http.Request) (string, error) {
+func (s *Server) authenticated(r *http.Request) (string, os.FileInfo, error) {
 	headers := r.Header.Values("Authorization")
 	if len(headers) != 1 {
-		return "", nil
+		return "", nil, nil
 	}
 	parts := strings.Fields(headers[0])
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", nil
+		return "", nil, nil
 	}
 	token := parts[1]
 	if validBearer(token) && oauth.IsLoopbackRequest(r) && oauth.SameSecret(s.bearerHash, oauth.SHA256Hex(token)) {
-		return "operator", nil
+		return "operator", nil, nil
 	}
 	if !oauth.ValidRandomToken(token, 32) {
-		return "", nil
+		return "", nil, nil
 	}
-	data, err := s.store.load()
+	data, info, err := s.store.loadWithInfo()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	g := data.Access[oauth.SHA256Hex(token)]
 	if !s.validGrant(g, g.ClientID) {
-		return "", nil
+		return "", nil, nil
 	}
 	if g.Redirect != "" {
 		c, ok := s.lookupClient(data, g.ClientID)
 		if !ok || !c.allowsRedirect(g.Redirect) {
-			return "", nil
+			return "", nil, nil
 		}
 	}
-	return g.Principal, nil
+	return g.Principal, info, nil
 }
 
-func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, bool) {
+func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, os.FileInfo, bool) {
 	if s.cfg.TrustedProxy {
 		if s.trustedProxyTokenHash != "" {
 			vals := r.Header.Values(trustedProxyTokenHeader)
 			if len(vals) != 1 || !oauth.SameSecret(oauth.SHA256Hex(vals[0]), s.trustedProxyTokenHash) {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
-				return "", false
+				return "", nil, false
 			}
 		} else if !isUnixSocketConn(r.Context()) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return "", false
+			return "", nil, false
 		}
 		principals := r.Header.Values(trustedProxyPrincipalHeader)
 		if len(principals) > 1 {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return "", false
+			return "", nil, false
 		}
 		if len(principals) == 1 {
 			if p := strings.TrimSpace(principals[0]); p != "" {
-				return p, true
+				return p, nil, true
 			}
 		}
-		return "hub", true
+		return "hub", nil, true
 	}
-	principal, err := s.authenticated(r)
+	principal, info, err := s.authenticated(r)
 	if err != nil {
 		http.Error(w, "Authentication unavailable", http.StatusServiceUnavailable)
-		return "", false
+		return "", nil, false
 	}
 	if principal == "" {
 		challenge := fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp", scope="mcp"`, s.publicURL)
@@ -411,21 +411,16 @@ func (s *Server) mcpPrincipal(w http.ResponseWriter, r *http.Request) (string, b
 		}
 		w.Header().Set("WWW-Authenticate", challenge)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return "", false
+		return "", nil, false
 	}
-	return principal, true
+	return principal, info, true
 }
 
 func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 	oauth.NoStore(w)
-	principal, ok := s.mcpPrincipal(w, r)
+	principal, beforeStat, ok := s.mcpPrincipal(w, r)
 	if !ok {
 		return
-	}
-	var beforeStat os.FileInfo
-	var beforeErr error
-	if !s.cfg.TrustedProxy && principal != "operator" {
-		beforeStat, beforeErr = s.store.root.Lstat(stateFile)
 	}
 	switch r.Method {
 	case http.MethodDelete:
@@ -463,8 +458,8 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		rpcError(w, status, nil, -32700, "Could not read request body")
 		return
 	}
-	if !s.cfg.TrustedProxy && principal != "operator" && s.grantsChanged(beforeStat, beforeErr) {
-		principal, ok = s.mcpPrincipal(w, r)
+	if !s.cfg.TrustedProxy && principal != "operator" && s.grantsChanged(beforeStat) {
+		principal, _, ok = s.mcpPrincipal(w, r)
 		if !ok {
 			return
 		}
@@ -564,15 +559,15 @@ func (s *Server) handleCancellation(principal string, params json.RawMessage) {
 	s.cancelInflight(principal, payload.RequestID)
 }
 
-func (s *Server) grantsChanged(before os.FileInfo, beforeErr error) bool {
-	if beforeErr != nil {
+func (s *Server) grantsChanged(before os.FileInfo) bool {
+	if before == nil {
 		return true
 	}
 	after, afterErr := s.store.root.Lstat(stateFile)
 	if afterErr != nil {
 		return true
 	}
-	return !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) || before.Size() != after.Size()
+	return !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) || before.Size() != after.Size() || before.Mode() != after.Mode()
 }
 
 func supportedProtocol(version string) bool {
