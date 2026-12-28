@@ -429,3 +429,24 @@ gemini-harness bench --url http://127.0.0.1:8765/mcp [flags]
 | `--poll-attempts` | int | `40` | Maximum job status requests per sample. |
 | `--poll-interval` | duration | `25ms` | Delay between job status requests. |
 | `--pid` | int | `0` | Local server PID for before/after Linux `/proc` memory/FD snapshots. |
+
+---
+
+### `audit-stats`
+
+Summarizes `<state_dir>/tool-audit.jsonl.1` and `<state_dir>/tool-audit.jsonl` deterministically with zero LLM inference and zero side effects.
+
+```sh
+gemini-harness [--workspace-root DIR] [--config FILE] audit-stats [--json] [--audit-log PATH]
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--audit-log` | string | `<state_dir>/tool-audit.jsonl` | Optional audit log path override (reads `<path>.1` and `<path>` when present). |
+| `--json` | bool | `false` | Emit machine-readable JSON output. |
+
+Behavior:
+- Strictly read-only; creates zero directories or files when the audit log is missing.
+- Opens each file with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`, rejecting symlinks, non-regular files, and permissions other than `0600`.
+- Validates entries with `audit.VerifyLine` under a `1 MiB` line cap and counts invalid entries in `skipped_malformed`.
+- Reports total calls, errors, `resp_bytes`, optional `tokens`, p50/p95/max latency (`ms`), UTC window bounds, sorted per-op breakdown (`ops[]`), and `carrier_summary` via `audit.SummarizeCoactivation`.
