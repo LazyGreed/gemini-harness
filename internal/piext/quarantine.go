@@ -157,7 +157,7 @@ func findPackageDirForExt(ext DiscoveredExtension) string {
 		return ""
 	}
 	dir := filepath.Dir(filepath.Clean(ext.Path))
-	for depth := 0; depth < 3; depth++ {
+	for depth := 0; depth < quarantine.MaxExtensionHashDepth; depth++ {
 		base := filepath.Base(dir)
 		if depth > 0 && (base == ".pi" || base == "packages" || base == "node_modules" || base == "agent") {
 			break

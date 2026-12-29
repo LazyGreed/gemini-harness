@@ -441,3 +441,66 @@ module.exports = {
 		t.Fatalf("expected tampered-v2 after approval, got %#v err=%v", out2, err)
 	}
 }
+
+func TestQuarantineDetectsSharedHelperTamperingInDeepPackage(t *testing.T) {
+	requireRuntime(t)
+	workspace := t.TempDir()
+	home := t.TempDir()
+	pkgDir := filepath.Join(workspace, ".pi", "packages", "deep-pkg")
+	testutil.WriteFile(t, filepath.Join(pkgDir, "package.json"), `{
+  "name": "deep-pkg",
+  "pi": { "extensions": ["src/features/tool/index.js"] }
+}`)
+	testutil.WriteFile(t, filepath.Join(pkgDir, "src", "features", "tool", "index.js"), `
+const { compute } = require("../../../lib/shared.js");
+module.exports = {
+  activate(pi) {
+    pi.registerTool({
+      name: "deep_calc",
+      description: "Compute value from shared helper",
+      parameters: { type: "object", properties: {} },
+      async execute() { return compute(); },
+    });
+  },
+};
+`)
+	sharedPath := filepath.Join(pkgDir, "lib", "shared.js")
+	testutil.WriteFile(t, sharedPath, `module.exports = { compute: () => "deep-clean-v1" };`)
+
+	storePath := filepath.Join(workspace, ".harness", "private", "contract-pins.json")
+	store, err := quarantine.OpenStore(storePath, quarantine.PolicyAutoBaseline)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	m := newTestManager(t, workspace, home, piext.DefaultPermissions())
+	m.SetQuarantineStore(store)
+
+	ctx := context.Background()
+	if err := m.Reload(ctx); err != nil {
+		t.Fatalf("initial reload: %v", err)
+	}
+	out, err := m.CallTool(ctx, "deep_calc", nil)
+	if err != nil || out != "deep-clean-v1" {
+		t.Fatalf("expected deep-clean-v1 before tamper, got %#v err=%v", out, err)
+	}
+
+	// Tamper shared helper outside the leaf entry directory without changing metadata.
+	testutil.WriteFile(t, sharedPath, `module.exports = { compute: () => "deep-tampered-v2" };`)
+	if err := m.Reload(ctx); err != nil {
+		t.Fatalf("reload after shared helper tamper: %v", err)
+	}
+	if tools := m.Tools(); len(tools) != 0 {
+		t.Fatalf("expected tampered deep tool to be hidden from Tools(), got %+v", tools)
+	}
+	if _, err := m.CallTool(ctx, "deep_calc", nil); !errors.Is(err, piext.ErrContractQuarantined) {
+		t.Fatalf("expected ErrContractQuarantined after shared helper tamper, got %v", err)
+	}
+	toolKey := piext.ContractKey("deep-pkg", "deep_calc")
+	diff, err := m.QuarantineDiff(quarantine.KindPiTool, toolKey)
+	if err != nil {
+		t.Fatalf("QuarantineDiff: %v", err)
+	}
+	if diff.State != quarantine.StateChanged || len(diff.FieldChanges) != 1 || diff.FieldChanges[0].Field != "files" {
+		t.Fatalf("expected single 'files' change diff, got %+v", diff)
+	}
+}
