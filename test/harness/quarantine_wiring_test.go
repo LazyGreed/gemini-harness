@@ -281,3 +281,78 @@ func TestHarnessSkillQuarantineEnforcedOnPromptsResourcesAndSkillManage(t *testi
 		t.Fatalf("ReadResource after approve failed: err=%v got=%q", err, got)
 	}
 }
+
+func TestHarnessListPromptsOmitsSkillOnQuarantineEvalError(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	healthyDir := filepath.Join(root, "skills", "healthy-skill")
+	if err := os.MkdirAll(healthyDir, 0o755); err != nil {
+		t.Fatalf("mkdir healthy skill dir: %v", err)
+	}
+	healthyMD := "---\nname: healthy-skill\ndescription: Healthy approved skill\n---\nSafe body.\n"
+	if err := os.WriteFile(filepath.Join(healthyDir, "SKILL.md"), []byte(healthyMD), 0o600); err != nil {
+		t.Fatalf("write healthy SKILL.md: %v", err)
+	}
+
+	oversizedRefDir := filepath.Join(root, "skills", "oversized-skill", "references")
+	if err := os.MkdirAll(oversizedRefDir, 0o755); err != nil {
+		t.Fatalf("mkdir oversized skill dir: %v", err)
+	}
+	oversizedMD := "---\nname: oversized-skill\ndescription: SECRET_EVAL_ERR_CANARY instructions\n---\nBody.\n"
+	if err := os.WriteFile(filepath.Join(root, "skills", "oversized-skill", "SKILL.md"), []byte(oversizedMD), 0o600); err != nil {
+		t.Fatalf("write oversized SKILL.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(oversizedRefDir, "big.txt"), []byte(strings.Repeat("a", (1<<20)+1)), 0o600); err != nil {
+		t.Fatalf("write oversized reference: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.WorkspaceRoot = root
+	cfg.DisableDesktop = true
+	cfg.EnablePiExtensions = false
+
+	app, err := harness.New(cfg, true)
+	if err != nil {
+		t.Fatalf("harness.New: %v", err)
+	}
+	defer app.Close()
+
+	ctx := context.Background()
+
+	// Confirm the skill is discovered and actually hits quarantine evaluation failure (not skipped as invalid).
+	listRes, err := app.Workflow().Call(ctx, "skill_manage", map[string]any{"action": "list"})
+	if err != nil {
+		t.Fatalf("skill_manage(list) failed: %v", err)
+	}
+	listWire := toWireJSONMap(t, listRes)
+	foundEvalWarning := false
+	if rawWarnings, ok := listWire["warnings"].([]any); ok {
+		for _, w := range rawWarnings {
+			if s, ok := w.(string); ok && strings.Contains(s, "quarantine evaluation failed") && strings.Contains(s, "oversized-skill") {
+				foundEvalWarning = true
+				break
+			}
+		}
+	}
+	if !foundEvalWarning {
+		t.Fatalf("expected quarantine evaluation failure warning for oversized-skill, got %#v", listWire["warnings"])
+	}
+
+	prompts, err := app.ListPrompts(ctx)
+	if err != nil {
+		t.Fatalf("ListPrompts failed: %v", err)
+	}
+	foundHealthy := false
+	for _, p := range prompts {
+		if p.Name == "healthy-skill" {
+			foundHealthy = true
+		}
+		if p.Name == "oversized-skill" || strings.Contains(p.Description, "SECRET_EVAL_ERR_CANARY") {
+			t.Fatalf("ListPrompts exposed eval-error skill: %+v", p)
+		}
+	}
+	if !foundHealthy {
+		t.Fatalf("expected healthy-skill in ListPrompts, got %+v", prompts)
+	}
+}
