@@ -875,6 +875,7 @@ func (ws workspaceService) listSkills(args map[string]any) (SkillListReport, err
 		if ws.m.quarantine != nil {
 			pin, evalErr := ws.evaluateSkillSummary(item)
 			if evalErr != nil {
+				item.QuarantineState = quarantine.StateChanged
 				warnings = append(warnings, fmt.Sprintf("quarantine evaluation failed for skill %q (%s): %v", item.DirName, item.Path, evalErr))
 			} else {
 				item.QuarantineState = pin.State

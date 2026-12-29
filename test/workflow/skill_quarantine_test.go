@@ -492,4 +492,120 @@ func TestSkillQuarantineRedactsListAndExcludesFromQuery(t *testing.T) {
 			t.Fatalf("query matched unapproved changed description: %#v", rawQuery)
 		}
 	})
+
+	t.Run("evaluation error fails closed", func(t *testing.T) {
+		t.Parallel()
+		wsRoot := t.TempDir()
+		homeDir := t.TempDir()
+		skillsDir := filepath.Join(wsRoot, "skills")
+		writeSkill(t, skillsDir, "oversized-skill", "SECRET_EVAL_ERR_CANARY instructions", "EVAL_ERR_BODY")
+		testutil.WriteFile(t, filepath.Join(skillsDir, "oversized-skill", "references", "big.txt"), strings.Repeat("a", (1<<20)+1))
+
+		store := openTestQuarantineStore(t, wsRoot, quarantine.PolicyAutoBaseline)
+		mgr, err := workflow.New(wsRoot, nil, workflow.WithHomeDir(homeDir), workflow.WithQuarantineStore(store))
+		if err != nil {
+			t.Fatalf("workflow.New: %v", err)
+		}
+		defer mgr.Close()
+
+		hasEvalWarning := func(lm map[string]any) bool {
+			rawWarnings, ok := lm["warnings"].([]any)
+			if !ok {
+				return false
+			}
+			for _, w := range rawWarnings {
+				if s, ok := w.(string); ok && strings.Contains(s, "quarantine evaluation failed") && strings.Contains(s, "oversized-skill") {
+					return true
+				}
+			}
+			return false
+		}
+
+		for _, tc := range []struct {
+			name   string
+			args   map[string]any
+			noPath bool
+		}{
+			{name: "default", args: map[string]any{"action": "list"}},
+			{name: "full", args: map[string]any{"action": "list", "full": true}},
+			{name: "compact", args: map[string]any{"action": "list", "compact": true}, noPath: true},
+		} {
+			raw, err := mgr.Call(ctx, "skill_manage", tc.args)
+			if err != nil {
+				t.Fatalf("%s list: %v", tc.name, err)
+			}
+			lm := raw.(map[string]any)
+			if !hasEvalWarning(lm) {
+				t.Fatalf("%s: expected quarantine evaluation failure warning, got %#v", tc.name, lm["warnings"])
+			}
+			if qCount := lm["quarantined_count"].(float64); qCount != 1 {
+				t.Fatalf("%s: expected quarantined_count=1, got %v", tc.name, qCount)
+			}
+			row := lm["skills"].([]any)[0].(map[string]any)
+			if row["quarantine_state"] != string(quarantine.StateChanged) {
+				t.Fatalf("%s: expected changed quarantine_state, got %v", tc.name, row["quarantine_state"])
+			}
+			desc := strField(row, "description")
+			if strings.Contains(desc, "SECRET_EVAL_ERR_CANARY") || desc != "[redacted: quarantined]" {
+				t.Fatalf("%s: expected redacted description, got %q", tc.name, desc)
+			}
+			if _, hasFM := row["frontmatter"]; hasFM {
+				t.Fatalf("%s: expected frontmatter omitted on eval error, got %#v", tc.name, row["frontmatter"])
+			}
+			if tc.noPath && strField(row, "path") != "" {
+				t.Fatalf("%s: expected compact path omitted, got %q", tc.name, row["path"])
+			}
+		}
+
+		// Query matching only unverified description or redaction sentinel must not return the skill.
+		for _, q := range []string{"SECRET_EVAL_ERR_CANARY", "instructions", "redacted", "quarantined"} {
+			raw, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list", "query": q})
+			if err != nil {
+				t.Fatalf("list query=%q: %v", q, err)
+			}
+			if got := raw.(map[string]any)["count"].(float64); got != 0 {
+				t.Fatalf("query=%q leaked eval-error skill: %#v", q, raw)
+			}
+		}
+
+		// Query matching dir_name surfaces the skill fail-closed with redacted metadata.
+		rawByName, err := mgr.Call(ctx, "skill_manage", map[string]any{"action": "list", "query": "oversized-skill", "full": true})
+		if err != nil {
+			t.Fatalf("list query=oversized-skill: %v", err)
+		}
+		byNameMap := rawByName.(map[string]any)
+		if got := byNameMap["count"].(float64); got != 1 {
+			t.Fatalf("expected 1 match for dir_name query, got %#v", rawByName)
+		}
+		row := byNameMap["skills"].([]any)[0].(map[string]any)
+		if row["quarantine_state"] != string(quarantine.StateChanged) {
+			t.Fatalf("expected changed quarantine_state on dir_name query, got %#v", row)
+		}
+		if desc := strField(row, "description"); strings.Contains(desc, "SECRET_EVAL_ERR_CANARY") || desc != "[redacted: quarantined]" {
+			t.Fatalf("expected redacted description on dir_name query, got %#v", row)
+		}
+		if _, hasFM := row["frontmatter"]; hasFM {
+			t.Fatalf("expected frontmatter omitted on dir_name query, got %#v", row["frontmatter"])
+		}
+
+		// workspace_bootstrap must also return the skill fail-closed with redacted description.
+		rawBoot, err := mgr.Call(ctx, "workspace_bootstrap", map[string]any{})
+		if err != nil {
+			t.Fatalf("workspace_bootstrap: %v", err)
+		}
+		bootSkills := rawBoot.(map[string]any)["skills"].([]any)
+		if len(bootSkills) != 1 {
+			t.Fatalf("expected 1 bootstrap skill, got %#v", bootSkills)
+		}
+		bootRow := bootSkills[0].(map[string]any)
+		if bootRow["quarantine_state"] != string(quarantine.StateChanged) {
+			t.Fatalf("expected changed quarantine_state in bootstrap, got %#v", bootRow)
+		}
+		if desc := strField(bootRow, "description"); strings.Contains(desc, "SECRET_EVAL_ERR_CANARY") || desc != "[redacted: quarantined]" {
+			t.Fatalf("expected redacted description in bootstrap, got %#v", bootRow)
+		}
+		if _, hasFM := bootRow["frontmatter"]; hasFM {
+			t.Fatalf("expected frontmatter omitted in bootstrap, got %#v", bootRow)
+		}
+	})
 }
