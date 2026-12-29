@@ -226,3 +226,84 @@ func TestAuditStatsReadOnlyTextAndJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestAuditStatsOversizedMultiBufferAndEOF(t *testing.T) {
+	t.Run("multi-buffer ErrBufferFull oversized line preserves following valid entry", func(t *testing.T) {
+		auditPath := filepath.Join(t.TempDir(), "multi-buf.jsonl")
+		oversizedMultiBuf := `{"at":"2026-12-28T03:00:00Z","event":"huge_multi","tool":"` + strings.Repeat("b", (1<<20)+(128<<10)) + `","ok":true}` + "\n"
+		validAfter := `{"at":"2026-12-28T03:00:01Z","event":"legacy","tool":"file_read","ok":true,"duration_ms":15,"resp_bytes":80,"tokens":77}` + "\n"
+		if err := os.WriteFile(auditPath, []byte(oversizedMultiBuf+validAfter), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code, err := cli.Run(context.Background(), []string{"audit-stats", "--json", "--audit-log", auditPath}, cli.DefaultBuildInfo(), &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("audit-stats json = (%d, %v), stderr=%q", code, err, stderr.String())
+		}
+		var env auditStatsEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal audit-stats JSON: %v\n%s", err, stdout.String())
+		}
+		if env.SkippedMalformed != 1 || env.TotalCalls != 1 || env.TotalRespBytes != 80 || env.TotalTokens != 77 {
+			t.Fatalf("unexpected totals: %+v", env)
+		}
+		if len(env.Ops) != 1 || env.Ops[0].Op != "file_read" || env.Ops[0].Calls != 1 || env.Ops[0].Tokens != 77 {
+			t.Fatalf("unexpected ops: %+v", env.Ops)
+		}
+	})
+
+	t.Run("oversized final line at EOF without trailing newline preserves prior valid entries", func(t *testing.T) {
+		auditPath := filepath.Join(t.TempDir(), "oversized-eof.jsonl")
+		log := audit.New(auditPath, 16<<20)
+		if err := log.WriteEntry(audit.Entry{
+			At:         time.Date(2026, 12, 28, 3, 1, 0, 0, time.UTC),
+			Event:      "call",
+			Tool:       "file_search",
+			OK:         true,
+			DurationMS: 12,
+			RespBytes:  40,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := log.WriteEntry(audit.Entry{
+			At:         time.Date(2026, 12, 28, 3, 1, 1, 0, time.UTC),
+			Event:      "call",
+			Tool:       "shell_exec",
+			OK:         true,
+			DurationMS: 25,
+			RespBytes:  60,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := os.OpenFile(auditPath, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oversizedEOF := `{"at":"2026-12-28T03:01:02Z","event":"huge_eof","tool":"` + strings.Repeat("c", (1<<20)+16) + `","ok":true}`
+		if _, err := f.WriteString(oversizedEOF); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code, err := cli.Run(context.Background(), []string{"audit-stats", "--json", "--audit-log", auditPath}, cli.DefaultBuildInfo(), &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("audit-stats json = (%d, %v), stderr=%q", code, err, stderr.String())
+		}
+		var env auditStatsEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal audit-stats JSON: %v\n%s", err, stdout.String())
+		}
+		if env.SkippedMalformed != 1 || env.TotalCalls != 2 || env.TotalRespBytes != 100 {
+			t.Fatalf("unexpected totals: %+v", env)
+		}
+		if len(env.Ops) != 2 || env.Ops[0].Op != "file_search" || env.Ops[1].Op != "shell_exec" {
+			t.Fatalf("unexpected ops: %+v", env.Ops)
+		}
+	})
+}

@@ -1,28 +1,18 @@
 package cli
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/LazyGreed/gemini-harness/internal/audit"
-)
-
-const (
-	maxAuditStatsLineBytes   = 1 << 20
-	auditStatsScanBufferSize = 64 << 10
 )
 
 type auditStatsOp struct {
@@ -96,11 +86,19 @@ func summarizeAuditStatsFiles(auditPath string) (auditStatsOutput, error) {
 	var records []auditStatsRecord
 	skipped := 0
 	for _, path := range []string{auditPath + ".1", auditPath} {
-		fileRecords, fileSkipped, err := readVerifiedAuditStatsFile(path)
+		fileSkipped, err := audit.ScanVerifiedFile(path, func(entry audit.Entry, line []byte) {
+			var tokens int64
+			var extra struct {
+				Tokens int64 `json:"tokens"`
+			}
+			if json.Unmarshal(line, &extra) == nil && extra.Tokens > 0 {
+				tokens = extra.Tokens
+			}
+			records = append(records, auditStatsRecord{entry: entry, tokens: tokens})
+		})
 		if err != nil {
-			return auditStatsOutput{}, err
+			return auditStatsOutput{}, fmt.Errorf("audit-stats: %w", err)
 		}
-		records = append(records, fileRecords...)
 		skipped += fileSkipped
 	}
 	return buildAuditStatsSummary(auditPath, records, skipped), nil
@@ -286,101 +284,6 @@ func writeAuditStatsText(stdout io.Writer, summary auditStatsOutput) error {
 		}
 	}
 	return nil
-}
-
-func readVerifiedAuditStatsFile(path string) ([]auditStatsRecord, int, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, 0, nil
-	}
-	if err != nil {
-		return nil, 0, fmt.Errorf("audit-stats: open %s: %w", path, err)
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return nil, 0, fmt.Errorf("audit-stats: stat %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		return nil, 0, errors.New("tool audit file must be a private regular file")
-	}
-
-	reader := bufio.NewReaderSize(file, auditStatsScanBufferSize)
-	var records []auditStatsRecord
-	skipped := 0
-	for {
-		line, hasNewline, tooLong, readErr := readBoundedAuditStatsLine(reader, maxAuditStatsLineBytes)
-		if tooLong {
-			skipped++
-			if !hasNewline && !errors.Is(readErr, io.EOF) {
-				if drainErr := discardAuditStatsLine(reader); drainErr != nil && !errors.Is(drainErr, io.EOF) {
-					return nil, 0, fmt.Errorf("audit-stats: drain oversized line in %s: %w", path, drainErr)
-				}
-			}
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return nil, 0, fmt.Errorf("audit-stats: read %s: %w", path, readErr)
-		}
-		if len(bytes.TrimSpace(line)) > 0 {
-			if entry, ok := audit.VerifyLine(line); ok {
-				var tokens int64
-				var extra struct {
-					Tokens int64 `json:"tokens"`
-				}
-				if json.Unmarshal(line, &extra) == nil && extra.Tokens > 0 {
-					tokens = extra.Tokens
-				}
-				records = append(records, auditStatsRecord{entry: entry, tokens: tokens})
-			} else {
-				skipped++
-			}
-		}
-		if !hasNewline || errors.Is(readErr, io.EOF) {
-			break
-		}
-	}
-	return records, skipped, nil
-}
-
-func readBoundedAuditStatsLine(r *bufio.Reader, maxBytes int) (line []byte, hasNewline bool, tooLong bool, err error) {
-	for {
-		frag, readErr := r.ReadSlice('\n')
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			if len(line)+len(frag) > maxBytes {
-				return nil, false, true, nil
-			}
-			line = append(line, frag...)
-			continue
-		}
-		if len(line)+len(frag) > maxBytes {
-			return nil, readErr == nil, true, readErr
-		}
-		if len(frag) > 0 {
-			line = append(line, frag...)
-		}
-		if readErr == nil {
-			return line, true, false, nil
-		}
-		if errors.Is(readErr, io.EOF) {
-			return line, false, false, io.EOF
-		}
-		return nil, false, false, readErr
-	}
-}
-
-func discardAuditStatsLine(r *bufio.Reader) error {
-	for {
-		_, err := r.ReadSlice('\n')
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		return err
-	}
 }
 
 func auditStatsPercentile(sorted []int64, p float64) int64 {
