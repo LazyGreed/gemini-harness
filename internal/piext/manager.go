@@ -986,20 +986,24 @@ func (m *Manager) CallToolEnvelope(ctx context.Context, name string, args map[st
 	if side == nil {
 		return ToolResultEnvelope{}, fmt.Errorf("piext: unknown extension tool %q", name)
 	}
-	var env ToolResultEnvelope
+	var raw struct {
+		Result  any   `json:"result"`
+		Updates []any `json:"updates"`
+	}
 	warnings, err := m.callSidecar(ctx, side, "invoke_tool", map[string]any{
 		"name": name,
 		"args": args,
-	}, &env)
+	}, &raw)
 	_ = warnings
 	if err != nil {
 		return ToolResultEnvelope{}, err
 	}
-	if env.Carrier == "" {
-		env.Carrier = CarrierPiExtension
-	}
-	env.UntrustedSource = true
-	return env, nil
+	return ToolResultEnvelope{
+		Result:          raw.Result,
+		Updates:         raw.Updates,
+		Carrier:         CarrierPiExtension,
+		UntrustedSource: true,
+	}, nil
 }
 
 // CallCommand executes a Tier 1 command exposed as a harness operation.
