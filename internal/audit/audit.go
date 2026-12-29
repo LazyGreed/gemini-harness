@@ -672,27 +672,44 @@ func SummarizeCoactivationFile(path string) (CoactivationSummary, error) {
 	return summary, nil
 }
 
-func readVerifiedAuditFile(path string) ([]Entry, int, error) {
+// ScanVerifiedFile reads path read-only (returning 0, nil when missing,
+// rejecting symlinks and non-0600 files), invokes fn for each verified entry
+// and its raw line bytes (valid for the callback duration), and returns the
+// count of skipped malformed or oversized lines.
+func ScanVerifiedFile(path string, fn func(Entry, []byte)) (skipped int, err error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, 0, nil
+		return 0, nil
 	}
 	if err != nil {
-		return nil, 0, fmt.Errorf("audit: open %s: %w", path, err)
+		return 0, fmt.Errorf("audit: open %s: %w", path, err)
 	}
 	defer file.Close()
 
 	info, err := file.Stat()
 	if err != nil {
-		return nil, 0, fmt.Errorf("audit: stat %s: %w", path, err)
+		return 0, fmt.Errorf("audit: stat %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		return nil, 0, errors.New("tool audit file must be a private regular file")
+		return 0, errors.New("tool audit file must be a private regular file")
 	}
 
-	reader := bufio.NewReaderSize(file, auditScanBufferSize)
-	var entries []Entry
-	skipped := 0
+	skipped, err = ScanVerifiedReader(file, fn)
+	if err != nil {
+		return 0, fmt.Errorf("audit: scan %s: %w", path, err)
+	}
+	return skipped, nil
+}
+
+// ScanVerifiedReader streams JSONL audit records from r with a bounded line
+// reader, invokes fn for each verified entry and its raw line bytes (valid for
+// the callback duration), and returns the count of skipped malformed or
+// oversized lines.
+func ScanVerifiedReader(r io.Reader, fn func(Entry, []byte)) (skipped int, err error) {
+	if r == nil {
+		return 0, errors.New("audit: reader must not be nil")
+	}
+	reader := bufio.NewReaderSize(r, auditScanBufferSize)
 	for {
 		line, hasNewline, tooLong, readErr := readBoundedAuditLine(reader, maxAuditLineBytes)
 		if tooLong {
@@ -701,23 +718,25 @@ func readVerifiedAuditFile(path string) ([]Entry, int, error) {
 				break
 			}
 			if readErr != nil {
-				return nil, 0, fmt.Errorf("audit: read %s: %w", path, readErr)
+				return 0, fmt.Errorf("audit: read: %w", readErr)
 			}
 			if !hasNewline {
 				if drainErr := discardUntilNewline(reader); errors.Is(drainErr, io.EOF) {
 					break
 				} else if drainErr != nil {
-					return nil, 0, fmt.Errorf("audit: drain oversized line in %s: %w", path, drainErr)
+					return 0, fmt.Errorf("audit: drain oversized line: %w", drainErr)
 				}
 			}
 			continue
 		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return nil, 0, fmt.Errorf("audit: read %s: %w", path, readErr)
+			return 0, fmt.Errorf("audit: read: %w", readErr)
 		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			if entry, ok := VerifyLine(line); ok {
-				entries = append(entries, entry)
+				if fn != nil {
+					fn(entry, line)
+				}
 			} else {
 				skipped++
 			}
@@ -725,6 +744,17 @@ func readVerifiedAuditFile(path string) ([]Entry, int, error) {
 		if !hasNewline || errors.Is(readErr, io.EOF) {
 			break
 		}
+	}
+	return skipped, nil
+}
+
+func readVerifiedAuditFile(path string) ([]Entry, int, error) {
+	var entries []Entry
+	skipped, err := ScanVerifiedFile(path, func(entry Entry, _ []byte) {
+		entries = append(entries, entry)
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 	return entries, skipped, nil
 }
