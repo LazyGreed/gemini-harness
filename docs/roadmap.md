@@ -58,7 +58,7 @@ Threat-model motivation: `arXiv:2612.41397` motivates deterministic, zero-LLM de
 
 ---
 
-## 2d. v0.5.4 — Quarantine Fail-Closed, Provenance & Audit Scan Hardening (Pending main merge)
+## 2d. v0.5.4 — Quarantine Fail-Closed, Provenance & Audit Scan Hardening (Implemented)
 
 - [x] **Fail-closed skill quarantine on evaluation error (`internal/workflow`, `test/workflow`, `test/harness`):** Set `item.QuarantineState = quarantine.StateChanged` on `evalErr` in `listSkills` so unverified `Description` and `Frontmatter` stay redacted, excluded from `query`, and omitted by MCP `ListPrompts` (`RFC-0010`), with black-box `workflow` and `harness` regression tests.
 - [x] **Immutable `piext` envelope carrier (`internal/piext`, `test/piext`):** Decoded sidecar `invoke_tool` output into a private `Result`/`Updates` struct in `CallToolEnvelope` and constructed `Carrier: CarrierPiExtension`, `UntrustedSource: true` unconditionally so unsandboxed sidecars cannot spoof trust fields (`RFC-0008`).
